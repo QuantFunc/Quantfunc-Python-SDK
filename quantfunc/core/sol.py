@@ -15,9 +15,11 @@ from typing import Any
 
 _log = logging.getLogger(__name__)
 
-_VALID_SELECTORS = ("off", "meansim", "svg2")
+SPARSE_PROFILES: tuple[str, ...] = ("off", "balanced", "quality", "fast")
+_VALID_SELECTORS = ("off", "meansim", "svg2", "whist_cdf", "unified")
 _VALID_SINK_MODES = ("off", "exact_kv", "exact_kv_and_rows")
 _MAX_MIN_SEQUENCE_LENGTH = 1 << 20
+_MAX_INT32 = (1 << 31) - 1
 
 _NO_SIGMAS_WINDOW_WARNED = False
 
@@ -39,6 +41,15 @@ def _require_int(value: Any, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError(f"Sol {name} must be an integer, got {value!r}")
     return int(value)
+
+
+def _normalize_profile(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"Sol profile must be a string in {SPARSE_PROFILES}, got {value!r}")
+    norm = value.strip().lower()
+    if norm not in SPARSE_PROFILES:
+        raise ValueError(f"Sol profile must be one of {SPARSE_PROFILES}, got {value!r}")
+    return norm
 
 
 def _require_bool(value: Any, name: str) -> bool:
@@ -146,6 +157,12 @@ class SolConfig:
     require_permute: bool | None = None
     top_p: float | None = None
     cdf: float | None = None
+    profile: str | None = None
+    last_layers_dense: int | None = None
+    last_steps_dense: int | None = None
+    cdf_temp: float | None = None
+    keep_min: float | None = None
+    keep_max: float | None = None
 
     def __post_init__(self) -> None:
         _require_bool(self.enabled, "enabled")
@@ -193,14 +210,14 @@ class SolConfig:
 
         if self.first_layers_dense is not None:
             fld = _require_int(self.first_layers_dense, "first_layers_dense")
-            if fld < 0:
-                raise ValueError(f"Sol first_layers_dense must be >= 0, got {fld!r}")
+            if not 0 <= fld <= _MAX_INT32:
+                raise ValueError(f"Sol first_layers_dense must be in [0, {_MAX_INT32}], got {fld!r}")
             object.__setattr__(self, "first_layers_dense", fld)
 
         if self.first_steps_dense is not None:
             fsd = _require_int(self.first_steps_dense, "first_steps_dense")
-            if fsd < 0:
-                raise ValueError(f"Sol first_steps_dense must be >= 0, got {fsd!r}")
+            if not 0 <= fsd <= _MAX_INT32:
+                raise ValueError(f"Sol first_steps_dense must be in [0, {_MAX_INT32}], got {fsd!r}")
             object.__setattr__(self, "first_steps_dense", fsd)
 
         if self.first_steps_dense_frac is not None:
@@ -211,8 +228,8 @@ class SolConfig:
 
         if self.plan_interval is not None:
             pi = _require_int(self.plan_interval, "plan_interval")
-            if pi < 1:
-                raise ValueError(f"Sol plan_interval must be >= 1, got {pi!r}")
+            if not 1 <= pi <= _MAX_INT32:
+                raise ValueError(f"Sol plan_interval must be in [1, {_MAX_INT32}], got {pi!r}")
             object.__setattr__(self, "plan_interval", pi)
 
         if self.auto_dense_guard is not None:
@@ -232,6 +249,72 @@ class SolConfig:
             if not 0.0 < cf <= 1.0:
                 raise ValueError(f"Sol cdf must be in (0, 1], got {cf!r}")
             object.__setattr__(self, "cdf", cf)
+
+        if self.profile is not None:
+            norm_profile = _normalize_profile(self.profile)
+            if norm_profile == "off" and self.enabled:
+                raise ValueError("Sol profile='off' cannot be combined with enabled=True")
+            object.__setattr__(self, "profile", norm_profile)
+
+        if self.last_layers_dense is not None:
+            lld = _require_int(self.last_layers_dense, "last_layers_dense")
+            if not 0 <= lld <= _MAX_INT32:
+                raise ValueError(f"Sol last_layers_dense must be in [0, {_MAX_INT32}], got {lld!r}")
+            object.__setattr__(self, "last_layers_dense", lld)
+
+        if self.last_steps_dense is not None:
+            lsd = _require_int(self.last_steps_dense, "last_steps_dense")
+            if not 0 <= lsd <= _MAX_INT32:
+                raise ValueError(f"Sol last_steps_dense must be in [0, {_MAX_INT32}], got {lsd!r}")
+            object.__setattr__(self, "last_steps_dense", lsd)
+
+        if self.cdf_temp is not None:
+            ct = _require_finite_number(self.cdf_temp, "cdf_temp")
+            if not 0.0 < ct <= 64.0:
+                raise ValueError(f"Sol cdf_temp must be in (0, 64], got {ct!r}")
+            object.__setattr__(self, "cdf_temp", ct)
+
+        if self.keep_min is not None:
+            kmin = _require_finite_number(self.keep_min, "keep_min")
+            if not 0.0 <= kmin <= 1.0:
+                raise ValueError(f"Sol keep_min must be in [0, 1], got {kmin!r}")
+            object.__setattr__(self, "keep_min", kmin)
+
+        if self.keep_max is not None:
+            kmax = _require_finite_number(self.keep_max, "keep_max")
+            if not 0.0 < kmax <= 1.0:
+                raise ValueError(f"Sol keep_max must be in (0, 1], got {kmax!r}")
+            object.__setattr__(self, "keep_max", kmax)
+
+        if self.keep_min is not None and self.keep_max is not None and self.keep_min > self.keep_max:
+            raise ValueError(f"Sol keep_min ({self.keep_min}) must be <= keep_max ({self.keep_max})")
+
+    @classmethod
+    def from_profile(
+        cls,
+        profile: str = "balanced",
+        *,
+        min_sequence_length: int = 0,
+        first_steps_dense: int | None = 0,
+        last_steps_dense: int | None = 1,
+        sink_conditioning: str = "exact_kv_and_rows",
+        window_enabled: bool = False,
+        **kwargs: Any,
+    ) -> SolConfig:
+        """Build a unified Engine 0.0.22 sparse ``SolConfig`` from a named profile (``off``|``balanced``|``quality``|``fast``)."""
+        norm = _normalize_profile(profile)
+        if "enabled" in kwargs:
+            raise ValueError("SolConfig.from_profile does not accept 'enabled' override")
+        return cls(
+            enabled=(norm != "off"),
+            profile=norm,
+            window_enabled=window_enabled,
+            min_sequence_length=min_sequence_length,
+            first_steps_dense=first_steps_dense,
+            last_steps_dense=last_steps_dense,
+            sink_conditioning=sink_conditioning,
+            **kwargs,
+        )
 
     @classmethod
     def from_legacy(cls, sol_tau: float | None = None) -> SolConfig:
@@ -273,10 +356,27 @@ class SolConfig:
                 continue
             kwargs[k] = v
 
+        raw_profile = kwargs.get("profile")
+        if raw_profile is not None:
+            norm_profile = _normalize_profile(raw_profile)
+            kwargs["profile"] = norm_profile
+            if "enabled" not in data:
+                kwargs["enabled"] = norm_profile != "off"
+            if "window_enabled" not in data and not any(
+                wk in data for wk in ("sigma_start", "sigma_end", "start_percent", "end_percent")
+            ):
+                kwargs["window_enabled"] = False
+            if not has_min_len and not has_min_tok:
+                kwargs["min_sequence_length"] = 0
+            if "first_steps_dense" not in data and "first_steps_dense_frac" not in data:
+                kwargs["first_steps_dense"] = 0
+            if "last_steps_dense" not in data:
+                kwargs["last_steps_dense"] = 1
+
         return cls(**kwargs)
 
     def to_dict(self) -> dict[str, Any]:
-        """Serialize all 18 canonical ``SolConfig`` fields into a JSON-compatible dictionary."""
+        """Serialize all 24 canonical ``SolConfig`` fields into a JSON-compatible dictionary."""
         return {
             "enabled": bool(self.enabled),
             "tau": float(self.tau),
@@ -296,6 +396,12 @@ class SolConfig:
             "require_permute": None if self.require_permute is None else bool(self.require_permute),
             "top_p": None if self.top_p is None else float(self.top_p),
             "cdf": None if self.cdf is None else float(self.cdf),
+            "profile": None if self.profile is None else str(self.profile),
+            "last_layers_dense": None if self.last_layers_dense is None else int(self.last_layers_dense),
+            "last_steps_dense": None if self.last_steps_dense is None else int(self.last_steps_dense),
+            "cdf_temp": None if self.cdf_temp is None else float(self.cdf_temp),
+            "keep_min": None if self.keep_min is None else float(self.keep_min),
+            "keep_max": None if self.keep_max is None else float(self.keep_max),
         }
 
     def to_native(
@@ -336,14 +442,25 @@ class SolConfig:
                     _log.warning(msg)
                 window = None
 
-        payload: dict[str, Any] = {
-            "enabled": True,
-            "selector": self.selector,
-            "tau": float(self.tau),
-            "min_tokens": int(self.min_sequence_length),
-            "sink_conditioning": self.sink_conditioning,
-            "window": window,
-        }
+        if self.profile is not None:
+            payload: dict[str, Any] = {
+                "enabled": True,
+                "profile": self.profile,
+                "min_tokens": int(self.min_sequence_length),
+                "sink_conditioning": self.sink_conditioning,
+                "window": window,
+            }
+            if self.selector != "svg2":
+                payload["selector"] = self.selector
+        else:
+            payload = {
+                "enabled": True,
+                "selector": self.selector,
+                "tau": float(self.tau),
+                "min_tokens": int(self.min_sequence_length),
+                "sink_conditioning": self.sink_conditioning,
+                "window": window,
+            }
         if self.top_p is not None:
             payload["top_p"] = float(self.top_p)
         if self.cdf is not None:
@@ -354,12 +471,22 @@ class SolConfig:
             payload["first_steps_dense"] = int(self.first_steps_dense)
         if self.first_steps_dense_frac is not None:
             payload["first_steps_dense_frac"] = float(self.first_steps_dense_frac)
+        if self.last_layers_dense is not None:
+            payload["last_layers_dense"] = int(self.last_layers_dense)
+        if self.last_steps_dense is not None:
+            payload["last_steps_dense"] = int(self.last_steps_dense)
         if self.plan_interval is not None:
             payload["plan_interval"] = int(self.plan_interval)
         if self.auto_dense_guard is not None:
             payload["auto_dense_guard"] = bool(self.auto_dense_guard)
         if self.require_permute is not None:
             payload["require_permute"] = bool(self.require_permute)
+        if self.cdf_temp is not None:
+            payload["cdf_temp"] = float(self.cdf_temp)
+        if self.keep_min is not None:
+            payload["keep_min"] = float(self.keep_min)
+        if self.keep_max is not None:
+            payload["keep_max"] = float(self.keep_max)
         return payload
 
 
@@ -382,6 +509,7 @@ def from_legacy(sol_tau: float | None = None) -> SolConfig:
 
 
 __all__ = [
+    "SPARSE_PROFILES",
     "SolConfig",
     "legacy_tau",
     "from_legacy",

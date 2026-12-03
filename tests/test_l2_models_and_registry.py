@@ -22,6 +22,7 @@ from conftest import FakeQFLib
 from quantfunc.core.config import WIRE_QUALITY_RATIO_KEY
 from quantfunc.core.registry import register_model, unregister_model
 from quantfunc.core.session import StagedSchedule
+from quantfunc.core.sol import SolConfig
 from quantfunc.models import (
     AutoQuantFuncTransformer,
     QuantFuncBaseTransformer,
@@ -2351,3 +2352,47 @@ def test_context_fingerprint_lifecycle_stride_and_error_cleanup(
         mq.close()
         ml.close()
         mh.close()
+
+
+def test_base_transformer_sol_profile_shorthand_and_wire_session(tmp_path: Path) -> None:
+    ckpt = _write_safetensors(
+        tmp_path / "krea2-sol-prof.safetensors",
+        {"dummy.weight": ([2], "F32", struct.pack("<2f", 1.0, 2.0))},
+    )
+    lib = FakeQFLib()
+    xfm = QuantFuncKrea2Transformer2DModel.from_pretrained(
+        ckpt,
+        lib=lib,
+        torch_dtype=torch.float32,
+        sol_config="balanced",
+    )
+    try:
+        assert xfm.sol_config == SolConfig.from_profile("balanced")
+        opts = xfm._build_base_session_options()
+        assert opts["sparse"] == {
+            "enabled": True,
+            "profile": "balanced",
+            "min_tokens": 0,
+            "sink_conditioning": "exact_kv_and_rows",
+            "window": None,
+            "first_steps_dense": 0,
+            "last_steps_dense": 1,
+        }
+        # End-to-end forward triggers QFEngineHandle.session_begin through SPARSE_SUBKEY_ALLOWLIST
+        x = torch.randn(1, 64, 4, 4, dtype=torch.float32)
+        ctx = torch.randn(1, 8, 2560, dtype=torch.float32)
+        xfm(x, encoder_hidden_states=ctx, timestep=0.5)
+        assert len(lib.sessions) == 1
+        assert lib.sessions[0]["options"]["sparse"]["profile"] == "balanced"
+        assert lib.sessions[0]["options"]["sparse"]["last_steps_dense"] == 1
+
+        xfm.sol_config = "off"
+        assert xfm.sol_config == SolConfig.from_profile("off")
+        assert "sparse" not in xfm._build_base_session_options()
+
+        with pytest.raises(ValueError, match="Sol profile"):
+            xfm.set_sol("unknown_profile")
+        with pytest.raises(TypeError, match="sol_config"):
+            xfm.set_sol({"profile": "balanced"})  # type: ignore[arg-type]
+    finally:
+        xfm.close()

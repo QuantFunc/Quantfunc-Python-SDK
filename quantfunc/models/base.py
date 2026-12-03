@@ -360,7 +360,7 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         quality_enhance: bool = False,
         block_cache: float = 0.0,
         step_cache: float = 0.0,
-        sol_config: SolConfig | None = None,
+        sol_config: SolConfig | str | None = None,
         loras: Sequence[Any] | None = None,
         default_steps: int | None = None,
         **kwargs: Any,
@@ -839,7 +839,7 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         return self._sol_config
 
     @sol_config.setter
-    def sol_config(self, config: SolConfig | None) -> None:
+    def sol_config(self, config: SolConfig | str | None) -> None:
         self.set_sol(config)
 
     @property
@@ -864,10 +864,12 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         )
         self._cache_config = CacheConfig(step_cache=new_step, block_cache=new_block)
 
-    def set_sol(self, sol_config: SolConfig | None) -> None:
-        """Configure sparse attention policy for subsequent sessions."""
-        if sol_config is not None and not isinstance(sol_config, SolConfig):
-            raise TypeError(f"sol_config must be a SolConfig or None, got {type(sol_config).__name__}")
+    def set_sol(self, sol_config: SolConfig | str | None) -> None:
+        """Configure sparse attention policy (``SolConfig``, profile string, or ``None``) for subsequent sessions."""
+        if isinstance(sol_config, str):
+            sol_config = SolConfig.from_profile(sol_config)
+        elif sol_config is not None and not isinstance(sol_config, SolConfig):
+            raise TypeError(f"sol_config must be a SolConfig, profile string, or None, got {type(sol_config).__name__}")
         self._sol_config = sol_config
 
     def set_attention_backend(self, backend: str) -> None:

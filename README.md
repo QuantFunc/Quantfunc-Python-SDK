@@ -12,7 +12,7 @@
 
 # QuantFunc Python SDK
 
-Drop-in, layered Python acceleration runtime for image, video, and audio-video diffusion pipelines built on `torch` and `diffusers`, powered by **QuantFunc PC Engine `0.0.19`** (`4.0–5.5 MiB` native engine download on Linux; `14.0–17.6 MiB` on Windows for RTX 40/50 series and `21.8–28.3 MiB` for `sm75`/`sm86`).
+Drop-in, layered Python acceleration runtime for image, video, and audio-video diffusion pipelines built on `torch` and `diffusers`, powered by **QuantFunc PC Engine `0.0.22`** (`5.3–6.5 MiB` native engine download on Linux; `22.4–28.2 MiB` on Windows across SM75 / SM86 / SM89 / SM120, CUDA 12 & CUDA 13).
 
 - **Pure-Python wheel (`py3-none-any`)**: lightweight `torch>=2.4` core with [`requirements.txt`](requirements.txt) and optional extras for `diffusers`, `transformers`, HuggingFace Hub, and ModelScope.
 - **1–3 line drop-in**: replace a pipeline's `transformer` with a `QuantFunc*Transformer` and keep the rest of your `diffusers` workflow intact.
@@ -73,7 +73,7 @@ pipe = LTX2Pipeline.from_pretrained(
 )
 ensure_deterministic_scheduler(pipe)
 apply_cache_on_pipe(pipe, block_cache=0.05, step_cache=0.12)
-apply_sol_on_pipe(pipe, SolConfig(enabled=True, tau=1.3, start_percent=0.0, end_percent=0.9))
+apply_sol_on_pipe(pipe, "balanced")  # unified Engine 0.0.22 profiles: "off" | "quality" | "balanced" | "fast"
 
 out = pipe("ocean waves crashing at dusk", num_frames=121, num_inference_steps=20)
 ```
@@ -98,9 +98,9 @@ pip install -r requirements.txt
 pip install --no-deps -e .
 
 # Option B: Direct install from GitHub (PEP 508 syntax, pip >= 25 compatible)
-pip install "quantfunc[all] @ git+https://github.com/QuantFunc/Quantfunc-Python-SDK.git@v0.1.1"
+pip install "quantfunc[all] @ git+https://github.com/QuantFunc/Quantfunc-Python-SDK.git@v0.1.02-engine-0.0.22"
 
-# Optional: pre-download native engine binaries (4–28 MiB per GPU) into ~/.cache/quantfunc/engine
+# Optional: pre-download native engine binaries (5.3–28.2 MiB per GPU) into ~/.cache/quantfunc/engine
 quantfunc install-engine
 
 # Store your QuantFunc API key safely (interactive prompt or --stdin; never passed in argv)
@@ -186,16 +186,9 @@ transformer.unload_loras()
 from quantfunc import SolConfig, apply_cache_on_pipe, apply_sol_on_pipe, enable_offload
 
 apply_cache_on_pipe(pipe, block_cache=0.05, step_cache=0.12)
-apply_sol_on_pipe(
-    pipe,
-    SolConfig(
-        enabled=True,
-        tau=1.3,
-        start_percent=0.0,
-        end_percent=0.9,
-        min_sequence_length=4096,
-    ),
-)
+# Unified Engine 0.0.22 sparse profile ("off" | "quality" | "balanced" | "fast")
+apply_sol_on_pipe(pipe, SolConfig.from_profile("balanced", min_sequence_length=4096))
+# Shorthand string profile is also accepted: apply_sol_on_pipe(pipe, "balanced")
 enable_offload(pipe, mode="low_vram")  # "model" or "low_vram" (unloads VRAM at end of loop)
 ```
 
@@ -265,9 +258,9 @@ out1 = server.generate(
     overrides={
         "loras": [{"name": "style", "scale": 0.8}],
         "fbcache": 0.05,
-        "sol": {"enabled": True, "tau": 1.3},
+        "sol": "balanced",  # or {"profile": "balanced", "min_tokens": 4096}
         "quality_enhance": True,
-        "attention_backend": "int8",
+        "attention_backend": "auto",  # Engine 0.0.22 auto-selects i4xi8 across SM75/SM86/SM89/SM120
     },
     width=1024,
     height=1024,
@@ -331,6 +324,25 @@ All 12 runnable example scripts live under [`examples/`](examples/) and read cre
 | [`examples/minimax_h3_ref2va_two_stage.py`](examples/minimax_h3_ref2va_two_stage.py) | MiniMax-H3 Ref2VA two-stage high-resolution refinement |
 | [`examples/custom_multi_stage.py`](examples/custom_multi_stage.py) | Custom 3-stage workflow (`draft -> mid -> high-res refine`) with a custom `LatentUpscaler` and per-stage overrides |
 | [`examples/12_http_fastapi_server.py`](examples/12_http_fastapi_server.py) | Online HTTP / FastAPI server (with stdlib fallback & pure-CPU `--self-test`) demonstrating per-request dial/LoRA/stage switching and LFI/SSRF protection |
+
+---
+
+## Recent Updates
+
+### Engine 0.0.22 · SDK 0.1.02
+
+- **Unified sparse attention profiles & Engine `0.0.22` C-API parity:** synced `SPARSE_SUBKEY_ALLOWLIST` with all 36 Engine `0.0.22` `parseSparseObject` keys (`profile`, `last_layers_dense`, `last_steps_dense`, `cdf_temp`, `keep_min`, `keep_max`, etc.), added `SPARSE_PROFILES` (`"off" | "balanced" | "quality" | "fast"`), `SolConfig.from_profile(...)`, and profile-string shorthand across `apply_sol_on_pipe`, `set_sol`, and `RuntimeOverrides` / `ServingPipeline` (100% backward compatible with legacy `SolConfig`).
+- **Smarter default attention (`auto` → `i4xi8`) & 4-SM end-to-end speedup:** `attention_backend="auto"` now selects `i4xi8` across all supported consumer NVIDIA GPUs (Turing SM75 through Blackwell SM120), backed by unified ABI v6 CompactSparse kernels, vectorized Norm/AdaLN/RoPE/Activation ops, and lossless exact-FP32 tiled FP16 reference attention (`~27×` faster LTX-2.5 text connectors). End-to-end measured speedups over Engine `0.0.21`: **SM120 `1.07×–1.18×`**, **SM89 `1.03×–1.11×`**, **SM86 `1.03×–1.05×`**, **SM75 `1.01×–1.09×`**.
+- **Audio, visual & sparse accuracy hardening:** fixed SM75 MiniMax-H3 audio distortion (full BF16 path matching SM86/SM89/SM120), preserved exact INT8 `[0, Pg)` audio/text/reference prefix protection across SM89/SM86/SM75, fixed SM86 `IS_COMPACT` `o_i32` overflow rescale cadence, and unified SVDQ outlier guards (`kOutlierErrorTau = 4e-4`).
+
+### Engine 0.0.19 · SDK 0.1.1
+
+- **Automatic `atexit` native handle cleanup & cyclic-GC hardening:** tracks live `EngineHandle` instances in a weak registry (`WeakSet`) to drain native resources cleanly before CUDA teardown, and uses `threading.RLock` + `_destroying` guard to prevent cyclic-GC finalizer deadlocks.
+- **Chunked Linux pinned-host allocations:** bounds large Linux `cudaHostRegister` calls to `<= 512 MiB` chunks with automatic cross-seam `memcpyAsync` splitting, eliminating multi-GiB pinned-host retention across repeated LTX-2.5 and MiniMax-H3 runs.
+
+### Engine 0.0.18 · SDK 0.1.0
+
+- **Initial layered `L0 -> L4` Python SDK release:** pure-Python `py3-none-any` wheel with 1–3 line `diffusers` drop-in adapters for Krea-2, Qwen-Image-2.1, LTX-2.5 AV, and MiniMax-H3 AV, ComfyUI-aligned `res_multistep` default, generic `MultiStageRunner`, online `ServingPipeline`, and automatic SHA-256-verified engine install with Windows locked-DLL rename-aside.
 
 ---
 

@@ -78,7 +78,7 @@ class RuntimeOverrides:
     quality_enhance: bool | _UnsetType = UNSET
     block_cache: float | _UnsetType = UNSET
     step_cache: float | _UnsetType = UNSET
-    sol: SolConfig | None | _UnsetType = UNSET
+    sol: SolConfig | str | None | _UnsetType = UNSET
     attention_backend: str | _UnsetType = UNSET
     loras: tuple[LoRAEntry, ...] | _UnsetType = UNSET
     default_steps: int | _UnsetType = UNSET
@@ -100,11 +100,13 @@ class RuntimeOverrides:
         if self.sol is not UNSET:
             if self.sol is None or isinstance(self.sol, SolConfig):
                 pass
+            elif isinstance(self.sol, str):
+                object.__setattr__(self, "sol", SolConfig.from_profile(self.sol))
             elif isinstance(self.sol, Mapping):
                 object.__setattr__(self, "sol", SolConfig.from_dict(self.sol))
             else:
                 raise ValueError(
-                    f"RuntimeOverrides.sol must be SolConfig, mapping, or None, got {type(self.sol).__name__}"
+                    f"RuntimeOverrides.sol must be SolConfig, profile string, mapping, or None, got {type(self.sol).__name__}"
                 )
 
         if self.attention_backend is not UNSET:

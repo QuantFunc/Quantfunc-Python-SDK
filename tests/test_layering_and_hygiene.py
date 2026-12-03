@@ -344,14 +344,19 @@ for mod in BLOCKED:
 
 import quantfunc
 
-assert quantfunc.__version__ == "0.1.1"
+assert quantfunc.__version__ == "0.1.2"
+assert quantfunc.SPARSE_PROFILES == ("off", "balanced", "quality", "fast")
 for mod in BLOCKED:
     assert sys.modules.get(mod) is None, f"Optional dependency eagerly imported: {mod}"
 
 sol = quantfunc.SolConfig(enabled=True, min_sequence_length=4096)
 assert sol.min_sequence_length == 4096
+sol_prof = quantfunc.SolConfig.from_profile("balanced")
+assert sol_prof.enabled is True and sol_prof.profile == "balanced"
 ov = quantfunc.RuntimeOverrides.from_dict({"fbcache": 0.05, "sol": {"enabled": True, "tau": 1.3}})
 assert ov.block_cache == 0.05 and ov.sol.enabled is True and ov.quality_enhance is quantfunc.UNSET
+ov_prof = quantfunc.RuntimeOverrides.from_dict({"sol": "balanced"})
+assert ov_prof.sol == sol_prof
 for mod in BLOCKED:
     assert sys.modules.get(mod) is None, f"Optional dependency imported by L1 exports: {mod}"
 """

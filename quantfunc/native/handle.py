@@ -127,23 +127,45 @@ REJECTED_LEGACY_OPTION_KEYS: frozenset[str] = frozenset(
     }
 )
 
-# 14 allowed subkeys inside session options_json["sparse"]
+# 36 allowed subkeys inside session options_json["sparse"] (Engine 0.0.22 parseSparseObject)
 SPARSE_SUBKEY_ALLOWLIST: frozenset[str] = frozenset(
     {
+        "profile",
+        "preset",
         "enabled",
         "selector",
         "tau",
+        "version",
         "top_p",
         "cdf",
         "min_tokens",
         "first_layers_dense",
         "first_steps_dense",
         "first_steps_dense_frac",
+        "last_layers_dense",
+        "last_steps_dense",
         "plan_interval",
         "auto_dense_guard",
         "require_permute",
         "window",
         "sink_conditioning",
+        "dense_fallback_precision",
+        "final_step_precision",
+        "enable_brick_perm",
+        "enable_halo6",
+        "enable_tcol_pin",
+        "centroid_tail",
+        "enable_centroid_tail",
+        "spread_guard_boost",
+        "spread_guard_thresh",
+        "budget_edge_layers",
+        "budget_edge_steps",
+        "edge_keep_max_boost",
+        "edge_top_p_boost",
+        "skip_covered_prefix_q_4bit",
+        "cdf_temp",
+        "keep_min",
+        "keep_max",
     }
 )
 

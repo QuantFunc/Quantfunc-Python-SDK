@@ -11,7 +11,7 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
-__version__ = "0.1.1"
+__version__ = "0.1.2"
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # L0: quantfunc.native
@@ -39,6 +39,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "query_device_caps": ("quantfunc.native.loader", "query_device_caps"),
     "QFEngineHandle": ("quantfunc.native.handle", "QFEngineHandle"),
     # L1: quantfunc.core
+    "SPARSE_PROFILES": ("quantfunc.core.sol", "SPARSE_PROFILES"),
     "SolConfig": ("quantfunc.core.sol", "SolConfig"),
     "ATTENTION_BACKENDS": ("quantfunc.core.config", "ATTENTION_BACKENDS"),
     "normalize_attention_backend": ("quantfunc.core.config", "normalize_attention_backend"),

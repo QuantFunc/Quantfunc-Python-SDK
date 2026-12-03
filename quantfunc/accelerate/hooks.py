@@ -423,10 +423,12 @@ def apply_cache_on_pipe(
     return pipe
 
 
-def apply_sol_on_pipe(pipe: Any, sol_config: SolConfig) -> Any:
-    """Apply ``SolConfig`` to all QuantFunc transformers on ``pipe``."""
-    if not isinstance(sol_config, SolConfig):
-        raise TypeError(f"Expected SolConfig instance, got {type(sol_config).__name__}.")
+def apply_sol_on_pipe(pipe: Any, sol_config: SolConfig | str) -> Any:
+    """Apply ``SolConfig`` (or Engine 0.0.22 profile string) to all QuantFunc transformers on ``pipe``."""
+    if isinstance(sol_config, str):
+        sol_config = SolConfig.from_profile(sol_config)
+    elif not isinstance(sol_config, SolConfig):
+        raise TypeError(f"Expected SolConfig instance or profile string, got {type(sol_config).__name__}.")
 
     transformers = discover_transformers(pipe)
     if not transformers:

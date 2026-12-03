@@ -321,6 +321,13 @@ def test_cache_sol_and_enable_offload() -> None:
     apply_sol_on_pipe(pipe, sol)
     assert pipe.transformer.sol_config is sol
 
+    apply_sol_on_pipe(pipe, "balanced")
+    assert pipe.transformer.sol_config == SolConfig.from_profile("balanced")
+    apply_sol_on_pipe(pipe, "off")
+    assert pipe.transformer.sol_config == SolConfig.from_profile("off")
+    with pytest.raises(ValueError, match="Sol profile"):
+        apply_sol_on_pipe(pipe, "invalid_profile")
+
     with pytest.raises(TypeError, match="SolConfig"):
         apply_sol_on_pipe(pipe, {"enabled": True})  # type: ignore[arg-type]
 

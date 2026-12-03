@@ -719,7 +719,7 @@ def test_sol_from_dict_roundtrip_and_strict_validation() -> None:
         cdf=0.96,
     )
     as_dict = cfg.to_dict()
-    assert len(as_dict) == 18
+    assert len(as_dict) == 24
     assert sol.SolConfig.from_dict(as_dict) == cfg
     assert sol.SolConfig.from_dict(json.loads(json.dumps(as_dict))) == cfg
     assert sol.SolConfig.from_dict({}) == sol.SolConfig()
@@ -1737,3 +1737,146 @@ def test_session_keepalive_reset_and_factory_ordering(fake_qf_lib: FakeQFLib) ->
         assert end_calls["n"] >= before_enter_fail + 2
     finally:
         eng.destroy()
+
+
+# ── Engine 0.0.22 Unified Sparse Profiles & SolConfig Tuning Knobs ──────────
+
+
+def test_sol_engine_0022_profiles_and_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    sol._reset_no_sigmas_warning()
+    assert sol.SPARSE_PROFILES == ("off", "balanced", "quality", "fast")
+
+    # Profile factory matches ComfyUI-QuantFunc 0.0.10 / Engine 0.0.22 wire contract
+    for prof in ("balanced", "quality", "fast"):
+        cfg = sol.SolConfig.from_profile(f"  {prof.upper()} ")
+        assert cfg.enabled is True
+        assert cfg.profile == prof
+        assert cfg.window_enabled is False
+        assert cfg.min_sequence_length == 0
+        assert cfg.first_steps_dense == 0
+        assert cfg.last_steps_dense == 1
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            wire = cfg.to_native(sigmas=None)
+        assert caught == []
+        assert wire == {
+            "enabled": True,
+            "profile": prof,
+            "min_tokens": 0,
+            "sink_conditioning": "exact_kv_and_rows",
+            "window": None,
+            "first_steps_dense": 0,
+            "last_steps_dense": 1,
+        }
+        assert sol.SolConfig.from_dict(cfg.to_dict()) == cfg
+        assert sol.SolConfig.from_dict({"profile": prof}) == cfg
+
+    # "off" profile disables Sol cleanly and returns None from to_native
+    off_cfg = sol.SolConfig.from_profile("off")
+    assert off_cfg.enabled is False
+    assert off_cfg.profile == "off"
+    assert off_cfg.to_native() is None
+    assert sol.SolConfig.from_dict({"profile": "off"}) == off_cfg
+
+    # Full Engine 0.0.22 overrides & boundaries roundtrip and emit exact wire keys
+    tuned = sol.SolConfig.from_profile(
+        "quality",
+        min_sequence_length=4096,
+        selector="unified",
+        first_layers_dense=2,
+        last_layers_dense=2,
+        first_steps_dense=1,
+        last_steps_dense=2,
+        cdf_temp=64.0,
+        keep_min=0.0,
+        keep_max=1.0,
+    )
+    tuned_wire = tuned.to_native()
+    assert tuned_wire is not None
+    assert tuned_wire["profile"] == "quality"
+    assert tuned_wire["selector"] == "unified"
+    assert tuned_wire["min_tokens"] == 4096
+    assert tuned_wire["first_layers_dense"] == 2
+    assert tuned_wire["last_layers_dense"] == 2
+    assert tuned_wire["first_steps_dense"] == 1
+    assert tuned_wire["last_steps_dense"] == 2
+    assert tuned_wire["cdf_temp"] == pytest.approx(64.0)
+    assert tuned_wire["keep_min"] == pytest.approx(0.0)
+    assert tuned_wire["keep_max"] == pytest.approx(1.0)
+    assert "tau" not in tuned_wire
+    assert sol.SolConfig.from_dict(json.loads(json.dumps(tuned.to_dict()))) == tuned
+
+    # Equal keep_min == keep_max and whist_cdf selector are allowed
+    eq_cfg = sol.SolConfig(enabled=True, selector="whist_cdf", keep_min=0.5, keep_max=0.5)
+    assert eq_cfg.to_native(sigmas=[1.0, 0.0]) is not None
+
+    # Explicit enabled=False or explicit None overrides in from_dict are respected
+    dis = sol.SolConfig.from_dict({"profile": "balanced", "enabled": False})
+    assert dis.enabled is False and dis.profile == "balanced" and dis.to_native() is None
+    none_steps = sol.SolConfig.from_dict({"profile": "balanced", "first_steps_dense": None, "last_steps_dense": None})
+    assert none_steps.first_steps_dense is None and none_steps.last_steps_dense is None
+    with_win = sol.SolConfig.from_dict({"profile": "balanced", "start_percent": 0.1, "end_percent": 0.9})
+    assert with_win.window_enabled is True
+
+    # Negative / boundary refusals
+    for bad_kwargs in (
+        {"enabled": True, "profile": "off"},
+        {"enabled": True, "profile": "golden"},
+        {"enabled": True, "profile": "invalid"},
+        {"enabled": True, "profile": 123},
+        {"enabled": True, "last_layers_dense": -1},
+        {"enabled": True, "last_layers_dense": True},
+        {"enabled": True, "last_layers_dense": 1 << 31},
+        {"enabled": True, "last_steps_dense": -1},
+        {"enabled": True, "last_steps_dense": False},
+        {"enabled": True, "last_steps_dense": 1 << 31},
+        {"enabled": True, "first_layers_dense": 1 << 31},
+        {"enabled": True, "first_steps_dense": 1 << 31},
+        {"enabled": True, "plan_interval": 1 << 31},
+        {"enabled": True, "cdf_temp": 0.0},
+        {"enabled": True, "cdf_temp": -1.0},
+        {"enabled": True, "cdf_temp": 64.1},
+        {"enabled": True, "cdf_temp": float("nan")},
+        {"enabled": True, "cdf_temp": float("inf")},
+        {"enabled": True, "keep_min": -0.01},
+        {"enabled": True, "keep_min": 1.01},
+        {"enabled": True, "keep_min": float("nan")},
+        {"enabled": True, "keep_max": 0.0},
+        {"enabled": True, "keep_max": 1.01},
+        {"enabled": True, "keep_max": float("inf")},
+        {"enabled": True, "keep_min": 0.6, "keep_max": 0.4},
+    ):
+        with pytest.raises(ValueError):
+            sol.SolConfig(**bad_kwargs)  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError):
+        sol.SolConfig.from_profile("balanced", enabled=False)
+    with pytest.raises(TypeError):
+        sol.SolConfig.from_profile("balanced", profile="fast")  # type: ignore[misc]
+    with pytest.raises(ValueError):
+        sol.SolConfig.from_profile("golden")
+    with pytest.raises(ValueError):
+        sol.SolConfig.from_dict({"profile": "off", "enabled": True})
+
+    # RuntimeOverrides shorthand profile strings & profile dicts roundtrip cleanly
+    for prof in ("balanced", "quality", "fast", "off"):
+        ov = overrides.RuntimeOverrides.from_dict({"sol": prof})
+        assert ov.sol == sol.SolConfig.from_profile(prof)
+        assert overrides.RuntimeOverrides.from_dict(ov.to_dict()) == ov
+
+    ov_dict = overrides.RuntimeOverrides.from_dict({"sol": {"profile": "fast", "min_tokens": 2048}})
+    assert isinstance(ov_dict.sol, sol.SolConfig)
+    assert ov_dict.sol.profile == "fast" and ov_dict.sol.min_sequence_length == 2048
+    assert overrides.RuntimeOverrides.from_dict(ov_dict.to_dict()) == ov_dict
+
+    for bad_sol_str in ("enabled", "golden", "", "   "):
+        with pytest.raises(ValueError):
+            overrides.RuntimeOverrides.from_dict({"sol": bad_sol_str})
+
+    # Mutation check: dropping keep_min <= keep_max guard turns refusal assertion red
+    with pytest.raises(ValueError, match="keep_min"):
+        sol.SolConfig(enabled=True, keep_min=0.7, keep_max=0.3)
+    monkeypatch.setattr(sol.SolConfig, "__post_init__", lambda self: None)
+    with pytest.raises((AssertionError, pytest.fail.Exception)):
+        with pytest.raises(ValueError):
+            sol.SolConfig(enabled=True, keep_min=0.7, keep_max=0.3)

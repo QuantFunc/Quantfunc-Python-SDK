@@ -65,6 +65,7 @@ from .session import (
     StagedSchedule,
 )
 from .sol import (
+    SPARSE_PROFILES,
     SolConfig,
     from_legacy,
     legacy_tau,
@@ -73,6 +74,7 @@ from .sol import (
 
 __all__ = [
     # sol
+    "SPARSE_PROFILES",
     "SolConfig",
     "legacy_tau",
     "from_legacy",

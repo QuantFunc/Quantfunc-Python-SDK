@@ -2061,7 +2061,7 @@ def test_s08_version_bump_l0_zero_torch_and_0_0_19_compat_matrix(
 ) -> None:
     import quantfunc
 
-    assert quantfunc.__version__ == "0.1.1"
+    assert quantfunc.__version__ == "0.1.2"
     assert installer.ENGINE_COMPAT_VERSION == "0.0.08"
 
     # L0 pure-stdlib direct import check with torch + all 7 optional deps blocked
@@ -2505,3 +2505,115 @@ def test_s09_cyclic_gc_reentrancy_and_zero_lock_nesting(monkeypatch: pytest.Monk
         gc.set_threshold(*old_thresh)
         monkeypatch.undo()
         _drain_live_handles_for_test()
+
+
+# ── Engine 0.0.22 sparse subkey allowlist parity & fail-closed validation ────
+
+
+def test_sparse_subkey_allowlist_engine_0022_parity(fake_qf_lib: FakeQFLib) -> None:
+    expected_36_keys = {
+        "profile",
+        "preset",
+        "enabled",
+        "selector",
+        "tau",
+        "version",
+        "top_p",
+        "cdf",
+        "min_tokens",
+        "first_layers_dense",
+        "first_steps_dense",
+        "first_steps_dense_frac",
+        "last_layers_dense",
+        "last_steps_dense",
+        "plan_interval",
+        "auto_dense_guard",
+        "require_permute",
+        "window",
+        "sink_conditioning",
+        "dense_fallback_precision",
+        "final_step_precision",
+        "enable_brick_perm",
+        "enable_halo6",
+        "enable_tcol_pin",
+        "centroid_tail",
+        "enable_centroid_tail",
+        "spread_guard_boost",
+        "spread_guard_thresh",
+        "budget_edge_layers",
+        "budget_edge_steps",
+        "edge_keep_max_boost",
+        "edge_top_p_boost",
+        "skip_covered_prefix_q_4bit",
+        "cdf_temp",
+        "keep_min",
+        "keep_max",
+    }
+    assert handle.SPARSE_SUBKEY_ALLOWLIST == expected_36_keys
+
+    # Representative Engine 0.0.22 full-key sparse payload passes validation & session_begin
+    full_sparse = {
+        "profile": "balanced",
+        "preset": "golden",
+        "enabled": True,
+        "selector": "unified",
+        "tau": 1.3,
+        "version": 3,
+        "top_p": 0.88,
+        "cdf": 0.88,
+        "min_tokens": 0,
+        "first_layers_dense": 2,
+        "first_steps_dense": 0,
+        "first_steps_dense_frac": 0.0,
+        "last_layers_dense": 2,
+        "last_steps_dense": 1,
+        "plan_interval": 2,
+        "auto_dense_guard": True,
+        "require_permute": False,
+        "window": None,
+        "sink_conditioning": "exact_kv_and_rows",
+        "dense_fallback_precision": "int8",
+        "final_step_precision": "int8",
+        "enable_brick_perm": True,
+        "enable_halo6": True,
+        "enable_tcol_pin": True,
+        "centroid_tail": False,
+        "enable_centroid_tail": False,
+        "spread_guard_boost": 0.06,
+        "spread_guard_thresh": 1.5,
+        "budget_edge_layers": 2,
+        "budget_edge_steps": 2,
+        "edge_keep_max_boost": 0.15,
+        "edge_top_p_boost": 0.06,
+        "skip_covered_prefix_q_4bit": True,
+        "cdf_temp": 1.0,
+        "keep_min": 0.12,
+        "keep_max": 0.45,
+    }
+    assert set(full_sparse.keys()) == expected_36_keys
+    encoded = handle.validate_session_options({"sparse": full_sparse})
+    assert encoded is not None
+    decoded = json.loads(encoded.decode("utf-8"))
+    assert decoded["sparse"]["profile"] == "balanced"
+    assert decoded["sparse"]["last_steps_dense"] == 1
+
+    eng = handle.QFEngineHandle.create(fake_qf_lib, "/fake/model.safetensors", {"model_arch": "ltx25"})
+    try:
+        sess = eng.session_begin(512, 512, 8, (1, 16, 64), capi.QF_DTYPE_BF16, {"sparse": full_sparse})
+        assert sess is not None
+        assert eng.current_session is not None
+        eng.session_end()
+        assert eng.current_session is None
+
+        # Unknown sparse subkey is refused fail-closed before touching C-API
+        with pytest.raises(errors.InvalidArgError, match="Unknown session options_json.sparse key"):
+            eng.session_begin(
+                512,
+                512,
+                8,
+                (1, 16, 64),
+                capi.QF_DTYPE_BF16,
+                {"sparse": {"profile": "balanced", "nonexistent_sparse_knob": 1}},
+            )
+    finally:
+        eng.destroy()
