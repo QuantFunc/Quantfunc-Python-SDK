@@ -11,7 +11,7 @@ import sys
 import threading
 from typing import Any
 
-from .capi import _CAPI_SIGNATURES, QF_OK, QFDeviceCaps
+from .capi import _CAPI_SIGNATURES, _OPTIONAL_VAE_CAPI_SIGNATURES, QF_OK, QFDeviceCaps
 from .errors import console_safe, raise_for_status
 from .installer import (
     _BIN_SUBDIR,
@@ -169,8 +169,44 @@ def _register_host_oom_reclaim_cb(lib: Any) -> bool:
         return True
 
 
+def _bind_optional_vae(lib: Any) -> bool:
+    """Non-intrusively probe and bind all 11 optional ``qf_vae_*`` symbols; sets ``lib._qf_has_vae_api``."""
+    fns: list[tuple[Any, Any, Any]] = []
+    for name, restype, argtypes in _OPTIONAL_VAE_CAPI_SIGNATURES:
+        fn = getattr(lib, name, None)
+        if fn is None or not callable(fn):
+            try:
+                lib._qf_has_vae_api = False
+            except (AttributeError, TypeError):
+                pass
+            return False
+        fns.append((fn, restype, argtypes))
+    for fn, restype, argtypes in fns:
+        try:
+            fn.restype = restype
+            fn.argtypes = argtypes
+        except (AttributeError, TypeError):
+            pass
+    try:
+        lib._qf_has_vae_api = True
+    except (AttributeError, TypeError):
+        pass
+    return True
+
+
+def has_native_vae_api(lib: Any = None) -> bool:
+    """Return True iff ``lib`` (or the process-wide loaded ``_LIB``) exposes all 11 ``qf_vae_*`` symbols."""
+    target = _LIB if lib is None else lib
+    if target is None:
+        return False
+    cached = getattr(target, "_qf_has_vae_api", None)
+    if isinstance(cached, bool):
+        return cached
+    return all(callable(getattr(target, name, None)) for name, _, _ in _OPTIONAL_VAE_CAPI_SIGNATURES)
+
+
 def _bind(lib: Any) -> Any:
-    """Bind exact 25 frozen C-API symbols (plus optional Track-6 OOM cb); fail-closed if required symbol is absent."""
+    """Bind exact 25 frozen C-API symbols (plus optional Track-6 OOM cb and Track-7 VAE API); fail-closed if required symbol is absent."""
     missing = [name for name, _, _ in _CAPI_SIGNATURES if not hasattr(lib, name)]
     if missing:
         raise RuntimeError(
@@ -182,6 +218,7 @@ def _bind(lib: Any) -> Any:
         fn.restype = restype
         fn.argtypes = argtypes
     _register_host_oom_reclaim_cb(lib)
+    _bind_optional_vae(lib)
     return lib
 
 
@@ -419,7 +456,9 @@ __all__ = [
     "set_log_stderr",
     "last_err",
     "query_device_caps",
+    "has_native_vae_api",
     "_bind",
+    "_bind_optional_vae",
     "_linker_path",
     "_torch_cuda_plan",
     "_assert_torch_cuda_family",

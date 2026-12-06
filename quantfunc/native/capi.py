@@ -29,7 +29,27 @@ QF_DTYPE_INT32 = 4
 QF_DTYPE_FP8_E4M3 = 5
 QF_DTYPE_INT4_PACKED = 6
 QF_DTYPE_E2M1_PACKED = 7
+QF_DTYPE_UINT8 = 9
 QF_FP32, QF_FP16, QF_BF16 = QF_DTYPE_FP32, QF_DTYPE_FP16, QF_DTYPE_BF16
+
+# Native Video VAE C-API enums & flags (optional 11-symbol extension)
+QF_VAE_LAYOUT_BCTHW = 0
+QF_VAE_LAYOUT_BTHWC = 1
+
+QF_VAE_COLOR_RAW = 0
+QF_VAE_COLOR_RGB_01 = 1
+QF_VAE_COLOR_RGB_U8 = 2
+
+QF_VAE_TEMPORAL_AUTO = 0
+QF_VAE_TEMPORAL_SOL_ALIGNED = 1
+QF_VAE_TEMPORAL_CAUSAL_CONTINUOUS = 2
+
+QF_VAE_FLAG_APPLY_LATENT_DENORM = 1 << 0
+QF_VAE_FLAG_LATENT_IS_HOST = 1 << 1
+QF_VAE_FLAG_OUTPUT_IS_HOST = 1 << 2
+QF_VAE_FLAG_STILL_FRAME_SINGLE = 1 << 3
+QF_VAE_FLAG_FIRST_FRAME_DWD = 1 << 4
+QF_VAE_FLAGS_KNOWN_MASK = 0x1F
 
 # Capability bits & limits
 QF_ATTN_CAP_FP16 = 1 << 0
@@ -220,6 +240,71 @@ _CAPI_SIGNATURES = (
     ("qf_xfm_session_end", ctypes.c_int, [_V]),
 )
 
+
+# ── Optional 11-symbol Native Video VAE C structs & signatures ───────────────
+
+
+class QFVaeCreateParams(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_size_t),
+        ("weights_path", ctypes.c_char_p),
+        ("device_id", ctypes.c_int32),
+        ("config_json", ctypes.c_char_p),
+    ]
+
+
+class QFVaeDecodeParams(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_size_t),
+        ("latent_in", ctypes.c_void_p),
+        ("pixels_out", ctypes.c_void_p),
+        ("pixels_out_capacity", ctypes.c_uint64),
+        ("dims", ctypes.c_int32 * 5),
+        ("latent_dtype", ctypes.c_int32),
+        ("out_dtype", ctypes.c_int32),
+        ("out_layout", ctypes.c_int32),
+        ("color_space", ctypes.c_int32),
+        ("temporal_mode", ctypes.c_int32),
+        ("flags", ctypes.c_uint32),
+        ("t_global_offset", ctypes.c_int32),
+        ("tile_h", ctypes.c_int32),
+        ("tile_w", ctypes.c_int32),
+        ("tile_overlap", ctypes.c_int32),
+        ("tile_t", ctypes.c_int32),
+        ("producer_stream", ctypes.c_size_t),
+        ("options_json", ctypes.c_char_p),
+    ]
+
+
+class QFVaeDecodeBatchParams(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_size_t),
+        ("base", QFVaeDecodeParams),
+        ("num_items", ctypes.c_int32),
+        ("latents_in", ctypes.POINTER(ctypes.c_void_p)),
+        ("pixels_out", ctypes.POINTER(ctypes.c_void_p)),
+        ("out_capacities", ctypes.POINTER(ctypes.c_uint64)),
+    ]
+
+
+_OPTIONAL_VAE_CAPI_SIGNATURES = (
+    ("qf_default_vae_create_params", QFVaeCreateParams, []),
+    ("qf_default_vae_decode_params", QFVaeDecodeParams, []),
+    ("qf_default_vae_decode_batch_params", QFVaeDecodeBatchParams, []),
+    ("qf_vae_estimate_vram", ctypes.c_int, [ctypes.POINTER(QFVaeCreateParams), ctypes.POINTER(QFVramEstimate)]),
+    ("qf_vae_create", ctypes.c_int, [ctypes.POINTER(QFVaeCreateParams), ctypes.POINTER(_V)]),
+    ("qf_vae_destroy", None, [_V]),
+    (
+        "qf_vae_query_output_shape",
+        ctypes.c_int,
+        [_V, ctypes.POINTER(QFVaeDecodeParams), ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_uint64)],
+    ),
+    ("qf_vae_decode", ctypes.c_int, [_V, ctypes.POINTER(QFVaeDecodeParams)]),
+    ("qf_vae_decode_batch", ctypes.c_int, [_V, ctypes.POINTER(QFVaeDecodeBatchParams)]),
+    ("qf_vae_unload_vram", ctypes.c_int, [_V, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64)]),
+    ("qf_vae_resident_vram_bytes", ctypes.c_int, [_V, ctypes.POINTER(ctypes.c_uint64)]),
+)
+
 __all__ = [
     "QF_OK",
     "QF_ERR_INVALID_ARG",
@@ -238,9 +323,24 @@ __all__ = [
     "QF_DTYPE_FP8_E4M3",
     "QF_DTYPE_INT4_PACKED",
     "QF_DTYPE_E2M1_PACKED",
+    "QF_DTYPE_UINT8",
     "QF_FP32",
     "QF_FP16",
     "QF_BF16",
+    "QF_VAE_LAYOUT_BCTHW",
+    "QF_VAE_LAYOUT_BTHWC",
+    "QF_VAE_COLOR_RAW",
+    "QF_VAE_COLOR_RGB_01",
+    "QF_VAE_COLOR_RGB_U8",
+    "QF_VAE_TEMPORAL_AUTO",
+    "QF_VAE_TEMPORAL_SOL_ALIGNED",
+    "QF_VAE_TEMPORAL_CAUSAL_CONTINUOUS",
+    "QF_VAE_FLAG_APPLY_LATENT_DENORM",
+    "QF_VAE_FLAG_LATENT_IS_HOST",
+    "QF_VAE_FLAG_OUTPUT_IS_HOST",
+    "QF_VAE_FLAG_STILL_FRAME_SINGLE",
+    "QF_VAE_FLAG_FIRST_FRAME_DWD",
+    "QF_VAE_FLAGS_KNOWN_MASK",
     "QF_ATTN_CAP_FP16",
     "QF_ATTN_CAP_INT8",
     "QF_ATTN_CAP_INT4",
@@ -255,6 +355,10 @@ __all__ = [
     "QFStepParams",
     "QFStepAvParams",
     "QFStepRefsParams",
+    "QFVaeCreateParams",
+    "QFVaeDecodeParams",
+    "QFVaeDecodeBatchParams",
     "ColdNeed",
     "_CAPI_SIGNATURES",
+    "_OPTIONAL_VAE_CAPI_SIGNATURES",
 ]

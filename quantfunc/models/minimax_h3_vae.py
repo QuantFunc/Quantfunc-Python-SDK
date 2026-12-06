@@ -10,10 +10,15 @@ Follows the ``diffusers`` ``AutoencoderKLMiniMaxH3`` normalization contract:
 
 from __future__ import annotations
 
+import ctypes
 import json
+import logging
 import math
+import operator
 import os
 import re
+import sys
+import threading
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -55,7 +60,34 @@ from quantfunc.core.quant_ops import (
     query_device_memory,
     run_with_oom_backoff,
 )
-from quantfunc.models.base import _BaseConfigMixin, _BaseModelMixin
+from quantfunc.models.base import _BaseConfigMixin, _BaseModelMixin, _parse_to_args
+from quantfunc.native import loader as _native_loader
+from quantfunc.native.capi import (
+    QF_DTYPE_BF16,
+    QF_DTYPE_FP16,
+    QF_DTYPE_FP32,
+    QF_ERR_INTERNAL,
+    QF_OK,
+    QF_UINT64_MAX,
+    QF_VAE_COLOR_RAW,
+    QF_VAE_COLOR_RGB_01,
+    QF_VAE_FLAG_APPLY_LATENT_DENORM,
+    QF_VAE_FLAG_LATENT_IS_HOST,
+    QF_VAE_FLAG_OUTPUT_IS_HOST,
+    QF_VAE_FLAG_STILL_FRAME_SINGLE,
+    QF_VAE_LAYOUT_BCTHW,
+    QF_VAE_TEMPORAL_AUTO,
+    ColdNeed,
+    QFVaeCreateParams,
+    QFVaeDecodeParams,
+    QFVramEstimate,
+)
+from quantfunc.native.errors import UnsupportedError, raise_for_status
+from quantfunc.native.installer import has_ready_so
+from quantfunc.native.loader import has_native_vae_api, last_err, load_lib
+
+_logger = logging.getLogger(__name__)
+_DEFAULT_LOAD_LIB = load_lib
 
 IMAGENET_MEAN: tuple[float, float, float] = (0.485, 0.456, 0.406)
 IMAGENET_STD: tuple[float, float, float] = (0.229, 0.224, 0.225)
@@ -141,6 +173,14 @@ _GEOM_CACHE_MAX_ENTRIES: int = 8
 _DENSE_ST_DTYPES: frozenset[str] = frozenset({"F16", "BF16", "F32"})
 _FLOAT_ST_DTYPES: frozenset[str] = frozenset({"F16", "BF16", "F32", "F64"})
 _VALID_ATTENTION_MODES: frozenset[str] = frozenset({"auto", "sdpa"})
+_VALID_VAE_BACKENDS: frozenset[str] = frozenset({"auto", "native", "python"})
+_ENV_VAE_BACKEND: str = "QF_VAE_BACKEND"
+_CUDA_STREAM_LEGACY: int = 1
+_TORCH_TO_QF_VAE_DTYPE: dict[torch.dtype, int] = {
+    torch.float32: QF_DTYPE_FP32,
+    torch.float16: QF_DTYPE_FP16,
+    torch.bfloat16: QF_DTYPE_BF16,
+}
 _BLOCK_LINEAR_SUFFIXES: tuple[str, ...] = ("attn.to_qkv", "attn.to_out", "ff.w1", "ff.w2")
 _BLOCK_REQUIRED_WEIGHTS: tuple[str, ...] = (
     "norm1.weight",
@@ -1793,6 +1833,428 @@ class _H3DecoderCore(nn.Module):
         return self._unpatchify(proj, t_len, h_len, w_len)
 
 
+def resolve_vae_backend(backend: str = "auto") -> str:
+    """Resolve VAE backend ('auto', 'native', or 'python'), with ``QF_VAE_BACKEND`` env override."""
+    if not isinstance(backend, str):
+        raise ValueError(f"Unsupported VAE backend {backend!r}; expected 'auto', 'native', or 'python'")
+    arg_mode = backend.strip().lower()
+    if not arg_mode or arg_mode not in _VALID_VAE_BACKENDS:
+        raise ValueError(f"Unsupported VAE backend {backend!r}; expected 'auto', 'native', or 'python'")
+
+    raw_env = os.environ.get(_ENV_VAE_BACKEND)
+    if raw_env is not None:
+        env_mode = raw_env.strip().lower()
+        if env_mode:
+            if env_mode not in _VALID_VAE_BACKENDS:
+                raise ValueError(
+                    f"Unsupported {_ENV_VAE_BACKEND}={raw_env!r}; expected 'auto', 'native', or 'python'"
+                )
+            return env_mode
+    return arg_mode
+
+
+def _require_qf_vae_dtype(dtype: torch.dtype, *, role: str) -> int:
+    qf_dt = _TORCH_TO_QF_VAE_DTYPE.get(dtype)
+    if qf_dt is None:
+        raise ValueError(
+            f"Unsupported native VAE {role} dtype {dtype!r}; expected float32, float16, or bfloat16"
+        )
+    return qf_dt
+
+
+def _validate_uint64_bytes(bytes_requested: int, *, caller: str = "unload_vram") -> int:
+    if isinstance(bytes_requested, bool):
+        raise ValueError(f"{caller} bytes_requested must fit uint64, not bool")
+    req = operator.index(bytes_requested)
+    if not 0 <= req <= QF_UINT64_MAX:
+        raise ValueError(f"{caller} bytes_requested must fit uint64 [0, 2^64-1]")
+    return req
+
+
+def _is_physical_cuda_device(dev: torch.device) -> bool:
+    if dev.type != "cuda" or not torch.cuda.is_available():
+        return False
+    if dev.index is None:
+        return torch.cuda.device_count() > 0
+    return 0 <= int(dev.index) < torch.cuda.device_count()
+
+
+def _resolve_vae_producer_stream(tensor: torch.Tensor) -> int:
+    if not tensor.is_cuda or not torch.cuda.is_available():
+        return 0
+    try:
+        raw = int(getattr(torch.cuda.current_stream(tensor.device), "cuda_stream", 0) or 0)
+        return raw if raw != 0 else _CUDA_STREAM_LEGACY
+    except Exception:
+        return 0
+
+
+def _resolve_latents_stats(
+    info: H3VAECheckpointInfo,
+    latents_mean: Sequence[float] | None,
+    latents_std: Sequence[float] | None,
+) -> tuple[tuple[float, ...], tuple[float, ...]]:
+    lm_vals = (
+        tuple(float(v) for v in latents_mean)
+        if latents_mean is not None
+        else (
+            info.meta_latents_mean
+            if info.meta_latents_mean is not None
+            else (
+                DEFAULT_LATENTS_MEAN
+                if info.latent_channels == len(DEFAULT_LATENTS_MEAN)
+                else None
+            )
+        )
+    )
+    ls_vals = (
+        tuple(float(v) for v in latents_std)
+        if latents_std is not None
+        else (
+            info.meta_latents_std
+            if info.meta_latents_std is not None
+            else (
+                DEFAULT_LATENTS_STD
+                if info.latent_channels == len(DEFAULT_LATENTS_STD)
+                else None
+            )
+        )
+    )
+    if lm_vals is None or ls_vals is None:
+        raise ValueError(
+            f"Checkpoint has latent_channels={info.latent_channels} without latents_mean/latents_std"
+        )
+    return lm_vals, ls_vals
+
+
+def _make_vae_create_params(
+    lib: Any,
+    *,
+    weights_path: str | os.PathLike[str],
+    device_id: int,
+    config_dict: Mapping[str, Any] | None,
+) -> QFVaeCreateParams:
+    if isinstance(device_id, bool):
+        raise ValueError("device_id must be a nonnegative int32, not bool")
+    dev = operator.index(device_id)
+    if not 0 <= dev < (1 << 31):
+        raise ValueError("device_id must fit nonnegative int32")
+    factory = getattr(lib, "qf_default_vae_create_params", None)
+    params = factory() if callable(factory) else None
+    if not isinstance(params, QFVaeCreateParams):
+        params = QFVaeCreateParams()
+    if not params.struct_size:
+        params.struct_size = ctypes.sizeof(QFVaeCreateParams)
+    wpath_bytes = os.fspath(weights_path).encode("utf-8")
+    keep: list[bytes] = [wpath_bytes]
+    params.weights_path = keep[0]
+    params.device_id = dev
+    if config_dict is not None:
+        cfg_bytes = json.dumps(dict(config_dict), allow_nan=False, separators=(",", ":")).encode("utf-8")
+        keep.append(cfg_bytes)
+        params.config_json = keep[-1]
+    else:
+        params.config_json = None
+    params._keep = keep
+    return params
+
+
+class _NativeVaeHandle:
+    """RAII wrapper owning a native ``qf_vae_t`` C-API handle."""
+
+    @classmethod
+    def create(
+        cls,
+        lib: Any,
+        *,
+        weights_path: str | os.PathLike[str],
+        device_id: int = 0,
+        config_dict: Mapping[str, Any] | None = None,
+    ) -> _NativeVaeHandle:
+        if not has_native_vae_api(lib):
+            raise UnsupportedError(
+                "Loaded QuantFunc engine library does not expose the 11-symbol native VAE C-API"
+            )
+        wpath_str = os.fspath(weights_path)
+        cfg_copy = dict(config_dict) if config_dict is not None else {}
+        params = _make_vae_create_params(
+            lib,
+            weights_path=wpath_str,
+            device_id=device_id,
+            config_dict=cfg_copy or None,
+        )
+        handle = ctypes.c_void_p()
+        st = lib.qf_vae_create(ctypes.byref(params), ctypes.byref(handle))
+        if st != QF_OK or not handle:
+            eff_status = st if st != QF_OK else QF_ERR_INTERNAL
+            raise_for_status(eff_status, context="qf_vae_create", detail=last_err(lib))
+        return cls(
+            lib,
+            handle,
+            device_id=device_id,
+            weights_path=wpath_str,
+            create_cfg=cfg_copy,
+        )
+
+    @staticmethod
+    def _estimate_vram_with_params(lib: Any, params: QFVaeCreateParams) -> ColdNeed:
+        fn = getattr(lib, "qf_vae_estimate_vram", None)
+        if not callable(fn):
+            return ColdNeed(None, "qf_vae_estimate_vram unavailable")
+        est = QFVramEstimate(struct_size=ctypes.sizeof(QFVramEstimate))
+        st = fn(ctypes.byref(params), ctypes.byref(est))
+        if st == QF_OK and (est.resident_weight_bytes or est.working_set_floor_bytes):
+            return ColdNeed(
+                int(est.resident_weight_bytes),
+                None,
+                int(est.min_offload_bytes),
+                int(est.working_set_floor_bytes),
+                int(est.recommended_offload_mode),
+            )
+        return ColdNeed(None, f"status {st}: {last_err(lib)}")
+
+    def __init__(
+        self,
+        lib: Any,
+        vae: ctypes.c_void_p | int | None,
+        *,
+        device_id: int = 0,
+        weights_path: str = "",
+        create_cfg: Mapping[str, Any] | None = None,
+    ) -> None:
+        self.lib = lib
+        self.vae = vae
+        self.device_id = int(device_id)
+        self.weights_path = weights_path
+        self.create_cfg = dict(create_cfg or {})
+        self._destroy_lock = threading.RLock()
+        self._destroying = False
+
+    def _require_live(self, op: str) -> ctypes.c_void_p | int:
+        if self.vae is None:
+            raise RuntimeError(f"QuantFuncMiniMaxH3VideoVAE.{op}: native VAE handle has been closed")
+        return self.vae
+
+    def estimate_vram(self) -> ColdNeed:
+        params = _make_vae_create_params(
+            self.lib,
+            weights_path=self.weights_path,
+            device_id=self.device_id,
+            config_dict=self.create_cfg or None,
+        )
+        return self._estimate_vram_with_params(self.lib, params)
+
+    def resident_vram_bytes(self) -> int:
+        if self.vae is None:
+            return 0
+        out = ctypes.c_uint64(0)
+        st = self.lib.qf_vae_resident_vram_bytes(self.vae, ctypes.byref(out))
+        raise_for_status(st, context="qf_vae_resident_vram_bytes", detail=last_err(self.lib))
+        return int(out.value)
+
+    def unload_vram(self, bytes_requested: int = QF_UINT64_MAX) -> int:
+        req = _validate_uint64_bytes(bytes_requested)
+        if self.vae is None:
+            return 0
+        freed = ctypes.c_uint64(0)
+        st = self.lib.qf_vae_unload_vram(self.vae, req, ctypes.byref(freed))
+        raise_for_status(st, context="qf_vae_unload_vram", detail=last_err(self.lib))
+        return int(freed.value)
+
+    def new_decode_params(self) -> QFVaeDecodeParams:
+        factory = getattr(self.lib, "qf_default_vae_decode_params", None)
+        params = factory() if callable(factory) else None
+        if not isinstance(params, QFVaeDecodeParams):
+            params = QFVaeDecodeParams()
+        if not params.struct_size:
+            params.struct_size = ctypes.sizeof(QFVaeDecodeParams)
+        return params
+
+    def query_output_shape(self, params: QFVaeDecodeParams) -> tuple[tuple[int, int, int, int, int], int]:
+        handle = self._require_live("query_output_shape")
+        out_dims = (ctypes.c_int32 * 5)()
+        out_bytes = ctypes.c_uint64(0)
+        st = self.lib.qf_vae_query_output_shape(
+            handle,
+            ctypes.byref(params),
+            out_dims,
+            ctypes.byref(out_bytes),
+        )
+        raise_for_status(st, context="qf_vae_query_output_shape", detail=last_err(self.lib))
+        return (
+            (int(out_dims[0]), int(out_dims[1]), int(out_dims[2]), int(out_dims[3]), int(out_dims[4])),
+            int(out_bytes.value),
+        )
+
+    def decode(self, params: QFVaeDecodeParams) -> None:
+        handle = self._require_live("decode")
+        st = self.lib.qf_vae_decode(handle, ctypes.byref(params))
+        raise_for_status(st, context="qf_vae_decode", detail=last_err(self.lib))
+
+    def _destroy_unlocked(self) -> None:
+        vae = getattr(self, "vae", None)
+        self.vae = None
+        if vae is not None:
+            destroy_fn = getattr(getattr(self, "lib", None), "qf_vae_destroy", None)
+            if callable(destroy_fn):
+                try:
+                    destroy_fn(vae)
+                except Exception:
+                    pass
+
+    def destroy(self) -> None:
+        lock = getattr(self, "_destroy_lock", None)
+        if lock is not None:
+            lock.acquire()
+        try:
+            if getattr(self, "_destroying", False):
+                return
+            self._destroying = True
+            try:
+                self._destroy_unlocked()
+            finally:
+                self._destroying = False
+        finally:
+            if lock is not None:
+                lock.release()
+
+    def __del__(self, _sys: Any = sys) -> None:
+        try:
+            if _sys is None or getattr(_sys, "is_finalizing", lambda: True)():
+                return
+            if getattr(self, "_destroying", False) or getattr(self, "vae", None) is None:
+                return
+            lock = getattr(self, "_destroy_lock", None)
+            acquired = False
+            if lock is not None:
+                acquired = lock.acquire(blocking=False)
+                if not acquired:
+                    return
+            try:
+                if getattr(self, "_destroying", False) or getattr(self, "vae", None) is None:
+                    return
+                self._destroying = True
+                try:
+                    self._destroy_unlocked()
+                finally:
+                    self._destroying = False
+            finally:
+                if acquired and lock is not None:
+                    lock.release()
+        except Exception:
+            pass
+
+
+def _acquire_native_lib_for_vae(dev_id: int, *, require_native: bool) -> Any | None:
+    """Resolve and bind the host engine library for native VAE routing."""
+    mod_patched = load_lib is not _DEFAULT_LOAD_LIB
+    loader_patched = _native_loader.load_lib is not _DEFAULT_LOAD_LIB
+    try:
+        if mod_patched:
+            return load_lib(device_id=dev_id)
+        if loader_patched:
+            return _native_loader.load_lib(device_id=dev_id)
+        if _native_loader._LIB is not None:
+            return _native_loader._LIB
+        if not has_ready_so(device_id=dev_id):
+            if require_native:
+                raise RuntimeError(
+                    "QuantFuncMiniMaxH3VideoVAE: backend='native' requested, but no QuantFunc engine library is installed"
+                )
+            return None
+        return _native_loader.load_lib(device_id=dev_id, auto_install=False, check_updates=False)
+    except Exception as exc:
+        if require_native:
+            raise RuntimeError(f"QuantFuncMiniMaxH3VideoVAE: failed to load native engine: {exc}") from exc
+        _logger.info("QuantFuncMiniMaxH3VideoVAE native engine load unavailable, falling back to Python: %s", exc)
+        return None
+
+
+def _try_load_native_vae_handle(
+    info: H3VAECheckpointInfo,
+    ckpt_path: Path,
+    target_device: torch.device,
+    compute_dtype: torch.dtype,
+    *,
+    dtype_arg: torch.dtype | str | None,
+    attention_mode: str,
+    eff_backend: str,
+    vram_budget_bytes: int | None,
+    latents_mean: Sequence[float],
+    latents_std: Sequence[float],
+) -> _NativeVaeHandle | None:
+    if eff_backend == "python":
+        return None
+    require_native = eff_backend == "native"
+
+    if target_device.type != "cuda":
+        if require_native:
+            raise RuntimeError(
+                f"QuantFuncMiniMaxH3VideoVAE: backend='native' requires a CUDA device, got {target_device}"
+            )
+        return None
+    if attention_mode == "sdpa":
+        if require_native:
+            raise RuntimeError(
+                "QuantFuncMiniMaxH3VideoVAE: backend='native' does not support attention_mode='sdpa'"
+            )
+        return None
+
+    dev_id = (
+        int(target_device.index)
+        if target_device.index is not None
+        else (int(torch.cuda.current_device()) if torch.cuda.is_available() else 0)
+    )
+    lib = _acquire_native_lib_for_vae(dev_id, require_native=require_native)
+    if lib is None:
+        return None
+
+    if not has_native_vae_api(lib):
+        if require_native:
+            raise RuntimeError(
+                "QuantFuncMiniMaxH3VideoVAE: backend='native' requested, but loaded engine library lacks qf_vae_* C-API symbols"
+            )
+        _logger.info("QuantFuncMiniMaxH3VideoVAE loaded engine lacks qf_vae_* symbols, falling back to Python")
+        return None
+
+    if isinstance(dtype_arg, str) and dtype_arg.strip().lower() == "auto":
+        cfg_compute_dtype = "auto"
+    elif dtype_arg is None:
+        cfg_compute_dtype = "auto"
+    elif compute_dtype == torch.bfloat16:
+        cfg_compute_dtype = "bf16"
+    elif compute_dtype == torch.float16:
+        cfg_compute_dtype = "fp16"
+    else:
+        cfg_compute_dtype = "auto"
+
+    create_cfg: dict[str, Any] = {
+        "vae_arch": "minimax_h3_sol" if info.arch == "sol" else "minimax_h3_native",
+        "compute_dtype": cfg_compute_dtype,
+        "attention_mode": "auto",
+        "temporal_mode": "sol_aligned",
+        "latents_mean": [float(v) for v in latents_mean],
+        "latents_std": [float(v) for v in latents_std],
+        "pixel_mean": list(IMAGENET_MEAN),
+        "pixel_std": list(IMAGENET_STD),
+    }
+    if vram_budget_bytes is not None:
+        create_cfg["vram_budget_mb"] = max(1, int(vram_budget_bytes) >> 20)
+
+    try:
+        return _NativeVaeHandle.create(
+            lib,
+            weights_path=ckpt_path,
+            device_id=dev_id,
+            config_dict=create_cfg,
+        )
+    except UnsupportedError as exc:
+        if require_native:
+            raise RuntimeError(str(exc)) from exc
+        _logger.info("QuantFuncMiniMaxH3VideoVAE native backend unsupported, falling back to Python: %s", exc)
+        return None
+
+
 # ── Main L2 Model: QuantFuncMiniMaxH3VideoVAE ────────────────────────────────
 
 
@@ -1825,6 +2287,9 @@ class QuantFuncMiniMaxH3VideoVAE(_BaseModelMixin, _BaseConfigMixin):
         block_biases: Sequence[Mapping[str, bool]] | None = None,
         latents_mean: Sequence[float] | None = None,
         latents_std: Sequence[float] | None = None,
+        native_handle: _NativeVaeHandle | None = None,
+        native_device: torch.device | None = None,
+        checkpoint_path: Path | None = None,
     ) -> None:
         super().__init__()
         if attention_mode not in _VALID_ATTENTION_MODES:
@@ -1844,6 +2309,17 @@ class QuantFuncMiniMaxH3VideoVAE(_BaseModelMixin, _BaseConfigMixin):
         self._ffn_chunk_rows_override: int | None = None
         self._tile_batch_override: int | None = None
         self._t_batch_override: int | None = None
+        self._time_block = _DEFAULT_SOL_TIME_BLOCK
+
+        self._native_handle: _NativeVaeHandle | None = native_handle
+        self._native_device: torch.device | None = native_device
+        self._checkpoint_path: Path | None = checkpoint_path
+        self._checkpoint_info: H3VAECheckpointInfo | None = info
+        self._has_encoder: bool = bool(info.has_encoder)
+        self._has_qc_bias: bool = bool(has_qc_bias)
+        self._encoder_lock = threading.Lock()
+        self._qf_is_native_vae: bool = native_handle is not None
+        self.backend: str = "native" if native_handle is not None else "python"
 
         self.in_channels = info.in_channels
         self.out_channels = info.out_channels
@@ -1866,77 +2342,54 @@ class QuantFuncMiniMaxH3VideoVAE(_BaseModelMixin, _BaseConfigMixin):
             _DEFAULT_TILE_OVERLAP_MIN if tile_overlap_min is None else int(tile_overlap_min)
         )
 
-        # Encoder & quant_conv (optional for decoder-only Sol checkpoints)
-        if info.has_encoder:
-            self.encoder: EncoderFCN3D | None = EncoderFCN3D(
-                ch=info.encoder_ch,
-                ch_mult=info.encoder_ch_mult,
-                space_down=info.encoder_space_down,
-                time_down=info.encoder_time_down,
-                num_res_blocks=info.encoder_num_res_blocks,
-                in_channels=info.in_channels,
-                z_channels=info.latent_channels,
-                double_z=True,
-            )
-            self.quant_conv: nn.Conv3d | None = nn.Conv3d(
-                2 * info.latent_channels,
-                2 * info.latent_channels,
-                kernel_size=1,
-                bias=has_qc_bias,
-            )
+        # Encoder, quant_conv, post_quant_conv & Python decoder core (skipped when native handle owns decode)
+        if native_handle is not None:
+            self.encoder: EncoderFCN3D | None = None
+            self.quant_conv: nn.Conv3d | None = None
+            self.post_quant_conv: nn.Conv3d | None = None
+            self.decoder: _H3DecoderCore | None = None
         else:
-            self.encoder = None
-            self.quant_conv = None
+            if info.has_encoder:
+                self.encoder = EncoderFCN3D(
+                    ch=info.encoder_ch,
+                    ch_mult=info.encoder_ch_mult,
+                    space_down=info.encoder_space_down,
+                    time_down=info.encoder_time_down,
+                    num_res_blocks=info.encoder_num_res_blocks,
+                    in_channels=info.in_channels,
+                    z_channels=info.latent_channels,
+                    double_z=True,
+                )
+                self.quant_conv = nn.Conv3d(
+                    2 * info.latent_channels,
+                    2 * info.latent_channels,
+                    kernel_size=1,
+                    bias=has_qc_bias,
+                )
+            else:
+                self.encoder = None
+                self.quant_conv = None
 
-        if info.post_quant_conv_key is not None:
-            self.post_quant_conv: nn.Conv3d | None = nn.Conv3d(
-                info.latent_channels,
-                info.latent_channels,
-                kernel_size=1,
-                bias=has_pqc_bias,
+            if info.post_quant_conv_key is not None:
+                self.post_quant_conv = nn.Conv3d(
+                    info.latent_channels,
+                    info.latent_channels,
+                    kernel_size=1,
+                    bias=has_pqc_bias,
+                )
+            else:
+                self.post_quant_conv = None
+
+            self.decoder = _H3DecoderCore(
+                info,
+                has_x_emb_bias=has_x_emb_bias,
+                has_norm_out_bias=has_norm_out_bias,
+                has_proj_out_bias=has_proj_out_bias,
+                block_biases=block_biases,
             )
-        else:
-            self.post_quant_conv = None
-
-        self.decoder = _H3DecoderCore(
-            info,
-            has_x_emb_bias=has_x_emb_bias,
-            has_norm_out_bias=has_norm_out_bias,
-            has_proj_out_bias=has_proj_out_bias,
-            block_biases=block_biases,
-        )
 
         # Resolve 1D [C] FP32 latents_mean / latents_std
-        lm_vals = (
-            tuple(float(v) for v in latents_mean)
-            if latents_mean is not None
-            else (
-                info.meta_latents_mean
-                if info.meta_latents_mean is not None
-                else (
-                    DEFAULT_LATENTS_MEAN
-                    if info.latent_channels == len(DEFAULT_LATENTS_MEAN)
-                    else None
-                )
-            )
-        )
-        ls_vals = (
-            tuple(float(v) for v in latents_std)
-            if latents_std is not None
-            else (
-                info.meta_latents_std
-                if info.meta_latents_std is not None
-                else (
-                    DEFAULT_LATENTS_STD
-                    if info.latent_channels == len(DEFAULT_LATENTS_STD)
-                    else None
-                )
-            )
-        )
-        if lm_vals is None or ls_vals is None:
-            raise ValueError(
-                f"Checkpoint has latent_channels={info.latent_channels} without latents_mean/latents_std"
-            )
+        lm_vals, ls_vals = _resolve_latents_stats(info, latents_mean, latents_std)
         lm_t = torch.tensor(lm_vals, dtype=torch.float32)
         ls_t = torch.tensor(ls_vals, dtype=torch.float32)
         if tuple(lm_t.shape) != (info.latent_channels,) or tuple(ls_t.shape) != (info.latent_channels,):
@@ -1981,12 +2434,51 @@ class QuantFuncMiniMaxH3VideoVAE(_BaseModelMixin, _BaseConfigMixin):
     @property
     def device(self) -> torch.device:
         """Execution device of the VAE (works with or without ``diffusers``)."""
-        return self.decoder.x_embedder.weight.device
+        if self.decoder is not None:
+            return self.decoder.x_embedder.weight.device
+        if self._native_device is not None:
+            return self._native_device
+        return self.latents_mean.device
 
     @property
     def dtype(self) -> torch.dtype:
         """Compute floating dtype of the VAE (works with or without ``diffusers``)."""
         return self._compute_dtype
+
+    def unload_vram(self, bytes_requested: int = QF_UINT64_MAX) -> int:
+        """Release up to ``bytes_requested`` bytes of native VAE VRAM via ``qf_vae_unload_vram``."""
+        req = _validate_uint64_bytes(bytes_requested)
+        if self._native_handle is None:
+            return 0
+        return self._native_handle.unload_vram(req)
+
+    def resident_vram_bytes(self) -> int:
+        """Query currently resident native VAE VRAM bytes via ``qf_vae_resident_vram_bytes``."""
+        if self._native_handle is None:
+            return 0
+        return self._native_handle.resident_vram_bytes()
+
+    def estimate_vram(self) -> ColdNeed:
+        """Run header-only cold VRAM estimation via ``qf_vae_estimate_vram``."""
+        if self._native_handle is None:
+            return ColdNeed(None, "not backed by native handle")
+        return self._native_handle.estimate_vram()
+
+    def close(self) -> None:
+        """Explicitly destroy the native VAE handle and free its VRAM."""
+        nh = getattr(self, "_native_handle", None)
+        if nh is not None:
+            nh.destroy()
+
+    def __del__(self, _sys: Any = sys) -> None:
+        try:
+            if _sys is None or getattr(_sys, "is_finalizing", lambda: True)():
+                return
+            nh = getattr(self, "_native_handle", None)
+            if nh is not None:
+                nh.destroy()
+        except Exception:
+            pass
 
     def __getattr__(self, name: str) -> Any:
         """Resolve PyTorch buffers/parameters/modules before diffusers ConfigMixin fallback."""
@@ -2002,7 +2494,42 @@ class QuantFuncMiniMaxH3VideoVAE(_BaseModelMixin, _BaseConfigMixin):
         return super().__getattr__(name)
 
     def to(self, *args: Any, **kwargs: Any) -> QuantFuncMiniMaxH3VideoVAE:
-        """Delegate directly to ``nn.Module.to`` (via ``_apply``) without triggering diffusers hook imports."""
+        """Move/cast VAE while managing native handle VRAM offload and cross-GPU migration."""
+        if self._native_handle is not None:
+            target_dev, target_dtype = _parse_to_args(*args, **kwargs)
+            if target_dtype is not None:
+                _require_qf_vae_dtype(target_dtype, role="compute")
+            if target_dev is not None and target_dev.type == "cpu":
+                self.unload_vram(QF_UINT64_MAX)
+                self._native_device = torch.device("cpu")
+            elif target_dev is not None and target_dev.type == "cuda":
+                new_dev_id = (
+                    int(target_dev.index)
+                    if target_dev.index is not None
+                    else (int(torch.cuda.current_device()) if torch.cuda.is_available() else 0)
+                )
+                if new_dev_id != self._native_handle.device_id:
+                    old_handle = self._native_handle
+                    lib = old_handle.lib
+                    wpath = old_handle.weights_path
+                    cfg = dict(old_handle.create_cfg)
+                    self._native_handle = None
+                    old_handle.destroy()
+                    self._native_handle = _NativeVaeHandle.create(
+                        lib,
+                        weights_path=wpath,
+                        device_id=new_dev_id,
+                        config_dict=cfg,
+                    )
+                self._native_device = torch.device("cuda", new_dev_id)
+                if not _is_physical_cuda_device(self._native_device):
+                    if target_dtype is not None:
+                        self._compute_dtype = target_dtype
+                        if self.encoder is not None:
+                            self.encoder.to(dtype=target_dtype)
+                        if self.quant_conv is not None:
+                            self.quant_conv.to(dtype=target_dtype)
+                    return self
         return nn.Module.to(self, *args, **kwargs)
 
     def _apply(
@@ -2012,6 +2539,8 @@ class QuantFuncMiniMaxH3VideoVAE(_BaseModelMixin, _BaseConfigMixin):
         probe_f16 = fn(torch.empty(0, dtype=torch.float16, device=self.latents_mean.device))
         target_device = probe_f32.device
         if probe_f32.dtype == probe_f16.dtype:
+            if self._native_handle is not None:
+                _require_qf_vae_dtype(probe_f32.dtype, role="compute")
             self._compute_dtype = probe_f32.dtype
 
         if recurse:
@@ -2073,7 +2602,7 @@ class QuantFuncMiniMaxH3VideoVAE(_BaseModelMixin, _BaseConfigMixin):
         b, _, t, h, w = (int(v) for v in input_shape)
         if b <= 0 or t <= 0 or h <= 0 or w <= 0:
             raise ValueError(f"Latent dimensions must be positive, got {tuple(input_shape)}")
-        tb = self.decoder.time_block
+        tb = self._time_block if self.decoder is None else self.decoder.time_block
         frames = self.vae_ratio_t * t - self.token_drop * ((t + tb - 1) // tb)
         return (b, self.out_channels, frames, h * self.vae_ratio, w * self.vae_ratio)
 
@@ -2122,9 +2651,20 @@ class QuantFuncMiniMaxH3VideoVAE(_BaseModelMixin, _BaseConfigMixin):
 
     def _encode_moments_direct(self, x: torch.Tensor) -> torch.Tensor:
         assert self.encoder is not None and self.quant_conv is not None
-        enc_dt = self.encoder.conv_in.weight.dtype
-        h = self.encoder(x.to(device=self.device, dtype=enc_dt))
-        return self.quant_conv(h.to(dtype=self.quant_conv.weight.dtype))
+        if _is_physical_cuda_device(self.device):
+            target_dev = (
+                torch.device("cuda", torch.cuda.current_device())
+                if self.device.index is None
+                else self.device
+            )
+            if next(self.encoder.parameters()).device != target_dev:
+                self.encoder.to(device=target_dev)
+            if next(self.quant_conv.parameters()).device != target_dev:
+                self.quant_conv.to(device=target_dev)
+        enc_p = next(self.encoder.parameters())
+        qc_p = next(self.quant_conv.parameters())
+        h = self.encoder(x.to(device=enc_p.device, dtype=enc_p.dtype))
+        return self.quant_conv(h.to(device=qc_p.device, dtype=qc_p.dtype))
 
     def _tiled_encode(self, x: torch.Tensor) -> torch.Tensor:
         height, width = x.shape[-2], x.shape[-1]
@@ -2530,12 +3070,67 @@ class QuantFuncMiniMaxH3VideoVAE(_BaseModelMixin, _BaseConfigMixin):
                 "move the VAE to CUDA with `.to('cuda')` or load with dtype='auto', 'fp32', or 'bf16'."
             )
 
+    def _ensure_encoder(self) -> None:
+        if not self._has_encoder or (self.encoder is not None and self.quant_conv is not None):
+            return
+        if self._checkpoint_path is None or self._checkpoint_info is None:
+            return
+        with self._encoder_lock:
+            if self.encoder is not None and self.quant_conv is not None:
+                return
+            from safetensors import safe_open  # type: ignore[import-not-found]
+
+            info = self._checkpoint_info
+            enc = EncoderFCN3D(
+                ch=info.encoder_ch,
+                ch_mult=info.encoder_ch_mult,
+                space_down=info.encoder_space_down,
+                time_down=info.encoder_time_down,
+                num_res_blocks=info.encoder_num_res_blocks,
+                in_channels=info.in_channels,
+                z_channels=info.latent_channels,
+                double_z=True,
+            )
+            qc = nn.Conv3d(
+                2 * info.latent_channels,
+                2 * info.latent_channels,
+                kernel_size=1,
+                bias=self._has_qc_bias,
+            )
+            with safe_open(os.fspath(self._checkpoint_path), framework="pt", device="cpu") as sf:
+                keys = set(sf.keys())
+                if info.quant_conv_key is not None:
+                    qc_w = sf.get_tensor(info.quant_conv_key)
+                    if not torch.isfinite(qc_w.float()).all():
+                        raise ValueError(f"Checkpoint tensor {info.quant_conv_key!r} contains non-finite values")
+                    qc.weight = nn.Parameter(qc_w.to(dtype=self._compute_dtype), requires_grad=False)
+                    qc_bias_key = info.quant_conv_key[: -len(".weight")] + ".bias"
+                    if qc.bias is not None and qc_bias_key in keys:
+                        qc_b = sf.get_tensor(qc_bias_key)
+                        if not torch.isfinite(qc_b.float()).all():
+                            raise ValueError(f"Checkpoint tensor {qc_bias_key!r} contains non-finite values")
+                        qc.bias = nn.Parameter(qc_b.to(dtype=self._compute_dtype), requires_grad=False)
+                enc_sd: dict[str, torch.Tensor] = {}
+                for pname, _ in enc.named_parameters():
+                    full_k = f"encoder.{pname}"
+                    if full_k not in keys:
+                        raise ValueError(f"Missing encoder parameter {full_k!r} in {self._checkpoint_path!r}")
+                    t = sf.get_tensor(full_k)
+                    if not torch.isfinite(t.float()).all():
+                        raise ValueError(f"Checkpoint tensor {full_k!r} contains non-finite values")
+                    enc_sd[pname] = t.to(dtype=self._compute_dtype)
+                enc.load_state_dict(enc_sd, strict=True)
+            eff_dev = self.device if _is_physical_cuda_device(self.device) or self.device.type != "cuda" else torch.device("cpu")
+            self.encoder = enc.to(device=eff_dev, dtype=self._compute_dtype).eval()
+            self.quant_conv = qc.to(device=eff_dev, dtype=self._compute_dtype).eval()
+
     def encode(
         self,
         x: torch.Tensor,
         return_dict: bool = True,
     ) -> AutoencoderKLOutput | tuple[DiagonalGaussianDistribution]:
         """Encode ImageNet-normalized pixels ``[B, 3, (T,) H, W]`` into unnormalized posterior moments."""
+        self._ensure_encoder()
         if self.encoder is None or self.quant_conv is None:
             raise RuntimeError(
                 "Cannot call encode() on a decoder-only MiniMax-H3 VAE checkpoint (missing encoder weights)."
@@ -2595,12 +3190,115 @@ class QuantFuncMiniMaxH3VideoVAE(_BaseModelMixin, _BaseConfigMixin):
         if not torch.isfinite(z).all():
             raise ValueError(f"Input latent tensor to {caller} contains non-finite (NaN/Inf) values")
 
+    def _decode_native(
+        self,
+        z: torch.Tensor,
+        *,
+        caller: str,
+        apply_denorm: bool,
+        color_space: int,
+        out_torch_dtype: torch.dtype,
+        tile_h: int = 0,
+        tile_w: int = 0,
+        tile_overlap: int = 0,
+        tile_t: int = 0,
+        _validate: bool = True,
+    ) -> torch.Tensor:
+        if self._native_handle is None:
+            raise RuntimeError(f"QuantFuncMiniMaxH3VideoVAE.{caller}: no native handle bound")
+        self._native_handle._require_live(caller)
+        if self.device.type != "cuda":
+            raise RuntimeError(
+                f"Native QuantFuncMiniMaxH3VideoVAE.{caller} requires a CUDA device, got {self.device}; "
+                "move back with `.to('cuda')`."
+            )
+        if _validate:
+            self._validate_latent_tensor(z, caller)
+        self._check_compute_supported(caller)
+
+        in_qf_dt = _TORCH_TO_QF_VAE_DTYPE.get(z.dtype)
+        if in_qf_dt is None:
+            z_in = z.to(dtype=self._compute_dtype)
+            in_qf_dt = _require_qf_vae_dtype(z_in.dtype, role="latent")
+        else:
+            z_in = z
+        if z_in.is_cuda and int(z_in.device.index or 0) != self._native_handle.device_id:
+            z_in = z_in.to(device=torch.device("cuda", self._native_handle.device_id))
+        if not z_in.is_contiguous():
+            z_in = z_in.contiguous()
+
+        out_qf_dt = _require_qf_vae_dtype(out_torch_dtype, role="output")
+
+        is_real_cdll = isinstance(self._native_handle.lib, ctypes.CDLL)
+        if z_in.is_cuda or (is_real_cdll and torch.cuda.is_available()):
+            out_dev = torch.device("cuda", self._native_handle.device_id)
+        else:
+            out_dev = torch.device("cpu")
+
+        flags = 0
+        if apply_denorm:
+            flags |= QF_VAE_FLAG_APPLY_LATENT_DENORM
+        if int(z_in.shape[2]) == 1:
+            flags |= QF_VAE_FLAG_STILL_FRAME_SINGLE
+        if not z_in.is_cuda:
+            flags |= QF_VAE_FLAG_LATENT_IS_HOST
+        if out_dev.type != "cuda":
+            flags |= QF_VAE_FLAG_OUTPUT_IS_HOST
+
+        params = self._native_handle.new_decode_params()
+        params.latent_in = int(z_in.data_ptr())
+        params.pixels_out = None
+        params.pixels_out_capacity = 0
+        params.dims = (ctypes.c_int32 * 5)(*(int(d) for d in z_in.shape))
+        params.latent_dtype = int(in_qf_dt)
+        params.out_dtype = int(out_qf_dt)
+        params.out_layout = QF_VAE_LAYOUT_BCTHW
+        params.color_space = int(color_space)
+        params.temporal_mode = QF_VAE_TEMPORAL_AUTO
+        params.flags = int(flags)
+        params.t_global_offset = 0
+        params.tile_h = int(tile_h)
+        params.tile_w = int(tile_w)
+        params.tile_overlap = int(tile_overlap)
+        params.tile_t = int(tile_t)
+        params.producer_stream = _resolve_vae_producer_stream(z_in)
+        params.options_json = None
+
+        queried_dims, queried_bytes = self._native_handle.query_output_shape(params)
+        out_shape = (
+            queried_dims
+            if all(d > 0 for d in queried_dims)
+            else self.decode_output_shape(z_in.shape)
+        )
+        out_buf = torch.empty(out_shape, dtype=out_torch_dtype, device=out_dev)
+        buf_bytes = int(out_buf.numel()) * int(out_buf.element_size())
+        if queried_bytes > 0 and buf_bytes < queried_bytes:
+            raise RuntimeError(
+                f"Allocated output buffer ({buf_bytes} B) smaller than native required size ({queried_bytes} B)"
+            )
+        params.pixels_out = int(out_buf.data_ptr())
+        params.pixels_out_capacity = buf_bytes
+        self._native_handle.decode(params)
+        return out_buf
+
     def decode(
         self,
         z: torch.Tensor,
         return_dict: bool = True,
     ) -> DecoderOutput | tuple[torch.Tensor]:
         """Decode already-denormalized latents ``[B, C, T, H, W]`` into ImageNet-normalized samples."""
+        if self._native_handle is not None:
+            sample = self._decode_native(
+                z,
+                caller="decode()",
+                apply_denorm=False,
+                color_space=QF_VAE_COLOR_RAW,
+                out_torch_dtype=self._compute_dtype,
+            )
+            if not return_dict:
+                return (sample,)
+            return DecoderOutput(sample=sample)
+
         self._validate_latent_tensor(z, "decode()")
         self._check_compute_supported("decode()")
 
@@ -2624,6 +3322,43 @@ class QuantFuncMiniMaxH3VideoVAE(_BaseModelMixin, _BaseConfigMixin):
         return_dict: bool = True,
     ) -> DecoderOutput | tuple[torch.Tensor]:
         """Tiled decode with latent-grid ``tile_x``/``tile_y``/``overlap`` (supports ``overlap == 0``)."""
+        if self._native_handle is not None:
+            self._validate_latent_tensor(z, "decode_tiled()")
+            for name, val, min_val in (
+                ("tile_x", tile_x, 1),
+                ("tile_y", tile_y, 1),
+                ("overlap", overlap, 0),
+                ("tile_t", tile_t, 0),
+            ):
+                if val is not None:
+                    if isinstance(val, bool) or not isinstance(val, int) or val < min_val:
+                        raise ValueError(f"{name} must be an int >= {min_val}, got {val!r}")
+            _b, _c, t_lat, h_lat, w_lat = (int(v) for v in z.shape)
+            if tile_x is not None or tile_y is not None:
+                th_lat = h_lat if tile_y is None else min(h_lat, int(tile_y))
+                tw_lat = w_lat if tile_x is None else min(w_lat, int(tile_x))
+                ov_lat = 0 if overlap is None else min(int(overlap), max(0, min(th_lat, tw_lat) - 1))
+            else:
+                th_lat = 0
+                tw_lat = 0
+                ov_lat = 0
+            tt_lat = 0 if (t_lat == 1 or tile_t is None or int(tile_t) == 0) else min(t_lat, int(tile_t))
+            sample = self._decode_native(
+                z,
+                caller="decode_tiled()",
+                apply_denorm=False,
+                color_space=QF_VAE_COLOR_RAW,
+                out_torch_dtype=self._compute_dtype,
+                tile_h=th_lat,
+                tile_w=tw_lat,
+                tile_overlap=ov_lat,
+                tile_t=tt_lat,
+                _validate=False,
+            )
+            if not return_dict:
+                return (sample,)
+            return DecoderOutput(sample=sample)
+
         self._validate_latent_tensor(z, "decode_tiled()")
         self._check_compute_supported("decode_tiled()")
 
@@ -2687,6 +3422,27 @@ class QuantFuncMiniMaxH3VideoVAE(_BaseModelMixin, _BaseConfigMixin):
         clamp: bool = True,
     ) -> torch.Tensor:
         """End-to-end standalone decode: normalized latents -> FP32 ``[0, 1]`` RGB pixels."""
+        if self._native_handle is not None:
+            self._validate_latent_tensor(z_norm, "decode_normalized_latents_to_pixels()")
+            if clamp:
+                return self._decode_native(
+                    z_norm,
+                    caller="decode_normalized_latents_to_pixels()",
+                    apply_denorm=True,
+                    color_space=QF_VAE_COLOR_RGB_01,
+                    out_torch_dtype=torch.float32,
+                    _validate=False,
+                )
+            raw = self._decode_native(
+                z_norm,
+                caller="decode_normalized_latents_to_pixels()",
+                apply_denorm=True,
+                color_space=QF_VAE_COLOR_RAW,
+                out_torch_dtype=torch.float32,
+                _validate=False,
+            )
+            return self.denormalize_pixels(raw, clamp=False)
+
         if not torch.isfinite(z_norm).all():
             raise ValueError("Input normalized latent tensor contains non-finite (NaN/Inf) values")
         z_denorm = self.denormalize_latents(z_norm)
@@ -2729,8 +3485,17 @@ class QuantFuncMiniMaxH3VideoVAE(_BaseModelMixin, _BaseConfigMixin):
         subfolder: str | None = None,
         cache_dir: str | os.PathLike[str] | None = None,
         token: str | None = None,
+        backend: str = "auto",
     ) -> QuantFuncMiniMaxH3VideoVAE:
         """Load a MiniMax-H3 Video/Image VAE from a ``.safetensors`` file or Hub repository."""
+        eff_backend = resolve_vae_backend(backend)
+        if attention_mode not in _VALID_ATTENTION_MODES:
+            raise ValueError(
+                f"Unsupported attention_mode {attention_mode!r}; expected one of {sorted(_VALID_ATTENTION_MODES)}"
+            )
+        if vram_budget_bytes is not None and (type(vram_budget_bytes) is not int or vram_budget_bytes <= 0):
+            raise ValueError(f"vram_budget_bytes must be a positive int, got {vram_budget_bytes!r}")
+
         raw_path = Path(os.path.expanduser(os.fspath(pretrained_model_name_or_path)))
         if (raw_path.exists() or raw_path.is_symlink()) and not raw_path.is_dir():
             ckpt_path = raw_path
@@ -2781,11 +3546,6 @@ class QuantFuncMiniMaxH3VideoVAE(_BaseModelMixin, _BaseConfigMixin):
                 return t
 
             prefix = info.prefix
-            block_biases = [
-                {s: (f"{info.block_prefix}{i}.{s}.bias" in keys) for s in _BLOCK_LINEAR_SUFFIXES}
-                for i in range(info.num_layers)
-            ]
-
             pqc_bias_key = (
                 info.post_quant_conv_key[: -len(".weight")] + ".bias"
                 if info.post_quant_conv_key is not None
@@ -2817,6 +3577,47 @@ class QuantFuncMiniMaxH3VideoVAE(_BaseModelMixin, _BaseConfigMixin):
                     raise ValueError("Checkpoint latents_std contains non-positive values")
                 lat_std_list = ls_raw.tolist()
 
+            eff_lm, eff_ls = _resolve_latents_stats(info, lat_mean_list, lat_std_list)
+            native_handle = _try_load_native_vae_handle(
+                info,
+                ckpt_path,
+                target_device,
+                compute_dtype,
+                dtype_arg=torch_dtype if torch_dtype is not None else dtype,
+                attention_mode=attention_mode,
+                eff_backend=eff_backend,
+                vram_budget_bytes=vram_budget_bytes,
+                latents_mean=eff_lm,
+                latents_std=eff_ls,
+            )
+            if native_handle is not None:
+                model = cls(
+                    info,
+                    attention_mode=attention_mode,
+                    compute_dtype=compute_dtype,
+                    tiling=tiling,
+                    tile_size=tile_size,
+                    tile_overlap_min=tile_overlap_min,
+                    vram_budget_bytes=vram_budget_bytes,
+                    has_qc_bias=(qc_bias_key in keys) if qc_bias_key else False,
+                    latents_mean=eff_lm,
+                    latents_std=eff_ls,
+                    native_handle=native_handle,
+                    native_device=torch.device("cuda", native_handle.device_id),
+                    checkpoint_path=ckpt_path,
+                )
+                if target_device.type != "cuda" or _is_physical_cuda_device(
+                    torch.device("cuda", native_handle.device_id)
+                ):
+                    model.to(device=target_device, dtype=compute_dtype)
+                model.eval()
+                return model
+
+            block_biases = [
+                {s: (f"{info.block_prefix}{i}.{s}.bias" in keys) for s in _BLOCK_LINEAR_SUFFIXES}
+                for i in range(info.num_layers)
+            ]
+
             model = cls(
                 info,
                 attention_mode=attention_mode,
@@ -2833,6 +3634,7 @@ class QuantFuncMiniMaxH3VideoVAE(_BaseModelMixin, _BaseConfigMixin):
                 block_biases=block_biases,
                 latents_mean=lat_mean_list,
                 latents_std=lat_std_list,
+                checkpoint_path=ckpt_path,
             )
 
             with torch.no_grad():
@@ -3009,5 +3811,6 @@ __all__ = [
     "QuantFuncMiniMaxH3VideoVAE",
     "TemporalIsolatedGroupNorm",
     "detect_minimax_h3_vae_checkpoint",
+    "resolve_vae_backend",
     "resolve_vae_compute_dtype",
 ]
