@@ -97,6 +97,46 @@ def list_registered_models() -> dict[str, ModelSpec]:
     return dict(_REGISTRY)
 
 
+_MAX_META_CONFIG_BYTES = 64 * 1024
+_MAX_META_CONFIG_DEPTH = 8
+
+
+def _reject_meta_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant {token!r} in metadata config")
+
+
+def _check_meta_config_depth(obj: Any, *, max_depth: int = _MAX_META_CONFIG_DEPTH) -> None:
+    stack: list[tuple[Any, int]] = [(obj, 0)]
+    while stack:
+        cur, depth = stack.pop()
+        if isinstance(cur, dict):
+            nxt = depth + 1
+            if nxt > max_depth:
+                raise ValueError(f"Metadata config nesting depth exceeds limit ({max_depth})")
+            for v in cur.values():
+                if isinstance(v, dict | list):
+                    stack.append((v, nxt))
+        elif isinstance(cur, list):
+            nxt = depth + 1
+            if nxt > max_depth:
+                raise ValueError(f"Metadata config nesting depth exceeds limit ({max_depth})")
+            for v in cur:
+                if isinstance(v, dict | list):
+                    stack.append((v, nxt))
+
+
+def _parse_metadata_config_json(raw_cfg: str) -> dict[str, Any] | None:
+    if not raw_cfg or not raw_cfg.strip():
+        return None
+    if len(raw_cfg.encode("utf-8")) > _MAX_META_CONFIG_BYTES:
+        return None
+    parsed = json.loads(raw_cfg, parse_constant=_reject_meta_json_constant)
+    if not isinstance(parsed, dict):
+        return None
+    _check_meta_config_depth(parsed, max_depth=_MAX_META_CONFIG_DEPTH)
+    return parsed
+
+
 def _iter_bundled_presets() -> list[tuple[PresetMetadata, dict[str, Any]]]:
     out: list[tuple[PresetMetadata, dict[str, Any]]] = []
     for arch in list_bundled_presets():
@@ -113,6 +153,7 @@ def _iter_bundled_presets() -> list[tuple[PresetMetadata, dict[str, Any]]]:
             out.append((meta, cfg))
         except Exception:  # noqa: BLE001
             continue
+    out.sort(key=lambda item: (-item[0].detect_priority, item[0].arch.lower()))
     return out
 
 
@@ -162,11 +203,21 @@ def _detect_from_mapping(cfg: Mapping[str, Any]) -> str | None:
 
 
 def _detect_from_filename(path_str: str) -> str | None:
+    bundled = _iter_bundled_presets()
+    bundled_excludes = {meta.arch.lower(): meta.exclude_file_hints for meta, _ in bundled}
     for arch, spec in _REGISTRY.items():
-        if spec.file_hints and name_matches_hints(path_str, spec.file_hints):
+        if spec.file_hints and name_matches_hints(
+            path_str,
+            spec.file_hints,
+            exclude_patterns=bundled_excludes.get(arch, ()),
+        ):
             return arch
-    for meta, _ in _iter_bundled_presets():
-        if meta.file_hints and name_matches_hints(path_str, meta.file_hints):
+    for meta, _ in bundled:
+        if meta.file_hints and name_matches_hints(
+            path_str,
+            meta.file_hints,
+            exclude_patterns=meta.exclude_file_hints,
+        ):
             return meta.arch.lower()
     return None
 
@@ -174,16 +225,37 @@ def _detect_from_filename(path_str: str) -> str | None:
 def _detect_from_safetensors_header(path: Path) -> str | None:
     try:
         hdr = sniff_safetensors_header(path)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
     meta_dict = hdr.get("__metadata__")
     if isinstance(meta_dict, dict):
         hit = _detect_from_mapping(meta_dict)
         if hit is not None:
             return hit
+        raw_cfg = meta_dict.get("config")
+        if isinstance(raw_cfg, str):
+            try:
+                meta_cfg = _parse_metadata_config_json(raw_cfg)
+            except (OSError, ValueError, RecursionError):
+                meta_cfg = None
+            if meta_cfg is not None:
+                hit = _detect_from_mapping(meta_cfg)
+                if hit is not None:
+                    return hit
+                nested_xfm = meta_cfg.get("transformer")
+                if isinstance(nested_xfm, Mapping):
+                    hit = _detect_from_mapping(nested_xfm)
+                    if hit is not None:
+                        return hit
     keys = [k for k in hdr if k != "__metadata__"]
     for preset, _ in _iter_bundled_presets():
-        if preset.tensor_hints and any(any(hint in k for hint in preset.tensor_hints) for k in keys):
+        if not preset.tensor_hints:
+            continue
+        if any(any(hint in k for hint in preset.tensor_hints) for k in keys):
+            if preset.exclude_tensor_hints and any(
+                any(ex in k for ex in preset.exclude_tensor_hints) for k in keys
+            ):
+                continue
             return preset.arch.lower()
     return None
 

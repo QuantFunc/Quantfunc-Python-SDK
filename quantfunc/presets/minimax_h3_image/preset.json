@@ -1,0 +1,59 @@
+{
+  "arch": "minimax_h3_image",
+  "display_name": "MiniMax-H3-Image",
+  "modality": "image",
+  "vae_scale_factors": [1, 16, 16],
+  "spatial_compression": 16,
+  "temporal_compression": 1,
+  "default_quality_ratio": 1.0,
+  "audio_latent_channels": 0,
+  "audio_mel_bins": 0,
+  "audio_stereo_channels": 0,
+  "frame_grid": null,
+  "default_fps": null,
+  "detect_priority": 10,
+  "min_engine_version": "0.0.25",
+  "pipeline_classes": [
+    "MiniMaxH3ImagePipeline"
+  ],
+  "transformer_classes": [
+    "MiniMaxH3ImageTransformer2DModel",
+    "MiniMaxH3ImageTransformer3DModel"
+  ],
+  "file_hints": [
+    "*minimax*h3*image*convrot*",
+    "*minimax*h3*image*w4a8*",
+    "*minimax*h3*image*a8w4*",
+    "*minimax*h3*image*mixed*",
+    "*minimax*h3*image*quantfunc*",
+    "*minimax*h3*image*nvfp4*",
+    "*mmh3*image*convrot*",
+    "*mmh3*image*w4a8*",
+    "*mmh3*image*a8w4*",
+    "*mmh3*image*mixed*",
+    "*mmh3*image*quantfunc*",
+    "*mmh3*image*nvfp4*",
+    "*h3img*convrot*",
+    "*h3img*w4a8*",
+    "*h3img*a8w4*",
+    "*h3img*mixed*",
+    "*h3img*quantfunc*",
+    "*h3img*nvfp4*"
+  ],
+  "exclude_file_hints": [
+    "*vae*",
+    "*text_encoder*",
+    "*qwen3vl*",
+    "*clip*"
+  ],
+  "tensor_hints": [
+    "adaln_t_table",
+    "token_refiner.blocks.",
+    "blocks.0.attn.qkv_proj.",
+    "transformer_blocks.0.attn.qkv_proj."
+  ],
+  "exclude_tensor_hints": [
+    "audio_patch_proj.",
+    "final_layer.audio_out.weight"
+  ]
+}

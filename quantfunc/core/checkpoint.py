@@ -75,6 +75,10 @@ class PresetMetadata:
     transformer_classes: tuple[str, ...] = ()
     file_hints: tuple[str, ...] = ()
     tensor_hints: tuple[str, ...] = ()
+    exclude_tensor_hints: tuple[str, ...] = ()
+    exclude_file_hints: tuple[str, ...] = ()
+    detect_priority: int = 0
+    min_engine_version: str | None = None
 
     @classmethod
     def from_file(cls, path: str | os.PathLike[str]) -> PresetMetadata:
@@ -87,6 +91,15 @@ class PresetMetadata:
         fps_raw = raw.get("default_fps")
         vshift_raw = raw.get("default_video_sigma_shift")
         ashift_raw = raw.get("default_audio_sigma_shift")
+        dp_raw = raw.get("detect_priority")
+        if isinstance(dp_raw, bool):
+            raise ValueError(f"Invalid detect_priority in {path!r}: expected int, got bool")
+        min_ver_raw = raw.get("min_engine_version")
+        min_engine_version = (
+            str(min_ver_raw).strip()
+            if isinstance(min_ver_raw, str) and min_ver_raw.strip()
+            else None
+        )
         return cls(
             arch=str(raw["arch"]),
             display_name=str(raw.get("display_name", raw["arch"])),
@@ -102,10 +115,14 @@ class PresetMetadata:
             default_audio_sigma_shift=float(ashift_raw) if ashift_raw is not None else None,
             frame_grid=frame_grid,
             default_fps=float(fps_raw) if fps_raw is not None else None,
-            pipeline_classes=tuple(str(x) for x in raw.get("pipeline_classes", ())),
-            transformer_classes=tuple(str(x) for x in raw.get("transformer_classes", ())),
-            file_hints=tuple(str(x) for x in raw.get("file_hints", ())),
-            tensor_hints=tuple(str(x) for x in raw.get("tensor_hints", ())),
+            pipeline_classes=tuple(str(x) for x in (raw.get("pipeline_classes") or ())),
+            transformer_classes=tuple(str(x) for x in (raw.get("transformer_classes") or ())),
+            file_hints=tuple(str(x) for x in (raw.get("file_hints") or ())),
+            tensor_hints=tuple(str(x) for x in (raw.get("tensor_hints") or ())),
+            exclude_tensor_hints=tuple(str(x) for x in (raw.get("exclude_tensor_hints") or ())),
+            exclude_file_hints=tuple(str(x) for x in (raw.get("exclude_file_hints") or ())),
+            detect_priority=int(dp_raw) if dp_raw is not None else 0,
+            min_engine_version=min_engine_version,
         )
 
     @classmethod
@@ -161,10 +178,18 @@ class PresetMetadata:
         return nf if rem == 0 else nf + (tc - rem)
 
 
-def name_matches_hints(path: str | os.PathLike[str], patterns: Sequence[str]) -> bool:
-    """Case-insensitive fnmatch of ``basename(path)`` against ``patterns``."""
+def name_matches_hints(
+    path: str | os.PathLike[str],
+    patterns: Sequence[str],
+    exclude_patterns: Sequence[str] = (),
+) -> bool:
+    """Case-insensitive fnmatch of ``basename(path)`` against ``patterns`` excluding ``exclude_patterns``."""
     base = os.path.basename(os.fspath(path)).lower()
-    return any(fnmatch.fnmatch(base, str(p).lower()) for p in patterns)
+    if not any(fnmatch.fnmatch(base, str(p).lower()) for p in patterns):
+        return False
+    if exclude_patterns and any(fnmatch.fnmatch(base, str(ep).lower()) for ep in exclude_patterns):
+        return False
+    return True
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -590,6 +615,7 @@ def _find_safetensors_in_dir(
     filename: str | None = None,
     subfolder: str | None = None,
     file_hints: Sequence[str] = (),
+    exclude_file_hints: Sequence[str] = (),
 ) -> Path:
     search_root = directory / subfolder if subfolder else directory
     if filename:
@@ -605,11 +631,17 @@ def _find_safetensors_in_dir(
     if not candidates:
         raise FileNotFoundError(f"No .safetensors files found under {search_root}")
     if file_hints:
-        matched = [p for p in candidates if name_matches_hints(p, file_hints)]
-        if len(matched) == 1:
-            return matched[0].resolve()
+        matched = [
+            p
+            for p in candidates
+            if name_matches_hints(p, file_hints, exclude_patterns=exclude_file_hints)
+        ]
         if matched:
             return matched[0].resolve()
+    if exclude_file_hints:
+        non_excluded = [p for p in candidates if not name_matches_hints(p, exclude_file_hints)]
+        if len(non_excluded) == 1:
+            return non_excluded[0].resolve()
     if len(candidates) == 1:
         return candidates[0].resolve()
     raise ValueError(
@@ -628,6 +660,7 @@ def resolve_checkpoint(
     cache_dir: str | os.PathLike[str] | None = None,
     token: str | None = None,
     file_hints: Sequence[str] = (),
+    exclude_file_hints: Sequence[str] = (),
 ) -> Path:
     """Resolve a checkpoint from a local file/directory, HuggingFace Hub, or ModelScope."""
     raw = os.fspath(pretrained_model_name_or_path)
@@ -640,6 +673,7 @@ def resolve_checkpoint(
             filename=filename,
             subfolder=subfolder,
             file_hints=file_hints,
+            exclude_file_hints=exclude_file_hints,
         )
 
     src = source.strip().lower()
@@ -670,7 +704,12 @@ def resolve_checkpoint(
                 allow_patterns=["*.safetensors", "*.json"],
             )
         )
-        return _find_safetensors_in_dir(snap, subfolder=subfolder, file_hints=file_hints)
+        return _find_safetensors_in_dir(
+            snap,
+            subfolder=subfolder,
+            file_hints=file_hints,
+            exclude_file_hints=exclude_file_hints,
+        )
 
     if src == "modelscope":
         try:
@@ -697,7 +736,12 @@ def resolve_checkpoint(
                 cache_dir=os.fspath(cache_dir) if cache_dir else None,
             )
         )
-        return _find_safetensors_in_dir(snap, subfolder=subfolder, file_hints=file_hints)
+        return _find_safetensors_in_dir(
+            snap,
+            subfolder=subfolder,
+            file_hints=file_hints,
+            exclude_file_hints=exclude_file_hints,
+        )
 
     raise ValueError(f"Unsupported checkpoint source {source!r}; expected 'auto', 'hf', or 'modelscope'")
 
@@ -706,6 +750,9 @@ _TRANSFORMER_CONFIG_KEYS = frozenset(
     {
         "in_channels",
         "latents_dim",
+        "latent_channels",
+        "dim",
+        "num_heads",
         "num_layers",
         "hidden_size",
         "attention_head_dim",

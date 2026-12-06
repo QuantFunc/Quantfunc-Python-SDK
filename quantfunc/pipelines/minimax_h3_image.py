@@ -1,0 +1,705 @@
+"""MiniMax-H3-Image pipeline loader, sigma interpolation helper, and PDD T2I/edit runner."""
+
+from __future__ import annotations
+
+import ctypes
+import math
+import os
+from collections.abc import Sequence
+from types import SimpleNamespace
+from typing import Any, Literal
+
+import torch
+
+from quantfunc.models.minimax_h3_image import QuantFuncMiniMaxH3ImageTransformer2DModel
+from quantfunc.pipelines._common import (
+    align_size,
+    finalize_pipeline_load,
+    infer_module_device_dtype,
+    resolve_pipeline_execution_device,
+)
+from quantfunc.pipelines.minimax_h3 import _validate_h3_vae_args, encode_h3_image_latent
+from quantfunc.sampling.res_multistep import FlowMatchResMultistepScheduler, _sample_randn
+from quantfunc.sampling.sigmas import build_linear_sigmas, interpolate_anchor_sigmas
+
+_DEFAULT_SPATIAL_SCALE = 16
+_DEFAULT_IMAGENET_MEAN: tuple[float, float, float] = (0.485, 0.456, 0.406)
+_DEFAULT_IMAGENET_STD: tuple[float, float, float] = (0.229, 0.224, 0.225)
+_VALID_OUTPUT_TYPES: tuple[str, ...] = ("pil", "pt", "latent", "np")
+_VALID_H3_IMAGE_SCHEDULERS: tuple[str, ...] = ("euler", "res_multistep", "keep")
+
+
+def build_h3_image_sigmas(
+    num_steps: int,
+    pdd_sigmas: Sequence[float] | None = None,
+) -> list[float]:
+    """Build MiniMax-H3-Image sigmas (length ``num_steps + 1``, descending from 1.0 to 0.0).
+
+    When ``pdd_sigmas`` is non-empty, delegates anchor knot interpolation directly to
+    ``interpolate_anchor_sigmas(..., shift=1.0)``. When ``pdd_sigmas`` is ``None`` or
+    empty (e.g., ``pdd_steps == 1``), delegates to ``build_linear_sigmas(..., shift=1.0)``.
+    """
+    if isinstance(num_steps, bool) or not isinstance(num_steps, int) or num_steps <= 0:
+        raise ValueError(f"num_steps must be a positive integer, got {num_steps!r}.")
+
+    if pdd_sigmas is not None:
+        if isinstance(pdd_sigmas, str | bytes | bytearray) or not isinstance(pdd_sigmas, Sequence):
+            raise ValueError(
+                f"pdd_sigmas must be a numeric sequence or None, got {type(pdd_sigmas).__name__}."
+            )
+        if len(pdd_sigmas) > 0:
+            return interpolate_anchor_sigmas(num_steps, pdd_sigmas, shift=1.0)
+
+    return build_linear_sigmas(num_steps, shift=1.0)
+
+
+def _is_pil_image(obj: Any) -> bool:
+    return (
+        callable(getattr(obj, "convert", None))
+        and callable(getattr(obj, "tobytes", None))
+        and isinstance(getattr(obj, "size", None), tuple)
+        and len(obj.size) == 2
+    )
+
+
+def _require_even_dim_multiple(value: Any, multiple: int, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"MiniMax-H3-Image {name} must be a positive integer, got {value!r}.")
+    if (value % multiple) != 0:
+        raise ValueError(
+            f"MiniMax-H3-Image {name}={value} must be a positive multiple of {multiple}."
+        )
+    return int(value)
+
+
+def _resolve_module_device(mod: Any, fallback: torch.device) -> torch.device:
+    dev = getattr(mod, "device", None)
+    if isinstance(dev, torch.device):
+        return dev if dev.type != "meta" else fallback
+    if isinstance(dev, str):
+        parsed = torch.device(dev)
+        return parsed if parsed.type != "meta" else fallback
+    params_fn = getattr(mod, "parameters", None)
+    if callable(params_fn):
+        first = next(iter(params_fn()), None)
+        if first is not None and first.device.type != "meta":
+            return first.device
+    return fallback
+
+
+def _extract_hidden_states_tensor(out: Any) -> torch.Tensor:
+    if torch.is_tensor(out):
+        return out
+    lhs = getattr(out, "last_hidden_state", None)
+    if torch.is_tensor(lhs):
+        return lhs
+    hs = getattr(out, "hidden_states", None)
+    if isinstance(hs, Sequence) and len(hs) > 0 and torch.is_tensor(hs[-1]):
+        return hs[-1]
+    if isinstance(out, Sequence) and len(out) > 0 and torch.is_tensor(out[0]):
+        return out[0]
+    raise RuntimeError(
+        f"MiniMax-H3-Image text_encoder returned unsupported output type {type(out).__name__}."
+    )
+
+
+def _tensor_01_to_pil_list(pixels_4d: torch.Tensor) -> list[Any]:
+    from PIL import Image
+
+    images: list[Any] = []
+    cpu_u8 = (
+        pixels_4d.detach()
+        .to(dtype=torch.float32)
+        .clamp(0.0, 1.0)
+        .mul(255.0)
+        .round()
+        .to(torch.uint8)
+        .permute(0, 2, 3, 1)
+        .cpu()
+        .contiguous()
+    )
+    h_px, w_px = int(cpu_u8.shape[1]), int(cpu_u8.shape[2])
+    for idx in range(int(cpu_u8.shape[0])):
+        frame = cpu_u8[idx].contiguous()
+        raw = ctypes.string_at(frame.data_ptr(), int(frame.numel()))
+        images.append(Image.frombytes("RGB", (w_px, h_px), raw))
+    return images
+
+
+def _coerce_explicit_sigmas(sigmas: Sequence[float] | torch.Tensor, num_steps: int) -> list[float]:
+    if torch.is_tensor(sigmas):
+        vals = [float(x) for x in sigmas.detach().cpu().reshape(-1).tolist()]
+    elif isinstance(sigmas, Sequence) and not isinstance(sigmas, str | bytes | bytearray):
+        vals = []
+        for idx, item in enumerate(sigmas):
+            if isinstance(item, bool) or not isinstance(item, int | float):
+                raise ValueError(f"MiniMax-H3-Image sigmas[{idx}] must be numeric, got {item!r}.")
+            vals.append(float(item))
+    else:
+        raise ValueError(f"MiniMax-H3-Image sigmas must be a sequence or tensor, got {type(sigmas).__name__}.")
+
+    if len(vals) == num_steps:
+        if len(vals) == 0:
+            raise ValueError("MiniMax-H3-Image sigmas must be non-empty.")
+        vals = [*vals, 0.0]
+    elif len(vals) != num_steps + 1:
+        raise ValueError(
+            f"MiniMax-H3-Image sigmas length {len(vals)} must equal num_inference_steps ({num_steps}) "
+            f"or num_inference_steps + 1 ({num_steps + 1})."
+        )
+    return vals
+
+
+class QuantFuncMiniMaxH3ImagePipeline:
+    """MiniMax-H3-Image T2I and multi-reference image editing pipeline (``euler`` + PDD sigmas)."""
+
+    def __init__(
+        self,
+        transformer: QuantFuncMiniMaxH3ImageTransformer2DModel,
+        vae: Any = None,
+        scheduler: Any | None = None,
+        text_encoder: Any | None = None,
+        tokenizer: Any | None = None,
+        image_processor: Any | None = None,
+    ) -> None:
+        self.transformer = transformer
+        self.vae = vae
+        self.scheduler = (
+            scheduler
+            if scheduler is not None
+            else FlowMatchResMultistepScheduler(sampler_mode="euler", shift=1.0)
+        )
+        self.text_encoder = text_encoder
+        self.tokenizer = tokenizer
+        self.image_processor = image_processor
+        self.components: dict[str, Any] = {
+            "transformer": self.transformer,
+            "vae": self.vae,
+            "scheduler": self.scheduler,
+            "text_encoder": self.text_encoder,
+            "tokenizer": self.tokenizer,
+            "image_processor": self.image_processor,
+        }
+
+    def _spatial_scale(self) -> int:
+        preset = getattr(self.transformer, "_preset", None)
+        sc = getattr(preset, "spatial_compression", None)
+        if sc is not None and int(sc) > 0:
+            return int(sc)
+        return _DEFAULT_SPATIAL_SCALE
+
+    def _execution_device(
+        self,
+        *,
+        latents: torch.Tensor | None = None,
+        prompt_embeds: torch.Tensor | None = None,
+    ) -> torch.device:
+        return resolve_pipeline_execution_device(
+            self.transformer,
+            latents=latents,
+            prompt_embeds=prompt_embeds,
+        )
+
+    def _model_dtype(self) -> torch.dtype:
+        dt = getattr(self.transformer, "dtype", None)
+        if isinstance(dt, torch.dtype) and dt.is_floating_point:
+            return dt
+        return torch.bfloat16
+
+    def _encode_single_prompt(
+        self,
+        text: str,
+        *,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, Any]:
+        if self.tokenizer is None or self.text_encoder is None:
+            raise RuntimeError(
+                "MiniMax-H3-Image requires precomputed `prompt_embeds` or loaded `tokenizer` and `text_encoder`."
+            )
+        try:
+            tokenized = self.tokenizer(text, return_tensors="pt", padding=True, truncation=True)
+        except TypeError:
+            tokenized = self.tokenizer(text, return_tensors="pt")
+
+        tags: Any = None
+        if isinstance(tokenized, dict) or hasattr(tokenized, "get"):
+            tags = tokenized.get("text_token_tags", tokenized.get("token_tags"))
+            te_dev = _resolve_module_device(self.text_encoder, device)
+            tok_kwargs = {
+                k: (v.to(device=te_dev) if torch.is_tensor(v) else v)
+                for k, v in tokenized.items()
+                if k not in ("text_token_tags", "token_tags")
+            }
+            with torch.no_grad():
+                try:
+                    te_out = self.text_encoder(**tok_kwargs)
+                except TypeError:
+                    te_out = self.text_encoder(tok_kwargs["input_ids"])
+        else:
+            te_dev = _resolve_module_device(self.text_encoder, device)
+            arg = tokenized.to(device=te_dev) if torch.is_tensor(tokenized) else tokenized
+            with torch.no_grad():
+                te_out = self.text_encoder(arg)
+
+        if tags is None:
+            tags = getattr(te_out, "text_token_tags", getattr(te_out, "token_tags", None))
+        embeds = _extract_hidden_states_tensor(te_out).to(device=device, dtype=dtype)
+        return embeds, tags
+
+    def encode_prompt(
+        self,
+        prompt: str | Sequence[str] | None,
+        *,
+        negative_prompt: str | Sequence[str] | None = None,
+        prompt_embeds: torch.Tensor | None = None,
+        negative_prompt_embeds: torch.Tensor | None = None,
+        text_token_tags: Any = None,
+        do_cfg: bool = False,
+        device: torch.device | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, Any]:
+        """Resolve normalized ``(prompt_embeds, negative_prompt_embeds, text_token_tags)``."""
+        eff_dev = device or self._execution_device(prompt_embeds=prompt_embeds)
+        eff_dt = dtype or self._model_dtype()
+        expected_dim = self.transformer._text_dim()
+
+        def _check_embeds(emb: torch.Tensor, label: str) -> torch.Tensor:
+            if not torch.is_tensor(emb) or emb.ndim != 3:
+                raise ValueError(f"MiniMax-H3-Image {label} must be a 3D [1, S, {expected_dim}] tensor.")
+            if int(emb.shape[0]) != 1 or int(emb.shape[1]) <= 0 or int(emb.shape[2]) != expected_dim:
+                raise ValueError(
+                    f"MiniMax-H3-Image {label} shape {tuple(emb.shape)} must be [1, S>=1, {expected_dim}]."
+                )
+            return emb.to(device=eff_dev, dtype=eff_dt)
+
+        def _unwrap_single_str(raw: str | Sequence[str], label: str) -> str:
+            if isinstance(raw, str):
+                return raw
+            if isinstance(raw, Sequence) and not isinstance(raw, bytes | bytearray):
+                if len(raw) != 1 or not isinstance(raw[0], str):
+                    raise ValueError(
+                        f"MiniMax-H3-Image only supports batch size 1 for {label}, got len={len(raw)}."
+                    )
+                return raw[0]
+            raise ValueError(f"MiniMax-H3-Image {label} must be a string or single-element sequence.")
+
+        eff_tags = text_token_tags
+        if prompt_embeds is not None:
+            cond_emb = _check_embeds(prompt_embeds, "prompt_embeds")
+        elif prompt is not None:
+            text = _unwrap_single_str(prompt, "prompt")
+            cond_emb, enc_tags = self._encode_single_prompt(text, device=eff_dev, dtype=eff_dt)
+            cond_emb = _check_embeds(cond_emb, "prompt_embeds")
+            if eff_tags is None:
+                eff_tags = enc_tags
+        else:
+            raise ValueError("MiniMax-H3-Image requires `prompt` or `prompt_embeds`.")
+
+        uncond_emb: torch.Tensor | None = None
+        if do_cfg:
+            if negative_prompt_embeds is not None:
+                uncond_emb = _check_embeds(negative_prompt_embeds, "negative_prompt_embeds")
+            else:
+                neg_text = "" if negative_prompt is None else _unwrap_single_str(negative_prompt, "negative_prompt")
+                uncond_emb, _ = self._encode_single_prompt(neg_text, device=eff_dev, dtype=eff_dt)
+                uncond_emb = _check_embeds(uncond_emb, "negative_prompt_embeds")
+
+        return cond_emb, uncond_emb, eff_tags
+
+    def _prepare_ref_conditions(
+        self,
+        image: Any,
+        *,
+        target_width: int,
+        target_height: int,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> list[dict[str, Any]]:
+        if image is None:
+            return []
+
+        if torch.is_tensor(image) or isinstance(image, str | os.PathLike) or _is_pil_image(image):
+            items = [image]
+        elif isinstance(image, Sequence) and not isinstance(image, bytes | bytearray):
+            items = list(image)
+        else:
+            raise TypeError(
+                f"MiniMax-H3-Image `image` must be a PIL.Image, path, tensor, or sequence thereof; "
+                f"got {type(image).__name__}"
+            )
+
+        spatial_scale = self._spatial_scale()
+        _, ph, pw = self.transformer._patch_sizes()
+        ref_mult_w = spatial_scale * pw
+        ref_mult_h = spatial_scale * ph
+        in_ch = self.transformer._video_in_channels()
+
+        refs: list[dict[str, Any]] = []
+        for idx, item in enumerate(items):
+            if torch.is_tensor(item):
+                if item.ndim not in (4, 5):
+                    raise ValueError(
+                        f"MiniMax-H3-Image image[{idx}] tensor must be 4D or 5D, got {item.ndim}D."
+                    )
+                if int(item.shape[1]) == in_ch:
+                    lat_5d = item.unsqueeze(2) if item.ndim == 4 else item
+                    if int(lat_5d.shape[0]) != 1 or int(lat_5d.shape[2]) != 1:
+                        raise ValueError(
+                            f"MiniMax-H3-Image image[{idx}] latent must be [1, {in_ch}, 1, H, W], "
+                            f"got {tuple(lat_5d.shape)}."
+                        )
+                    refs.append({"kind": "image", "latent": lat_5d.to(device=device, dtype=dtype)})
+                    continue
+                if int(item.shape[1]) == 3:
+                    raw_h, raw_w = int(item.shape[-2]), int(item.shape[-1])
+                    ref_w = align_size(raw_w, ref_mult_w)
+                    ref_h = align_size(raw_h, ref_mult_h)
+                    ref_lat = encode_h3_image_latent(
+                        self.vae,
+                        item,
+                        ref_w,
+                        ref_h,
+                        device=device,
+                        dtype=dtype,
+                    )
+                    refs.append({"kind": "image", "latent": ref_lat})
+                    continue
+                raise ValueError(
+                    f"MiniMax-H3-Image image[{idx}] tensor channels={int(item.shape[1])} "
+                    f"must match RGB (3) or latent ({in_ch})."
+                )
+
+            if _is_pil_image(item):
+                raw_w, raw_h = int(item.size[0]), int(item.size[1])
+                ref_w = align_size(raw_w, ref_mult_w)
+                ref_h = align_size(raw_h, ref_mult_h)
+            elif isinstance(item, str | os.PathLike):
+                from PIL import Image
+
+                with Image.open(os.path.expanduser(os.fspath(item))) as opened:
+                    raw_w, raw_h = int(opened.size[0]), int(opened.size[1])
+                ref_w = align_size(raw_w, ref_mult_w)
+                ref_h = align_size(raw_h, ref_mult_h)
+            else:
+                raise TypeError(
+                    f"MiniMax-H3-Image image[{idx}] unsupported type {type(item).__name__}."
+                )
+
+            ref_lat = encode_h3_image_latent(
+                self.vae,
+                item,
+                ref_w,
+                ref_h,
+                device=device,
+                dtype=dtype,
+            )
+            refs.append({"kind": "image", "latent": ref_lat})
+        return refs
+
+    def _decode_latents_to_01(self, latents: torch.Tensor) -> torch.Tensor:
+        if self.vae is None:
+            raise RuntimeError(
+                "MiniMax-H3-Image requires a loaded VAE (`vae=` or `vae_path=`) when output_type != 'latent'."
+            )
+        is_native_vae = getattr(self.vae, "_native_handle", None) is not None
+        if is_native_vae:
+            z_in = latents
+        else:
+            vae_dev, vae_dtype = infer_module_device_dtype(self.vae)
+            to_kw: dict[str, Any] = {}
+            if vae_dev is not None and vae_dev != latents.device:
+                to_kw["device"] = vae_dev
+            if vae_dtype is not None and vae_dtype != latents.dtype:
+                to_kw["dtype"] = vae_dtype
+            z_in = latents.to(**to_kw) if to_kw else latents
+        with torch.no_grad():
+            if callable(getattr(self.vae, "decode_normalized_latents_to_pixels", None)):
+                pixels = self.vae.decode_normalized_latents_to_pixels(z_in, clamp=True)
+            else:
+                z = z_in
+                vae_cfg = getattr(self.vae, "config", None)
+                raw_mean = getattr(self.vae, "latents_mean", None)
+                if raw_mean is None and vae_cfg is not None:
+                    raw_mean = getattr(vae_cfg, "latents_mean", None)
+                raw_std = getattr(self.vae, "latents_std", None)
+                if raw_std is None and vae_cfg is not None:
+                    raw_std = getattr(vae_cfg, "latents_std", None)
+                if raw_mean is not None and raw_std is not None:
+                    ch = int(z.shape[1])
+                    view = (1, ch) + (1,) * (z.ndim - 2)
+                    m_t = torch.as_tensor(raw_mean, dtype=z.dtype, device=z.device).view(view)
+                    s_t = torch.as_tensor(raw_std, dtype=z.dtype, device=z.device).view(view)
+                    z = z * s_t + m_t
+                else:
+                    sc = getattr(vae_cfg, "scaling_factor", getattr(self.vae, "scaling_factor", None))
+                    sf = getattr(vae_cfg, "shift_factor", getattr(self.vae, "shift_factor", None))
+                    if sc is not None:
+                        z = z / float(sc)
+                    if sf is not None:
+                        z = z + float(sf)
+                decoded = self.vae.decode(z, return_dict=False)
+                raw_px = decoded[0] if isinstance(decoded, tuple) else getattr(decoded, "sample", decoded)
+                norm_mode = getattr(
+                    self.vae,
+                    "pixel_norm_type",
+                    getattr(vae_cfg, "pixel_norm_type", None) if vae_cfg is not None else None,
+                )
+                if isinstance(norm_mode, str) and norm_mode.strip().lower() == "imagenet":
+                    mean = torch.tensor(_DEFAULT_IMAGENET_MEAN, dtype=torch.float32, device=raw_px.device).view(
+                        (1, 3) + (1,) * (raw_px.ndim - 2)
+                    )
+                    std = torch.tensor(_DEFAULT_IMAGENET_STD, dtype=torch.float32, device=raw_px.device).view(
+                        (1, 3) + (1,) * (raw_px.ndim - 2)
+                    )
+                    pixels = (raw_px.float() * std + mean).clamp(0.0, 1.0)
+                else:
+                    pixels = (raw_px.float() * 0.5 + 0.5).clamp(0.0, 1.0)
+
+        if pixels.ndim == 5:
+            if int(pixels.shape[2]) != 1:
+                raise RuntimeError(
+                    f"MiniMax-H3-Image expected single-frame decoded output T=1, got shape {tuple(pixels.shape)}."
+                )
+            pixels = pixels[:, :, 0, :, :]
+        elif pixels.ndim != 4:
+            raise RuntimeError(
+                f"MiniMax-H3-Image VAE decode returned invalid shape {tuple(pixels.shape)}."
+            )
+        return pixels.float().contiguous()
+
+    def __call__(
+        self,
+        prompt: str | Sequence[str] | None = None,
+        *,
+        image: Any = None,
+        width: int = 1024,
+        height: int = 1024,
+        num_inference_steps: int | None = None,
+        sigmas: Sequence[float] | torch.Tensor | None = None,
+        guidance_scale: float = 1.0,
+        negative_prompt: str | Sequence[str] | None = None,
+        prompt_embeds: torch.Tensor | None = None,
+        negative_prompt_embeds: torch.Tensor | None = None,
+        text_token_tags: Any = None,
+        generator: torch.Generator | None = None,
+        latents: torch.Tensor | None = None,
+        output_type: Literal["pil", "pt", "latent", "np"] = "pil",
+        return_dict: bool = True,
+    ) -> Any:
+        """Run MiniMax-H3-Image denoising and optional single-frame VAE decode."""
+        if not isinstance(output_type, str) or output_type not in _VALID_OUTPUT_TYPES:
+            raise ValueError(
+                f"MiniMax-H3-Image output_type must be one of {_VALID_OUTPUT_TYPES}, got {output_type!r}."
+            )
+        if isinstance(guidance_scale, bool) or not isinstance(guidance_scale, int | float):
+            raise ValueError(f"guidance_scale must be a finite number >= 1.0, got {guidance_scale!r}.")
+        eff_cfg = float(guidance_scale)
+        if not math.isfinite(eff_cfg) or eff_cfg < 1.0:
+            raise ValueError(f"guidance_scale must be finite and >= 1.0, got {guidance_scale!r}.")
+        do_cfg = eff_cfg > 1.0
+
+        spatial_scale = self._spatial_scale()
+        w_px = _require_even_dim_multiple(width, spatial_scale, "width")
+        h_px = _require_even_dim_multiple(height, spatial_scale, "height")
+
+        eff_steps = int(self.transformer.pdd_steps) if num_inference_steps is None else num_inference_steps
+        if isinstance(eff_steps, bool) or not isinstance(eff_steps, int) or eff_steps <= 0:
+            raise ValueError(f"num_inference_steps must be a positive integer, got {eff_steps!r}.")
+
+        if sigmas is not None:
+            full_sigmas = _coerce_explicit_sigmas(sigmas, eff_steps)
+        else:
+            anchors = self.transformer.pdd_sigmas if self.transformer.pdd_sigmas else None
+            full_sigmas = build_h3_image_sigmas(eff_steps, pdd_sigmas=anchors)
+
+        exec_dev = self._execution_device(latents=latents, prompt_embeds=prompt_embeds)
+        model_dt = self._model_dtype()
+        in_ch = self.transformer._video_in_channels()
+        lat_h = h_px // spatial_scale
+        lat_w = w_px // spatial_scale
+
+        cond_embeds, uncond_embeds, eff_tags = self.encode_prompt(
+            prompt,
+            negative_prompt=negative_prompt,
+            prompt_embeds=prompt_embeds,
+            negative_prompt_embeds=negative_prompt_embeds,
+            text_token_tags=text_token_tags,
+            do_cfg=do_cfg,
+            device=exec_dev,
+            dtype=model_dt,
+        )
+        ref_conds = self._prepare_ref_conditions(
+            image,
+            target_width=w_px,
+            target_height=h_px,
+            device=exec_dev,
+            dtype=model_dt,
+        )
+
+        if latents is None:
+            latents_5d = _sample_randn(
+                (1, in_ch, 1, lat_h, lat_w),
+                device=exec_dev,
+                dtype=model_dt,
+                generator=generator,
+            )
+        else:
+            if not torch.is_tensor(latents) or latents.ndim not in (4, 5):
+                raise ValueError(f"MiniMax-H3-Image latents must be 4D or 5D, got {type(latents).__name__}.")
+            latents_5d = latents.unsqueeze(2) if latents.ndim == 4 else latents
+            if tuple(int(d) for d in latents_5d.shape) != (1, in_ch, 1, lat_h, lat_w):
+                raise ValueError(
+                    f"MiniMax-H3-Image latents shape {tuple(latents_5d.shape)} != expected {(1, in_ch, 1, lat_h, lat_w)}."
+                )
+            latents_5d = latents_5d.to(device=exec_dev, dtype=model_dt)
+
+        self.scheduler.set_timesteps(
+            num_inference_steps=eff_steps,
+            sigmas=full_sigmas,
+            device=exec_dev,
+        )
+        timesteps = self.scheduler.timesteps
+
+        try:
+            self.transformer.set_sample_sigmas(full_sigmas)
+            if ref_conds or eff_tags is not None:
+                self.transformer.set_image_conditions(refs=ref_conds, text_token_tags=eff_tags)
+
+            for t in timesteps:
+                v_cond = self.transformer(
+                    latents_5d,
+                    encoder_hidden_states=cond_embeds,
+                    timestep=t,
+                    sample_sigmas=full_sigmas,
+                    return_dict=True,
+                ).sample
+                if do_cfg and uncond_embeds is not None:
+                    v_uncond = self.transformer(
+                        latents_5d,
+                        encoder_hidden_states=uncond_embeds,
+                        timestep=t,
+                        sample_sigmas=full_sigmas,
+                        return_dict=True,
+                    ).sample
+                    noise_pred = v_uncond + eff_cfg * (v_cond - v_uncond)
+                else:
+                    noise_pred = v_cond
+                latents_5d = self.scheduler.step(noise_pred, t, latents_5d, return_dict=True).prev_sample
+        finally:
+            self.transformer.reset_request_state()
+
+        if output_type == "latent":
+            images: Any = latents_5d
+        else:
+            pixels = self._decode_latents_to_01(latents_5d)
+            if output_type == "pt":
+                images = pixels
+            elif output_type == "np":
+                import numpy as np
+
+                images = pixels.permute(0, 2, 3, 1).cpu().numpy().astype(np.float32)
+            else:
+                images = _tensor_01_to_pil_list(pixels)
+
+        if not return_dict:
+            return (images,)
+        return SimpleNamespace(images=images)
+
+
+def load_minimax_h3_image_pipeline(
+    model_id_or_path: str | os.PathLike[str],
+    *,
+    transformer_path: str | os.PathLike[str] | None = None,
+    vae_path: str | os.PathLike[str] | None = None,
+    vae_dtype: torch.dtype | str | None = None,
+    vae_attention_mode: str = "auto",
+    torch_dtype: torch.dtype | None = None,
+    attention_backend: str = "auto",
+    offload_mode: str | None = None,
+    attach_hooks: bool = True,
+    scheduler: str | None = "euler",
+    pipeline_cls: Any | None = None,
+    **kwargs: Any,
+) -> QuantFuncMiniMaxH3ImagePipeline | Any:
+    """Load a MiniMax-H3-Image pipeline with a QuantFunc transformer and optional QuantFunc VAE."""
+    eff_scheduler = "keep" if scheduler is None else scheduler
+    if not isinstance(eff_scheduler, str) or eff_scheduler not in _VALID_H3_IMAGE_SCHEDULERS:
+        raise ValueError(
+            f"Unsupported MiniMax-H3-Image scheduler {scheduler!r}; "
+            f"expected one of {_VALID_H3_IMAGE_SCHEDULERS}"
+        )
+    _validate_h3_vae_args(kwargs.get("vae"), vae_path)
+
+    pipe_kwargs: dict[str, Any] = dict(kwargs)
+    transformer = pipe_kwargs.pop("transformer", None)
+    vae = pipe_kwargs.pop("vae", None)
+    text_encoder = pipe_kwargs.pop("text_encoder", None)
+    tokenizer = pipe_kwargs.pop("tokenizer", None)
+    image_processor = pipe_kwargs.pop("image_processor", None)
+
+    xfm_extra: dict[str, Any] = {}
+    for key in ("handle", "lib", "device_id", "so_path", "auto_install", "data_direction", "config"):
+        if key in pipe_kwargs:
+            xfm_extra[key] = pipe_kwargs.pop(key)
+
+    if vae_path is not None:
+        from quantfunc.models.minimax_h3_vae import QuantFuncMiniMaxH3VideoVAE
+
+        eff_vae_dtype = vae_dtype if vae_dtype is not None else torch_dtype
+        vae = QuantFuncMiniMaxH3VideoVAE.from_pretrained(
+            vae_path,
+            torch_dtype=eff_vae_dtype,
+            attention_mode=vae_attention_mode,
+        )
+
+    if transformer is None:
+        transformer = QuantFuncMiniMaxH3ImageTransformer2DModel.from_pretrained(
+            transformer_path or model_id_or_path,
+            torch_dtype=torch_dtype,
+            attention_backend=attention_backend,
+            **xfm_extra,
+        )
+
+    if pipeline_cls is not None:
+        if vae is not None:
+            pipe_kwargs["vae"] = vae
+        if torch_dtype is not None:
+            pipe_kwargs["torch_dtype"] = torch_dtype
+        if text_encoder is not None:
+            pipe_kwargs["text_encoder"] = text_encoder
+        if tokenizer is not None:
+            pipe_kwargs["tokenizer"] = tokenizer
+        if image_processor is not None:
+            pipe_kwargs["image_processor"] = image_processor
+        pipe = pipeline_cls.from_pretrained(model_id_or_path, transformer=transformer, **pipe_kwargs)
+    else:
+        if pipe_kwargs:
+            raise ValueError(
+                f"MiniMax-H3-Image load_minimax_h3_image_pipeline unsupported kwargs: {sorted(pipe_kwargs)}"
+            )
+        pipe = QuantFuncMiniMaxH3ImagePipeline(
+            transformer=transformer,
+            vae=vae,
+            scheduler=FlowMatchResMultistepScheduler(
+                sampler_mode=("res_multistep" if eff_scheduler == "res_multistep" else "euler"),
+                shift=1.0,
+            ),
+            text_encoder=text_encoder,
+            tokenizer=tokenizer,
+            image_processor=image_processor,
+        )
+
+    return finalize_pipeline_load(
+        pipe,
+        attach_hooks=attach_hooks,
+        offload=offload_mode,
+        scheduler=eff_scheduler,
+    )
+
+
+__all__ = [
+    "QuantFuncMiniMaxH3ImagePipeline",
+    "build_h3_image_sigmas",
+    "load_minimax_h3_image_pipeline",
+]

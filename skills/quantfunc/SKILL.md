@@ -1,6 +1,6 @@
 ---
 name: quantfunc
-description: "Use QuantFunc Python SDK (v0.1.4) for accelerated CUDA inference, two-stage workflows, LoRA hot-swapping, audio-video MP4 export, and HTTP serving across MiniMax-H3, LTX-2.5, Krea-2, and Qwen-Image-2.1 on SM75/SM86/SM89/SM120 GPUs."
+description: "Use QuantFunc Python SDK (v0.1.4) for accelerated CUDA inference, two-stage workflows, LoRA hot-swapping, audio-video MP4 export, and HTTP serving across MiniMax-H3, MiniMax-H3-Image, MOSS-Image, LTX-2.5, Krea-2, and Qwen-Image-2.1 on SM75/SM86/SM89/SM120 GPUs."
 ---
 
 # QuantFunc Python SDK (`v0.1.4`)
@@ -54,6 +54,18 @@ quantfunc doctor --json    # inspect SDK version, GPU/engine status, auth, optio
   - `make_minimax_h3_two_stage_stages(variant="fl2va"|"ref2va", upscaler="neural"|"interp", upscaler_model_path=..., upscaler_sharpness=3, cas_strength=None, num_frames=124)` uses the LBH 2D v1 upscaler (`LBH-123-AI/Minimax_h3_latent_Upscaler`, fallback `nearest-exact` / `bislerp`, `canvas_multiple=32`) and runs post-decode `apply_image_cas(strength=0.12)` for non-neural paths (`0.0` after neural upscaling while preserving finiteness checks; overridable via `QUANTFUNC_H3_CAS_STRENGTH`) while preserving `result.audio`.
 - **Export:** `export_av_mp4(result.frames, audio=result.audio, output_path="out.mp4", fps=24.0, audio_sample_rate=32000)`.
 
+### MiniMax-H3-Image (`PDD`, T2I & Image Editing)
+- **Zero API Key & Pure-Dense Default:** Uses `QuantFuncMiniMaxH3ImageTransformer2DModel` (`arch="minimax_h3_image"`) and `load_minimax_h3_image_pipeline(..., vae_path=..., scheduler="euler")` with `FlowMatchResMultistepScheduler(sampler_mode="euler", shift=1.0)`.
+- **PDD Schedule Interpolation:** `build_h3_image_sigmas(steps, pdd_sigmas=transformer.pdd_sigmas)` interpolates the checkpoint's PDD anchor grid (default `6` steps, `CFG=1.0`, `1024x1024`, also supporting `1/4/8/12/20` steps, `2048x2048`, and odd latent sizes such as `1008x1008`).
+- **Editing & Still-Frame VAE:** Pass single or multiple reference images (`image=...`) encoded via `encode_h3_image_latent`; decodes `T=1` outputs via `QuantFuncMiniMaxH3VideoVAE` (with automatic native still-frame path or PyTorch fallback).
+- **Audio/Mask Fail-Closed:** Strictly image-only — audio inputs, `keyframes`, `denoise_mask`, `control`, and `batch != 1` fail closed with `ValueError`.
+
+### MOSS-Image (T2I & Multi-Format Editing)
+- **Zero API Key & Pure-Dense Default:** Uses `QuantFuncMOSSImageTransformer2DModel` (`arch="moss_image"`, dynamic `1x..4x` channel detection) and `load_moss_image_pipeline(..., vae_path=...)` (`20` steps, `CFG=3.0`, `shift=5.0`, `res_multistep` or `euler`).
+- **Conditioning Controls:**
+  - Supports `ref_latents` + 4-value `ref_latents_method` allowlist (`"index_timestep_zero_isolated"`, `"index_timestep_zero_text_start"`, `"index_timestep_zero"`, `"index"`; `"offset"` is rejected), `rope_options` (`scale_x`, `scale_y`, `shift_t`, `shift_y`, `shift_x`), `context_attention_bias`, and widened-channel `concat_latent_image`.
+  - Persistent construction defaults (`set_ref_latents_method(..., persistent=True)`, `set_rope_options(..., persistent=True)`) survive `reset_request_state()` across `ServingPipeline` requests.
+
 ### LTX-2.5 (`22B AV`, 24 kHz AV)
 - **Deterministic Scheduler Guard:** `load_ltx25_pipeline(..., deterministic_scheduler=True)` invokes `ensure_deterministic_scheduler(pipe)` **after** `finalize_pipeline_load`, replacing stochastic schedulers (`LCM`/`DDPM`/`Ancestral`/`SDE`) while preserving `shift` and session hooks.
 - **Two-Stage & Frozen Audio Restoration:**
@@ -100,12 +112,21 @@ quantfunc update-engine [--check] [--force]
 quantfunc convert-lora --in in.safetensors --out out.safetensors
 quantfunc estimate-vram model.safetensors --arch minimax_h3 --json
 
-# Single-shot rendering (all 4 models, two-stage, neural upscaler, AV MP4)
+# Single-shot rendering (all 6 models, two-stage, neural upscaler, AV MP4, PNG)
 quantfunc render --model minimax_h3 --model-id MiniMaxAI/MiniMax-H3 \
   --transformer-path h3.safetensors --prompt "..." --output out.mp4 \
   --resolution 768p --aspect-ratio 16:9 --two-stage \
   --upscaler neural --upscaler-sharpness 3 --two-stage-sharp \
   --sampler lcm --cas-strength 0.12 --sol-profile fast --attention-backend int8
+
+quantfunc render --model minimax_h3_image --model-id MiniMaxAI/MiniMax-H3-Image \
+  --transformer-path h3img.safetensors --vae-path h3vae.safetensors \
+  --prompt "..." --width 1024 --height 1024 --output h3img.png
+
+quantfunc render --model moss_image --model-id fnlp/MOSS-Image \
+  --transformer-path moss.safetensors --vae-path moss_vae.safetensors \
+  --prompt "..." --ref-latents-method index_timestep_zero_isolated \
+  --rope-scale-x 1.0 --rope-scale-y 1.0 --output moss.png
 
 # HTTP server (FastAPI/Uvicorn with automatic stdlib ThreadingHTTPServer fallback)
 # Routes: GET /health, GET /v1/status, POST /v1/generate (supports sampler="lcm")

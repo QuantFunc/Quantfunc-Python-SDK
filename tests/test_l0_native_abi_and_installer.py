@@ -701,7 +701,9 @@ def test_pe_guard_windows_dll_dir_dlinfo_and_log_level(
 def test_allowlists_legacy_rejection_and_json_bounds(fake_qf_lib: FakeQFLib) -> None:
     assert len(handle.CREATE_CONFIG_ALLOWLIST) == 12
     assert len(handle.FORBIDDEN_CREATE_KEYS) == 25
-    assert len(handle.SESSION_OPTIONS_ALLOWLIST) == 21
+    assert len(handle.SESSION_OPTIONS_ALLOWLIST) == 25
+    assert handle.TRACK2_IMAGE_SESSION_KEYS.issubset(handle.SESSION_OPTIONS_ALLOWLIST)
+    assert len(handle.SESSION_OPTIONS_ALLOWLIST - handle.TRACK2_IMAGE_SESSION_KEYS) == 21
     assert len(handle.REJECTED_LEGACY_OPTION_KEYS) == 11
     assert WIRE_QUALITY_RATIO_KEY in handle.FORBIDDEN_CREATE_KEYS
     assert WIRE_QUALITY_RATIO_KEY in handle.SESSION_OPTIONS_ALLOWLIST
@@ -2834,3 +2836,346 @@ def test_u2_host_oom_reclaim_cb_registration_trampoline_drain_and_compat(
     env["PYTHONPATH"] = str(repo_root) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     proc = subprocess.run([sys.executable, "-c", probe], env=env, capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"STDERR:\n{proc.stderr}"
+
+
+# ── Tests #1–#4 & M_SDK_1–M_SDK_3: Track-2 Session Allowlist, JSON Guards & Loader Version ──
+
+
+def test_session_options_track2_allowlist_valid() -> None:
+    assert handle.REF_LATENTS_METHODS == frozenset(
+        {
+            "index_timestep_zero_isolated",
+            "index_timestep_zero_text_start",
+            "index_timestep_zero",
+            "index",
+        }
+    )
+    assert "offset" not in handle.REF_LATENTS_METHODS
+    assert handle.ROPE_OPTIONS_SUBKEY_ALLOWLIST == frozenset(
+        {"scale_x", "scale_y", "shift_t", "shift_y", "shift_x"}
+    )
+
+    max_bias = [0.0] * handle.MAX_CONTEXT_BIAS_LEN
+    max_entries = [
+        {"cfg_context_key": i, "bias": [float(i), -0.5]} for i in range(handle.MAX_CONTEXT_BIAS_ENTRIES)
+    ]
+    valid_payloads: list[dict[str, object]] = [
+        {"sample_sigmas": [1.0, 0.5, 0.0]},
+        {"sample_sigmas": [1.0, 1.0, -0.0]},
+        {"sample_sigmas": [float(handle.MAX_SAMPLE_SIGMAS_LEN - i) for i in range(handle.MAX_SAMPLE_SIGMAS_LEN)]},
+        {
+            "rope_options": {
+                "scale_x": handle.ROPE_SCALE_MIN,
+                "scale_y": handle.ROPE_SCALE_MAX,
+                "shift_t": -2.5,
+                "shift_y": -0.0,
+                "shift_x": 3.5,
+            }
+        },
+        {"rope_options": {"scale_x": 0.0, "scale_y": 0.0}},
+        *({"ref_latents_method": method} for method in sorted(handle.REF_LATENTS_METHODS)),
+        {
+            "context_attention_biases": [
+                {"cfg_context_key": 0, "bias": [0.0, -3.5, 1.25]},
+                {"cfg_context_key": (1 << 64) - 1, "bias": max_bias},
+            ]
+        },
+        {"context_attention_biases": max_entries},
+        {"context_attention_biases": []},
+    ]
+    for opts in valid_payloads:
+        validated = handle.validate_session_options(opts)
+        assert isinstance(validated, bytes)
+        parsed = json.loads(validated.decode("utf-8"))
+        for key in opts:
+            assert key in parsed
+
+    lib_unknown = FakeQFLib(engine_version=None)
+    lib_v0025 = FakeQFLib(engine_version=(0, 0, 25))
+    h3_img_opts = {"sample_sigmas": [1.0, 0.5, -0.0]}
+    moss_opts = {
+        "rope_options": {"scale_x": 1.0, "scale_y": 1.0, "shift_t": 0.0},
+        "ref_latents_method": "index_timestep_zero_isolated",
+        "context_attention_biases": [{"cfg_context_key": 1, "bias": [0.5] * 16}],
+    }
+    for lib_inst in (lib_unknown, lib_v0025):
+        eng_h3i = handle.QFEngineHandle.create(lib_inst, "/fake/h3i.safetensors", {"model_arch": "minimax_h3_image"})
+        try:
+            eng_h3i.session_begin(1024, 1024, 2, (1, 16, 128), capi.QF_DTYPE_BF16, h3_img_opts)
+            eng_h3i.session_end()
+        finally:
+            eng_h3i.destroy()
+        eng_moss = handle.QFEngineHandle.create(lib_inst, "/fake/moss.safetensors", {"model_arch": "moss_image"})
+        try:
+            eng_moss.session_begin(1024, 1024, 2, (1, 16, 128), capi.QF_DTYPE_BF16, moss_opts)
+            eng_moss.session_end()
+        finally:
+            eng_moss.destroy()
+
+    assert len(lib_v0025.sessions) == 2
+    assert len(lib_v0025.sessions[0]["options"]["sample_sigmas"]) == 3
+    assert lib_v0025.sessions[0]["options"]["sample_sigmas"][-1] == 0.0
+    assert lib_v0025.sessions[1]["options"]["ref_latents_method"] == "index_timestep_zero_isolated"
+    assert lib_v0025.sessions[1]["context_biases"] == {1: [0.5] * 16}
+
+
+def test_session_options_track2_rejects_and_json_dos_guards(monkeypatch: pytest.MonkeyPatch) -> None:
+    invalid_options: list[dict[str, object]] = [
+        # ref_latents_method invalid / "offset" forbidden
+        {"ref_latents_method": "offset"},
+        {"ref_latents_method": "INDEX"},
+        {"ref_latents_method": 123},
+        {"ref_latents_method": None},
+        # sample_sigmas invalid lengths, types, range, monotonicity, non-finite
+        {"sample_sigmas": []},
+        {"sample_sigmas": [1.0]},
+        {"sample_sigmas": [1.0] * (handle.MAX_SAMPLE_SIGMAS_LEN + 1)},
+        {"sample_sigmas": (1.0, 0.0)},
+        {"sample_sigmas": [True, False]},
+        {"sample_sigmas": [1.0, -1e-4]},
+        {"sample_sigmas": [0.5, 1.0]},
+        {"sample_sigmas": [1.0, 0.5, 0.5001]},
+        {"sample_sigmas": [1.0, float("nan")]},
+        {"sample_sigmas": [float("inf"), 0.0]},
+        {"sample_sigmas": [1e39, 0.0]},
+        {"sample_sigmas": [10**400, 0.0]},
+        # rope_options invalid subkeys, bools, scale bounds, non-finite
+        {"rope_options": []},
+        {"rope_options": {"unknown": 1.0}},
+        {"rope_options": {"scale_x": True}},
+        {"rope_options": {"shift_t": False}},
+        {"rope_options": {"scale_x": 0.0005}},
+        {"rope_options": {"scale_x": -1.0}},
+        {"rope_options": {"scale_y": 1000.1}},
+        {"rope_options": {"scale_x": 1e39}},
+        {"rope_options": {"scale_y": float("nan")}},
+        {"rope_options": {"shift_t": float("inf")}},
+        {"rope_options": {"shift_y": 1e39}},
+        {"rope_options": {"shift_x": 10**400}},
+        # context_attention_biases invalid types, lengths, keys, ranges, duplicates
+        {"context_attention_biases": {}},
+        {
+            "context_attention_biases": [
+                {"cfg_context_key": i, "bias": [0.0]} for i in range(handle.MAX_CONTEXT_BIAS_ENTRIES + 1)
+            ]
+        },
+        {"context_attention_biases": [{"cfg_context_key": 0}]},
+        {"context_attention_biases": [{"bias": [0.0]}]},
+        {"context_attention_biases": [{"cfg_context_key": 0, "bias": [0.0], "extra": 1}]},
+        {"context_attention_biases": [{"cfg_context_key": True, "bias": [0.0]}]},
+        {"context_attention_biases": [{"cfg_context_key": -1, "bias": [0.0]}]},
+        {"context_attention_biases": [{"cfg_context_key": 1.0, "bias": [0.0]}]},
+        {"context_attention_biases": [{"cfg_context_key": 1 << 64, "bias": [0.0]}]},
+        {
+            "context_attention_biases": [
+                {"cfg_context_key": 7, "bias": [0.0]},
+                {"cfg_context_key": 7, "bias": [1.0]},
+            ]
+        },
+        {"context_attention_biases": [{"cfg_context_key": 0, "bias": []}]},
+        {
+            "context_attention_biases": [
+                {"cfg_context_key": 0, "bias": [0.0] * (handle.MAX_CONTEXT_BIAS_LEN + 1)}
+            ]
+        },
+        {"context_attention_biases": [{"cfg_context_key": 0, "bias": (0.0, 1.0)}]},
+        {"context_attention_biases": [{"cfg_context_key": 0, "bias": [True]}]},
+        {"context_attention_biases": [{"cfg_context_key": 0, "bias": [float("nan")]}]},
+        {"context_attention_biases": [{"cfg_context_key": 0, "bias": [1e39]}]},
+        {"context_attention_biases": [{"cfg_context_key": 0, "bias": [10**400]}]},
+    ]
+    for bad in invalid_options:
+        with pytest.raises(errors.InvalidArgError):
+            handle.validate_session_options(bad)
+
+    # _parse_json_payload guards via validate_session_options & direct call:
+    # bad JSON, non-UTF8 bytes, deep recursion, >int-digits ValueError, 10**400
+    for bad_raw in (
+        "{bad json",
+        b"\xff\xfe",
+        "[" * 5000 + "0" + "]" * 5000,
+    ):
+        with pytest.raises(errors.InvalidArgError):
+            handle.validate_session_options(bad_raw)  # type: ignore[arg-type]
+
+    with pytest.raises(errors.InvalidArgError):
+        handle.validate_session_options('{"sample_sigmas": [' + ("1" + "0" * 5000) + ", 0.0]}")
+    with pytest.raises(errors.InvalidArgError):
+        handle.validate_session_options('{"sample_sigmas": [' + ("1" + "0" * 400) + ", 0.0]}")
+
+    # O(1) preflight rejects oversized Track-2 containers BEFORE _check_json_depth_and_finiteness traverses
+    depth_calls = {"n": 0}
+
+    def _forbid_depth_traversal(*args: object, **kwargs: object) -> None:
+        depth_calls["n"] += 1
+        raise AssertionError("_check_json_depth_and_finiteness must not run on oversized Track-2 payload")
+
+    monkeypatch.setattr(handle, "_check_json_depth_and_finiteness", _forbid_depth_traversal)
+    with pytest.raises(errors.InvalidArgError):
+        handle.validate_session_options({"sample_sigmas": [1.0] * 1_000_000})
+    with pytest.raises(errors.InvalidArgError):
+        handle.validate_session_options(
+            {"context_attention_biases": [{"cfg_context_key": 0, "bias": [0.0] * 100_000}]}
+        )
+    assert depth_calls["n"] == 0
+
+
+def test_legacy_v0024_and_loader_version_resolution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Part A: v0.0.24 fails closed BEFORE calling qf_xfm_session_begin when Track-2 session options are present
+    lib24 = FakeQFLib(legacy_v0024=True, engine_version=(0, 0, 24))
+    assert lib24._qf_engine_version == (0, 0, 24)
+    eng24 = handle.QFEngineHandle.create(lib24, "/fake/m.safetensors", {"model_arch": "minimax_h3"})
+    try:
+        eng24.session_begin(512, 512, 4, (1, 16, 128), capi.QF_DTYPE_BF16, {})
+        eng24.session_end()
+
+        before_calls = len(lib24.sessions)
+        for key, val in (
+            ("sample_sigmas", [1.0, 0.0]),
+            ("rope_options", {"scale_x": 1.0}),
+            ("ref_latents_method", "index"),
+            ("context_attention_biases", [{"cfg_context_key": 0, "bias": [1.0]}]),
+        ):
+            with pytest.raises(errors.UnsupportedError, match="quantfunc update-engine"):
+                eng24.session_begin(512, 512, 2, (1, 16, 128), capi.QF_DTYPE_BF16, {key: val})
+        assert len(lib24.sessions) == before_calls
+    finally:
+        eng24.destroy()
+
+    # Part B: load_lib() _qf_engine_version injection & anti-spoofing rules
+    cache_dir = tmp_path / "managed_cache"
+    direct_so = cache_dir / "0.0.25-sm89-cu12" / "libquantfunc.so"
+    nested_so = cache_dir / "0.0.25-sm89-cu12" / "nested" / "libquantfunc.so"
+    direct_so.parent.mkdir(parents=True, exist_ok=True)
+    nested_so.parent.mkdir(parents=True, exist_ok=True)
+    direct_so.write_bytes(_build_synthetic_elf([]))
+    nested_so.write_bytes(_build_synthetic_elf([]))
+
+    class _DummyBoundCapi:
+        def __init__(self) -> None:
+            for sym, _, _ in (*capi._CAPI_SIGNATURES, *capi._OPTIONAL_VAE_CAPI_SIGNATURES):
+                setattr(self, sym, lambda *a, **kw: 0)
+            self.qf_version = lambda: b"0.0.25"
+            self.qf_last_error = lambda: b""
+            self.qf_get_log_level = lambda: 2
+
+    monkeypatch.setenv("QF_ENGINE_DIR", str(cache_dir))
+    monkeypatch.delenv("QF_NATIVE_SO_PATH", raising=False)
+    monkeypatch.setattr(loader, "_engine_local_choice", lambda: None)
+    monkeypatch.setattr(loader, "has_ready_so", lambda *a, **kw: False)
+    monkeypatch.setattr(loader, "_auto_update_enabled", lambda: False)
+    monkeypatch.setattr(loader, "assert_toolchain_compatible", lambda *a, **kw: None)
+    monkeypatch.setattr(loader, "_register_windows_dll_dirs", lambda *a, **kw: None)
+    monkeypatch.setattr(loader, "_engine_cuda_needs", lambda *a, **kw: None)
+    monkeypatch.setattr(loader, "_torch_cuda_plan", lambda *a, **kw: ([], set(), []))
+    monkeypatch.setattr(loader, "_sidecar_preloads", lambda *a, **kw: [])
+    monkeypatch.setattr(loader, "_assert_torch_cuda_family", lambda *a, **kw: None)
+    monkeypatch.setattr(loader, "_engine_load_ok", lambda *a, **kw: True)
+    monkeypatch.setattr(loader, "_bind", lambda raw: raw)
+    monkeypatch.setattr(
+        loader.ctypes,
+        "CDLL",
+        lambda *a, **kw: _DummyBoundCapi(),
+    )
+
+    def _run_load(
+        target_so: Path | None,
+        marker_ret: dict[str, object] | None,
+        explicit_path: Path | None = None,
+    ) -> tuple[int, int, int] | None:
+        monkeypatch.setattr(loader, "_LIB", None)
+        monkeypatch.setattr(loader, "_LIB_PATH", None)
+        marker_path_str = str((target_so or direct_so).parent / ".installed.json")
+        monkeypatch.setattr(installer, "_marker_of", lambda _p: (marker_path_str, marker_ret))
+        if target_so is not None:
+            monkeypatch.setattr(loader, "resolve_so_path", lambda *a, **kw: str(target_so))
+        lib_loaded = loader.load_lib(
+            device_id=0,
+            so_path=str(explicit_path) if explicit_path is not None else None,
+            auto_install=False,
+            check_updates=False,
+        )
+        return getattr(lib_loaded, "_qf_engine_version", "MISSING")  # type: ignore[return-value]
+
+    # 1. Valid marker under managed cache -> marker version wins
+    assert _run_load(direct_so, {"version": "0.0.25"}) == (0, 0, 25)
+    # 2. No marker under managed cache, direct parent matches _ENGINE_PAIR_RE -> parsed from parent dir
+    assert _run_load(direct_so, None) == (0, 0, 25)
+    # 3. No marker under managed cache, nested subdir under 0.0.25-sm89-cu12 -> None (no ancestor scan!)
+    assert _run_load(nested_so, None) is None
+    # 4. Explicit so_path (even inside 0.0.25-sm89-cu12) -> None
+    assert _run_load(None, {"version": "0.0.25"}, explicit_path=direct_so) is None
+
+
+def test_capi_25_plus_11_symbols_frozen() -> None:
+    assert len(capi._CAPI_SIGNATURES) == 25
+    assert len(capi._OPTIONAL_VAE_CAPI_SIGNATURES) == 11
+    fake_lib = FakeQFLib()
+    for sym, _, argtypes in capi._CAPI_SIGNATURES:
+        assert hasattr(fake_lib, sym)
+        assert isinstance(argtypes, list)
+    for sym, _, argtypes in capi._OPTIONAL_VAE_CAPI_SIGNATURES:
+        assert sym.startswith("qf_") and "vae" in sym
+        assert isinstance(argtypes, list)
+
+
+def test_mutation_track2_allowlist_and_legacy(monkeypatch: pytest.MonkeyPatch) -> None:
+    # M_SDK_1: removing a Track-2 key from SESSION_OPTIONS_ALLOWLIST causes valid Track-2 payload to fail
+    def _assert_track2_options_valid() -> None:
+        handle.validate_session_options(
+            {
+                "sample_sigmas": [1.0, 0.0],
+                "rope_options": {"scale_x": 1.0},
+                "ref_latents_method": "index",
+                "context_attention_biases": [{"cfg_context_key": 0, "bias": [1.0]}],
+            }
+        )
+
+    _assert_track2_options_valid()
+    monkeypatch.setattr(
+        handle,
+        "SESSION_OPTIONS_ALLOWLIST",
+        handle.SESSION_OPTIONS_ALLOWLIST - {"context_attention_biases"},
+    )
+    with pytest.raises(errors.InvalidArgError):
+        _assert_track2_options_valid()
+    monkeypatch.undo()
+
+    # M_SDK_2: adding forbidden "offset" to REF_LATENTS_METHODS breaks negative validation
+    def _assert_offset_rejected() -> None:
+        try:
+            handle.validate_session_options({"ref_latents_method": "offset"})
+        except errors.InvalidArgError:
+            return
+        raise AssertionError("offset should be rejected by REF_LATENTS_METHODS")
+
+    _assert_offset_rejected()
+    monkeypatch.setattr(handle, "REF_LATENTS_METHODS", handle.REF_LATENTS_METHODS | {"offset"})
+    with pytest.raises(AssertionError):
+        _assert_offset_rejected()
+    monkeypatch.undo()
+
+    # M_SDK_3: downgrading MIN_ENGINE_VERSION_FOR_SESSION_KEYS to (0, 0, 24) bypasses pre-CAPI gate on v0.0.24
+    lib24 = FakeQFLib(legacy_v0024=True, engine_version=(0, 0, 24))
+    eng24 = handle.QFEngineHandle.create(lib24, "/fake/m.safetensors", {"model_arch": "minimax_h3"})
+    try:
+        def _assert_v0024_blocks_before_capi() -> None:
+            calls_before = len(lib24.sessions)
+            try:
+                eng24.session_begin(
+                    512, 512, 2, (1, 16, 128), capi.QF_DTYPE_BF16, {"sample_sigmas": [1.0, 0.0]}
+                )
+            except errors.UnsupportedError:
+                assert len(lib24.sessions) == calls_before
+                return
+            raise AssertionError("v0.0.24 failed to block Track-2 key with UnsupportedError before C-API")
+
+        _assert_v0024_blocks_before_capi()
+        monkeypatch.setattr(handle, "MIN_ENGINE_VERSION_FOR_SESSION_KEYS", (0, 0, 24))
+        with pytest.raises((AssertionError, errors.InvalidArgError)):
+            _assert_v0024_blocks_before_capi()
+    finally:
+        eng24.destroy()
+

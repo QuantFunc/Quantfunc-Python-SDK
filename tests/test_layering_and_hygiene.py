@@ -29,7 +29,7 @@ _LAYER_RANK: dict[str, int] = {
 _MODEL_AGNOSTIC_SUBPKGS: frozenset[str] = frozenset({"core", "sampling", "accelerate"})
 
 _MODEL_NAME_PATTERN = re.compile(
-    r"(?:krea2|krea_2|qwenimage|qwen_image|qwen3_vl|ltx25|ltx2|minimax_h3|minimax|h3_stage2)",
+    r"(?:krea2|krea_2|qwenimage|qwen_image|qwen3_vl|ltx25|ltx2|minimax_h3|minimax|h3_stage2|moss_?image|moss-image|moss_?img)",
     re.IGNORECASE,
 )
 
@@ -47,6 +47,8 @@ _EXPECTED_EXAMPLES: tuple[str, ...] = (
     "minimax_h3_fl2va_two_stage.py",
     "minimax_h3_ref2va.py",
     "minimax_h3_ref2va_two_stage.py",
+    "minimax_h3_image_t2i.py",
+    "moss_image_t2i.py",
     "custom_multi_stage.py",
     "12_http_fastapi_server.py",
 )
@@ -628,6 +630,38 @@ def test_mutation_m6_static_gates(tmp_path: Path) -> None:
         f"Expected geometry gate failure, got {geom_errs}"
     )
     krea_path.write_text(orig_krea, encoding="utf-8")
+
+    # (5) M_SDK_9(a): Inject hardcoded geometry `w = x.shape[-1] * 16` into quantfunc/models/moss_image.py
+    moss_path = copy_root / "quantfunc" / "models" / "moss_image.py"
+    had_moss = moss_path.exists()
+    orig_moss = moss_path.read_text(encoding="utf-8") if had_moss else ""
+    if not had_moss:
+        moss_path.parent.mkdir(parents=True, exist_ok=True)
+    moss_path.write_text(
+        orig_moss + "\ndef _bad_moss_geom(x):\n    w = x.shape[-1] * 16\n    return w\n",
+        encoding="utf-8",
+    )
+    moss_geom_errs = check_no_hardcoded_model_geometry(copy_root)
+    assert any("Hardcoded geometry constant 16" in e and "moss_image.py" in e for e in moss_geom_errs), (
+        f"Expected MOSS-Image geometry gate failure, got {moss_geom_errs}"
+    )
+    if had_moss:
+        moss_path.write_text(orig_moss, encoding="utf-8")
+    else:
+        moss_path.unlink()
+
+    # (6) M_SDK_9(b): Inject MOSS model name leak `_LEAK = "MossImage"` into quantfunc/core/registry.py
+    reg_path = copy_root / "quantfunc" / "core" / "registry.py"
+    orig_reg = reg_path.read_text(encoding="utf-8")
+    reg_path.write_text(
+        orig_reg + '\n_LEAK = "MossImage"\n',
+        encoding="utf-8",
+    )
+    moss_leak_errs = check_layering_dag(copy_root)
+    assert any("Model-name leak" in e and "registry.py" in e for e in moss_leak_errs), (
+        f"Expected MOSS-Image model-name leak, got {moss_leak_errs}"
+    )
+    reg_path.write_text(orig_reg, encoding="utf-8")
 
 
 # ── Row 44-46 & Mutation M12: Version/Packaging Parity & Docs/Skill Hygiene ─

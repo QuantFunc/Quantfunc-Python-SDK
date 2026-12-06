@@ -87,6 +87,18 @@ _PROTECTED_TOKENS = sorted(
         "patchify_proj",
         "audio_proj_out",
         "caption_projection",
+        "ffn_up_gate",
+        "ffn_down",
+        "video_embedder",
+        "text_embedder",
+        "shared_block_modulation",
+        "video_head_modulation",
+        "final_linear_video",
+        "qkv_proj",
+        "out_proj",
+        "adaln_proj",
+        "video_patch_proj",
+        "video_out",
     },
     key=len,
     reverse=True,
@@ -378,6 +390,7 @@ class LoRACompatibilityPolicy:
     model_family: str = ""
     model_name: str = ""
     family_aliases: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    family_exclude_aliases: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     family_meta_keys: tuple[str, ...] = (
         "ss_base_model_version",
         "base_model",
@@ -434,14 +447,29 @@ def preflight_lora_compatibility(
 
     model_family = str(policy.model_family or "").strip().lower()
     model_name = str(policy.model_name or "").strip().lower()
-    if policy.family_aliases:
+    if policy.family_aliases or policy.family_exclude_aliases:
         family_fields = " ".join(str(meta.get(k, "")) for k in policy.family_meta_keys).lower()
+        family_excl_fields = f"{family_fields} {bname.lower()}".strip()
         lora_families = {
             fam
             for fam, tokens in policy.family_aliases.items()
             if any(tok.lower() in family_fields for tok in tokens)
+            and not any(
+                ex.lower() in family_excl_fields
+                for ex in policy.family_exclude_aliases.get(fam, ())
+            )
         }
-        if model_family and lora_families and model_family not in lora_families:
+        target_excludes = policy.family_exclude_aliases.get(model_family, ()) if model_family else ()
+        excluded_hits = [ex for ex in target_excludes if ex.lower() in family_excl_fields]
+        if model_family and excluded_hits:
+            target_label = "/".join(sorted(lora_families)) if lora_families else excluded_hits[0]
+            _warn(
+                "[quantfunc] LoRA model family mismatch: '%s' targets %s, which is excluded for base model family '%s'.",
+                bname,
+                target_label,
+                model_family,
+            )
+        elif model_family and lora_families and model_family not in lora_families:
             _warn(
                 "[quantfunc] LoRA model family mismatch: '%s' metadata targets %s, but base model family is '%s'.",
                 bname,

@@ -11,6 +11,7 @@ import sys
 import threading
 from typing import Any
 
+from . import installer
 from .capi import _CAPI_SIGNATURES, _OPTIONAL_VAE_CAPI_SIGNATURES, QF_OK, QFDeviceCaps
 from .errors import console_safe, raise_for_status
 from .installer import (
@@ -203,6 +204,42 @@ def has_native_vae_api(lib: Any = None) -> bool:
     if isinstance(cached, bool):
         return cached
     return all(callable(getattr(target, name, None)) for name, _, _ in _OPTIONAL_VAE_CAPI_SIGNATURES)
+
+
+def _parse_engine_version_tuple(raw: Any) -> tuple[int, int, int] | None:
+    if not isinstance(raw, str):
+        return None
+    if installer._ENGINE_VERSION_RE.fullmatch(raw) is None:
+        return None
+    parts = raw.split(".")
+    if len(parts) != 3:
+        return None
+    return (int(parts[0]), int(parts[1]), int(parts[2]))
+
+
+def _is_under_managed_cache(resolved: str) -> bool:
+    try:
+        cache_root = os.path.realpath(installer.default_engine_dir())
+        resolved_real = os.path.realpath(resolved)
+        return os.path.commonpath([cache_root, resolved_real]) == cache_root and resolved_real != cache_root
+    except (OSError, ValueError):
+        return False
+
+
+def _resolve_engine_version(resolved: str, *, explicit_or_local: bool) -> tuple[int, int, int] | None:
+    if explicit_or_local:
+        return None
+    _, marker = installer._marker_of(resolved)
+    if isinstance(marker, dict):
+        ver = _parse_engine_version_tuple(marker.get("version"))
+        if ver is not None:
+            return ver
+    if _is_under_managed_cache(resolved):
+        parent_name = os.path.basename(os.path.dirname(resolved))
+        match = installer._ENGINE_PAIR_RE.fullmatch(parent_name)
+        if match is not None:
+            return _parse_engine_version_tuple(match.group(1))
+    return None
 
 
 def _bind(lib: Any) -> Any:
@@ -417,6 +454,11 @@ def load_lib(
             _assert_torch_cuda_family(cuda_provided, cuda_dirs, _linker_path)
 
         bound = _bind(lib)
+        engine_ver = _resolve_engine_version(resolved, explicit_or_local=explicit_or_local)
+        try:
+            bound._qf_engine_version = engine_ver
+        except (AttributeError, TypeError):
+            pass
         _LIB_PATH = resolved
         _LIB = bound
 

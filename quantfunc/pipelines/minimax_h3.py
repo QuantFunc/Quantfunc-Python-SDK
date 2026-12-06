@@ -15,6 +15,7 @@ from quantfunc.pipelines._common import (
     align_size,
     finalize_pipeline_load,
     import_diffusers_class,
+    infer_module_device_dtype,
 )
 from quantfunc.pipelines.h3_upscaler import MiniMaxH3NeuralLatentUpscaler
 from quantfunc.sampling.bundle import LatentBundle
@@ -131,6 +132,40 @@ def _uses_imagenet_pixel_norm(vae: Any) -> bool:
     return isinstance(raw, str) and raw.strip().lower() == "imagenet"
 
 
+def _coerce_rgb_tensor_to_01(tensor: torch.Tensor) -> torch.Tensor:
+    """Coerce a 4D/5D 3-channel RGB tensor into ``[1, 3, H, W]`` float32 pixels in ``[0, 1]``."""
+    if tensor.ndim not in (4, 5):
+        raise ValueError(f"MiniMax-H3 RGB tensor must be 4D or 5D, got {tensor.ndim}D.")
+    if tensor.ndim == 5:
+        if int(tensor.shape[2]) != 1:
+            raise ValueError(
+                f"MiniMax-H3 5D RGB tensor must have T=1, got shape {tuple(tensor.shape)}."
+            )
+        t_4d = tensor.squeeze(2)
+    else:
+        t_4d = tensor
+    if int(t_4d.shape[0]) != 1 or int(t_4d.shape[1]) != 3:
+        raise ValueError(
+            f"MiniMax-H3 RGB tensor must have shape [1, 3, H, W] or [1, 3, 1, H, W], got {tuple(tensor.shape)}."
+        )
+    if t_4d.dtype == torch.bool:
+        raise ValueError("MiniMax-H3 RGB tensor must not have bool dtype.")
+    if t_4d.dtype == torch.uint8:
+        return t_4d.to(dtype=torch.float32) / 255.0
+    if not t_4d.is_floating_point():
+        raise ValueError(f"MiniMax-H3 RGB tensor must be float or uint8, got {t_4d.dtype}.")
+    px = t_4d.detach().to(dtype=torch.float32)
+    if not bool(torch.isfinite(px).all().item()):
+        raise ValueError("MiniMax-H3 RGB tensor contains NaN or Inf values.")
+    min_v = float(px.min().item())
+    max_v = float(px.max().item())
+    if min_v < -1e-4:
+        return ((px + 1.0) * 0.5).clamp(0.0, 1.0)
+    if max_v > 1.0 + 1e-4:
+        return (px / 255.0).clamp(0.0, 1.0)
+    return px.clamp(0.0, 1.0)
+
+
 def encode_h3_image_latent(
     pipe_or_vae: Any,
     image: Any,
@@ -140,7 +175,7 @@ def encode_h3_image_latent(
     device: torch.device | str | None = None,
     dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
-    """Encode a ``PIL.Image`` or image path into a normalized MiniMax-H3 video VAE latent.
+    """Encode a ``PIL.Image``, image path, or 3ch RGB tensor into a normalized MiniMax-H3 VAE latent.
 
     Fails closed with ``RuntimeError`` when no loaded VAE with ``encode()`` is
     available. Automatically applies ImageNet pixel normalization when the VAE
@@ -159,11 +194,28 @@ def encode_h3_image_latent(
             "MiniMax-H3 image latent encoding requires a loaded VAE with encode()."
         )
 
-    from quantfunc.pipelines.media import pil_to_tensor
+    use_imagenet = _uses_imagenet_pixel_norm(vae)
+    if torch.is_tensor(image):
+        px_01 = _coerce_rgb_tensor_to_01(image)
+        if (int(px_01.shape[-2]), int(px_01.shape[-1])) != (int(height), int(width)):
+            px_01 = torch.nn.functional.interpolate(
+                px_01,
+                size=(int(height), int(width)),
+                mode="bilinear",
+                align_corners=False,
+                antialias=True,
+            )
+        img_5d = px_01.unsqueeze(2)
+        if not use_imagenet:
+            img_5d = img_5d * 2.0 - 1.0
+    else:
+        from quantfunc.pipelines.media import pil_to_tensor
 
-    if _uses_imagenet_pixel_norm(vae):
-        img_4d = pil_to_tensor(image, size=(width, height), dtype=torch.float32, normalize="0_1")
+        norm_mode = "0_1" if use_imagenet else "neg1_pos1"
+        img_4d = pil_to_tensor(image, size=(width, height), dtype=torch.float32, normalize=norm_mode)
         img_5d = img_4d.unsqueeze(2)  # [1, 3, 1, H, W]
+
+    if use_imagenet:
         norm_fn = getattr(vae, "normalize_pixels", None)
         if callable(norm_fn):
             img_5d = norm_fn(img_5d)
@@ -173,33 +225,16 @@ def encode_h3_image_latent(
             im_mean = torch.tensor(IMAGENET_MEAN, dtype=torch.float32, device=img_5d.device).view(1, 3, 1, 1, 1)
             im_std = torch.tensor(IMAGENET_STD, dtype=torch.float32, device=img_5d.device).view(1, 3, 1, 1, 1)
             img_5d = (img_5d - im_mean) / im_std
-    else:
-        img_4d = pil_to_tensor(image, size=(width, height), dtype=torch.float32, normalize="neg1_pos1")
-        img_5d = img_4d.unsqueeze(2)  # [1, 3, 1, H, W]
 
-    eff_device: torch.device | None = torch.device(device) if device is not None else None
-    eff_dtype: torch.dtype | None = dtype
-    if eff_device is None:
-        raw_dev = getattr(vae, "device", None)
-        if isinstance(raw_dev, torch.device | str):
-            eff_device = torch.device(raw_dev)
-    if eff_dtype is None:
-        raw_dt = getattr(vae, "dtype", None)
-        if isinstance(raw_dt, torch.dtype):
-            eff_dtype = raw_dt
-    if (eff_device is None or eff_dtype is None) and callable(getattr(vae, "parameters", None)):
-        first_param = next(iter(vae.parameters()), None)
-        if first_param is not None:
-            if eff_device is None:
-                eff_device = first_param.device
-            if eff_dtype is None:
-                eff_dtype = first_param.dtype
+    vae_dev, vae_dtype = infer_module_device_dtype(vae)
+    enc_device = vae_dev if vae_dev is not None else (torch.device(device) if device is not None else None)
+    enc_dtype = vae_dtype if vae_dtype is not None else dtype
 
     to_kwargs: dict[str, Any] = {}
-    if eff_device is not None:
-        to_kwargs["device"] = eff_device
-    if eff_dtype is not None:
-        to_kwargs["dtype"] = eff_dtype
+    if enc_device is not None:
+        to_kwargs["device"] = enc_device
+    if enc_dtype is not None:
+        to_kwargs["dtype"] = enc_dtype
     if to_kwargs:
         img_5d = img_5d.to(**to_kwargs)
 
@@ -264,7 +299,14 @@ def encode_h3_image_latent(
                     )
                 lat = lat * scf
 
-    return lat
+    target_kwargs: dict[str, Any] = {}
+    if device is not None:
+        target_dev = torch.device(device)
+        if target_dev != lat.device:
+            target_kwargs["device"] = target_dev
+    if dtype is not None and dtype != lat.dtype:
+        target_kwargs["dtype"] = dtype
+    return lat.to(**target_kwargs) if target_kwargs else lat
 
 
 def reuse_h3_stage2_conditioning(

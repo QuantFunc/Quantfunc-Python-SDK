@@ -539,9 +539,9 @@ def test_session_cursor_indexing_empty_sigmas_and_schedule_scale(fake_qf_lib: Fa
 
 
 def test_registry_5th_model_and_presets(tmp_path: Path) -> None:
-    # All 4 bundled presets load cleanly including frame_grid & default_fps
+    # All 6 bundled presets load cleanly including frame_grid, default_fps & modality fields
     arches = checkpoint.list_bundled_presets()
-    assert set(arches) == {"krea2", "qwenimage21", "ltx25", "minimax_h3"}
+    assert set(arches) == {"krea2", "qwenimage21", "ltx25", "minimax_h3", "minimax_h3_image", "moss_image"}
 
     h3 = checkpoint.PresetMetadata.from_arch("minimax_h3")
     assert h3.spatial_compression == 16
@@ -1900,9 +1900,19 @@ def test_official_comfy_quant_file_hints_and_negatives() -> None:
         ("qwen_image_2.1_int8_convrot.safetensors", "qwenimage21"),
         ("qwenImage21INT8INT4_int4W4A8.safetensors", "qwenimage21"),
         ("qwen_image_2.1_nvfp4.safetensors", "qwenimage21"),
+        ("minimax_h3_image_int8_convrot.safetensors", "minimax_h3_image"),
+        ("MiniMax-H3-Image-nvfp4.safetensors", "minimax_h3_image"),
+        ("h3img_w4a8.safetensors", "minimax_h3_image"),
+        ("moss_image_int8_convrot.safetensors", "moss_image"),
+        ("MOSS-Image-Preview-nvfp4.safetensors", "moss_image"),
+        ("moss_img_quantfunc.safetensors", "moss_image"),
     ]
     for fname, expected in positives:
-        hits = [a for a, p in presets.items() if checkpoint.name_matches_hints(fname, p.file_hints)]
+        hits = [
+            a
+            for a, p in presets.items()
+            if checkpoint.name_matches_hints(fname, p.file_hints, exclude_patterns=p.exclude_file_hints)
+        ]
         assert hits == [expected], f"{fname} matched {hits}, expected {[expected]}"
 
     negatives = [
@@ -1914,9 +1924,18 @@ def test_official_comfy_quant_file_hints_and_negatives() -> None:
         "ltx-2.5-connectors-comfy-int8-convrot.safetensors",
         "minimax_h3_fl2v_turbo_4step_v1.1_768p_comfyui_bf16.safetensors",
         "flux-2-klein-base-4b-nvfp4.safetensors",
+        "minimax_h3_image_vae_int8_convrot.safetensors",
+        "minimax_h3_image_text_encoder_nvfp4.safetensors",
+        "moss_image_vae_int8_convrot.safetensors",
+        "qwen35_moss_image_text_encoder_nvfp4.safetensors",
+        "moss_image_clip_nvfp4.safetensors",
     ]
     for fname in negatives:
-        hits = [a for a, p in presets.items() if checkpoint.name_matches_hints(fname, p.file_hints)]
+        hits = [
+            a
+            for a, p in presets.items()
+            if checkpoint.name_matches_hints(fname, p.file_hints, exclude_patterns=p.exclude_file_hints)
+        ]
         assert hits == [], f"non-DiT {fname} falsely matched {hits}"
 
 
@@ -2479,3 +2498,368 @@ def test_f4c_lora_safe_header_preflight_bounds_and_malformed_guards(
         assert len(strict_warns) == 1 and "skipped" in strict_warns[0]
     finally:
         eng_lora.destroy()
+
+
+# ── Tests #5–#6 & M_SDK_4, M_SDK_13a: 6 Presets, Exclude Hints, Meta Safety & Session Rotate ──
+
+
+def test_registry_6_presets_exclude_hints_and_meta_safety(tmp_path: Path) -> None:
+    arches = checkpoint.list_bundled_presets()
+    assert len(arches) == 6
+    assert set(arches) == {
+        "krea2",
+        "ltx25",
+        "minimax_h3",
+        "minimax_h3_image",
+        "moss_image",
+        "qwenimage21",
+    }
+
+    p_h3 = checkpoint.PresetMetadata.from_arch("minimax_h3")
+    p_h3i = checkpoint.PresetMetadata.from_arch("minimax_h3_image")
+    p_moss = checkpoint.PresetMetadata.from_arch("moss_image")
+    assert p_h3i.modality == "image" and p_moss.modality == "image"
+    assert p_h3i.min_engine_version == "0.0.25" and p_moss.min_engine_version == "0.0.25"
+    assert p_h3i.detect_priority == 10 and p_moss.detect_priority == 10
+    assert p_h3i.vae_scale_factors == (1, 16, 16) and p_moss.vae_scale_factors == (1, 16, 16)
+    assert p_h3i.audio_latent_channels == 0 and p_moss.audio_latent_channels == 0
+    assert p_h3i.frame_grid is None and p_moss.frame_grid is None
+    assert p_h3i.default_fps is None and p_moss.default_fps is None
+
+    # resolve_checkpoint uses exclude_file_hints to keep H3, H3-Image, and VAEs isolated in shared dir
+    shared_dir = tmp_path / "shared_checkpoints"
+    shared_dir.mkdir()
+    h3_av = _write_synthetic_safetensors(
+        shared_dir / "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+        {"adaln_t_table": ("BF16", [4], b"\x00" * 8), "audio_patch_proj.weight": ("BF16", [4], b"\x00" * 8)},
+    )
+    h3_img = _write_synthetic_safetensors(
+        shared_dir / "minimax_h3_image_int8_convrot.safetensors",
+        {"adaln_t_table": ("BF16", [4], b"\x00" * 8), "blocks.0.attn.qkv_proj.weight": ("BF16", [4], b"\x00" * 8)},
+    )
+    _write_synthetic_safetensors(
+        shared_dir / "minimax_h3_video_vae_int8_convrot.safetensors",
+        {"vae.weight": ("BF16", [4], b"\x00" * 8)},
+    )
+    assert (
+        checkpoint.resolve_checkpoint(shared_dir, file_hints=p_h3.file_hints, exclude_file_hints=p_h3.exclude_file_hints)
+        == h3_av
+    )
+    assert (
+        checkpoint.resolve_checkpoint(shared_dir, file_hints=p_h3i.file_hints, exclude_file_hints=p_h3i.exclude_file_hints)
+        == h3_img
+    )
+
+    moss_dir = tmp_path / "moss_dir"
+    moss_dir.mkdir()
+    _write_synthetic_safetensors(
+        moss_dir / "moss_image_vae_int8_convrot.safetensors",
+        {"vae.weight": ("BF16", [4], b"\x00" * 8)},
+    )
+    moss_dit = _write_synthetic_safetensors(
+        moss_dir / "moss_image_int8_convrot.safetensors",
+        {
+            "shared_block_modulation.weight": ("BF16", [4], b"\x00" * 8),
+            "video_head_modulation.weight": ("BF16", [4], b"\x00" * 8),
+        },
+    )
+    assert (
+        checkpoint.resolve_checkpoint(
+            moss_dir, file_hints=p_moss.file_hints, exclude_file_hints=p_moss.exclude_file_hints
+        )
+        == moss_dit
+    )
+
+    # Disambiguation on neutral filenames using tensor keys & transformer config.json
+    ambig_av = _write_synthetic_safetensors(
+        tmp_path / "neutral_a.safetensors",
+        {"adaln_t_table": ("BF16", [4], b"\x00" * 8), "audio_patch_proj.weight": ("BF16", [4], b"\x00" * 8)},
+    )
+    ambig_img = _write_synthetic_safetensors(
+        tmp_path / "neutral_b.safetensors",
+        {"adaln_t_table": ("BF16", [4], b"\x00" * 8), "token_refiner.blocks.0.weight": ("BF16", [4], b"\x00" * 8)},
+    )
+    ambig_moss = _write_synthetic_safetensors(
+        tmp_path / "neutral_c.safetensors",
+        {
+            "shared_block_modulation.weight": ("BF16", [4], b"\x00" * 8),
+            "video_head_modulation.weight": ("BF16", [4], b"\x00" * 8),
+        },
+    )
+    assert registry.detect_model_arch(ambig_av) == "minimax_h3"
+    assert registry.detect_model_arch(ambig_img) == "minimax_h3_image"
+    assert registry.detect_model_arch(ambig_moss) == "moss_image"
+
+    # _looks_like_transformer_config positive & negative for MOSS-Image
+    assert checkpoint._looks_like_transformer_config(
+        {"_class_name": "MossImageTransformer2DModel", "dim": 3072, "num_heads": 24, "latent_channels": 128}
+    )
+    assert checkpoint._looks_like_transformer_config({"dim": 3072, "latent_channels": 128})
+    assert not checkpoint._looks_like_transformer_config({"scaling_factor": 0.18215, "shift_factor": 0.0})
+    assert not checkpoint._looks_like_transformer_config({"foo": 1, "bar": 2})
+
+    moss_cfg_dir = tmp_path / "moss_cfg_dir"
+    (moss_cfg_dir / "transformer").mkdir(parents=True)
+    (moss_cfg_dir / "transformer" / "config.json").write_text(
+        json.dumps(
+            {
+                "_class_name": "MossImageTransformer2DModel",
+                "dim": 3072,
+                "num_heads": 24,
+                "latent_channels": 128,
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert registry.detect_model_arch(moss_cfg_dir) == "moss_image"
+
+    # __metadata__["config"] safety: >64KiB, depth>8, RecursionError & invalid JSON degrade cleanly
+    deep_nested: dict[str, Any] = {"_class_name": "MossImageTransformer2DModel", "dim": 3072, "latent_channels": 128}
+    for _ in range(10):
+        deep_nested = {"wrap": deep_nested}
+    deep_meta_st = _write_synthetic_safetensors(
+        tmp_path / "unknown_deep_meta.safetensors",
+        {"unrelated.weight": ("BF16", [4], b"\x00" * 8)},
+        metadata={"config": json.dumps(deep_nested)},
+    )
+    oversize_meta = json.dumps(
+        {
+            "_class_name": "MossImageTransformer2DModel",
+            "dim": 3072,
+            "latent_channels": 128,
+            "pad": "x" * 70_000,
+        }
+    )
+    oversize_meta_st = _write_synthetic_safetensors(
+        tmp_path / "unknown_oversize_meta.safetensors",
+        {"unrelated.weight": ("BF16", [4], b"\x00" * 8)},
+        metadata={"config": oversize_meta},
+    )
+    rec_meta_st = _write_synthetic_safetensors(
+        tmp_path / "unknown_rec_meta.safetensors",
+        {"unrelated.weight": ("BF16", [4], b"\x00" * 8)},
+        metadata={"config": "[" * 5000 + "1" + "]" * 5000},
+    )
+    for bad_meta_st in (deep_meta_st, oversize_meta_st, rec_meta_st):
+        with pytest.raises(ValueError, match="Unable to detect QuantFunc model architecture"):
+            registry.detect_model_arch(bad_meta_st)
+
+    bad_json_meta_st = _write_synthetic_safetensors(
+        tmp_path / "moss_image_int8_convrot.safetensors",
+        {"unrelated.weight": ("BF16", [4], b"\x00" * 8)},
+        metadata={"config": "{broken json"},
+    )
+    assert registry.detect_model_arch(bad_json_meta_st) == "moss_image"
+
+
+def test_auto_session_tracker_options_rotate_preserves_ctx_state(
+    fake_qf_lib: FakeQFLib, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    eng = QFEngineHandle.create(fake_qf_lib, "/fake/moss.safetensors", {"model_arch": "moss_image"})
+    try:
+        # 1. preserve_ctx_state_on_options_rotate=True preserves ctx_key across Step 0 cond/uncond options rotate
+        tracker = session.AutoSessionTracker(eng, busy_retry_delay_s=0.0)
+        opts_cond = {"rope_options": {"scale_x": 1.0}, "ref_latents_method": "index_timestep_zero_isolated"}
+        opts_uncond = {"rope_options": {"scale_x": 0.5}, "ref_latents_method": "index_timestep_zero_isolated"}
+
+        def _assert_step0_cond_uncond() -> None:
+            fresh_tracker = session.AutoSessionTracker(eng, busy_retry_delay_s=0.0)
+            s0, _, k_cond = fresh_tracker.prepare_step(
+                width=512,
+                height=512,
+                sigma=1.0,
+                max_context_dims=(1, 16, 128),
+                cond_dtype=QF_DTYPE_BF16,
+                options=opts_cond,
+                geometry_key=("g", 512, 512),
+                ctx_identity="cond",
+                preserve_ctx_state_on_options_rotate=True,
+            )
+            assert (s0, k_cond) == (0, 1)
+
+            s0_u, _, k_uncond = fresh_tracker.prepare_step(
+                width=512,
+                height=512,
+                sigma=1.0,
+                max_context_dims=(1, 16, 128),
+                cond_dtype=QF_DTYPE_BF16,
+                options=opts_uncond,
+                geometry_key=("g", 512, 512),
+                ctx_identity="uncond",
+                preserve_ctx_state_on_options_rotate=True,
+            )
+            assert k_uncond == 2
+            assert s0_u == 0
+
+        _assert_step0_cond_uncond()
+
+        # Continue into multi-step & verify true new round (sigma increases or geometry changes) resets ctx state
+        _, _, k_c0 = tracker.prepare_step(
+            width=512,
+            height=512,
+            sigma=1.0,
+            max_context_dims=(1, 16, 128),
+            cond_dtype=QF_DTYPE_BF16,
+            options=opts_cond,
+            geometry_key=("g", 512, 512),
+            ctx_identity="cond",
+            preserve_ctx_state_on_options_rotate=True,
+        )
+        _, _, k_u0 = tracker.prepare_step(
+            width=512,
+            height=512,
+            sigma=1.0,
+            max_context_dims=(1, 16, 128),
+            cond_dtype=QF_DTYPE_BF16,
+            options=opts_uncond,
+            geometry_key=("g", 512, 512),
+            ctx_identity="uncond",
+            preserve_ctx_state_on_options_rotate=True,
+        )
+        _, _, k_c1 = tracker.prepare_step(
+            width=512,
+            height=512,
+            sigma=0.5,
+            max_context_dims=(1, 16, 128),
+            cond_dtype=QF_DTYPE_BF16,
+            options=opts_cond,
+            geometry_key=("g", 512, 512),
+            ctx_identity="cond",
+            preserve_ctx_state_on_options_rotate=True,
+        )
+        assert (k_c0, k_u0, k_c1) == (1, 2, 1)
+
+        # True new round (sigma increased 0.5 -> 1.0) MUST reset ctx assigner back to 1 even for fresh identity
+        _, _, k_new_round = tracker.prepare_step(
+            width=512,
+            height=512,
+            sigma=1.0,
+            max_context_dims=(1, 16, 128),
+            cond_dtype=QF_DTYPE_BF16,
+            options=opts_uncond,
+            geometry_key=("g", 512, 512),
+            ctx_identity="new_round_branch",
+            preserve_ctx_state_on_options_rotate=True,
+        )
+        assert k_new_round == 1
+
+        # 2. Default preserve_ctx_state_on_options_rotate=False keeps original reset behavior
+        default_tracker = session.AutoSessionTracker(eng, busy_retry_delay_s=0.0)
+        _, _, d1 = default_tracker.prepare_step(
+            width=512,
+            height=512,
+            sigma=1.0,
+            max_context_dims=(1, 16, 128),
+            cond_dtype=QF_DTYPE_BF16,
+            options=opts_cond,
+            geometry_key=("g", 512, 512),
+            ctx_identity="cond",
+        )
+        _, _, d2 = default_tracker.prepare_step(
+            width=512,
+            height=512,
+            sigma=1.0,
+            max_context_dims=(1, 16, 128),
+            cond_dtype=QF_DTYPE_BF16,
+            options=opts_uncond,
+            geometry_key=("g", 512, 512),
+            ctx_identity="uncond",
+        )
+        assert (d1, d2) == (1, 1)
+
+        # 3. M_SDK_13a: ignoring preserve_ctx_state_on_options_rotate turns options-rotate preservation RED
+        real_resolve = session.AutoSessionTracker.resolve_step_and_session
+
+        def _mutated_resolve(self_arg: Any, *args: Any, **kwargs: Any) -> tuple[int, int, int]:
+            kwargs["preserve_ctx_state_on_options_rotate"] = False
+            return real_resolve(self_arg, *args, **kwargs)
+
+        monkeypatch.setattr(session.AutoSessionTracker, "resolve_step_and_session", _mutated_resolve)
+        with pytest.raises(AssertionError):
+            _assert_step0_cond_uncond()
+    finally:
+        eng.destroy()
+
+
+def test_mutation_h3_vs_h3_image_disambiguation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    h3_img_name = _write_synthetic_safetensors(
+        tmp_path / "minimax_h3_image_quantfunc.safetensors",
+        {"unrelated.weight": ("BF16", [4], b"\x00" * 8)},
+    )
+    h3_img_tensors = _write_synthetic_safetensors(
+        tmp_path / "ambig_h3_img.safetensors",
+        {"adaln_t_table": ("BF16", [4], b"\x00" * 8), "token_refiner.blocks.0.weight": ("BF16", [4], b"\x00" * 8)},
+    )
+    h3_av_tensors = _write_synthetic_safetensors(
+        tmp_path / "ambig_h3_av.safetensors",
+        {"adaln_t_table": ("BF16", [4], b"\x00" * 8), "audio_patch_proj.weight": ("BF16", [4], b"\x00" * 8)},
+    )
+
+    def _assert_disambiguated() -> None:
+        assert registry.detect_model_arch(h3_img_name) == "minimax_h3_image"
+        assert registry.detect_model_arch(h3_img_tensors) == "minimax_h3_image"
+        assert registry.detect_model_arch(h3_av_tensors) == "minimax_h3"
+
+    _assert_disambiguated()
+
+    # M_SDK_4a: flatten detect_priority + clear exclude_file_hints -> H3-Image quantfunc filename & token_refiner tensors misclassified as H3
+    real_iter = registry._iter_bundled_presets
+
+    def _make_mutated_iter(*, drop_priority: bool, drop_exclude_tensors: bool, drop_exclude_files: bool) -> Any:
+        def _mutated_iter() -> list[tuple[checkpoint.PresetMetadata, dict[str, Any]]]:
+            mutated: list[tuple[checkpoint.PresetMetadata, dict[str, Any]]] = []
+            for p, raw_doc in real_iter():
+                if p.arch in ("minimax_h3", "minimax_h3_image"):
+                    mutated.append(
+                        (
+                            checkpoint.PresetMetadata(
+                                arch=p.arch,
+                                display_name=p.display_name,
+                                modality=p.modality,
+                                vae_scale_factors=p.vae_scale_factors,
+                                spatial_compression=p.spatial_compression,
+                                temporal_compression=p.temporal_compression,
+                                default_quality_ratio=p.default_quality_ratio,
+                                audio_latent_channels=p.audio_latent_channels,
+                                audio_mel_bins=p.audio_mel_bins,
+                                audio_stereo_channels=p.audio_stereo_channels,
+                                frame_grid=p.frame_grid,
+                                default_fps=p.default_fps,
+                                pipeline_classes=p.pipeline_classes,
+                                transformer_classes=p.transformer_classes,
+                                file_hints=p.file_hints,
+                                tensor_hints=p.tensor_hints,
+                                exclude_tensor_hints=() if drop_exclude_tensors else p.exclude_tensor_hints,
+                                exclude_file_hints=() if drop_exclude_files else p.exclude_file_hints,
+                                detect_priority=0 if drop_priority else p.detect_priority,
+                                min_engine_version=p.min_engine_version,
+                            ),
+                            raw_doc,
+                        )
+                    )
+                else:
+                    mutated.append((p, raw_doc))
+            mutated.sort(key=lambda item: (-item[0].detect_priority, item[0].arch.lower()))
+            return mutated
+
+        return _mutated_iter
+
+    monkeypatch.setattr(
+        registry,
+        "_iter_bundled_presets",
+        _make_mutated_iter(drop_priority=True, drop_exclude_tensors=False, drop_exclude_files=True),
+    )
+    with pytest.raises(AssertionError):
+        _assert_disambiguated()
+
+    # M_SDK_4b: drop exclude_tensor_hints while keeping priority -> H3 AV tensors stolen by H3-Image
+    monkeypatch.setattr(
+        registry,
+        "_iter_bundled_presets",
+        _make_mutated_iter(drop_priority=False, drop_exclude_tensors=True, drop_exclude_files=False),
+    )
+    with pytest.raises(AssertionError):
+        _assert_disambiguated()
+

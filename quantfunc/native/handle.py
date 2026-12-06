@@ -8,6 +8,7 @@ import json
 import math
 import operator
 import os
+import struct
 import sys
 import threading
 import weakref
@@ -27,7 +28,7 @@ from .capi import (
     QFVramEstimate,
     QFXfmCreateParams,
 )
-from .errors import InvalidArgError, raise_for_status, status_to_exception
+from .errors import InvalidArgError, UnsupportedError, raise_for_status, status_to_exception
 from .loader import last_err
 
 MAX_CREATE_JSON_BYTES = 256 * 1024
@@ -85,7 +86,7 @@ FORBIDDEN_CREATE_KEYS: frozenset[str] = frozenset(
     }
 )
 
-# Strict 21-key session options_json allowlist
+# Strict 25-key session options_json allowlist
 SESSION_OPTIONS_ALLOWLIST: frozenset[str] = frozenset(
     {
         "attention_backend",
@@ -109,8 +110,49 @@ SESSION_OPTIONS_ALLOWLIST: frozenset[str] = frozenset(
         "audio_ref_step_gating",
         "audio_cond_noise_aug",
         "idle_timeout_ms",
+        "sample_sigmas",
+        "rope_options",
+        "ref_latents_method",
+        "context_attention_biases",
     }
 )
+
+TRACK2_IMAGE_SESSION_KEYS: frozenset[str] = frozenset(
+    {
+        "sample_sigmas",
+        "rope_options",
+        "ref_latents_method",
+        "context_attention_biases",
+    }
+)
+MIN_ENGINE_VERSION_FOR_SESSION_KEYS: tuple[int, int, int] = (0, 0, 25)
+ROPE_OPTIONS_SUBKEY_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "scale_x",
+        "scale_y",
+        "shift_t",
+        "shift_y",
+        "shift_x",
+    }
+)
+REF_LATENTS_METHODS: frozenset[str] = frozenset(
+    {
+        "index_timestep_zero_isolated",
+        "index_timestep_zero_text_start",
+        "index_timestep_zero",
+        "index",
+    }
+)
+MIN_SAMPLE_SIGMAS_LEN: int = 2
+MAX_SAMPLE_SIGMAS_LEN: int = 1024
+ROPE_SCALE_MIN: float = 1e-3
+ROPE_SCALE_MAX: float = 1e3
+MAX_CONTEXT_BIAS_ENTRIES: int = 16
+MAX_CONTEXT_BIAS_LEN: int = 4096
+FLOAT32_MAX: float = 3.4028234663852886e38
+_ROPE_SCALE_MIN_F32: float = struct.unpack("<f", struct.pack("<f", ROPE_SCALE_MIN))[0]
+_ROPE_SCALE_MAX_F32: float = struct.unpack("<f", struct.pack("<f", ROPE_SCALE_MAX))[0]
+_CONTEXT_BIAS_ITEM_KEYS: frozenset[str] = frozenset({"cfg_context_key", "bias"})
 
 # 11 legacy session option keys explicitly rejected before hitting C-API
 REJECTED_LEGACY_OPTION_KEYS: frozenset[str] = frozenset(
@@ -290,6 +332,7 @@ def _parse_json_payload(
     max_bytes: int,
     max_depth: int,
     label: str,
+    pre_depth_check: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     if isinstance(payload, str | bytes | bytearray):
         raw = payload.encode("utf-8") if isinstance(payload, str) else bytes(payload)
@@ -297,7 +340,7 @@ def _parse_json_payload(
             raise InvalidArgError(f"{label} byte size ({len(raw)}) exceeds limit ({max_bytes})")
         try:
             parsed = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError) as exc:
+        except (UnicodeDecodeError, ValueError, RecursionError) as exc:
             raise InvalidArgError(f"{label} is not valid UTF-8 JSON: {exc}") from exc
     elif isinstance(payload, Mapping):
         parsed = dict(payload)
@@ -305,8 +348,140 @@ def _parse_json_payload(
         raise InvalidArgError(f"{label} must be a mapping, JSON string, or bytes")
     if not isinstance(parsed, dict):
         raise InvalidArgError(f"{label} root must be a JSON object")
+    if pre_depth_check is not None:
+        pre_depth_check(parsed)
     _check_json_depth_and_finiteness(parsed, max_depth=max_depth, label=label)
     return parsed
+
+
+def _preflight_track2_top_level_bounds(parsed: dict[str, Any]) -> None:
+    """O(1) type and container length guard before O(N) depth/finiteness recursion."""
+    if "sample_sigmas" in parsed:
+        sigmas = parsed["sample_sigmas"]
+        if not isinstance(sigmas, list) or len(sigmas) > MAX_SAMPLE_SIGMAS_LEN:
+            raise InvalidArgError(
+                f"session options_json.sample_sigmas must be a list of <= {MAX_SAMPLE_SIGMAS_LEN} numbers"
+            )
+    if "rope_options" in parsed:
+        ro = parsed["rope_options"]
+        if not isinstance(ro, dict) or len(ro) > len(ROPE_OPTIONS_SUBKEY_ALLOWLIST):
+            raise InvalidArgError(
+                f"session options_json.rope_options must be an object with <= {len(ROPE_OPTIONS_SUBKEY_ALLOWLIST)} keys"
+            )
+    if "ref_latents_method" in parsed:
+        if not isinstance(parsed["ref_latents_method"], str):
+            raise InvalidArgError("session options_json.ref_latents_method must be a string")
+    if "context_attention_biases" in parsed:
+        biases = parsed["context_attention_biases"]
+        if not isinstance(biases, list) or len(biases) > MAX_CONTEXT_BIAS_ENTRIES:
+            raise InvalidArgError(
+                f"session options_json.context_attention_biases must be a list of <= {MAX_CONTEXT_BIAS_ENTRIES} entries"
+            )
+        for item in biases:
+            if not isinstance(item, dict) or set(item.keys()) != _CONTEXT_BIAS_ITEM_KEYS:
+                raise InvalidArgError(
+                    "session options_json.context_attention_biases entries must be objects with exact keys "
+                    "'cfg_context_key' and 'bias'"
+                )
+            bias = item["bias"]
+            if not isinstance(bias, list) or len(bias) > MAX_CONTEXT_BIAS_LEN:
+                raise InvalidArgError(
+                    f"session options_json.context_attention_biases.bias must be a list of 1..{MAX_CONTEXT_BIAS_LEN} numbers"
+                )
+
+
+def _to_finite_float32(value: Any, *, field: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise InvalidArgError(f"{field} must be a finite float32 number, got {value!r}")
+    try:
+        f64 = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise InvalidArgError(f"{field} out of float range: {value!r}") from exc
+    if not math.isfinite(f64) or abs(f64) > FLOAT32_MAX:
+        raise InvalidArgError(f"{field} must be finite in IEEE-754 float32 range, got {value!r}")
+    try:
+        f32 = struct.unpack("<f", struct.pack("<f", f64))[0]
+    except OverflowError as exc:
+        raise InvalidArgError(f"{field} overflows IEEE-754 float32: {value!r}") from exc
+    if not math.isfinite(f32):
+        raise InvalidArgError(f"{field} must be finite in IEEE-754 float32 range, got {value!r}")
+    return f32
+
+
+def _validate_track2_session_options(parsed: Mapping[str, Any]) -> None:
+    if "sample_sigmas" in parsed:
+        sigmas = parsed["sample_sigmas"]
+        if not isinstance(sigmas, list) or not (MIN_SAMPLE_SIGMAS_LEN <= len(sigmas) <= MAX_SAMPLE_SIGMAS_LEN):
+            raise InvalidArgError(
+                f"session options_json.sample_sigmas must be a list of {MIN_SAMPLE_SIGMAS_LEN}..{MAX_SAMPLE_SIGMAS_LEN} numbers"
+            )
+        prev_f32: float | None = None
+        for idx, elem in enumerate(sigmas):
+            cur_f32 = _to_finite_float32(elem, field=f"session options_json.sample_sigmas[{idx}]")
+            if cur_f32 < 0.0:
+                raise InvalidArgError(
+                    f"session options_json.sample_sigmas[{idx}] must be >= 0.0, got {cur_f32!r}"
+                )
+            if prev_f32 is not None and prev_f32 < cur_f32:
+                raise InvalidArgError(
+                    f"session options_json.sample_sigmas must be non-increasing in float32 (index {idx}: {prev_f32!r} < {cur_f32!r})"
+                )
+            prev_f32 = cur_f32
+
+    if "rope_options" in parsed:
+        ro = parsed["rope_options"]
+        if not isinstance(ro, dict):
+            raise InvalidArgError("session options_json.rope_options must be an object")
+        bad_ro = sorted(k for k in ro if k not in ROPE_OPTIONS_SUBKEY_ALLOWLIST)
+        if bad_ro:
+            raise InvalidArgError(f"Unknown session options_json.rope_options key(s): {', '.join(bad_ro)}")
+        for rk, rv in ro.items():
+            val_f32 = _to_finite_float32(rv, field=f"session options_json.rope_options.{rk}")
+            if rk in ("scale_x", "scale_y"):
+                if val_f32 != 0.0 and not (_ROPE_SCALE_MIN_F32 <= val_f32 <= _ROPE_SCALE_MAX_F32):
+                    raise InvalidArgError(
+                        f"session options_json.rope_options.{rk} must be 0.0 or in [{ROPE_SCALE_MIN}, {ROPE_SCALE_MAX}], got {val_f32!r}"
+                    )
+
+    if "ref_latents_method" in parsed:
+        rm = parsed["ref_latents_method"]
+        if not isinstance(rm, str) or rm not in REF_LATENTS_METHODS:
+            raise InvalidArgError(
+                f"Unsupported session options_json.ref_latents_method {rm!r}; expected one of {sorted(REF_LATENTS_METHODS)}"
+            )
+
+    if "context_attention_biases" in parsed:
+        biases = parsed["context_attention_biases"]
+        if not isinstance(biases, list) or len(biases) > MAX_CONTEXT_BIAS_ENTRIES:
+            raise InvalidArgError(
+                f"session options_json.context_attention_biases must be a list of <= {MAX_CONTEXT_BIAS_ENTRIES} entries"
+            )
+        seen_keys: set[int] = set()
+        for idx, item in enumerate(biases):
+            if not isinstance(item, dict) or set(item.keys()) != _CONTEXT_BIAS_ITEM_KEYS:
+                raise InvalidArgError(
+                    f"session options_json.context_attention_biases[{idx}] must be an object with exact keys 'cfg_context_key' and 'bias'"
+                )
+            ck = item["cfg_context_key"]
+            if isinstance(ck, bool) or not isinstance(ck, int) or not (0 <= ck <= QF_UINT64_MAX):
+                raise InvalidArgError(
+                    f"session options_json.context_attention_biases[{idx}].cfg_context_key must be uint64, got {ck!r}"
+                )
+            if ck in seen_keys:
+                raise InvalidArgError(
+                    f"Duplicate cfg_context_key {ck} in session options_json.context_attention_biases"
+                )
+            seen_keys.add(ck)
+            bias = item["bias"]
+            if not isinstance(bias, list) or not (1 <= len(bias) <= MAX_CONTEXT_BIAS_LEN):
+                raise InvalidArgError(
+                    f"session options_json.context_attention_biases[{idx}].bias must be a list of 1..{MAX_CONTEXT_BIAS_LEN} numbers"
+                )
+            for b_idx, b_val in enumerate(bias):
+                _to_finite_float32(
+                    b_val,
+                    field=f"session options_json.context_attention_biases[{idx}].bias[{b_idx}]",
+                )
 
 
 def validate_create_config(
@@ -345,7 +520,7 @@ def validate_create_config(
 def validate_session_options(
     options_json: Mapping[str, Any] | str | bytes | bytearray | None,
 ) -> bytes | None:
-    """Validate session ``options_json`` against the 21-key allowlist, 11 legacy rejections, size, and depth bounds."""
+    """Validate session ``options_json`` against the 25-key allowlist, 11 legacy rejections, size, and depth bounds."""
     if options_json is None:
         return None
     if isinstance(options_json, str | bytes | bytearray) and not options_json:
@@ -355,6 +530,7 @@ def validate_session_options(
         max_bytes=MAX_SESSION_JSON_BYTES,
         max_depth=MAX_API_JSON_DEPTH,
         label="session options_json",
+        pre_depth_check=_preflight_track2_top_level_bounds,
     )
     for k in parsed:
         if k in REJECTED_LEGACY_OPTION_KEYS:
@@ -386,6 +562,7 @@ def validate_session_options(
         bad_sparse = sorted(k for k in sparse if k not in SPARSE_SUBKEY_ALLOWLIST)
         if bad_sparse:
             raise InvalidArgError(f"Unknown session options_json.sparse key(s): {', '.join(bad_sparse)}")
+    _validate_track2_session_options(parsed)
     try:
         encoded = json.dumps(parsed, allow_nan=False, separators=(",", ":")).encode("utf-8")
     except (TypeError, ValueError) as exc:
@@ -681,6 +858,18 @@ class QFEngineHandle:
         if len(max_context_dims) != 3:
             raise InvalidArgError(f"max_context_dims must have length 3, got {len(max_context_dims)}")
         encoded_opts = validate_session_options(options_dict)
+        if encoded_opts is not None:
+            eng_ver = getattr(self.lib, "_qf_engine_version", None)
+            if eng_ver is not None and tuple(int(x) for x in eng_ver) < MIN_ENGINE_VERSION_FOR_SESSION_KEYS:
+                opts_obj = json.loads(encoded_opts.decode("utf-8"))
+                used_track2 = sorted(k for k in TRACK2_IMAGE_SESSION_KEYS if k in opts_obj)
+                if used_track2:
+                    ver_str = ".".join(str(x) for x in eng_ver)
+                    min_str = ".".join(str(x) for x in MIN_ENGINE_VERSION_FOR_SESSION_KEYS)
+                    raise UnsupportedError(
+                        f"QuantFunc native engine {ver_str} does not support session option(s) "
+                        f"{', '.join(used_track2)} (requires >= {min_str}); run `quantfunc update-engine`."
+                    )
         bpx = QFSessionBeginParams()
         ctypes.memset(ctypes.byref(bpx), 0, ctypes.sizeof(bpx))
         bpx.struct_size = ctypes.sizeof(QFSessionBeginParams)
@@ -915,6 +1104,17 @@ __all__ = [
     "FORBIDDEN_CREATE_KEYS",
     "CREATE_CONFIG_ALLOWLIST",
     "SESSION_OPTIONS_ALLOWLIST",
+    "TRACK2_IMAGE_SESSION_KEYS",
+    "MIN_ENGINE_VERSION_FOR_SESSION_KEYS",
+    "ROPE_OPTIONS_SUBKEY_ALLOWLIST",
+    "REF_LATENTS_METHODS",
+    "MIN_SAMPLE_SIGMAS_LEN",
+    "MAX_SAMPLE_SIGMAS_LEN",
+    "ROPE_SCALE_MIN",
+    "ROPE_SCALE_MAX",
+    "MAX_CONTEXT_BIAS_ENTRIES",
+    "MAX_CONTEXT_BIAS_LEN",
+    "FLOAT32_MAX",
     "REJECTED_LEGACY_OPTION_KEYS",
     "SPARSE_SUBKEY_ALLOWLIST",
     "validate_create_config",

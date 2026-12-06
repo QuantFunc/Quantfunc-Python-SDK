@@ -1,0 +1,883 @@
+"""Drop-in MiniMax-H3-Image transformer backed by the QuantFunc PC Engine."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import struct
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+import torch
+import torch.nn.functional as F
+
+from quantfunc.core import registry as _core_registry
+from quantfunc.core.checkpoint import sniff_safetensors_header
+from quantfunc.core.registry import register_model
+from quantfunc.models.base import (
+    QuantFuncBaseTransformer,
+    Transformer2DModelOutput,
+    _parse_to_args,
+    _torch_dtype_to_qf,
+)
+from quantfunc.models.minimax_h3 import _derive_text_vision_row_ranges
+from quantfunc.native import handle as _native_handle
+
+_RANK_3D = 3
+_RANK_4D = 4
+_RANK_5D = 5
+_MIN_PDD_STEPS = 1
+_MAX_PDD_STEPS = 64
+_HEADER_WEIGHT_RANK = 2
+_MAX_EXPLICIT_COND_CACHE = 8
+
+_VIDEO_OUT_HEADER_KEYS: tuple[str, ...] = (
+    "final_layer.video_out.weight",
+    "model.diffusion_model.final_layer.video_out.weight",
+)
+_VIDEO_PATCH_PROJ_HEADER_KEYS: tuple[str, ...] = (
+    "video_patch_proj.weight",
+    "model.diffusion_model.video_patch_proj.weight",
+)
+_FORBIDDEN_KWARG_NAMES: tuple[str, ...] = (
+    "audio_scale",
+    "av_sigma_shift_video",
+    "av_sigma_shift_audio",
+    "av_conditions",
+)
+
+
+def _first_present(mapping: Mapping[str, Any], *keys: str) -> Any:
+    """Return the first key whose value is explicitly not None (preserves explicit 0)."""
+    for key in keys:
+        val = mapping.get(key)
+        if val is not None:
+            return val
+    return None
+
+
+def _require_pos_int(val: Any, name: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+        raise ValueError(f"MiniMax-H3-Image config {name} must be a positive integer, got {val!r}")
+    return int(val)
+
+
+def _to_finite_float32(val: Any, name: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, int | float):
+        raise ValueError(f"MiniMax-H3-Image {name} must be a finite real number, got {val!r}")
+    try:
+        fval = float(val)
+    except OverflowError as exc:
+        raise ValueError(f"MiniMax-H3-Image {name} overflows float range: {val!r}") from exc
+    if not math.isfinite(fval) or abs(fval) > _native_handle.FLOAT32_MAX:
+        raise ValueError(f"MiniMax-H3-Image {name} must be finite within float32 range, got {val!r}")
+    return float(struct.unpack("<f", struct.pack("<f", fval))[0])
+
+
+def _validate_pdd_grid(
+    pdd_steps: Any,
+    pdd_sigmas: Any,
+    *,
+    source: str,
+) -> tuple[int, tuple[float, ...]]:
+    if isinstance(pdd_steps, bool) or not isinstance(pdd_steps, int):
+        raise ValueError(
+            f"MiniMax-H3-Image {source} pdd_steps must be an int in [{_MIN_PDD_STEPS}, {_MAX_PDD_STEPS}], "
+            f"got {pdd_steps!r}"
+        )
+    if pdd_steps < _MIN_PDD_STEPS or pdd_steps > _MAX_PDD_STEPS:
+        raise ValueError(
+            f"MiniMax-H3-Image {source} pdd_steps={pdd_steps} out of range [{_MIN_PDD_STEPS}, {_MAX_PDD_STEPS}]"
+        )
+
+    if pdd_steps == _MIN_PDD_STEPS and (pdd_sigmas is None or (isinstance(pdd_sigmas, Sequence) and not isinstance(pdd_sigmas, str | bytes) and len(pdd_sigmas) == 0)):
+        return int(pdd_steps), ()
+
+    if (
+        pdd_sigmas is None
+        or isinstance(pdd_sigmas, str | bytes | bytearray)
+        or not isinstance(pdd_sigmas, Sequence)
+    ):
+        raise ValueError(
+            f"MiniMax-H3-Image {source} pdd_sigmas must be a sequence of length {pdd_steps + 1}"
+        )
+    if len(pdd_sigmas) != pdd_steps + 1:
+        raise ValueError(
+            f"MiniMax-H3-Image {source} pdd_sigmas length {len(pdd_sigmas)} != pdd_steps + 1 ({pdd_steps + 1})"
+        )
+
+    parsed: list[float] = []
+    for idx, raw in enumerate(pdd_sigmas):
+        val = _to_finite_float32(raw, f"{source} pdd_sigmas[{idx}]")
+        if val < 0.0 or val > 1.0:
+            raise ValueError(
+                f"MiniMax-H3-Image {source} pdd_sigmas[{idx}]={val!r} must lie in [0.0, 1.0]"
+            )
+        parsed.append(val)
+
+    for idx in range(len(parsed) - 1):
+        if not (parsed[idx] > parsed[idx + 1]):
+            raise ValueError(
+                f"MiniMax-H3-Image {source} pdd_sigmas must be strictly decreasing "
+                f"(index {idx}: {parsed[idx]} <= {parsed[idx + 1]})"
+            )
+    return int(pdd_steps), tuple(parsed)
+
+
+def _validate_sample_sigmas(raw_sigmas: Any) -> list[float]:
+    if raw_sigmas is None or isinstance(raw_sigmas, str | bytes | bytearray):
+        raise ValueError(
+            f"MiniMax-H3-Image sample_sigmas must be a numeric sequence/tensor, got {type(raw_sigmas).__name__}"
+        )
+    if torch.is_tensor(raw_sigmas):
+        if raw_sigmas.dtype == torch.bool:
+            raise ValueError("MiniMax-H3-Image sample_sigmas tensor must not have bool dtype")
+        if raw_sigmas.ndim != 1:
+            raise ValueError(f"MiniMax-H3-Image sample_sigmas tensor must be 1D, got {raw_sigmas.ndim}D")
+        items = raw_sigmas.detach().cpu().tolist()
+    elif isinstance(raw_sigmas, Sequence):
+        items = list(raw_sigmas)
+    else:
+        raise ValueError(
+            f"MiniMax-H3-Image sample_sigmas must be a sequence or 1D tensor, got {type(raw_sigmas).__name__}"
+        )
+
+    min_len = _native_handle.MIN_SAMPLE_SIGMAS_LEN
+    max_len = _native_handle.MAX_SAMPLE_SIGMAS_LEN
+    if len(items) < min_len or len(items) > max_len:
+        raise ValueError(
+            f"MiniMax-H3-Image sample_sigmas length {len(items)} out of range [{min_len}, {max_len}]"
+        )
+
+    f32_vals: list[float] = []
+    for idx, raw in enumerate(items):
+        val = _to_finite_float32(raw, f"sample_sigmas[{idx}]")
+        if val < 0.0:
+            raise ValueError(f"MiniMax-H3-Image sample_sigmas[{idx}]={val!r} must be >= 0.0")
+        f32_vals.append(0.0 if val == 0.0 else val)
+
+    for idx in range(len(f32_vals) - 1):
+        if f32_vals[idx] < f32_vals[idx + 1]:
+            raise ValueError(
+                f"MiniMax-H3-Image sample_sigmas must be non-increasing in float32 "
+                f"(index {idx}: {f32_vals[idx]} < {f32_vals[idx + 1]})"
+            )
+    return f32_vals
+
+
+def _parse_strict_metadata_config(raw_cfg: Any, *, weights_path: str) -> dict[str, Any]:
+    if not isinstance(raw_cfg, str):
+        raise ValueError(f"MiniMax-H3-Image __metadata__['config'] must be a JSON string in {weights_path!r}")
+    if len(raw_cfg.encode("utf-8")) > _core_registry._MAX_META_CONFIG_BYTES:
+        raise ValueError(
+            f"MiniMax-H3-Image __metadata__['config'] exceeds {_core_registry._MAX_META_CONFIG_BYTES} bytes "
+            f"in {weights_path!r}"
+        )
+    try:
+        parsed = json.loads(raw_cfg, parse_constant=_core_registry._reject_meta_json_constant)
+        if not isinstance(parsed, dict):
+            raise ValueError(
+                f"MiniMax-H3-Image __metadata__['config'] must decode to a JSON object in {weights_path!r}"
+            )
+        _core_registry._check_meta_config_depth(parsed, max_depth=_core_registry._MAX_META_CONFIG_DEPTH)
+    except RecursionError as exc:
+        raise ValueError(
+            f"MiniMax-H3-Image __metadata__['config'] exceeds nesting depth {_core_registry._MAX_META_CONFIG_DEPTH} "
+            f"in {weights_path!r}"
+        ) from exc
+    except ValueError as exc:
+        raise ValueError(
+            f"MiniMax-H3-Image invalid __metadata__['config'] in {weights_path!r}: {exc}"
+        ) from exc
+    return parsed
+
+
+def _find_header_shape(
+    hdr: Mapping[str, Any],
+    keys: Sequence[str],
+    expected_ndim: int,
+    *,
+    weights_path: str,
+) -> tuple[int, ...] | None:
+    for key in keys:
+        if key in hdr:
+            entry = hdr[key]
+            if not isinstance(entry, Mapping):
+                raise ValueError(f"MiniMax-H3-Image header entry {key!r} must be a mapping in {weights_path!r}")
+            raw_shape = entry.get("shape")
+            if not isinstance(raw_shape, Sequence) or isinstance(raw_shape, str | bytes) or len(raw_shape) != expected_ndim:
+                raise ValueError(
+                    f"MiniMax-H3-Image header tensor {key!r} shape must have rank {expected_ndim}, got {raw_shape!r}"
+                )
+            dims: list[int] = []
+            for d in raw_shape:
+                if isinstance(d, bool) or not isinstance(d, int) or d < 0:
+                    raise ValueError(f"MiniMax-H3-Image header tensor {key!r} invalid shape dim {d!r}")
+                dims.append(int(d))
+            return tuple(dims)
+    return None
+
+
+def _ref_cache_identity(t: torch.Tensor) -> tuple[Any, ...]:
+    ver = -1 if t.is_inference() else int(getattr(t, "_version", 0))
+    return (
+        id(t),
+        int(t.data_ptr()),
+        ver,
+        tuple(int(d) for d in t.shape),
+        tuple(int(s) for s in t.stride()),
+        str(t.dtype),
+        str(t.device),
+    )
+
+
+@register_model(
+    arch="minimax_h3_image",
+    pipeline_classes=("MiniMaxH3ImagePipeline",),
+    transformer_classes=("MiniMaxH3ImageTransformer2DModel", "MiniMaxH3ImageTransformer3DModel"),
+    engine_arch="minimax_h3_image",
+)
+class QuantFuncMiniMaxH3ImageTransformer2DModel(QuantFuncBaseTransformer):
+    """Drop-in MiniMax-H3-Image PDD 2D/5D transformer backed by the QuantFunc PC Engine."""
+
+    model_arch: str = "minimax_h3_image"
+
+    def __init__(
+        self,
+        *,
+        data_direction: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+        self._data_direction: bool = bool(data_direction)
+        self._active_sample_sigmas: list[float] | None = None
+        self._active_image_refs: list[dict[str, Any]] = []
+        self._active_text_token_tags: Any = None
+        self._image_cond_version: int = 0
+        self._image_cond_device_cache: dict[
+            tuple[Any, ...], tuple[list[dict[str, Any]], list[torch.Tensor]]
+        ] = {}
+        self._bound_sample_sigmas: tuple[float, ...] | None = None
+        self._bound_cond_sig: Any = None
+
+        _ = self._video_in_channels()
+        _ = self._text_dim()
+        _ = self._patch_sizes()
+        self._pdd_steps, self._pdd_sigmas = self._resolve_and_validate_pdd_config()
+
+    # ── Dynamic geometry & PDD configuration ────────────────────────────────
+
+    def _video_in_channels(self) -> int:
+        val = _first_present(self.config, "in_channels", "latents_dim")
+        return _require_pos_int(val, "in_channels/latents_dim")
+
+    def _text_dim(self) -> int:
+        val = _first_present(self.config, "text_dim", "text_embed_dim")
+        return _require_pos_int(val, "text_dim/text_embed_dim")
+
+    def _patch_sizes(self) -> tuple[int, int, int]:
+        raw = self.config.get("patch_size")
+        if not isinstance(raw, list | tuple) or len(raw) != _RANK_3D:
+            raise ValueError(f"MiniMax-H3-Image config patch_size must be [pt, ph, pw], got {raw!r}")
+        pt = _require_pos_int(raw[0], "patch_size[0]")
+        ph = _require_pos_int(raw[1], "patch_size[1]")
+        pw = _require_pos_int(raw[2], "patch_size[2]")
+        if pt != _MIN_PDD_STEPS:
+            raise ValueError(f"MiniMax-H3-Image patch_size[0] must be 1 for image mode, got {pt}")
+        return pt, ph, pw
+
+    def _resolve_and_validate_pdd_config(self) -> tuple[int, tuple[float, ...]]:
+        has_cfg_steps = "pdd_steps" in self.config and self.config.get("pdd_steps") is not None
+        has_cfg_sigmas = "pdd_sigmas" in self.config and self.config.get("pdd_sigmas") is not None
+        if has_cfg_steps or has_cfg_sigmas:
+            base_steps: Any = self.config.get("pdd_steps")
+            base_sigmas: Any = self.config.get("pdd_sigmas") if has_cfg_sigmas else ()
+        else:
+            base_steps = _MIN_PDD_STEPS
+            base_sigmas = ()
+
+        eff_steps: Any = base_steps
+        eff_sigmas: Any = base_sigmas
+        eff_source = "config"
+        hdr: dict[str, Any] | None = None
+
+        wpath = self._weights_path
+        if wpath and os.path.isfile(wpath) and wpath.lower().endswith(".safetensors"):
+            hdr = sniff_safetensors_header(wpath)
+            meta = hdr.get("__metadata__")
+            if isinstance(meta, Mapping):
+                raw_cfg = meta.get("config")
+                if raw_cfg is not None and (not isinstance(raw_cfg, str) or raw_cfg.strip()):
+                    meta_doc = _parse_strict_metadata_config(raw_cfg, weights_path=wpath)
+                    xfm_raw = meta_doc.get("transformer")
+                    if "transformer" in meta_doc and xfm_raw is not None:
+                        if not isinstance(xfm_raw, Mapping):
+                            raise ValueError(
+                                f"MiniMax-H3-Image __metadata__['config']['transformer'] must be an object in {wpath!r}"
+                            )
+                        m_has_steps = "pdd_steps" in xfm_raw and xfm_raw["pdd_steps"] is not None
+                        m_has_sigmas = "pdd_sigmas" in xfm_raw and xfm_raw["pdd_sigmas"] is not None
+                        if m_has_steps or m_has_sigmas:
+                            eff_steps = xfm_raw["pdd_steps"] if m_has_steps else base_steps
+                            if m_has_sigmas:
+                                eff_sigmas = xfm_raw["pdd_sigmas"]
+                            elif (
+                                m_has_steps
+                                and not isinstance(xfm_raw["pdd_steps"], bool)
+                                and xfm_raw["pdd_steps"] == _MIN_PDD_STEPS
+                            ):
+                                eff_sigmas = ()
+                            else:
+                                eff_sigmas = base_sigmas
+                            eff_source = f"{os.path.basename(wpath)} metadata.transformer"
+
+        pdd_steps, pdd_sigmas = _validate_pdd_grid(eff_steps, eff_sigmas, source=eff_source)
+
+        if hdr is not None:
+            vo_shape = _find_header_shape(
+                hdr, _VIDEO_OUT_HEADER_KEYS, _HEADER_WEIGHT_RANK, weights_path=wpath or ""
+            )
+            vp_shape = _find_header_shape(
+                hdr, _VIDEO_PATCH_PROJ_HEADER_KEYS, _HEADER_WEIGHT_RANK, weights_path=wpath or ""
+            )
+            if vo_shape is not None and vp_shape is not None and vp_shape[1] > 0:
+                want_rows = pdd_steps * vp_shape[1]
+                if vo_shape[0] != want_rows:
+                    raise ValueError(
+                        f"MiniMax-H3-Image header final_layer.video_out.weight rows={vo_shape[0]} "
+                        f"!= pdd_steps({pdd_steps}) * video_patch_proj.shape[1]({vp_shape[1]})"
+                    )
+
+        return pdd_steps, pdd_sigmas
+
+    @property
+    def pdd_steps(self) -> int:
+        """Number of PDD prediction heads configured on this checkpoint."""
+        return self._pdd_steps
+
+    @property
+    def pdd_sigmas(self) -> tuple[float, ...]:
+        """Normalized PDD anchor grid in [0.0, 1.0] (empty tuple when pdd_steps == 1)."""
+        return self._pdd_sigmas
+
+    @property
+    def data_direction(self) -> bool:
+        """Whether timesteps and velocities use inverted data-direction coordinates."""
+        return self._data_direction
+
+    @data_direction.setter
+    def data_direction(self, value: bool) -> None:
+        self._data_direction = bool(value)
+
+    # ── Sample sigmas & image conditioning state ────────────────────────────
+
+    def set_sample_sigmas(self, sigmas: Sequence[float] | torch.Tensor | None) -> list[float] | None:
+        """Bind request-wide ``sample_sigmas`` for PDD head blending."""
+        if sigmas is None:
+            self._active_sample_sigmas = None
+            return None
+        validated = _validate_sample_sigmas(sigmas)
+        self._active_sample_sigmas = validated
+        return list(validated)
+
+    def _validate_image_refs(self, refs: Sequence[Mapping[str, Any]] | None) -> list[dict[str, Any]]:
+        if refs is None:
+            return []
+        if isinstance(refs, str | bytes | bytearray) or not isinstance(refs, Sequence):
+            raise ValueError(
+                f"MiniMax-H3-Image image_refs must be a sequence of mappings, got {type(refs).__name__}"
+            )
+        in_ch = self._video_in_channels()
+        _, ph, pw = self._patch_sizes()
+        validated: list[dict[str, Any]] = []
+        for idx, entry in enumerate(refs):
+            if not isinstance(entry, Mapping):
+                raise ValueError(f"MiniMax-H3-Image image_refs[{idx}] must be a mapping")
+            kind = entry.get("kind")
+            if kind != "image":
+                raise ValueError(
+                    f"MiniMax-H3-Image image_refs[{idx}] only permits kind='image', got {kind!r}"
+                )
+            if entry.get("audio_latent") is not None:
+                raise ValueError(f"MiniMax-H3-Image image_refs[{idx}] forbids audio_latent")
+            lat = entry.get("latent")
+            if not torch.is_tensor(lat) or lat.ndim not in (_RANK_4D, _RANK_5D):
+                raise ValueError(
+                    f"MiniMax-H3-Image image_refs[{idx}]['latent'] must be a 4D or 5D tensor"
+                )
+            if not lat.is_floating_point():
+                raise ValueError(
+                    f"MiniMax-H3-Image image_refs[{idx}]['latent'] must have floating-point dtype, got {lat.dtype}"
+                )
+            if not bool(torch.isfinite(lat).all().item()):
+                raise ValueError(f"MiniMax-H3-Image image_refs[{idx}]['latent'] contains NaN or Inf")
+            if int(lat.shape[0]) != 1 or int(lat.shape[1]) != in_ch:
+                raise ValueError(
+                    f"MiniMax-H3-Image image_refs[{idx}] latent shape {tuple(lat.shape)} must have B=1, C={in_ch}"
+                )
+            if lat.ndim == _RANK_5D:
+                if int(lat.shape[2]) != 1:
+                    raise ValueError(
+                        f"MiniMax-H3-Image image_refs[{idx}] 5D latent must have T=1, got T={int(lat.shape[2])}"
+                    )
+                lat_5d = lat
+            else:
+                lat_5d = lat.unsqueeze(2)
+            rh, rw = int(lat_5d.shape[-2]), int(lat_5d.shape[-1])
+            if rh <= 0 or rw <= 0 or (rh % ph) != 0 or (rw % pw) != 0:
+                raise ValueError(
+                    f"MiniMax-H3-Image image_refs[{idx}] spatial dims ({rh}, {rw}) must be positive multiples of patch ({ph}, {pw})"
+                )
+            validated.append({"kind": "image", "latent": lat_5d})
+        return validated
+
+    def set_image_conditions(
+        self,
+        refs: Sequence[Mapping[str, Any]] | None = None,
+        text_token_tags: Any = None,
+    ) -> None:
+        """Bind clean image reference latents and optional ``text_token_tags``."""
+        validated_refs = self._validate_image_refs(refs)
+        _ = _derive_text_vision_row_ranges(text_token_tags)
+        self._active_image_refs = validated_refs
+        self._active_text_token_tags = text_token_tags
+        self._image_cond_version += 1
+        self._image_cond_device_cache.clear()
+
+    def clear_image_conditions(self) -> None:
+        """Clear bound image reference latents and vision token ranges."""
+        self._active_image_refs = []
+        self._active_text_token_tags = None
+        self._image_cond_version += 1
+        self._image_cond_device_cache.clear()
+
+    def reset_request_state(self) -> None:
+        """Clear transient session, schedule, ``sample_sigmas``, and image condition state."""
+        super().reset_request_state()
+        self._active_sample_sigmas = None
+        self.clear_image_conditions()
+        self._bound_sample_sigmas = None
+        self._bound_cond_sig = None
+
+    def _end_session_if_open(self) -> tuple[bool, bool]:
+        for k in [k for k in self._image_cond_device_cache if len(k) >= 2 and k[1] == "explicit"]:
+            self._image_cond_device_cache.pop(k, None)
+        return super()._end_session_if_open()
+
+    def close(self) -> None:
+        self._image_cond_device_cache.clear()
+        super().close()
+
+    def unload_vram(self, bytes_requested: int | None = None) -> int:
+        self._image_cond_device_cache.clear()
+        if bytes_requested is None:
+            return super().unload_vram()
+        return super().unload_vram(bytes_requested)
+
+    def to(self, *args: Any, **kwargs: Any) -> QuantFuncMiniMaxH3ImageTransformer2DModel:
+        target_dev, _ = _parse_to_args(*args, **kwargs)
+        if target_dev is not None and (
+            target_dev.type in ("cpu", "meta")
+            or (
+                target_dev.type == "cuda"
+                and (int(target_dev.index) if target_dev.index is not None else 0) != self._device_id
+            )
+        ):
+            self._image_cond_device_cache.clear()
+        super().to(*args, **kwargs)
+        return self
+
+    def _resolve_sample_sigmas(self, step_sigmas: Any) -> list[float] | None:
+        explicit_sess = getattr(self._session_tracker, "_explicit_session", None)
+        explicit_sigmas = getattr(explicit_sess, "sigmas", None) if explicit_sess is not None else None
+        if explicit_sigmas is None and explicit_sess is not None:
+            explicit_opts = getattr(explicit_sess, "options", None)
+            if isinstance(explicit_opts, Mapping):
+                explicit_sigmas = explicit_opts.get("sample_sigmas")
+        candidates = (
+            step_sigmas,
+            self._active_sample_sigmas,
+            self._staged_schedule.sigmas if self._staged_schedule is not None else None,
+            self._sol_sigmas,
+            explicit_sigmas,
+        )
+        for cand in candidates:
+            if cand is not None:
+                return _validate_sample_sigmas(cand)
+        if self._pdd_steps > _MIN_PDD_STEPS:
+            raise ValueError(
+                f"MiniMax-H3-Image requires sample_sigmas when pdd_steps={self._pdd_steps} > 1 "
+                "(pass sample_sigmas, call set_sample_sigmas(), or run inside SamplingSession(sigmas=...))."
+            )
+        return None
+
+    def _serialize_image_conditions(
+        self,
+        device: torch.device,
+        refs: Sequence[Mapping[str, Any]],
+        text_token_tags: Any,
+        *,
+        is_explicit: bool,
+    ) -> tuple[list[dict[str, Any]], list[list[int]]]:
+        ranges = _derive_text_vision_row_ranges(text_token_tags)
+        if not refs:
+            return [], ranges
+
+        cache_key: tuple[Any, ...] = (
+            (str(device), "explicit", tuple(_ref_cache_identity(r["latent"]) for r in refs))
+            if is_explicit
+            else (str(device), self._image_cond_version)
+        )
+        cached = self._image_cond_device_cache.get(cache_key)
+        if cached is None:
+            conds: list[dict[str, Any]] = []
+            keepalive: list[torch.Tensor] = []
+            for entry in refs:
+                src_lat = entry["latent"]
+                lat = src_lat.to(device=device).contiguous()
+                keepalive.append(src_lat)
+                keepalive.append(lat)
+                conds.append(
+                    {
+                        "kind": "image",
+                        "latent_ptr": hex(lat.data_ptr()),
+                        "latent_dims": [int(d) for d in lat.shape],
+                        "latent_dtype": int(_torch_dtype_to_qf(lat.dtype)),
+                    }
+                )
+            if is_explicit:
+                explicit_keys = [k for k in self._image_cond_device_cache if len(k) >= 2 and k[1] == "explicit"]
+                while len(explicit_keys) >= _MAX_EXPLICIT_COND_CACHE:
+                    self._image_cond_device_cache.pop(explicit_keys.pop(0), None)
+            self._image_cond_device_cache[cache_key] = (conds, keepalive)
+            cached_conds = conds
+        else:
+            cached_conds = cached[0]
+
+        return [dict(rec) for rec in cached_conds], ranges
+
+    def sampling_session(
+        self,
+        *,
+        width: int,
+        height: int,
+        num_steps: int,
+        max_context_dims: tuple[int, int, int] = (0, 0, 0),
+        cond_dtype: torch.dtype | int | None = None,
+        options: Mapping[str, Any] | None = None,
+        sigmas: Sequence[float] | None = None,
+        do_cfg: bool = False,
+        has_refs: bool = False,
+        batch: int = 1,
+    ) -> Any:
+        """Create an explicit Tier-3 SamplingSession, enforcing H3-Image ``sample_sigmas`` & image refs."""
+        if int(batch) != 1:
+            raise ValueError(f"MiniMax-H3-Image sampling_session only supports batch=1, got {batch}")
+
+        merged_opts = dict(options) if options is not None else {}
+        if "sample_sigmas" in merged_opts:
+            validated_sigmas: list[float] | None = _validate_sample_sigmas(merged_opts["sample_sigmas"])
+            merged_opts["sample_sigmas"] = validated_sigmas
+        else:
+            validated_sigmas = self._resolve_sample_sigmas(sigmas)
+            if validated_sigmas is not None:
+                merged_opts["sample_sigmas"] = validated_sigmas
+
+        if "av_conds" not in merged_opts and self._active_image_refs:
+            conds, ranges = self._serialize_image_conditions(
+                self.device,
+                self._active_image_refs,
+                self._active_text_token_tags,
+                is_explicit=False,
+            )
+            if conds:
+                merged_opts["av_conds"] = conds
+            if ranges and "text_vision_row_ranges" not in merged_opts:
+                merged_opts["text_vision_row_ranges"] = ranges
+        elif "text_vision_row_ranges" not in merged_opts and self._active_text_token_tags is not None:
+            ranges = _derive_text_vision_row_ranges(self._active_text_token_tags)
+            if ranges:
+                merged_opts["text_vision_row_ranges"] = ranges
+
+        self._bound_sample_sigmas = tuple(validated_sigmas) if validated_sigmas is not None else None
+        if "av_conds" in merged_opts or "text_vision_row_ranges" in merged_opts:
+            self._bound_cond_sig = (
+                tuple(c.get("latent_ptr") for c in merged_opts.get("av_conds", ())),
+                tuple(tuple(r) for r in merged_opts.get("text_vision_row_ranges", ())),
+            )
+        else:
+            self._bound_cond_sig = None
+
+        return super().sampling_session(
+            width=width,
+            height=height,
+            num_steps=num_steps,
+            max_context_dims=max_context_dims,
+            cond_dtype=cond_dtype,
+            options=merged_opts,
+            sigmas=validated_sigmas if validated_sigmas is not None else sigmas,
+            do_cfg=do_cfg,
+            has_refs=bool(has_refs or self._active_image_refs),
+            batch=1,
+        )
+
+    def _extract_scalar_timestep(self, timestep: Any) -> float:
+        if timestep is None or isinstance(timestep, bool):
+            raise ValueError(f"MiniMax-H3-Image timestep must be a non-bool scalar/tensor, got {timestep!r}")
+        if torch.is_tensor(timestep):
+            if timestep.dtype == torch.bool:
+                raise ValueError("MiniMax-H3-Image timestep tensor must not have bool dtype")
+            flat = timestep.detach().float().reshape(-1)
+            if flat.numel() == 0:
+                raise ValueError("MiniMax-H3-Image timestep tensor must be non-empty")
+            vals = flat.cpu().tolist()
+            if len(vals) > 1:
+                first = float(vals[0])
+                if not all(math.isfinite(float(v)) and float(v) == first for v in vals):
+                    raise ValueError(
+                        f"MiniMax-H3-Image expects scalar or uniform 1-element timestep, got {vals!r}"
+                    )
+            return self._normalize_scalar_sigma(float(vals[0]))
+        if isinstance(timestep, int | float):
+            return self._normalize_scalar_sigma(float(timestep))
+        raise ValueError(f"MiniMax-H3-Image unsupported timestep type {type(timestep).__name__}")
+
+    # ── Forward pass ────────────────────────────────────────────────────────
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        encoder_hidden_states: torch.Tensor | None = None,
+        timestep: torch.Tensor | float | int | None = None,
+        *,
+        sample_sigmas: Sequence[float] | torch.Tensor | None = None,
+        image_refs: Sequence[Mapping[str, Any]] | None = None,
+        text_token_tags: Any = None,
+        data_direction: bool | None = None,
+        audio_hidden_states: Any = None,
+        audio_dims: Any = None,
+        audio_cond_noise_aug: Any = None,
+        audio_reference_active: Any = None,
+        keyframes: Any = None,
+        denoise_mask: Any = None,
+        inpaint_mask: Any = None,
+        mask: Any = None,
+        control: Any = None,
+        controlnet_block_samples: Any = None,
+        c_concat: Any = None,
+        cross_attention_kwargs: Mapping[str, Any] | None = None,
+        joint_attention_kwargs: Mapping[str, Any] | None = None,
+        return_dict: bool = True,
+        **kwargs: Any,
+    ) -> Transformer2DModelOutput | tuple[torch.Tensor, ...]:
+        """Run one MiniMax-H3-Image denoising step via ``qf_xfm_step``."""
+        del cross_attention_kwargs, joint_attention_kwargs
+
+        rejected = (
+            ("audio_hidden_states", audio_hidden_states),
+            ("audio_dims", audio_dims),
+            ("audio_cond_noise_aug", audio_cond_noise_aug),
+            ("audio_reference_active", audio_reference_active),
+            ("keyframes", keyframes),
+            ("denoise_mask", denoise_mask),
+            ("inpaint_mask", inpaint_mask),
+            ("mask", mask),
+            ("control", control),
+            ("controlnet_block_samples", controlnet_block_samples),
+            ("c_concat", c_concat),
+        )
+        for name, val in rejected:
+            if val is not None:
+                raise ValueError(f"MiniMax-H3-Image does not support {name!r}")
+        for name in _FORBIDDEN_KWARG_NAMES:
+            if kwargs.pop(name, None) is not None:
+                raise ValueError(f"MiniMax-H3-Image does not support {name!r}")
+        if kwargs:
+            raise ValueError(f"MiniMax-H3-Image unsupported forward kwargs: {sorted(kwargs)}")
+
+        if hidden_states is None or not torch.is_tensor(hidden_states):
+            raise ValueError(
+                f"MiniMax-H3-Image hidden_states must be a torch.Tensor, got {type(hidden_states).__name__}"
+            )
+        if hidden_states.ndim not in (_RANK_4D, _RANK_5D):
+            raise ValueError(
+                f"MiniMax-H3-Image hidden_states must be 4D [1, C, H, W] or 5D [1, C, 1, H, W], "
+                f"got {hidden_states.ndim}D"
+            )
+        if not hidden_states.is_floating_point():
+            raise ValueError(
+                f"MiniMax-H3-Image hidden_states must have floating-point dtype, got {hidden_states.dtype}"
+            )
+        if encoder_hidden_states is None or not torch.is_tensor(encoder_hidden_states):
+            raise ValueError("MiniMax-H3-Image requires 3D encoder_hidden_states tensor")
+        if timestep is None:
+            raise ValueError("MiniMax-H3-Image requires timestep")
+
+        in_ch = self._video_in_channels()
+        text_dim = self._text_dim()
+        _, ph, pw = self._patch_sizes()
+        spatial_scale = self._spatial_scale()
+
+        if int(hidden_states.shape[0]) != 1:
+            raise ValueError(
+                f"MiniMax-H3-Image only supports batch size 1, got batch={int(hidden_states.shape[0])}"
+            )
+        if int(hidden_states.shape[1]) != in_ch:
+            raise ValueError(
+                f"MiniMax-H3-Image hidden_states channels={int(hidden_states.shape[1])} "
+                f"must match config in_channels={in_ch}"
+            )
+
+        was_4d = hidden_states.ndim == _RANK_4D
+        if was_4d:
+            x_5d = hidden_states.unsqueeze(2)
+        else:
+            if int(hidden_states.shape[2]) != 1:
+                raise ValueError(
+                    f"MiniMax-H3-Image 5D hidden_states must have T=1, got T={int(hidden_states.shape[2])}"
+                )
+            x_5d = hidden_states
+
+        orig_h, orig_w = int(x_5d.shape[-2]), int(x_5d.shape[-1])
+        if orig_h <= 0 or orig_w <= 0:
+            raise ValueError(f"MiniMax-H3-Image latent spatial dims must be positive, got {(orig_h, orig_w)}")
+
+        if (
+            encoder_hidden_states.ndim != _RANK_3D
+            or int(encoder_hidden_states.shape[0]) != 1
+            or int(encoder_hidden_states.shape[1]) <= 0
+            or int(encoder_hidden_states.shape[2]) != text_dim
+        ):
+            raise ValueError(
+                f"MiniMax-H3-Image encoder_hidden_states shape {tuple(encoder_hidden_states.shape)} "
+                f"must be [1, S>=1, {text_dim}]"
+            )
+
+        t_val = self._extract_scalar_timestep(timestep)
+        eff_data_dir = self._data_direction if data_direction is None else bool(data_direction)
+        engine_sigma = (1.0 - t_val) if eff_data_dir else t_val
+        if not math.isfinite(engine_sigma) or engine_sigma < 0.0:
+            raise ValueError(
+                f"MiniMax-H3-Image derived sigma={engine_sigma!r} from t={t_val!r} "
+                f"(data_direction={eff_data_dir}) is invalid"
+            )
+
+        eff_sample_sigmas = self._resolve_sample_sigmas(sample_sigmas)
+        eff_refs = self._validate_image_refs(image_refs) if image_refs is not None else self._active_image_refs
+        eff_tags = text_token_tags if text_token_tags is not None else self._active_text_token_tags
+
+        dev = x_5d.device
+        orig_dtype = hidden_states.dtype
+        act_dtype = self.dtype if self.dtype in (torch.float16, torch.bfloat16, torch.float32) else orig_dtype
+
+        cond_list, vision_ranges = self._serialize_image_conditions(
+            dev,
+            eff_refs,
+            eff_tags,
+            is_explicit=(image_refs is not None),
+        )
+        cond_sig = (
+            tuple(c.get("latent_ptr") for c in cond_list),
+            tuple(tuple(r) for r in vision_ranges),
+        )
+        sigmas_tuple = tuple(eff_sample_sigmas) if eff_sample_sigmas is not None else None
+
+        explicit_session_open = (
+            self._session_is_open() and getattr(self._session_tracker, "_explicit_session", None) is not None
+        )
+        if explicit_session_open:
+            if sigmas_tuple is not None and self._bound_sample_sigmas != sigmas_tuple:
+                raise ValueError(
+                    "MiniMax-H3-Image sample_sigmas changed inside an active explicit SamplingSession"
+                )
+            if self._bound_cond_sig != (cond_sig if (cond_list or vision_ranges) else None):
+                raise ValueError(
+                    "MiniMax-H3-Image image_refs / text_vision_row_ranges changed inside an active explicit SamplingSession"
+                )
+
+        pad_h = (ph - (orig_h % ph)) % ph
+        pad_w = (pw - (orig_w % pw)) % pw
+        x_pad = F.pad(x_5d, (0, pad_w, 0, pad_h)) if (pad_h or pad_w) else x_5d
+        pad_lat_h, pad_lat_w = int(x_pad.shape[-2]), int(x_pad.shape[-1])
+        pixel_h = pad_lat_h * spatial_scale
+        pixel_w = pad_lat_w * spatial_scale
+
+        x_in = (x_pad if x_pad.dtype == act_dtype else x_pad.to(dtype=act_dtype)).contiguous()
+        ctx_in = (
+            encoder_hidden_states
+            if (encoder_hidden_states.dtype == act_dtype and encoder_hidden_states.device == dev)
+            else encoder_hidden_states.to(device=dev, dtype=act_dtype)
+        ).contiguous()
+        vo = self._ensure_scratch("h3_img_out_padded", tuple(x_in.shape), x_in.dtype, dev)
+
+        opts = self._build_base_session_options(
+            has_refs=bool(cond_list),
+            batch=1,
+            single_cond_group=True,
+            sigmas=eff_sample_sigmas,
+        )
+        if eff_sample_sigmas is not None:
+            opts["sample_sigmas"] = list(eff_sample_sigmas)
+        if cond_list:
+            opts["av_conds"] = cond_list
+        if vision_ranges:
+            opts["text_vision_row_ranges"] = [list(r) for r in vision_ranges]
+
+        geom_key = (
+            pad_lat_h,
+            pad_lat_w,
+            cond_sig,
+            sigmas_tuple,
+        )
+        stream_ptr = self._producer_stream_ptr(x_in)
+        cond_qf_dtype = _torch_dtype_to_qf(ctx_in.dtype)
+
+        def _after_begin() -> None:
+            self._bound_sample_sigmas = sigmas_tuple
+            self._bound_cond_sig = cond_sig if (cond_list or vision_ranges) else None
+
+        with self._step_error_cleanup():
+            step_idx, total_steps, ctx_key = self._ensure_session_step(
+                width=pixel_w,
+                height=pixel_h,
+                sigma=engine_sigma,
+                max_context_dims=self._max_context_dims_for(ctx_in),
+                cond_dtype=cond_qf_dtype,
+                options=opts,
+                geometry_key=geom_key,
+                ctx_identity_factory=lambda: self._context_fingerprint(encoder_hidden_states, 0),
+                producer_stream=stream_ptr,
+                after_begin=_after_begin,
+            )
+            self._run_step(
+                latent_in=x_in,
+                velocity_out=vo,
+                sigma=engine_sigma,
+                step_index=step_idx,
+                total_steps=total_steps,
+                context=ctx_in,
+                cfg_context_key=ctx_key,
+                producer_stream=stream_ptr,
+            )
+
+        out_5d = _crop_spatial_padding(vo, orig_h, orig_w)
+        out_5d = _apply_velocity_direction(out_5d, data_direction=eff_data_dir)
+
+        out = (out_5d.squeeze(2) if was_4d else out_5d).to(dtype=orig_dtype)
+        if return_dict:
+            return Transformer2DModelOutput(sample=out)
+        return (out,)
+
+
+def _crop_spatial_padding(vo: torch.Tensor, orig_h: int, orig_w: int) -> torch.Tensor:
+    """Crop padded engine velocity output back to unpadded spatial dimensions."""
+    return vo[:, :, :, :orig_h, :orig_w]
+
+
+def _apply_velocity_direction(vel: torch.Tensor, *, data_direction: bool) -> torch.Tensor:
+    """Invert predicted velocity sign only when ``data_direction=True``."""
+    return -vel if data_direction else vel
+
+
+__all__ = ["QuantFuncMiniMaxH3ImageTransformer2DModel"]

@@ -57,6 +57,7 @@ from quantfunc.native.capi import (
     QFStepParams,
     QFStepRefsParams,
 )
+from quantfunc.native.errors import UnsupportedError
 from quantfunc.native.handle import QFEngineHandle, estimate_vram, make_create_params
 from quantfunc.native.loader import load_lib
 
@@ -190,12 +191,58 @@ def _extract_execution_device(hook: Any, seen: set[int]) -> torch.device | None:
     return None
 
 
+_H3_IMAGE_LORA_ALIASES: tuple[str, ...] = (
+    "minimax-h3-image",
+    "minimax_h3_image",
+    "minimaxh3image",
+    "minimax-h3-img",
+    "minimax_h3_img",
+)
+
 _LORA_FAMILY_ALIASES: dict[str, tuple[str, ...]] = {
     "minimax_h3": ("minimax-h3", "minimax_h3", "minimaxh3"),
+    "minimax_h3_image": _H3_IMAGE_LORA_ALIASES,
+    "moss_image": ("moss-image", "moss_image", "mossimage", "moss-img", "moss_img"),
     "ltx25": ("ltx25", "ltx-2.5", "ltx_2_5", "ltx2", "ltx-2", "ltx_2", "ltxv"),
     "qwenimage21": ("qwen-image", "qwen_image", "qwenimage"),
     "krea2": ("krea2", "krea-2", "krea_2"),
 }
+
+_LORA_FAMILY_EXCLUDE_ALIASES: dict[str, tuple[str, ...]] = {
+    "minimax_h3": _H3_IMAGE_LORA_ALIASES,
+}
+
+
+def _check_min_engine_version(
+    native_lib: Any,
+    min_engine_version: str | None,
+    *,
+    arch: str,
+) -> None:
+    """Fail closed when managed engine version is known and older than preset minimum."""
+    if not min_engine_version or native_lib is None:
+        return
+    detected = getattr(native_lib, "_qf_engine_version", None)
+    if detected is None:
+        return
+    req_parts = str(min_engine_version).strip().lstrip("vV").split(".")
+    if len(req_parts) != 3 or not all(part.isdigit() for part in req_parts):
+        return
+    required = tuple(int(part) for part in req_parts)
+    try:
+        actual = tuple(int(part) for part in detected)
+    except (TypeError, ValueError):
+        return
+    if len(actual) != 3:
+        return
+    if actual < required:
+        actual_str = ".".join(str(x) for x in actual)
+        req_str = ".".join(str(x) for x in required)
+        raise UnsupportedError(
+            f"Model architecture '{arch}' requires libquantfunc >= v{req_str}, "
+            f"but the loaded managed engine is v{actual_str}. "
+            "Run 'quantfunc update-engine' to upgrade the native engine."
+        )
 
 _H3_LORA_TRUNK_RULES: tuple[LoRATrunkMismatchRule, ...] = (
     LoRATrunkMismatchRule(
@@ -229,6 +276,7 @@ def _build_lora_compatibility_policy(
         model_family=str(model_arch or "").strip().lower(),
         model_name=base_name,
         family_aliases=_LORA_FAMILY_ALIASES,
+        family_exclude_aliases=_LORA_FAMILY_EXCLUDE_ALIASES,
         trunk_meta_keys=(
             "source_file",
             "ss_h3_training_mode",
@@ -450,6 +498,11 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
                 if resolved_preset is not None
                 else (spec.file_hints if spec is not None else ())
             )
+            exclude_file_hints = (
+                getattr(resolved_preset, "exclude_file_hints", ())
+                if resolved_preset is not None
+                else ()
+            )
             resolved_weights = str(
                 resolve_checkpoint(
                     pretrained_model_name_or_path,
@@ -457,6 +510,7 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
                     revision=revision,
                     subfolder=subfolder,
                     file_hints=file_hints,
+                    exclude_file_hints=exclude_file_hints,
                 )
             )
 
@@ -517,6 +571,9 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         if resolved_cfg_path is not None and "config_path" not in extra_create:
             extra_create["config_path"] = resolved_cfg_path
 
+        min_engine_version = (
+            getattr(resolved_preset, "min_engine_version", None) if resolved_preset is not None else None
+        )
         if handle is None:
             native_lib = (
                 lib
@@ -527,6 +584,7 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
                     auto_install=auto_install,
                 )
             )
+            _check_min_engine_version(native_lib, min_engine_version, arch=arch)
             create_dict = cls._assemble_create_dict(
                 arch=engine_arch,
                 engine_config=eng_cfg,
@@ -542,6 +600,7 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         else:
             live_handle = handle
             native_lib = lib if lib is not None else getattr(handle, "lib", None)
+            _check_min_engine_version(native_lib, min_engine_version, arch=arch)
 
         model = cls(
             handle=live_handle,
@@ -1395,6 +1454,7 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         ctx_identity_factory: Callable[[], Any] | None = None,
         producer_stream: int = 0,
         allow_busy_retry: bool = True,
+        preserve_ctx_state_on_options_rotate: bool = False,
         before_begin: Callable[[], None] | None = None,
         after_begin: Callable[[], None] | None = None,
     ) -> tuple[int, int, int]:
@@ -1420,6 +1480,7 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
                 ctx_identity_factory=ctx_identity_factory,
                 producer_stream=int(producer_stream),
                 allow_busy_retry=allow_busy_retry,
+                preserve_ctx_state_on_options_rotate=bool(preserve_ctx_state_on_options_rotate),
                 before_begin=before_begin,
                 after_begin=_wrapped_after_begin,
             )

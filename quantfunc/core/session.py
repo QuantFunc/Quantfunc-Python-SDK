@@ -56,6 +56,12 @@ class CtxKeyAssigner:
     def reset(self) -> None:
         self._id_to_key.clear()
 
+    def snapshot(self) -> dict[Any, int]:
+        return dict(self._id_to_key)
+
+    def restore(self, snap: Mapping[Any, int]) -> None:
+        self._id_to_key = dict(snap)
+
     def key(self, sig_id: Any) -> int:
         if sig_id is None:
             return 0
@@ -330,6 +336,10 @@ class AutoSessionTracker:
         """Alias for ``set_staged_schedule``."""
         self.set_staged_schedule(schedule)
 
+    def assign_ctx_key(self, sig_id: Any) -> int:
+        """Pre-assign or look up the uint64 conditioning key for ``sig_id`` without modifying session state."""
+        return self._ctx_assigner.key(sig_id)
+
     def _reset_session_tracking(self) -> None:
         self._session_open = False
         self._bound_geom_key = None
@@ -415,6 +425,7 @@ class AutoSessionTracker:
         sig_id: Any = None,
         sig_id_factory: Callable[[], Any] | None = None,
         allow_busy_retry: bool = True,
+        preserve_ctx_state_on_options_rotate: bool = False,
     ) -> tuple[int, int, int]:
         """Ensure an active native session and return ``(step_index, total_steps, cfg_context_key)``."""
         cur_sigma = float(sigma)
@@ -428,7 +439,14 @@ class AutoSessionTracker:
 
         # Tier-3 pre-opened session: do not tear down the caller's explicit session unless not yet opened.
         explicit_preopened = self._explicit_session is not None and self._session_open and handle_has_session
+        sigma_upjump = self._last_sigma is not None and cur_sigma > self._last_sigma + _SIGMA_EPS
+        steps_exhausted = (
+            self._last_sigma is not None
+            and abs(cur_sigma - self._last_sigma) > _SIGMA_EPS
+            and self._step_index + 1 >= self._bound_total_steps
+        )
         need_open = False
+        options_only_rotate = False
         if not explicit_preopened:
             if not self._session_open or not handle_has_session:
                 need_open = True
@@ -436,24 +454,44 @@ class AutoSessionTracker:
                 need_open = True
             elif int(ctx_seq) > self._bound_max_ctx_seq:
                 need_open = True
+            elif schedule is None and (sigma_upjump or steps_exhausted):
+                need_open = True
+            elif schedule is not None and planned_steps > self._bound_total_steps:
+                need_open = True
             elif opts_sig != self._bound_options_sig:
                 need_open = True
-            elif schedule is None:
-                if self._last_sigma is not None and cur_sigma > self._last_sigma + _SIGMA_EPS:
-                    need_open = True
-                elif (
-                    self._last_sigma is not None
-                    and abs(cur_sigma - self._last_sigma) > _SIGMA_EPS
-                    and self._step_index + 1 >= self._bound_total_steps
-                ):
-                    need_open = True
-            elif planned_steps > self._bound_total_steps:
-                need_open = True
+                options_only_rotate = not (sigma_upjump or steps_exhausted)
 
         if need_open:
-            self._handle.end_session_if_open()
-            self._reset_session_tracking()
-            self._invoke_open_with_retry(open_fn, planned_steps, opts_dict, allow_busy_retry=allow_busy_retry)
+            if preserve_ctx_state_on_options_rotate and options_only_rotate:
+                saved_ctx_snap = self._ctx_assigner.snapshot()
+                saved_last_sigma = self._last_sigma
+                saved_step_index = self._step_index
+                saved_branch_count = self._same_sigma_branch_count
+                self._handle.end_session_if_open()
+                try:
+                    self._invoke_open_with_retry(
+                        open_fn,
+                        planned_steps,
+                        opts_dict,
+                        allow_busy_retry=allow_busy_retry,
+                    )
+                except BaseException:
+                    self._reset_session_tracking()
+                    raise
+                self._ctx_assigner.restore(saved_ctx_snap)
+                self._last_sigma = saved_last_sigma
+                self._step_index = saved_step_index
+                self._same_sigma_branch_count = saved_branch_count
+            else:
+                self._handle.end_session_if_open()
+                self._reset_session_tracking()
+                self._invoke_open_with_retry(
+                    open_fn,
+                    planned_steps,
+                    opts_dict,
+                    allow_busy_retry=allow_busy_retry,
+                )
             self._session_open = True
             self._bound_geom_key = geom_key
             self._bound_max_ctx_seq = int(ctx_seq)
@@ -539,6 +577,7 @@ class AutoSessionTracker:
         ctx_identity_factory: Callable[[], Any] | None = None,
         producer_stream: int = 0,
         allow_busy_retry: bool = True,
+        preserve_ctx_state_on_options_rotate: bool = False,
         before_begin: Callable[[], None] | None = None,
         after_begin: Callable[[], None] | None = None,
     ) -> tuple[int, int, int]:
@@ -571,6 +610,7 @@ class AutoSessionTracker:
             sig_id=ctx_identity,
             sig_id_factory=ctx_identity_factory,
             allow_busy_retry=allow_busy_retry,
+            preserve_ctx_state_on_options_rotate=preserve_ctx_state_on_options_rotate,
         )
 
     def end_session_if_open(self) -> tuple[bool, bool]:

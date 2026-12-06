@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import ctypes
 import importlib
 from collections.abc import Sequence
 from typing import Any
+
+import torch
 
 from quantfunc.accelerate.hooks import attach_session_hooks, enable_offload
 from quantfunc.sampling.lcm import use_lcm_scheduler
@@ -57,6 +60,65 @@ def align_size(value: int | float, multiple: int) -> int:
     return max(multiple, int(round(value / multiple)) * multiple)
 
 
+def resolve_pipeline_execution_device(
+    transformer: Any,
+    *,
+    latents: Any = None,
+    prompt_embeds: Any = None,
+) -> torch.device:
+    """Resolve pipeline execution device without downgrading CUDA inputs or native engine handles to CPU."""
+    for candidate in (latents, prompt_embeds):
+        if torch.is_tensor(candidate) and candidate.device.type != "meta":
+            return candidate.device
+
+    raw_dev = getattr(transformer, "device", None)
+    if isinstance(raw_dev, str):
+        raw_dev = torch.device(raw_dev)
+    if isinstance(raw_dev, torch.device) and raw_dev.type not in ("cpu", "meta"):
+        return raw_dev
+
+    handle = getattr(transformer, "_handle", None)
+    native_lib = getattr(transformer, "_lib", None)
+    if native_lib is None and handle is not None:
+        native_lib = getattr(handle, "lib", None)
+    if isinstance(native_lib, ctypes.CDLL) and torch.cuda.is_available():
+        dev_id = int(getattr(transformer, "_device_id", 0))
+        return torch.device(f"cuda:{dev_id}")
+
+    return torch.device("cpu")
+
+
+def infer_module_device_dtype(module: Any) -> tuple[torch.device | None, torch.dtype | None]:
+    """Infer a module's execution ``(device, floating_dtype)`` from attributes, parameters, or buffers."""
+    dev: torch.device | None = None
+    dtype: torch.dtype | None = None
+    raw_dev = getattr(module, "device", None)
+    if isinstance(raw_dev, torch.device | str):
+        cand = torch.device(raw_dev)
+        if cand.type != "meta":
+            dev = cand
+    raw_dt = getattr(module, "dtype", None)
+    if isinstance(raw_dt, torch.dtype) and raw_dt.is_floating_point:
+        dtype = raw_dt
+    if (dev is None or dtype is None) and callable(getattr(module, "parameters", None)):
+        for param in module.parameters():
+            if dev is None and param.device.type != "meta":
+                dev = param.device
+            if dtype is None and param.is_floating_point():
+                dtype = param.dtype
+            if dev is not None and dtype is not None:
+                break
+    if (dev is None or dtype is None) and callable(getattr(module, "buffers", None)):
+        for buf in module.buffers():
+            if dev is None and buf.device.type != "meta":
+                dev = buf.device
+            if dtype is None and buf.is_floating_point():
+                dtype = buf.dtype
+            if dev is not None and dtype is not None:
+                break
+    return dev, dtype
+
+
 def finalize_pipeline_load(
     pipe: Any,
     *,
@@ -101,4 +163,6 @@ __all__ = [
     "align_size",
     "finalize_pipeline_load",
     "import_diffusers_class",
+    "infer_module_device_dtype",
+    "resolve_pipeline_execution_device",
 ]

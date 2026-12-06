@@ -81,6 +81,14 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "quantfunc.models.minimax_h3",
         "QuantFuncMiniMaxH3Transformer3DModel",
     ),
+    "QuantFuncMiniMaxH3ImageTransformer2DModel": (
+        "quantfunc.models.minimax_h3_image",
+        "QuantFuncMiniMaxH3ImageTransformer2DModel",
+    ),
+    "QuantFuncMOSSImageTransformer2DModel": (
+        "quantfunc.models.moss_image",
+        "QuantFuncMOSSImageTransformer2DModel",
+    ),
     "QuantFuncMiniMaxH3VideoVAE": (
         "quantfunc.models.minimax_h3_vae",
         "QuantFuncMiniMaxH3VideoVAE",
@@ -167,6 +175,18 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "make_minimax_h3_two_stage_stages",
     ),
     "load_minimax_h3_pipeline": ("quantfunc.pipelines.minimax_h3", "load_minimax_h3_pipeline"),
+    "build_h3_image_sigmas": ("quantfunc.pipelines.minimax_h3_image", "build_h3_image_sigmas"),
+    "QuantFuncMiniMaxH3ImagePipeline": (
+        "quantfunc.pipelines.minimax_h3_image",
+        "QuantFuncMiniMaxH3ImagePipeline",
+    ),
+    "load_minimax_h3_image_pipeline": (
+        "quantfunc.pipelines.minimax_h3_image",
+        "load_minimax_h3_image_pipeline",
+    ),
+    "build_moss_image_sigmas": ("quantfunc.pipelines.moss_image", "build_moss_image_sigmas"),
+    "QuantFuncMOSSImagePipeline": ("quantfunc.pipelines.moss_image", "QuantFuncMOSSImagePipeline"),
+    "load_moss_image_pipeline": ("quantfunc.pipelines.moss_image", "load_moss_image_pipeline"),
     "VIDEO_RESOLUTION_TIERS": ("quantfunc.pipelines.media", "VIDEO_RESOLUTION_TIERS"),
     "VIDEO_ASPECT_RATIOS": ("quantfunc.pipelines.media", "VIDEO_ASPECT_RATIOS"),
     "VideoResolution": ("quantfunc.pipelines.media", "VideoResolution"),

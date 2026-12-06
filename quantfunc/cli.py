@@ -372,11 +372,14 @@ def _cmd_estimate_vram(args: argparse.Namespace) -> int:
         return 1
     try:
         lib = load_lib(device_id=args.device_id, auto_install=False)
+        arch_val = str(args.arch or "auto").strip()
+        if arch_val.lower() != "auto":
+            arch_val = _CLI_MODEL_ALIASES.get(arch_val.lower(), arch_val)
         params = make_create_params(
             weights_path=str(weights_path),
             device_id=args.device_id,
             config_json={
-                "model_arch": args.arch,
+                "model_arch": arch_val,
                 "offload_mode": args.offload_mode,
                 "vram_budget_mb": args.vram_budget_mb,
             },
@@ -498,11 +501,26 @@ def _cmd_auth_clear_key(args: argparse.Namespace) -> int:
     return 0
 
 
-_SUPPORTED_CLI_MODELS: tuple[str, ...] = ("minimax_h3", "ltx25", "krea2", "qwenimage21")
+_SUPPORTED_CLI_MODELS: tuple[str, ...] = (
+    "minimax_h3",
+    "minimax_h3_image",
+    "moss_image",
+    "ltx25",
+    "krea2",
+    "qwenimage21",
+)
 _CLI_MODEL_ALIASES: dict[str, str] = {
     "minimax_h3": "minimax_h3",
     "minimax-h3": "minimax_h3",
     "h3": "minimax_h3",
+    "minimax_h3_image": "minimax_h3_image",
+    "minimax-h3-image": "minimax_h3_image",
+    "h3-image": "minimax_h3_image",
+    "h3img": "minimax_h3_image",
+    "moss_image": "moss_image",
+    "moss-image": "moss_image",
+    "moss": "moss_image",
+    "moss-img": "moss_image",
     "ltx25": "ltx25",
     "ltx-2.5": "ltx25",
     "ltx2.5": "ltx25",
@@ -512,6 +530,9 @@ _CLI_MODEL_ALIASES: dict[str, str] = {
     "qwen-image-2.1": "qwenimage21",
     "qwen21": "qwenimage21",
 }
+_VAE_PATH_SUPPORTED_MODELS: frozenset[str] = frozenset(
+    {"minimax_h3", "minimax_h3_image", "moss_image"}
+)
 _SHARPNESS_MIN: int = 1
 _SHARPNESS_MAX: int = 6
 _MAX_TCP_PORT: int = 65535
@@ -525,6 +546,88 @@ def _normalize_cli_model(raw: str) -> str:
     if canonical is None:
         raise ValueError(f"Unsupported model {raw!r}; expected one of {_SUPPORTED_CLI_MODELS}")
     return canonical
+
+
+def _validate_cli_model_options(
+    arch: str,
+    *,
+    connectors_path: str | None = None,
+    vae_path: str | None = None,
+    ref_latents_method: str | None = None,
+    rope_scale_x: float | None = None,
+    rope_scale_y: float | None = None,
+    audio_cond_noise_aug: float | None = None,
+) -> dict[str, float] | None:
+    from quantfunc.native.errors import InvalidArgError
+    from quantfunc.native.handle import REF_LATENTS_METHODS, validate_session_options
+
+    if connectors_path is not None and arch != "ltx25":
+        raise ValueError("--connectors is only supported for --model ltx25.")
+    if vae_path is not None and arch not in _VAE_PATH_SUPPORTED_MODELS:
+        raise ValueError(
+            "--vae-path is only supported for --model minimax_h3, minimax_h3_image, or moss_image."
+        )
+    if (
+        ref_latents_method is not None or rope_scale_x is not None or rope_scale_y is not None
+    ) and arch != "moss_image":
+        raise ValueError(
+            "--ref-latents-method, --rope-scale-x, and --rope-scale-y are only supported for --model moss_image."
+        )
+    if ref_latents_method is not None:
+        if not isinstance(ref_latents_method, str) or ref_latents_method not in REF_LATENTS_METHODS:
+            raise ValueError(
+                f"--ref-latents-method must be one of {sorted(REF_LATENTS_METHODS)}, got {ref_latents_method!r}."
+            )
+    rope_opts: dict[str, float] | None = None
+    if rope_scale_x is not None or rope_scale_y is not None:
+        rope_opts = {}
+        if rope_scale_x is not None:
+            rope_opts["scale_x"] = float(rope_scale_x)
+        if rope_scale_y is not None:
+            rope_opts["scale_y"] = float(rope_scale_y)
+        try:
+            validate_session_options({"rope_options": rope_opts})
+        except InvalidArgError as exc:
+            raise ValueError(f"Invalid --rope-scale-x/--rope-scale-y option: {exc}") from exc
+    if audio_cond_noise_aug is not None:
+        if arch != "minimax_h3":
+            raise ValueError("--audio-cond-noise-aug is only supported for --model minimax_h3.")
+        if not math.isfinite(audio_cond_noise_aug) or not (0.0 <= audio_cond_noise_aug <= 1.0):
+            raise ValueError(
+                f"--audio-cond-noise-aug must be in [0.0, 1.0], got {audio_cond_noise_aug!r}"
+            )
+    return rope_opts
+
+
+def _apply_moss_persistent_defaults(
+    pipe: Any,
+    *,
+    ref_latents_method: str | None,
+    rope_opts: Mapping[str, float] | None,
+) -> None:
+    xfm = getattr(pipe, "transformer", None)
+    if xfm is None:
+        return
+    if ref_latents_method is not None and callable(getattr(xfm, "set_ref_latents_method", None)):
+        try:
+            xfm.set_ref_latents_method(ref_latents_method, persistent=True)
+        except TypeError:
+            xfm.set_ref_latents_method(ref_latents_method)
+    if rope_opts is not None and callable(getattr(xfm, "set_rope_options", None)):
+        try:
+            xfm.set_rope_options(dict(rope_opts), persistent=True)
+        except TypeError:
+            xfm.set_rope_options(dict(rope_opts))
+
+
+def _open_cli_ref_images(paths: Sequence[str]) -> Any:
+    from PIL import Image
+
+    opened_refs: list[Any] = []
+    for p in paths:
+        with Image.open(os.path.expanduser(p)) as im:
+            opened_refs.append(im.convert("RGB"))
+    return opened_refs[0] if len(opened_refs) == 1 else opened_refs
 
 
 def _resolve_cli_dtype(dtype_name: str) -> Any:
@@ -552,6 +655,10 @@ def _load_cli_pipeline(
     sampler: str,
     sol_profile: str | None,
     variant: str | None = None,
+    vae_path: str | None = None,
+    ref_latents_method: str | None = None,
+    rope_scale_x: float | None = None,
+    rope_scale_y: float | None = None,
 ) -> Any:
     from quantfunc.accelerate.hooks import apply_sol_on_pipe
     from quantfunc.core.config import normalize_attention_backend
@@ -562,20 +669,61 @@ def _load_cli_pipeline(
     torch_dtype = _resolve_cli_dtype(dtype_name)
     sol_cfg = SolConfig.from_profile(sol_profile) if sol_profile is not None else None
 
-    if connectors_path is not None and arch != "ltx25":
-        raise ValueError("--connectors is only supported for --model ltx25.")
+    rope_opts = _validate_cli_model_options(
+        arch,
+        connectors_path=connectors_path,
+        vae_path=vae_path,
+        ref_latents_method=ref_latents_method,
+        rope_scale_x=rope_scale_x,
+        rope_scale_y=rope_scale_y,
+    )
 
     if arch == "minimax_h3":
         from quantfunc.pipelines.minimax_h3 import load_minimax_h3_pipeline
 
-        pipe = load_minimax_h3_pipeline(
-            model_id,
-            transformer_path=transformer_path,
-            torch_dtype=torch_dtype,
-            attention_backend=eff_attn,
-            offload_mode=eff_offload,
-            scheduler=sampler,
-            attach_hooks=True,
+        h3_kw: dict[str, Any] = {
+            "transformer_path": transformer_path,
+            "torch_dtype": torch_dtype,
+            "attention_backend": eff_attn,
+            "offload_mode": eff_offload,
+            "scheduler": sampler,
+            "attach_hooks": True,
+        }
+        if vae_path is not None:
+            h3_kw["vae_path"] = vae_path
+        pipe = load_minimax_h3_pipeline(model_id, **h3_kw)
+    elif arch == "minimax_h3_image":
+        from quantfunc.pipelines.minimax_h3_image import load_minimax_h3_image_pipeline
+
+        h3i_kw: dict[str, Any] = {
+            "transformer_path": transformer_path,
+            "torch_dtype": torch_dtype,
+            "attention_backend": eff_attn,
+            "offload_mode": eff_offload,
+            "scheduler": sampler,
+            "attach_hooks": True,
+        }
+        if vae_path is not None:
+            h3i_kw["vae_path"] = vae_path
+        pipe = load_minimax_h3_image_pipeline(model_id, **h3i_kw)
+    elif arch == "moss_image":
+        from quantfunc.pipelines.moss_image import load_moss_image_pipeline
+
+        moss_kw: dict[str, Any] = {
+            "transformer_path": transformer_path,
+            "torch_dtype": torch_dtype,
+            "attention_backend": eff_attn,
+            "offload_mode": eff_offload,
+            "scheduler": sampler,
+            "attach_hooks": True,
+        }
+        if vae_path is not None:
+            moss_kw["vae_path"] = vae_path
+        pipe = load_moss_image_pipeline(model_id, **moss_kw)
+        _apply_moss_persistent_defaults(
+            pipe,
+            ref_latents_method=ref_latents_method,
+            rope_opts=rope_opts,
         )
     elif arch == "ltx25":
         from quantfunc.pipelines.ltx25 import load_ltx25_pipeline
@@ -667,8 +815,18 @@ def _build_serving_pipeline_from_args(args: argparse.Namespace) -> tuple[str, An
     from quantfunc.pipelines.serving import ServingPipeline
 
     arch = _normalize_cli_model(args.model)
-    if args.connectors is not None and arch != "ltx25":
-        raise ValueError("--connectors is only supported for --model ltx25.")
+    vae_path = getattr(args, "vae_path", None)
+    ref_latents_method = getattr(args, "ref_latents_method", None)
+    rope_scale_x = getattr(args, "rope_scale_x", None)
+    rope_scale_y = getattr(args, "rope_scale_y", None)
+    _validate_cli_model_options(
+        arch,
+        connectors_path=args.connectors,
+        vae_path=vae_path,
+        ref_latents_method=ref_latents_method,
+        rope_scale_x=rope_scale_x,
+        rope_scale_y=rope_scale_y,
+    )
     if isinstance(args.port, bool) or not isinstance(args.port, int) or not (0 <= args.port <= _MAX_TCP_PORT):
         raise ValueError(f"--port must be an integer in [0, {_MAX_TCP_PORT}], got {args.port!r}")
     if args.busy_timeout is not None and (
@@ -682,19 +840,29 @@ def _build_serving_pipeline_from_args(args: argparse.Namespace) -> tuple[str, An
     if args.sol_profile is not None:
         SolConfig.from_profile(args.sol_profile)
 
+    eff_sampler = args.sampler or ("euler" if arch == "minimax_h3_image" else "res_multistep")
     lora_registry, allowed_lora_roots, strict_lora_registry = _resolve_serve_lora_policy(args)
-    pipe = _load_cli_pipeline(
-        arch,
-        model_id=args.model_id,
-        transformer_path=args.transformer_path,
-        connectors_path=args.connectors,
-        attention_backend=args.attention_backend,
-        offload=args.offload,
-        dtype_name=args.dtype,
-        sampler=args.sampler,
-        sol_profile=args.sol_profile,
-        variant=args.variant,
-    )
+    load_kw: dict[str, Any] = {
+        "model_id": args.model_id,
+        "transformer_path": args.transformer_path,
+        "connectors_path": args.connectors,
+        "attention_backend": args.attention_backend,
+        "offload": args.offload,
+        "dtype_name": args.dtype,
+        "sampler": eff_sampler,
+        "sol_profile": args.sol_profile,
+        "variant": args.variant,
+    }
+    if vae_path is not None:
+        load_kw["vae_path"] = vae_path
+    if ref_latents_method is not None:
+        load_kw["ref_latents_method"] = ref_latents_method
+    if rope_scale_x is not None:
+        load_kw["rope_scale_x"] = rope_scale_x
+    if rope_scale_y is not None:
+        load_kw["rope_scale_y"] = rope_scale_y
+
+    pipe = _load_cli_pipeline(arch, **load_kw)
     server = ServingPipeline(
         pipe,
         lora_registry=lora_registry,
@@ -833,15 +1001,19 @@ def _cmd_render(args: argparse.Namespace) -> int:
         normalize_attention_backend(args.attention_backend)
         if args.sol_profile is not None:
             SolConfig.from_profile(args.sol_profile)
-        if args.connectors is not None and arch != "ltx25":
-            raise ValueError("--connectors is only supported for --model ltx25.")
-        if args.audio_cond_noise_aug is not None:
-            if arch != "minimax_h3":
-                raise ValueError("--audio-cond-noise-aug is only supported for --model minimax_h3.")
-            if not math.isfinite(args.audio_cond_noise_aug) or not (0.0 <= args.audio_cond_noise_aug <= 1.0):
-                raise ValueError(
-                    f"--audio-cond-noise-aug must be in [0.0, 1.0], got {args.audio_cond_noise_aug!r}"
-                )
+        vae_path = getattr(args, "vae_path", None)
+        ref_latents_method = getattr(args, "ref_latents_method", None)
+        rope_scale_x = getattr(args, "rope_scale_x", None)
+        rope_scale_y = getattr(args, "rope_scale_y", None)
+        rope_opts = _validate_cli_model_options(
+            arch,
+            connectors_path=args.connectors,
+            vae_path=vae_path,
+            ref_latents_method=ref_latents_method,
+            rope_scale_x=rope_scale_x,
+            rope_scale_y=rope_scale_y,
+            audio_cond_noise_aug=args.audio_cond_noise_aug,
+        )
         if (args.width is None) != (args.height is None):
             raise ValueError("Pass both --width and --height, or omit both.")
         if args.width is not None and (args.width <= 0 or args.height <= 0):
@@ -887,6 +1059,8 @@ def _cmd_render(args: argparse.Namespace) -> int:
         if eff_sampler is None:
             if arch == "minimax_h3" and (args.flex_6step or args.two_stage_sharp):
                 eff_sampler = "lcm"
+            elif arch == "minimax_h3_image":
+                eff_sampler = "euler"
             else:
                 eff_sampler = "res_multistep"
 
@@ -894,18 +1068,27 @@ def _cmd_render(args: argparse.Namespace) -> int:
         if arch == "qwenimage21" and eff_variant is None:
             eff_variant = "edit" if args.ref_image else "t2i"
 
-        pipe = _load_cli_pipeline(
-            arch,
-            model_id=args.model_id,
-            transformer_path=args.transformer_path,
-            connectors_path=args.connectors,
-            attention_backend=args.attention_backend,
-            offload=args.offload,
-            dtype_name=args.dtype,
-            sampler=eff_sampler,
-            sol_profile=args.sol_profile,
-            variant=eff_variant,
-        )
+        render_load_kw: dict[str, Any] = {
+            "model_id": args.model_id,
+            "transformer_path": args.transformer_path,
+            "connectors_path": args.connectors,
+            "attention_backend": args.attention_backend,
+            "offload": args.offload,
+            "dtype_name": args.dtype,
+            "sampler": eff_sampler,
+            "sol_profile": args.sol_profile,
+            "variant": eff_variant,
+        }
+        if vae_path is not None:
+            render_load_kw["vae_path"] = vae_path
+        if ref_latents_method is not None:
+            render_load_kw["ref_latents_method"] = ref_latents_method
+        if rope_scale_x is not None:
+            render_load_kw["rope_scale_x"] = rope_scale_x
+        if rope_scale_y is not None:
+            render_load_kw["rope_scale_y"] = rope_scale_y
+
+        pipe = _load_cli_pipeline(arch, **render_load_kw)
 
         lora_specs = _parse_lora_cli_specs(args.lora)
         if lora_specs and hasattr(pipe, "transformer") and callable(getattr(pipe.transformer, "set_loras", None)):
@@ -1192,6 +1375,52 @@ def _cmd_render(args: argparse.Namespace) -> int:
             print(f"Rendered Krea-2 image to {out_path}")
             return 0
 
+        if arch == "minimax_h3_image":
+            call_kw = {
+                "prompt": args.prompt,
+                "width": int(args.width) if args.width is not None else 1024,
+                "height": int(args.height) if args.height is not None else 1024,
+                "generator": generator,
+            }
+            if args.steps is not None:
+                call_kw["num_inference_steps"] = int(args.steps)
+            if args.negative_prompt is not None:
+                call_kw["negative_prompt"] = args.negative_prompt
+            if args.guidance_scale is not None:
+                call_kw["guidance_scale"] = args.guidance_scale
+            if args.ref_image:
+                call_kw["image"] = _open_cli_ref_images(args.ref_image)
+            result = pipe(**call_kw)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            result.images[0].save(out_path)
+            print(f"Rendered MiniMax-H3-Image image to {out_path}")
+            return 0
+
+        if arch == "moss_image":
+            call_kw = {
+                "prompt": args.prompt,
+                "width": int(args.width) if args.width is not None else 1024,
+                "height": int(args.height) if args.height is not None else 1024,
+                "generator": generator,
+            }
+            if args.steps is not None:
+                call_kw["num_inference_steps"] = int(args.steps)
+            if args.negative_prompt is not None:
+                call_kw["negative_prompt"] = args.negative_prompt
+            if args.guidance_scale is not None:
+                call_kw["guidance_scale"] = args.guidance_scale
+            if args.ref_image:
+                call_kw["image"] = _open_cli_ref_images(args.ref_image)
+            if ref_latents_method is not None:
+                call_kw["ref_latents_method"] = ref_latents_method
+            if rope_opts is not None:
+                call_kw["rope_options"] = rope_opts
+            result = pipe(**call_kw)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            result.images[0].save(out_path)
+            print(f"Rendered MOSS-Image image to {out_path}")
+            return 0
+
         # qwenimage21
         default_qwen_steps = 25 if eff_variant == "transparent" else (8 if eff_variant == "edit" else 6)
         call_kw = {
@@ -1210,13 +1439,7 @@ def _cmd_render(args: argparse.Namespace) -> int:
         if args.guidance_scale is not None:
             call_kw["guidance_scale"] = args.guidance_scale
         if args.ref_image:
-            from PIL import Image
-
-            opened_refs: list[Any] = []
-            for p in args.ref_image:
-                with Image.open(os.path.expanduser(p)) as im:
-                    opened_refs.append(im.convert("RGB"))
-            call_kw["image"] = opened_refs[0] if len(opened_refs) == 1 else opened_refs
+            call_kw["image"] = _open_cli_ref_images(args.ref_image)
         result = pipe(**call_kw)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         result.images[0].save(out_path)
@@ -1385,18 +1608,26 @@ def build_parser() -> argparse.ArgumentParser:
         "serve",
         help="Start a local HTTP serving endpoint backed by ServingPipeline.",
     )
-    p_serve.add_argument("--model", required=True, help="Model architecture (minimax_h3, ltx25, krea2, qwenimage21).")
+    p_serve.add_argument(
+        "--model",
+        required=True,
+        help="Model architecture (minimax_h3, minimax_h3_image, moss_image, ltx25, krea2, qwenimage21).",
+    )
     p_serve.add_argument("--model-id", required=True, help="Diffusers model ID or local model directory.")
     p_serve.add_argument("--transformer-path", "--transformer", dest="transformer_path", default=None, help="QuantFunc transformer weights path.")
+    p_serve.add_argument("--vae-path", default=None, help="Optional QuantFunc VAE path (minimax_h3, minimax_h3_image, moss_image).")
     p_serve.add_argument("--connectors", default=None, help="Optional LTX-2.5 connectors .safetensors path.")
     p_serve.add_argument("--variant", default=None, help="Optional pipeline variant (e.g. 't2i' or 'edit').")
+    p_serve.add_argument("--ref-latents-method", default=None, help="Default MOSS-Image ref_latents placement method (moss_image only).")
+    p_serve.add_argument("--rope-scale-x", type=float, default=None, help="Default MOSS-Image RoPE X scale (moss_image only).")
+    p_serve.add_argument("--rope-scale-y", type=float, default=None, help="Default MOSS-Image RoPE Y scale (moss_image only).")
     p_serve.add_argument("--host", default="127.0.0.1", help="Bind host address (default: 127.0.0.1).")
     p_serve.add_argument("--port", type=int, default=8000, help="Bind TCP port (default: 8000).")
     p_serve.add_argument("--dtype", choices=("bfloat16", "float16", "float32"), default="bfloat16", help="Model dtype.")
     p_serve.add_argument("--offload", choices=("none", "model", "low_vram"), default="none", help="CPU offload mode.")
     p_serve.add_argument("--attention-backend", default="auto", help="Attention backend (auto, int8, i4xi8, int4, fp16).")
     p_serve.add_argument("--sol-profile", default=None, help="Optional Sol sparse attention profile (off, balanced, quality, fast).")
-    p_serve.add_argument("--sampler", choices=("res_multistep", "euler", "lcm"), default="res_multistep", help="Initial sampler mode.")
+    p_serve.add_argument("--sampler", choices=("res_multistep", "euler", "lcm"), default=None, help="Initial sampler mode (auto per model if omitted).")
     p_serve.add_argument("--lora-dir", default=None, help="Authorized LoRA root directory (default: deny all LoRA paths).")
     p_serve.add_argument("--lora-registry", default=None, help="Optional JSON file mapping LoRA alias -> path.")
     p_serve.add_argument("--strict-lora-registry", action="store_true", default=False, help="Require LoRA requests to use registered aliases.")
@@ -1410,10 +1641,18 @@ def build_parser() -> argparse.ArgumentParser:
         "render",
         help="Run a single-shot image or audio-video generation from the command line.",
     )
-    p_render.add_argument("--model", required=True, help="Model architecture (minimax_h3, ltx25, krea2, qwenimage21).")
+    p_render.add_argument(
+        "--model",
+        required=True,
+        help="Model architecture (minimax_h3, minimax_h3_image, moss_image, ltx25, krea2, qwenimage21).",
+    )
     p_render.add_argument("--model-id", required=True, help="Diffusers model ID or local model directory.")
     p_render.add_argument("--transformer-path", "--transformer", dest="transformer_path", default=None, help="QuantFunc transformer weights path.")
+    p_render.add_argument("--vae-path", default=None, help="Optional QuantFunc VAE path (minimax_h3, minimax_h3_image, moss_image).")
     p_render.add_argument("--connectors", default=None, help="Optional LTX-2.5 connectors .safetensors path.")
+    p_render.add_argument("--ref-latents-method", default=None, help="MOSS-Image ref_latents placement method (moss_image only).")
+    p_render.add_argument("--rope-scale-x", type=float, default=None, help="MOSS-Image RoPE X scale (moss_image only).")
+    p_render.add_argument("--rope-scale-y", type=float, default=None, help="MOSS-Image RoPE Y scale (moss_image only).")
     p_render.add_argument("--prompt", required=True, help="Text prompt.")
     p_render.add_argument("--negative-prompt", default=None, help="Optional negative prompt.")
     p_render.add_argument("--output", default=None, help="Output file path (.mp4 for video, .png for image).")

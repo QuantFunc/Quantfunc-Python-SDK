@@ -1,0 +1,1330 @@
+"""L4 unit & mutation tests for MiniMax-H3-Image & MOSS-Image pipelines, CLI, examples, and M_SDK_13b."""
+
+from __future__ import annotations
+
+import ctypes
+import importlib.util
+import json
+import math
+import struct
+from collections.abc import Sequence
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+import torch
+from conftest import FakeQFLib
+from test_minimax_h3_vae import _build_synthetic_vae_checkpoint
+from test_minimax_h3_vae_native import MockVaeEngineLib
+
+import quantfunc
+import quantfunc.cli as cli
+import quantfunc.models.base as base_mod
+import quantfunc.models.minimax_h3_vae as minimax_h3_vae_mod
+import quantfunc.native.loader as loader_mod
+import quantfunc.pipelines.minimax_h3_image as h3_img_pipe_mod
+from quantfunc.models.minimax_h3_image import QuantFuncMiniMaxH3ImageTransformer2DModel
+from quantfunc.models.minimax_h3_vae import QuantFuncMiniMaxH3VideoVAE
+from quantfunc.models.moss_image import QuantFuncMOSSImageTransformer2DModel
+from quantfunc.native import capi
+from quantfunc.pipelines._common import resolve_pipeline_execution_device
+from quantfunc.pipelines.minimax_h3_image import (
+    QuantFuncMiniMaxH3ImagePipeline,
+    build_h3_image_sigmas,
+    load_minimax_h3_image_pipeline,
+)
+from quantfunc.pipelines.moss_image import (
+    MOSS_CHAT_TEMPLATE,
+    MOSS_EDIT_FORMATS,
+    MOSS_IMAGE_DEFAULT_GUIDANCE_SCALE,
+    MOSS_IMAGE_DEFAULT_SHIFT,
+    MOSS_IMAGE_DEFAULT_STEPS,
+    QuantFuncMOSSImagePipeline,
+    build_moss_image_sigmas,
+    decode_moss_image_latent,
+    encode_moss_image_latent,
+    load_moss_image_pipeline,
+)
+from quantfunc.pipelines.serving import ServingPipeline
+from quantfunc.sampling.res_multistep import FlowMatchResMultistepScheduler
+from quantfunc.sampling.sigmas import build_linear_sigmas, interpolate_anchor_sigmas
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _write_safetensors(
+    path: Path,
+    tensors: dict[str, tuple[list[int], str, bytes]],
+    metadata: dict[str, str] | None = None,
+) -> Path:
+    header: dict[str, Any] = {}
+    if metadata:
+        header["__metadata__"] = dict(metadata)
+    payload = bytearray()
+    offset = 0
+    for key, (shape, dtype, raw) in tensors.items():
+        header[key] = {
+            "dtype": dtype,
+            "shape": shape,
+            "data_offsets": [offset, offset + len(raw)],
+        }
+        payload.extend(raw)
+        offset += len(raw)
+    hdr_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "wb") as fh:
+        fh.write(struct.pack("<Q", len(hdr_bytes)))
+        fh.write(hdr_bytes)
+        fh.write(bytes(payload))
+    return path
+
+
+def _make_h3_image_ckpt(path: Path, *, pdd_steps: int = 6) -> Path:
+    raw = struct.pack("<2f", 1.0, 2.0)
+    return _write_safetensors(
+        path,
+        {
+            "final_layer.video_out.weight": ([pdd_steps * 96, 128], "F32", raw),
+            "video_patch_proj.weight": ([128, 96], "F32", raw),
+        },
+    )
+
+
+def _make_moss_ckpt(path: Path, *, in_channels: int = 128, latent_channels: int = 128) -> Path:
+    raw = struct.pack("<2f", 1.0, 2.0)
+    return _write_safetensors(
+        path,
+        {
+            "model.diffusion_model.video_embedder.weight": ([3072, in_channels], "F32", raw),
+            "model.diffusion_model.final_linear_video.weight": ([latent_channels, 3072], "F32", raw),
+        },
+    )
+
+
+def _load_example_module(filename: str) -> Any:
+    ex_path = REPO_ROOT / "examples" / filename
+    spec = importlib.util.spec_from_file_location(f"_test_ex_{Path(filename).stem}", ex_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# ── Test 12 + M_SDK_13b: MiniMax-H3-Image pipeline, sigmas & T=1 VAE routes ───
+
+
+def test_h3_image_pipeline_sigmas_loader_and_t1_vae(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pdd_anchors = (1.0, 0.85, 0.70, 0.50, 0.30, 0.15, 0.0)
+
+    # (a) build_h3_image_sigmas across 1/4/6/8/12/20 steps & empty pdd_sigmas
+    def _assert_6_step_anchors_match() -> None:
+        s6 = build_h3_image_sigmas(6, pdd_sigmas=pdd_anchors)
+        assert len(s6) == 7
+        max_diff = max(abs(a - b) for a, b in zip(s6, pdd_anchors, strict=True))
+        assert max_diff < 1e-6, f"6-step anchor mismatch max_diff={max_diff}"
+
+    _assert_6_step_anchors_match()
+    for steps in (1, 4, 8, 12, 20):
+        got = build_h3_image_sigmas(steps, pdd_sigmas=pdd_anchors)
+        expected = interpolate_anchor_sigmas(steps, pdd_anchors, shift=1.0)
+        assert len(got) == steps + 1
+        assert got[0] == pytest.approx(1.0)
+        assert got[-1] == pytest.approx(0.0)
+        assert max(abs(a - b) for a, b in zip(got, expected, strict=True)) < 1e-6
+
+    assert build_h3_image_sigmas(1, pdd_sigmas=()) == build_linear_sigmas(1, shift=1.0)
+    assert build_h3_image_sigmas(4, pdd_sigmas=None) == build_linear_sigmas(4, shift=1.0)
+
+    for bad_steps in (0, -1, True, 1.5, "6"):
+        with pytest.raises(ValueError):
+            build_h3_image_sigmas(bad_steps)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        build_h3_image_sigmas(6, pdd_sigmas="not_a_seq")  # type: ignore[arg-type]
+
+    # Mutation M_SDK_13b: mutating build_h3_image_sigmas interpolation to shift=3.0 MUST turn assertion RED
+    orig_interp = h3_img_pipe_mod.interpolate_anchor_sigmas
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            h3_img_pipe_mod,
+            "interpolate_anchor_sigmas",
+            lambda num_steps, anchors, *, shift=1.0: orig_interp(num_steps, anchors, shift=3.0),
+        )
+        with pytest.raises((AssertionError, pytest.fail.Exception)):
+            _assert_6_step_anchors_match()
+    _assert_6_step_anchors_match()
+
+    # (b) load_minimax_h3_image_pipeline + prompt / prompt_embeds / image edit / PyTorch T=1 VAE (1024 & 1008)
+    from PIL import Image
+
+    ckpt = _make_h3_image_ckpt(tmp_path / "minimax_h3_image_w4a8.safetensors", pdd_steps=6)
+    vae_ckpt, _ = _build_synthetic_vae_checkpoint(
+        tmp_path / "minimax_h3_vae.safetensors",
+        arch="sol",
+        num_layers=1,
+        dim=256,
+        heads=4,
+        dim_head=64,
+        ffn_dim=512,
+        convrot_groupsize=256,
+    )
+
+    seen_prompts: list[str] = []
+
+    class _FakeH3Tokenizer:
+        def __call__(self, text: str, return_tensors: str = "pt", **kw: Any) -> dict[str, Any]:
+            del return_tensors, kw
+            seen_prompts.append(text)
+            return {
+                "input_ids": torch.ones((1, 5), dtype=torch.long),
+                "attention_mask": torch.ones((1, 5), dtype=torch.long),
+                "text_token_tags": torch.tensor([1, 0, 0, 0, 1], dtype=torch.long),
+            }
+
+    class _FakeH3TextEncoder:
+        def __call__(self, input_ids: torch.Tensor, **kw: Any) -> Any:
+            del kw
+            return SimpleNamespace(
+                last_hidden_state=torch.ones((int(input_ids.shape[0]), int(input_ids.shape[1]), 5120), dtype=torch.float32) * 0.05
+            )
+
+    lib = FakeQFLib()
+    pipe = load_minimax_h3_image_pipeline(
+        ckpt,
+        vae_path=vae_ckpt,
+        text_encoder=_FakeH3TextEncoder(),
+        tokenizer=_FakeH3Tokenizer(),
+        torch_dtype=torch.float32,
+        lib=lib,
+    )
+    assert isinstance(pipe, QuantFuncMiniMaxH3ImagePipeline)
+    assert isinstance(pipe.transformer, QuantFuncMiniMaxH3ImageTransformer2DModel)
+    assert isinstance(pipe.vae, QuantFuncMiniMaxH3VideoVAE)
+    assert pipe.vae._native_handle is None  # Pure PyTorch fallback on CPU load
+    assert isinstance(pipe.scheduler, FlowMatchResMultistepScheduler)
+    assert pipe.scheduler.sampler_mode == "euler"
+
+    # Prompt encoding + PyTorch T=1 decode at 1024x1024
+    out_1024 = pipe(
+        prompt="a mossy ceramic teapot",
+        width=1024,
+        height=1024,
+        output_type="pil",
+    )
+    assert len(out_1024.images) == 1
+    assert out_1024.images[0].size == (1024, 1024)
+    assert seen_prompts[-1] == "a mossy ceramic teapot"
+    assert len(lib.steps) == 6
+    assert lib.steps[-1]["dims"] == [1, 24, 1, 64, 64]
+
+    # Precomputed prompt_embeds + reference image edit + PyTorch T=1 odd 1008x1008
+    ref_pil = Image.new("RGB", (64, 64), color=(120, 80, 40))
+    steps_before = len(lib.steps)
+    out_1008 = pipe(
+        prompt_embeds=torch.randn((1, 7, 5120), dtype=torch.float32),
+        image=ref_pil,
+        text_token_tags=[1, 0, 0, 0, 1, 0, 0],
+        width=1008,
+        height=1008,
+        output_type="pil",
+    )
+    assert out_1008.images[0].size == (1008, 1008)
+    assert len(lib.steps) - steps_before == 6
+    assert lib.steps[-1]["dims"] == [1, 24, 1, 64, 64]  # 63x63 padded -> 64x64 -> cropped back to 63x63
+    last_opts = lib.sessions[-1]["options"]
+    assert last_opts["text_vision_row_ranges"] == [[1, 3], [5, 2]]
+    assert len(last_opts["av_conds"]) == 1 and last_opts["av_conds"][0]["kind"] == "image"
+
+    from quantfunc.pipelines.media import pil_to_tensor
+
+    sol_enc_ckpt, _ = _build_synthetic_vae_checkpoint(
+        tmp_path / "minimax_h3_vae_enc.safetensors",
+        arch="sol",
+        num_layers=1,
+        dim=64,
+        heads=1,
+        dim_head=64,
+        ffn_dim=128,
+        convrot_groupsize=64,
+        has_encoder=True,
+    )
+    vae_enc = QuantFuncMiniMaxH3VideoVAE.from_pretrained(sol_enc_ckpt, device="cpu")
+    pipe_enc = load_minimax_h3_image_pipeline(
+        ckpt,
+        vae=vae_enc,
+        torch_dtype=torch.float32,
+        lib=FakeQFLib(),
+    )
+    try:
+        px_4d = pil_to_tensor(ref_pil, size=(64, 64), dtype=torch.float32, normalize="0_1")
+        px_5d = px_4d.unsqueeze(2)
+        px_neg1 = pil_to_tensor(ref_pil, size=(64, 64), dtype=torch.float32, normalize="neg1_pos1")
+        lat_pil = pipe_enc._prepare_ref_conditions(
+            ref_pil, target_width=1024, target_height=1024, device=torch.device("cpu"), dtype=torch.float32
+        )[0]["latent"]
+        lat_4d = pipe_enc._prepare_ref_conditions(
+            px_4d, target_width=1024, target_height=1024, device=torch.device("cpu"), dtype=torch.float32
+        )[0]["latent"]
+        lat_5d = pipe_enc._prepare_ref_conditions(
+            px_5d, target_width=1024, target_height=1024, device=torch.device("cpu"), dtype=torch.float32
+        )[0]["latent"]
+        lat_neg1 = pipe_enc._prepare_ref_conditions(
+            px_neg1, target_width=1024, target_height=1024, device=torch.device("cpu"), dtype=torch.float32
+        )[0]["latent"]
+        assert lat_pil.shape == (1, 24, 1, 4, 4)
+        assert torch.allclose(lat_4d, lat_pil, atol=1e-5)
+        assert torch.allclose(lat_5d, lat_pil, atol=1e-5)
+        assert torch.allclose(lat_neg1, lat_pil, atol=1e-5)
+
+        # Unaligned 3ch RGB tensor [1, 3, 40, 40] aligns to multiple 32 -> [1, 24, 1, 2, 2]
+        lat_unaligned = pipe_enc._prepare_ref_conditions(
+            px_4d[:, :, :40, :40],
+            target_width=1024,
+            target_height=1024,
+            device=torch.device("cpu"),
+            dtype=torch.float32,
+        )[0]["latent"]
+        assert lat_unaligned.shape == (1, 24, 1, 2, 2)
+    finally:
+        pipe_enc.transformer.close()
+
+    # scheduler="res_multistep" preserves sampler_mode instead of hardcoding "euler"; invalid rejected
+    pipe_rm_h3 = load_minimax_h3_image_pipeline(
+        ckpt,
+        vae=vae_enc,
+        scheduler="res_multistep",
+        torch_dtype=torch.float32,
+        lib=FakeQFLib(),
+    )
+    try:
+        assert isinstance(pipe_rm_h3.scheduler, FlowMatchResMultistepScheduler)
+        assert pipe_rm_h3.scheduler.sampler_mode == "res_multistep"
+    finally:
+        pipe_rm_h3.transformer.close()
+
+    with pytest.raises(ValueError, match="Unsupported MiniMax-H3-Image scheduler"):
+        load_minimax_h3_image_pipeline(ckpt, scheduler="lcm", torch_dtype=torch.float32, lib=FakeQFLib())
+
+    # Invalid width/height not multiple of 16 -> ValueError
+    with pytest.raises(ValueError, match="multiple"):
+        pipe(prompt_embeds=torch.randn((1, 4, 5120)), width=1000, height=1024, output_type="latent")
+    with pytest.raises(ValueError, match="multiple"):
+        pipe(prompt_embeds=torch.randn((1, 4, 5120)), width=1024, height=1000, output_type="latent")
+
+    pipe.transformer.close()
+
+    # (c) Mock native qf_vae_* route verifying QF_VAE_FLAG_STILL_FRAME_SINGLE on T=1 for 1024 & 1008
+    monkeypatch.delenv("QF_VAE_BACKEND", raising=False)
+    mock_vae_lib = MockVaeEngineLib(rgb01_decode_value=0.6)
+    loader_mod._bind(mock_vae_lib)
+    with monkeypatch.context() as mp:
+        mp.setattr(minimax_h3_vae_mod, "load_lib", lambda **_kw: mock_vae_lib)
+        native_vae = QuantFuncMiniMaxH3VideoVAE.from_pretrained(vae_ckpt, device="cuda", dtype="fp32")
+
+    lib_native = FakeQFLib()
+    pipe_native = load_minimax_h3_image_pipeline(
+        ckpt,
+        vae=native_vae,
+        torch_dtype=torch.float32,
+        lib=lib_native,
+    )
+    try:
+        res_n_1024 = pipe_native(
+            prompt_embeds=torch.randn((1, 6, 5120), dtype=torch.float32),
+            width=1024,
+            height=1024,
+            output_type="pt",
+        )
+        assert res_n_1024.images.shape == (1, 3, 1024, 1024)
+        rec_1024 = mock_vae_lib.vae_decode_records[-1]
+        assert rec_1024["dims"] == (1, 24, 1, 64, 64)
+        assert (rec_1024["flags"] & capi.QF_VAE_FLAG_STILL_FRAME_SINGLE) != 0
+        assert (rec_1024["flags"] & capi.QF_VAE_FLAG_APPLY_LATENT_DENORM) != 0
+
+        res_n_1008 = pipe_native(
+            prompt_embeds=torch.randn((1, 6, 5120), dtype=torch.float32),
+            width=1008,
+            height=1008,
+            output_type="pil",
+        )
+        assert res_n_1008.images[0].size == (1008, 1008)
+        rec_1008 = mock_vae_lib.vae_decode_records[-1]
+        assert rec_1008["dims"] == (1, 24, 1, 63, 63)
+        assert (rec_1008["flags"] & capi.QF_VAE_FLAG_STILL_FRAME_SINGLE) != 0
+    finally:
+        native_vae.close()
+        pipe_native.transformer.close()
+
+
+# ── Test 13: MOSS-Image pipeline, chat template, Flux2 bn/fallback, Serving ───
+
+
+def test_moss_image_pipeline_loader_vae_modes_and_serving(tmp_path: Path) -> None:
+    # Module-level constants stay module-local (not hoisted to top-level quantfunc.__init__)
+    assert MOSS_IMAGE_DEFAULT_SHIFT == 5.0
+    assert MOSS_IMAGE_DEFAULT_STEPS == 20
+    assert MOSS_IMAGE_DEFAULT_GUIDANCE_SCALE == 3.0
+    assert len(MOSS_EDIT_FORMATS) == 3
+    from PIL import Image
+    assert set(MOSS_EDIT_FORMATS.keys()) == {
+        "ai-toolkit",
+        "ai-toolkit (kv_cache off)",
+        "Moss-Image-Edit",
+    }
+    assert MOSS_CHAT_TEMPLATE == "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n"
+    for scalar_name in (
+        "MOSS_IMAGE_DEFAULT_SHIFT",
+        "MOSS_IMAGE_DEFAULT_STEPS",
+        "MOSS_IMAGE_DEFAULT_GUIDANCE_SCALE",
+    ):
+        assert not hasattr(quantfunc, scalar_name)
+    for pub_name in (
+        "QuantFuncMOSSImageTransformer2DModel",
+        "QuantFuncMOSSImagePipeline",
+        "load_moss_image_pipeline",
+        "build_moss_image_sigmas",
+    ):
+        assert hasattr(quantfunc, pub_name)
+
+    sigmas_def = build_moss_image_sigmas()
+    assert len(sigmas_def) == 21 and sigmas_def[0] == pytest.approx(1.0) and sigmas_def[-1] == 0.0
+    assert sigmas_def == build_linear_sigmas(20, shift=5.0)
+    with pytest.raises(ValueError):
+        build_moss_image_sigmas(0)
+    with pytest.raises(ValueError):
+        build_moss_image_sigmas(20, shift=0.0)
+
+    seen_texts: list[str] = []
+
+    class _FakeMossTok:
+        def __call__(self, text: str | list[str], return_tensors: str = "pt", **_kw: Any) -> dict[str, torch.Tensor]:
+            del return_tensors
+            if isinstance(text, list):
+                bsz = len(text)
+                seen_texts.extend(text)
+                n_tok = 9 if any("stone bridge" in t for t in text) else 5
+            else:
+                bsz = 1
+                seen_texts.append(text)
+                n_tok = 9 if "stone bridge" in text else 5
+            return {
+                "input_ids": torch.ones((bsz, n_tok), dtype=torch.long),
+                "attention_mask": torch.ones((bsz, n_tok), dtype=torch.long),
+            }
+
+    class _FakeMossTE:
+        def __call__(self, input_ids: torch.Tensor, attention_mask: torch.Tensor | None = None, output_hidden_states: bool = False) -> Any:
+            del attention_mask
+            assert output_hidden_states is True
+            h = torch.ones((int(input_ids.shape[0]), int(input_ids.shape[1]), 4096), dtype=torch.float32) * 0.25
+            return SimpleNamespace(hidden_states=[h * 0.5, h])
+
+    class _FakeFlux2BnVAE:
+        def __init__(self) -> None:
+            self.config = SimpleNamespace(latent_channels=32, batch_norm_eps=1e-4)
+            self.bn = SimpleNamespace(
+                running_mean=torch.linspace(-0.5, 0.5, 128),
+                running_var=torch.full((128,), 3.0),
+            )
+            self.encoded_calls: int = 0
+            self.decoded_tensors: list[torch.Tensor] = []
+
+        def encode(self, x: torch.Tensor) -> Any:
+            self.encoded_calls += 1
+            raw_z = torch.ones((int(x.shape[0]), 32, int(x.shape[-2]) // 8, int(x.shape[-1]) // 8), dtype=x.dtype)
+            return SimpleNamespace(latent_dist=SimpleNamespace(mode=lambda: raw_z))
+
+        def decode(self, z: torch.Tensor) -> Any:
+            self.decoded_tensors.append(z.detach().clone())
+            return SimpleNamespace(sample=torch.zeros((int(z.shape[0]), 3, int(z.shape[-2]) * 8, int(z.shape[-1]) * 8), dtype=z.dtype))
+
+    class _FakeFallbackVAE:
+        def __init__(self) -> None:
+            self.config = SimpleNamespace(scaling_factor=0.5, shift_factor=0.25)
+            self.decoded_tensors: list[torch.Tensor] = []
+
+        def encode(self, x: torch.Tensor) -> Any:
+            raw_z = torch.full((int(x.shape[0]), 128, int(x.shape[-2]) // 16, int(x.shape[-1]) // 16), 1.25, dtype=x.dtype)
+            return SimpleNamespace(latent_dist=SimpleNamespace(mode=lambda: raw_z))
+
+        def decode(self, z: torch.Tensor) -> Any:
+            self.decoded_tensors.append(z.detach().clone())
+            return SimpleNamespace(sample=torch.zeros((int(z.shape[0]), 3, int(z.shape[-2]) * 16, int(z.shape[-1]) * 16), dtype=z.dtype))
+
+    # Exact Flux2 bn patchify/unpatchify round-trip math verification
+    bn_vae = _FakeFlux2BnVAE()
+    enc_bn = encode_moss_image_latent(bn_vae, torch.zeros((1, 3, 64, 64)), latent_channels=128)
+    assert enc_bn.shape == (1, 128, 4, 4)
+    exp_std = torch.sqrt(bn_vae.bn.running_var.view(1, 128, 1, 1) + 1e-4)
+    exp_mean = bn_vae.bn.running_mean.view(1, 128, 1, 1)
+    assert torch.allclose(enc_bn, (1.0 - exp_mean) / exp_std, atol=1e-5)
+
+    decode_moss_image_latent(bn_vae, enc_bn)
+    assert bn_vae.decoded_tensors[-1].shape == (1, 32, 8, 8)
+    assert torch.allclose(bn_vae.decoded_tensors[-1], torch.ones((1, 32, 8, 8)), atol=1e-5)
+
+    # Exact scaling_factor / shift_factor fallback math verification
+    fb_vae = _FakeFallbackVAE()
+    enc_fb = encode_moss_image_latent(fb_vae, torch.zeros((1, 3, 64, 64)), latent_channels=128)
+    assert enc_fb.shape == (1, 128, 4, 4)
+    assert torch.allclose(enc_fb, torch.full_like(enc_fb, (1.25 - 0.25) * 0.5), atol=1e-6)
+    decode_moss_image_latent(fb_vae, enc_fb)
+    assert fb_vae.decoded_tensors[-1].shape == (1, 128, 4, 4)
+    assert torch.allclose(fb_vae.decoded_tensors[-1], torch.full_like(enc_fb, 1.25), atol=1e-6)
+
+    # Load pipeline with default scheduler="res_multistep" and scheduler="euler"
+    ckpt_128 = _make_moss_ckpt(tmp_path / "moss_128.safetensors", in_channels=128)
+    ckpt_256 = _make_moss_ckpt(tmp_path / "moss_256.safetensors", in_channels=256)
+
+    lib_rm = FakeQFLib()
+    pipe_rm = load_moss_image_pipeline(
+        transformer_path=ckpt_128,
+        vae=bn_vae,
+        text_encoder=_FakeMossTE(),
+        tokenizer=_FakeMossTok(),
+        scheduler="res_multistep",
+        lib=lib_rm,
+        torch_dtype=torch.float32,
+    )
+    assert isinstance(pipe_rm, QuantFuncMOSSImagePipeline)
+    assert isinstance(pipe_rm.transformer, QuantFuncMOSSImageTransformer2DModel)
+    assert isinstance(pipe_rm.scheduler, FlowMatchResMultistepScheduler)
+    assert pipe_rm.scheduler.sampler_mode == "res_multistep"
+    assert pipe_rm.scheduler.config.shift == pytest.approx(5.0)
+
+    out_chat = pipe_rm(
+        prompt="a stone bridge",
+        negative_prompt="blurry",
+        width=64,
+        height=64,
+        num_inference_steps=4,
+        guidance_scale=3.0,
+        output_type="pt",
+    )
+    assert out_chat.images.shape == (1, 3, 64, 64)
+    assert seen_texts[0] == "<|im_start|>user\na stone bridge<|im_end|>\n<|im_start|>assistant\n<think>\n"
+    assert seen_texts[1] == "<|im_start|>user\nblurry<|im_end|>\n<|im_start|>assistant\n<think>\n"
+    assert bn_vae.decoded_tensors[-1].shape == (1, 32, 8, 8)
+    exp_sigmas_4 = build_moss_image_sigmas(4, shift=5.0)[:-1]
+    assert len(lib_rm.steps) == 8  # 4 CFG pairs (attach_hooks=True -> StagedSchedule timestep_scale=1000.0)
+    for step_idx in range(4):
+        c_step = lib_rm.steps[2 * step_idx]
+        u_step = lib_rm.steps[2 * step_idx + 1]
+        assert c_step["sigma"] == pytest.approx(exp_sigmas_4[step_idx], abs=1e-5)
+        assert u_step["sigma"] == pytest.approx(exp_sigmas_4[step_idx], abs=1e-5)
+        assert c_step["step_index"] == step_idx
+        assert u_step["step_index"] == step_idx
+
+    # Non-CFG + attach_hooks=False must also pass exact sigmas & monotonic step_index 0..num_steps-1
+    lib_nohook = FakeQFLib()
+    pipe_nohook = load_moss_image_pipeline(
+        transformer_path=ckpt_128,
+        vae=bn_vae,
+        text_encoder=_FakeMossTE(),
+        tokenizer=_FakeMossTok(),
+        scheduler="res_multistep",
+        attach_hooks=False,
+        lib=lib_nohook,
+        torch_dtype=torch.float32,
+    )
+    try:
+        _ = pipe_nohook(
+            prompt="a bridge",
+            width=64,
+            height=64,
+            num_inference_steps=4,
+            guidance_scale=1.0,
+            output_type="latent",
+        )
+        assert [s["step_index"] for s in lib_nohook.steps] == [0, 1, 2, 3]
+        for got_s, exp_s in zip((s["sigma"] for s in lib_nohook.steps), exp_sigmas_4, strict=True):
+            assert got_s == pytest.approx(exp_s, abs=1e-5)
+    finally:
+        pipe_nohook.transformer.close()
+
+    # Multi-prompt batch execution (prompt=["a", "b"]) + Moss-Image-Edit with PIL image
+    lib_batch = FakeQFLib()
+    pipe_batch = load_moss_image_pipeline(
+        transformer_path=ckpt_128,
+        vae=bn_vae,
+        text_encoder=_FakeMossTE(),
+        tokenizer=_FakeMossTok(),
+        scheduler="res_multistep",
+        lib=lib_batch,
+        torch_dtype=torch.float32,
+    )
+    try:
+        out_batch = pipe_batch(
+            prompt=["alpha scene", "beta scene"],
+            width=64,
+            height=64,
+            num_inference_steps=2,
+            guidance_scale=1.0,
+            output_type="pt",
+        )
+        assert out_batch.images.shape == (2, 3, 64, 64)
+        assert len(lib_batch.steps) == 4  # 2 steps x 2 batch items
+
+        # Moss-Image-Edit format with PIL image skips vision token injection & routes index_timestep_zero_text_start
+        edit_pil = Image.new("RGB", (64, 64), color=(10, 20, 30))
+        seen_before = len(seen_texts)
+        _ = pipe_batch(
+            prompt="make sky twilight",
+            image=edit_pil,
+            edit_format="Moss-Image-Edit",
+            width=64,
+            height=64,
+            num_inference_steps=2,
+            guidance_scale=1.0,
+            output_type="pt",
+        )
+        assert "<|image|>" not in seen_texts[seen_before]
+        assert lib_batch.sessions[-1]["options"]["ref_latents_method"] == "index_timestep_zero_text_start"
+        assert lib_batch.steps[-1]["kind"] == "step_refs"
+    finally:
+        pipe_batch.transformer.close()
+
+    # _prepare_scheduler via bypass_explicit_sigma_shift avoids double-shift when scheduler has shift=5.0
+    class _ShiftAwareFakeSched:
+        def __init__(self, shift_val: float = 5.0) -> None:
+            self.config: dict[str, Any] = {"shift": shift_val}
+            self.sigmas: torch.Tensor | None = None
+            self.timesteps: torch.Tensor | None = None
+
+        def set_timesteps(
+            self,
+            num_inference_steps: int,
+            device: Any = None,
+            sigmas: Sequence[float] | None = None,
+        ) -> None:
+            del num_inference_steps
+            assert sigmas is not None
+            sh = float(self.config["shift"])
+            arr = [sh * s / (1.0 + (sh - 1.0) * s) if sh != 1.0 else float(s) for s in sigmas]
+            self.timesteps = torch.tensor([v * 1000.0 for v in arr], dtype=torch.float32, device=device)
+            self.sigmas = torch.tensor([*arr, 0.0], dtype=torch.float32, device=device)
+
+    raw_sigmas = [1.0, 0.75, 0.5, 0.25, 0.0]
+    shift_sched = _ShiftAwareFakeSched(5.0)
+    pipe_rm.scheduler = shift_sched
+    _ = pipe_rm._prepare_scheduler(raw_sigmas, torch.device("cpu"))
+    assert shift_sched.config["shift"] == 5.0  # restored
+    assert shift_sched.sigmas is not None
+    assert shift_sched.sigmas.tolist() == pytest.approx(raw_sigmas, abs=1e-6)
+
+    if importlib.util.find_spec("diffusers") is not None:
+        from diffusers import FlowMatchEulerDiscreteScheduler
+
+        diff_sched = FlowMatchEulerDiscreteScheduler(num_train_timesteps=1000, shift=5.0)
+        pipe_rm.scheduler = diff_sched
+        _ = pipe_rm._prepare_scheduler(raw_sigmas, torch.device("cpu"))
+        assert float(diff_sched.config["shift"]) == pytest.approx(5.0)
+        assert diff_sched.sigmas.tolist() == pytest.approx(raw_sigmas, abs=1e-6)
+
+    pipe_rm.transformer.close()
+
+    with pytest.raises(ValueError):
+        load_moss_image_pipeline(transformer_path=ckpt_128, scheduler="lcm", lib=FakeQFLib(), torch_dtype=torch.float32)
+
+    # Passthrough with 256ch control + rope_options + context_attention_bias + all 3 MOSS_EDIT_FORMATS + fallback VAE
+    lib_edit = FakeQFLib()
+    pipe_edit = load_moss_image_pipeline(
+        transformer_path=ckpt_256,
+        vae=fb_vae,
+        text_encoder=_FakeMossTE(),
+        tokenizer=_FakeMossTok(),
+        scheduler="euler",
+        default_ref_latents_method="index_timestep_zero_text_start",
+        default_rope_options={"scale_x": 0.75, "scale_y": 0.75},
+        lib=lib_edit,
+        torch_dtype=torch.float32,
+    )
+    assert pipe_edit.scheduler.sampler_mode == "euler"
+
+    pos_e = torch.randn((1, 13, 4096), dtype=torch.float32)
+    neg_e = torch.randn((1, 5, 4096), dtype=torch.float32)
+    ctrl_lat = torch.randn((1, 128, 4, 4), dtype=torch.float32)
+    ref_lat = torch.randn((1, 128, 4, 4), dtype=torch.float32)
+    bias_pos = torch.full((1, 13), 0.15, dtype=torch.float32)
+
+    for fmt, (exp_method, _) in MOSS_EDIT_FORMATS.items():
+        sess_before = len(lib_edit.sessions)
+        res_fmt = pipe_edit(
+            prompt_embeds=pos_e,
+            negative_prompt_embeds=neg_e,
+            width=64,
+            height=64,
+            num_inference_steps=2,
+            guidance_scale=3.0,
+            rope_options={"scale_x": 0.5, "scale_y": 0.5},
+            context_attention_bias=bias_pos,
+            concat_latent_image=ctrl_lat,
+            ref_latents=[ref_lat],
+            edit_format=fmt,
+            output_type="pt",
+        )
+        assert res_fmt.images.shape == (1, 3, 64, 64)
+        assert fb_vae.decoded_tensors[-1].shape == (1, 128, 4, 4)
+        sess_opts = lib_edit.sessions[-1]["options"]
+        assert len(lib_edit.sessions) == sess_before + 1
+        assert sess_opts["ref_latents_method"] == exp_method
+        assert sess_opts["rope_options"] == {"scale_x": 0.5, "scale_y": 0.5}
+        assert len(sess_opts["context_attention_biases"]) == 1
+        assert lib_edit.steps[-1]["kind"] == "step_refs"
+        assert lib_edit.steps[-1]["dims"] == [1, 256, 4, 4]
+        assert lib_edit.steps[-1]["ref_dims"] == [[1, 256, 4, 4]]
+        assert lib_edit.steps[-1]["image_slots"] == [0]
+
+    for bad_kw in (
+        {"edit_format": "flux_kontext"},
+        {"ref_latents_method": "offset"},
+        {"sigmas": [0.5, 0.9, 0.0]},
+        {"sigmas": [True, 0.0]},
+        {"sigmas": [0.5, -0.1, 0.0]},
+        {"sigmas": [float("nan"), 0.0]},
+    ):
+        with pytest.raises(ValueError):
+            pipe_edit(prompt_embeds=pos_e, width=64, height=64, num_inference_steps=2, output_type="latent", **bad_kw)
+
+    # ServingPipeline multi-request: persistent defaults survive; transient refs/biases do NOT leak
+    pipe_srv = load_moss_image_pipeline(
+        transformer_path=ckpt_128,
+        vae=fb_vae,
+        scheduler="res_multistep",
+        default_ref_latents_method="index_timestep_zero_text_start",
+        default_rope_options={"scale_x": 0.8},
+        lib=FakeQFLib(),
+        torch_dtype=torch.float32,
+    )
+    srv = ServingPipeline(pipe_srv)
+    try:
+        r1 = srv.generate(
+            prompt_embeds=pos_e,
+            negative_prompt_embeds=neg_e,
+            width=64,
+            height=64,
+            num_inference_steps=2,
+            guidance_scale=3.0,
+            ref_latents=[ref_lat],
+            context_attention_bias=bias_pos,
+            output_type="latent",
+        )
+        assert r1.images.shape == (1, 128, 4, 4)
+        assert pipe_srv.transformer._active_ref_latents is None
+        assert pipe_srv.transformer._ctx_biases_by_key == {}
+
+        srv_lib: FakeQFLib = pipe_srv.transformer._handle.lib
+        steps_before_r2 = len(srv_lib.steps)
+        r2 = srv.generate(
+            prompt_embeds=pos_e,
+            width=64,
+            height=64,
+            num_inference_steps=2,
+            guidance_scale=1.0,
+            output_type="pt",
+        )
+        assert r2.images.shape == (1, 3, 64, 64)
+        r2_opts = srv_lib.sessions[-1]["options"]
+        assert r2_opts["ref_latents_method"] == "index_timestep_zero_text_start"
+        assert math.isclose(r2_opts["rope_options"]["scale_x"], 0.8, rel_tol=1e-6)
+        assert "context_attention_biases" not in r2_opts
+        assert all(s["kind"] == "step" for s in srv_lib.steps[steps_before_r2:])
+    finally:
+        srv.close()
+        pipe_edit.transformer.close()
+
+
+# ── Test 14: CLI (doctor / estimate-vram / serve / render) & 2 new examples ────
+
+
+def test_cli_doctor_vram_render_serve_and_examples(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from PIL import Image
+
+    monkeypatch.delenv("QUANTFUNC_API_KEY", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    # (a) doctor --json
+    assert cli.main(["doctor", "--json"]) == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["sdk_version"] == "0.1.4"
+    assert doc["auth"]["status"] == "unconfigured"
+    assert "minimax_h3_image" in doc["registered_models"]
+    assert "moss_image" in doc["registered_models"]
+
+    # (b) estimate-vram --arch minimax_h3_image / moss_image + aliases + invalid path
+    h3_ckpt = _make_h3_image_ckpt(tmp_path / "h3_img.safetensors", pdd_steps=6)
+    moss_ckpt = _make_moss_ckpt(tmp_path / "moss_img.safetensors", in_channels=128)
+    vae_ckpt, _ = _build_synthetic_vae_checkpoint(
+        tmp_path / "h3_vae.safetensors",
+        arch="sol",
+        num_layers=1,
+        dim=256,
+        heads=4,
+        dim_head=64,
+        ffn_dim=512,
+        convrot_groupsize=256,
+    )
+
+    vram_lib = FakeQFLib(estimate_resident_bytes=987654321)
+    seen_estimate_arches: list[str] = []
+    orig_val_create = vram_lib._validate_create_json
+
+    def _spy_val_create(raw_cfg: Any) -> Any:
+        parsed, st, err = orig_val_create(raw_cfg)
+        if isinstance(parsed, dict) and "model_arch" in parsed:
+            seen_estimate_arches.append(str(parsed["model_arch"]))
+        return parsed, st, err
+
+    monkeypatch.setattr(vram_lib, "_validate_create_json", _spy_val_create)
+    monkeypatch.setattr(cli, "load_lib", lambda **_kw: vram_lib)
+    for arch_flag, wpath, expected_arch in (
+        ("minimax_h3_image", h3_ckpt, "minimax_h3_image"),
+        ("h3-image", h3_ckpt, "minimax_h3_image"),
+        ("moss_image", moss_ckpt, "moss_image"),
+        ("moss", moss_ckpt, "moss_image"),
+        ("moss-img", moss_ckpt, "moss_image"),
+    ):
+        assert cli.main(["estimate-vram", str(wpath), "--arch", arch_flag, "--json"]) == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["bytes"] == 987654321
+        assert seen_estimate_arches[-1] == expected_arch
+
+    assert cli.main(["estimate-vram", str(tmp_path / "missing.safetensors"), "--arch", "moss", "--json"]) == 1
+    capsys.readouterr()
+
+    # (c) _build_serving_pipeline_from_args (serve) positive & negative fail-closed checks
+    parser = cli.build_parser()
+    serve_lib = FakeQFLib()
+    with monkeypatch.context() as mp:
+        mp.setattr(base_mod, "load_lib", lambda **_kw: serve_lib)
+        mp.setattr(loader_mod, "load_lib", lambda **_kw: serve_lib)
+
+        # Positive minimax_h3_image with --vae-path
+        args_h3i = parser.parse_args(
+            [
+                "serve",
+                "--model",
+                "h3-image",
+                "--model-id",
+                str(h3_ckpt),
+                "--transformer-path",
+                str(h3_ckpt),
+                "--vae-path",
+                str(vae_ckpt),
+                "--dtype",
+                "float32",
+            ]
+        )
+        arch_h3i, srv_h3i = cli._build_serving_pipeline_from_args(args_h3i)
+        try:
+            assert arch_h3i == "minimax_h3_image"
+            assert isinstance(srv_h3i._pipe, QuantFuncMiniMaxH3ImagePipeline)
+            assert isinstance(srv_h3i._pipe.vae, QuantFuncMiniMaxH3VideoVAE)
+            assert srv_h3i._pipe.scheduler.sampler_mode == "euler"
+        finally:
+            srv_h3i.close()
+
+        # Positive moss_image with persistent --ref-latents-method and --rope-scale-x/y over multi-request ServingPipeline
+        args_moss = parser.parse_args(
+            [
+                "serve",
+                "--model",
+                "moss",
+                "--model-id",
+                str(moss_ckpt),
+                "--transformer-path",
+                str(moss_ckpt),
+                "--ref-latents-method",
+                "index_timestep_zero_text_start",
+                "--rope-scale-x",
+                "0.5",
+                "--rope-scale-y",
+                "0.75",
+                "--dtype",
+                "float32",
+            ]
+        )
+        arch_moss, srv_moss = cli._build_serving_pipeline_from_args(args_moss)
+        try:
+            assert arch_moss == "moss_image"
+            assert isinstance(srv_moss._pipe, QuantFuncMOSSImagePipeline)
+            xfm = srv_moss._pipe.transformer
+            assert xfm._default_ref_latents_method == "index_timestep_zero_text_start"
+            assert xfm._default_rope_options == {"scale_x": 0.5, "scale_y": 0.75}
+            pos_e = torch.randn((1, 4, 4096), dtype=torch.float32)
+            srv_moss.generate(prompt_embeds=pos_e, width=64, height=64, num_inference_steps=2, guidance_scale=1.0, output_type="latent")
+            srv_moss.generate(prompt_embeds=pos_e, width=64, height=64, num_inference_steps=2, guidance_scale=1.0, output_type="latent")
+            opts2 = serve_lib.sessions[-1]["options"]
+            assert opts2["ref_latents_method"] == "index_timestep_zero_text_start"
+            assert opts2["rope_options"] == {"scale_x": 0.5, "scale_y": 0.75}
+        finally:
+            srv_moss.close()
+
+    # Fail-closed rejections in _build_serving_pipeline_from_args & _cmd_serve
+    for bad_arch in ("ltx25", "krea2", "qwenimage21"):
+        bad_args = parser.parse_args(
+            ["serve", "--model", bad_arch, "--model-id", "m/id", "--vae-path", str(vae_ckpt)]
+        )
+        with pytest.raises(ValueError, match="--vae-path"):
+            cli._build_serving_pipeline_from_args(bad_args)
+        assert cli.main(["serve", "--model", bad_arch, "--model-id", "m/id", "--vae-path", str(vae_ckpt)]) == 1
+        capsys.readouterr()
+
+    for bad_arch in ("minimax_h3_image", "minimax_h3", "ltx25", "krea2", "qwenimage21"):
+        for extra_flags in (
+            ["--ref-latents-method", "index"],
+            ["--rope-scale-x", "0.5"],
+            ["--rope-scale-y", "0.5"],
+        ):
+            bad_args = parser.parse_args(["serve", "--model", bad_arch, "--model-id", "m/id", *extra_flags])
+            with pytest.raises(ValueError, match="--ref-latents-method"):
+                cli._build_serving_pipeline_from_args(bad_args)
+
+    with pytest.raises(ValueError, match="REF_LATENTS_METHODS|--ref-latents-method"):
+        cli._build_serving_pipeline_from_args(
+            parser.parse_args(["serve", "--model", "moss_image", "--model-id", "m/id", "--ref-latents-method", "offset"])
+        )
+    assert cli.main(["serve", "--model", "moss_image", "--model-id", "m/id", "--ref-latents-method", "offset"]) == 1
+
+    for new_arch in ("minimax_h3_image", "moss_image"):
+        with pytest.raises(ValueError, match="--connectors"):
+            cli._build_serving_pipeline_from_args(
+                parser.parse_args(["serve", "--model", new_arch, "--model-id", "m/id", "--connectors", "c.safetensors"])
+            )
+    capsys.readouterr()
+
+    # (d) render positive (default output.png & explicit path) + negative rejections
+    render_calls: list[dict[str, Any]] = []
+
+    class _FakeRenderPipe:
+        def __call__(self, **kw: Any) -> Any:
+            render_calls.append(kw)
+            w = int(kw.get("width", 64))
+            h = int(kw.get("height", 64))
+            return SimpleNamespace(images=[Image.new("RGB", (w, h), color=(30, 60, 90))])
+
+    monkeypatch.chdir(tmp_path)
+    with monkeypatch.context() as mp:
+        mp.setattr(cli, "_load_cli_pipeline", lambda *a, **kw: _FakeRenderPipe())
+        assert cli.main(["render", "--model", "minimax_h3_image", "--model-id", "m/h3i", "--prompt", "teapot", "--width", "64", "--height", "64"]) == 0
+        default_png = tmp_path / "output.png"
+        assert default_png.is_file()
+        with Image.open(default_png) as im:
+            assert im.size == (64, 64)
+
+        moss_png = tmp_path / "sub" / "moss_out.png"
+        assert (
+            cli.main(
+                [
+                    "render",
+                    "--model",
+                    "moss_image",
+                    "--model-id",
+                    "m/moss",
+                    "--prompt",
+                    "conservatory",
+                    "--width",
+                    "64",
+                    "--height",
+                    "64",
+                    "--ref-latents-method",
+                    "index",
+                    "--rope-scale-x",
+                    "0.5",
+                    "--rope-scale-y",
+                    "0.5",
+                    "--output",
+                    str(moss_png),
+                ]
+            )
+            == 0
+        )
+        assert moss_png.is_file()
+        with Image.open(moss_png) as im:
+            assert im.size == (64, 64)
+        assert render_calls[-1]["ref_latents_method"] == "index"
+        assert render_calls[-1]["rope_options"] == {"scale_x": 0.5, "scale_y": 0.5}
+
+    # Negative render commands must return rc == 1
+    for bad_render_argv in (
+        ["render", "--model", "ltx25", "--model-id", "m", "--prompt", "p", "--vae-path", str(vae_ckpt)],
+        ["render", "--model", "krea2", "--model-id", "m", "--prompt", "p", "--vae-path", str(vae_ckpt)],
+        ["render", "--model", "qwenimage21", "--model-id", "m", "--prompt", "p", "--vae-path", str(vae_ckpt)],
+        ["render", "--model", "minimax_h3_image", "--model-id", "m", "--prompt", "p", "--connectors", "c.safetensors"],
+        ["render", "--model", "moss_image", "--model-id", "m", "--prompt", "p", "--connectors", "c.safetensors"],
+        ["render", "--model", "minimax_h3_image", "--model-id", "m", "--prompt", "p", "--audio-cond-noise-aug", "0.5"],
+        ["render", "--model", "moss_image", "--model-id", "m", "--prompt", "p", "--audio-cond-noise-aug", "0.5"],
+        ["render", "--model", "moss_image", "--model-id", "m", "--prompt", "p", "--ref-latents-method", "offset"],
+        ["render", "--model", "minimax_h3_image", "--model-id", "m", "--prompt", "p", "--ref-latents-method", "index"],
+    ):
+        assert cli.main(bad_render_argv) == 1
+    capsys.readouterr()
+
+    # (e) Execute examples/moss_image_t2i.py and examples/minimax_h3_image_t2i.py under mocked pipelines -> valid PNGs
+    moss_ex = _load_example_module("moss_image_t2i.py")
+    moss_ex_out = tmp_path / "ex_moss.png"
+    moss_ex_args = moss_ex.parse_args(
+        [
+            "--transformer",
+            str(moss_ckpt),
+            "--width",
+            "64",
+            "--height",
+            "64",
+            "--steps",
+            "2",
+            "--output",
+            str(moss_ex_out),
+        ]
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(moss_ex, "parse_args", lambda *_a, **_kw: moss_ex_args)
+        mp.setattr(moss_ex, "load_moss_image_pipeline", lambda *a, **kw: _FakeRenderPipe())
+        moss_ex.main()
+    assert moss_ex_out.is_file()
+    with Image.open(moss_ex_out) as im:
+        assert im.size == (64, 64)
+
+    h3i_ex = _load_example_module("minimax_h3_image_t2i.py")
+    h3i_ex_out = tmp_path / "ex_h3i.png"
+    h3i_ex_args = h3i_ex.parse_args(
+        [
+            "--transformer",
+            str(h3_ckpt),
+            "--width",
+            "64",
+            "--height",
+            "64",
+            "--steps",
+            "2",
+            "--output",
+            str(h3i_ex_out),
+        ]
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(h3i_ex, "parse_args", lambda *_a, **_kw: h3i_ex_args)
+        mp.setattr(h3i_ex, "load_minimax_h3_image_pipeline", lambda *a, **kw: _FakeRenderPipe())
+        h3i_ex.main()
+    assert h3i_ex_out.is_file()
+    with Image.open(h3i_ex_out) as im:
+        assert im.size == (64, 64)
+
+
+def test_pipeline_execution_device_resolution_no_cuda_downgrade(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify H3-Image & MOSS-Image pipelines never downgrade CUDA inputs or real CDLL engines to CPU."""
+
+    class _StubCDLL(ctypes.CDLL):
+        def __init__(self) -> None:
+            self._handle = 0
+
+    _FakeCudaTensor = type(
+        "_FakeCudaTensor",
+        (torch.Tensor,),
+        {"device": property(lambda self: torch.device("cuda:0"))},
+    )
+
+    h3_ckpt = _make_h3_image_ckpt(tmp_path / "minimax_h3_image_dev_test.safetensors", pdd_steps=6)
+    moss_ckpt = _make_moss_ckpt(tmp_path / "moss_image_dev_test.safetensors", in_channels=128)
+    vae_ckpt, _ = _build_synthetic_vae_checkpoint(
+        tmp_path / "h3_vae_dev_test.safetensors",
+        arch="sol",
+        num_layers=1,
+        dim=64,
+        heads=1,
+        dim_head=64,
+        ffn_dim=128,
+        convrot_groupsize=64,
+        has_encoder=True,
+    )
+    cpu_vae = QuantFuncMiniMaxH3VideoVAE.from_pretrained(vae_ckpt, device="cpu")
+
+    pipe_h3 = load_minimax_h3_image_pipeline(
+        h3_ckpt,
+        vae=cpu_vae,
+        torch_dtype=torch.float32,
+        lib=FakeQFLib(),
+    )
+    pipe_moss = load_moss_image_pipeline(
+        transformer_path=moss_ckpt,
+        scheduler="res_multistep",
+        torch_dtype=torch.float32,
+        lib=FakeQFLib(),
+    )
+    try:
+        # Baseline: fresh transformers anchor on CPU; FakeQFLib (not CDLL) resolves to CPU even when CUDA exists
+        assert pipe_h3.transformer.device == torch.device("cpu")
+        assert pipe_moss.transformer.device == torch.device("cpu")
+        with monkeypatch.context() as mp:
+            mp.setattr(torch.cuda, "is_available", lambda: True)
+            assert resolve_pipeline_execution_device(pipe_h3.transformer) == torch.device("cpu")
+            assert resolve_pipeline_execution_device(pipe_moss.transformer) == torch.device("cpu")
+
+        # Priority 1 & 2: CUDA/non-CPU latents or prompt_embeds override transformer.device == cpu
+        cpu_t = torch.zeros((1, 4, 5120), dtype=torch.float32)
+        fake_cuda_embeds = torch.zeros((1, 4, 5120), dtype=torch.float32).as_subclass(_FakeCudaTensor)
+        fake_cuda_latents = torch.zeros((1, 24, 1, 8, 8), dtype=torch.float32).as_subclass(_FakeCudaTensor)
+        meta_t = torch.empty((1, 4, 5120), device="meta")
+
+        assert pipe_h3._execution_device(prompt_embeds=fake_cuda_embeds) == torch.device("cuda:0")
+        assert pipe_h3._execution_device(latents=fake_cuda_latents, prompt_embeds=cpu_t) == torch.device("cuda:0")
+        assert resolve_pipeline_execution_device(pipe_moss.transformer, prompt_embeds=fake_cuda_embeds) == torch.device("cuda:0")
+        assert resolve_pipeline_execution_device(pipe_moss.transformer, latents=fake_cuda_latents, prompt_embeds=cpu_t) == torch.device("cuda:0")
+        # Meta tensor must not win over fallback logic
+        assert resolve_pipeline_execution_device(pipe_h3.transformer, latents=meta_t, prompt_embeds=meta_t) == torch.device("cpu")
+
+        # Priority 3: explicit non-CPU transformer.device wins when inputs are absent
+        fake_xfm_cuda1 = SimpleNamespace(device=torch.device("cuda:1"), _lib=FakeQFLib(), _device_id=0)
+        assert resolve_pipeline_execution_device(fake_xfm_cuda1) == torch.device("cuda:1")
+
+        # Priority 4: real ctypes.CDLL handle + torch.cuda.is_available() resolves to cuda:<_device_id>
+        for pipe_obj, call_fn_name in (
+            (pipe_h3, "encode_prompt"),
+            (pipe_moss, "_encode_single_prompt"),
+        ):
+            with monkeypatch.context() as mp:
+                mp.setattr(torch.cuda, "is_available", lambda: True)
+                mp.setattr(pipe_obj.transformer, "_lib", _StubCDLL())
+                mp.setattr(pipe_obj.transformer, "_device_id", 2)
+                assert resolve_pipeline_execution_device(pipe_obj.transformer) == torch.device("cuda:2")
+
+                mp.setattr(pipe_obj.transformer, "_device_id", 0)
+                seen_devices: list[torch.device] = []
+
+                def _stop_after_capture(*_a: Any, _seen: list[torch.device] = seen_devices, **kw: Any) -> Any:
+                    _seen.append(kw["device"])
+                    raise RuntimeError("_STOP_DEVICE_CAPTURE")
+
+                mp.setattr(pipe_obj, call_fn_name, _stop_after_capture)
+                with pytest.raises(RuntimeError, match="_STOP_DEVICE_CAPTURE"):
+                    pipe_obj(prompt="a teapot", width=64 if pipe_obj is pipe_moss else 128, height=64 if pipe_obj is pipe_moss else 128)
+                assert seen_devices == [torch.device("cuda:0")]
+
+        # Live CUDA end-to-end verification when GPU hardware is visible (e.g., GPU pytest gate)
+        if torch.cuda.is_available():
+            cuda_dev = torch.device("cuda:0")
+            cuda_embeds = torch.randn((1, 4, 5120), device=cuda_dev, dtype=torch.float32)
+            cuda_latents = torch.randn((1, 24, 1, 8, 8), device=cuda_dev, dtype=torch.float32)
+
+            seen_h3_devices: list[tuple[torch.device, torch.device]] = []
+
+            class _CudaSpyTransformer:
+                device = torch.device("cpu")
+                dtype = torch.float32
+                _preset = pipe_h3.transformer._preset
+                _device_id = 0
+                _lib = pipe_h3.transformer._lib
+                pdd_steps = 6
+                pdd_sigmas = pipe_h3.transformer.pdd_sigmas
+
+                def _video_in_channels(self) -> int:
+                    return 24
+
+                def _text_dim(self) -> int:
+                    return 5120
+
+                def _spatial_scale(self) -> int:
+                    return 16
+
+                def _patch_sizes(self) -> tuple[int, int, int]:
+                    return (1, 2, 2)
+
+                def set_sample_sigmas(self, *_a: Any, **_kw: Any) -> None:
+                    pass
+
+                def set_image_conditions(self, *_a: Any, **_kw: Any) -> None:
+                    pass
+
+                def reset_request_state(self) -> None:
+                    pass
+
+                def __call__(
+                    self,
+                    hs: torch.Tensor,
+                    *,
+                    encoder_hidden_states: torch.Tensor,
+                    **_kw: Any,
+                ) -> Any:
+                    seen_h3_devices.append((hs.device, encoder_hidden_states.device))
+                    return SimpleNamespace(sample=torch.zeros_like(hs))
+
+            pipe_cuda_h3 = QuantFuncMiniMaxH3ImagePipeline(
+                transformer=_CudaSpyTransformer(),  # type: ignore[arg-type]
+                vae=cpu_vae,
+            )
+            out_cuda = pipe_cuda_h3(
+                prompt_embeds=cuda_embeds,
+                latents=cuda_latents,
+                width=128,
+                height=128,
+                num_inference_steps=2,
+                output_type="pil",
+            )
+            assert len(out_cuda.images) == 1
+            assert out_cuda.images[0].size == (128, 128)
+            assert len(seen_h3_devices) == 2
+            assert all(hs_d == cuda_dev and enc_d == cuda_dev for hs_d, enc_d in seen_h3_devices)
+
+            # Also verify MOSS-Image with CUDA prompt_embeds & latents keeps CUDA device
+            seen_moss_devices: list[tuple[torch.device, torch.device]] = []
+
+            class _CudaSpyMossTransformer:
+                device = torch.device("cpu")
+                dtype = torch.float32
+                latent_channels = 128
+                _device_id = 0
+                _lib = pipe_moss.transformer._lib
+
+                def _spatial_scale(self) -> int:
+                    return 16
+
+                def reset_request_state(self) -> None:
+                    pass
+
+                def __call__(
+                    self,
+                    hs: torch.Tensor,
+                    *,
+                    encoder_hidden_states: torch.Tensor,
+                    **_kw: Any,
+                ) -> Any:
+                    seen_moss_devices.append((hs.device, encoder_hidden_states.device))
+                    return (torch.zeros_like(hs),)
+
+            pipe_cuda_moss = QuantFuncMOSSImagePipeline(
+                transformer=_CudaSpyMossTransformer(),  # type: ignore[arg-type]
+                scheduler=FlowMatchResMultistepScheduler(num_train_timesteps=1000, shift=5.0),
+            )
+            out_moss_lat = pipe_cuda_moss(
+                prompt_embeds=torch.randn((1, 4, 4096), device=cuda_dev, dtype=torch.float32),
+                latents=torch.randn((1, 128, 4, 4), device=cuda_dev, dtype=torch.float32),
+                width=64,
+                height=64,
+                num_inference_steps=2,
+                guidance_scale=1.0,
+                output_type="latent",
+            )
+            assert out_moss_lat.images.device == cuda_dev
+            assert len(seen_moss_devices) == 2
+            assert all(hs_d == cuda_dev and enc_d == cuda_dev for hs_d, enc_d in seen_moss_devices)
+
+        # Standard CPU fp32 nn.Module VAE (Conv3d with bias, zero internal casts) + bf16 (CUDA on GPU) H3-Image
+        from PIL import Image
+
+        class _StrictCpuFp32ConvVAE(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.enc_conv = torch.nn.Conv3d(
+                    3, 24, kernel_size=(1, 16, 16), stride=(1, 16, 16), bias=True, dtype=torch.float32
+                )
+                self.dec_conv = torch.nn.Conv3d(
+                    24, 3, kernel_size=(1, 1, 1), stride=1, bias=True, dtype=torch.float32
+                )
+                self.config = SimpleNamespace(
+                    pixel_norm_type="imagenet",
+                    latents_mean=[0.0] * 24,
+                    latents_std=[1.0] * 24,
+                    spatial_compression=16,
+                )
+
+            def encode(self, x: torch.Tensor) -> Any:
+                lat = self.enc_conv(x)
+                return SimpleNamespace(latent_dist=SimpleNamespace(mode=lambda: lat))
+
+            def decode(self, z: torch.Tensor, return_dict: bool = False) -> Any:
+                proj = self.dec_conv(z)
+                px = torch.nn.functional.interpolate(
+                    proj[:, :, 0, :, :], scale_factor=16, mode="nearest"
+                ).unsqueeze(2)
+                return (px,) if not return_dict else SimpleNamespace(sample=px)
+
+        eff_bf16_dev = torch.device("cuda:0") if torch.cuda.is_available() else torch.device("cpu")
+        strict_cpu_vae = _StrictCpuFp32ConvVAE()
+        seen_bf16_refs: list[torch.Tensor] = []
+        seen_bf16_steps: list[tuple[torch.device, torch.dtype]] = []
+
+        class _CudaBf16SpyTransformer:
+            device = torch.device("cpu")
+            dtype = torch.bfloat16
+            _preset = pipe_h3.transformer._preset
+            _device_id = 0
+            _lib = pipe_h3.transformer._lib
+            pdd_steps = 6
+            pdd_sigmas = pipe_h3.transformer.pdd_sigmas
+
+            def _video_in_channels(self) -> int:
+                return 24
+
+            def _text_dim(self) -> int:
+                return 5120
+
+            def _spatial_scale(self) -> int:
+                return 16
+
+            def _patch_sizes(self) -> tuple[int, int, int]:
+                return (1, 2, 2)
+
+            def set_sample_sigmas(self, *_a: Any, **_kw: Any) -> None:
+                pass
+
+            def set_image_conditions(self, *, refs: Any = None, **_kw: Any) -> None:
+                if refs:
+                    for entry in refs:
+                        seen_bf16_refs.append(entry["latent"])
+
+            def reset_request_state(self) -> None:
+                pass
+
+            def __call__(
+                self,
+                hs: torch.Tensor,
+                *,
+                encoder_hidden_states: torch.Tensor,
+                **_kw: Any,
+            ) -> Any:
+                seen_bf16_steps.append((hs.device, hs.dtype))
+                assert encoder_hidden_states.device == eff_bf16_dev
+                assert encoder_hidden_states.dtype == torch.bfloat16
+                return SimpleNamespace(sample=torch.zeros_like(hs))
+
+        pipe_bf16_strict = QuantFuncMiniMaxH3ImagePipeline(
+            transformer=_CudaBf16SpyTransformer(),  # type: ignore[arg-type]
+            vae=strict_cpu_vae,
+        )
+        bf16_embeds = torch.randn((1, 4, 5120), device=eff_bf16_dev, dtype=torch.bfloat16)
+
+        t2i_out = pipe_bf16_strict(
+            prompt_embeds=bf16_embeds,
+            width=128,
+            height=128,
+            num_inference_steps=2,
+            output_type="pil",
+        )
+        assert len(t2i_out.images) == 1 and t2i_out.images[0].size == (128, 128)
+        assert seen_bf16_steps == [(eff_bf16_dev, torch.bfloat16), (eff_bf16_dev, torch.bfloat16)]
+
+        ref_pil = Image.new("RGB", (64, 64), color=(140, 90, 50))
+        edit_out = pipe_bf16_strict(
+            prompt_embeds=bf16_embeds,
+            image=ref_pil,
+            width=128,
+            height=128,
+            num_inference_steps=2,
+            output_type="pil",
+        )
+        assert len(edit_out.images) == 1 and edit_out.images[0].size == (128, 128)
+        assert len(seen_bf16_refs) == 1
+        assert seen_bf16_refs[0].device == eff_bf16_dev
+        assert seen_bf16_refs[0].dtype == torch.bfloat16
+    finally:
+        pipe_h3.transformer.close()
+        pipe_moss.transformer.close()

@@ -1,0 +1,48 @@
+{
+  "arch": "moss_image",
+  "display_name": "MOSS-Image",
+  "modality": "image",
+  "vae_scale_factors": [1, 16, 16],
+  "spatial_compression": 16,
+  "temporal_compression": 1,
+  "default_quality_ratio": 1.0,
+  "audio_latent_channels": 0,
+  "audio_mel_bins": 0,
+  "audio_stereo_channels": 0,
+  "frame_grid": null,
+  "default_fps": null,
+  "detect_priority": 10,
+  "min_engine_version": "0.0.25",
+  "pipeline_classes": [
+    "MOSSImagePipeline",
+    "MossImagePipeline"
+  ],
+  "transformer_classes": [
+    "MOSSImageTransformer2DModel",
+    "MossImageTransformer2DModel"
+  ],
+  "file_hints": [
+    "*moss*image*convrot*",
+    "*moss*image*w4a8*",
+    "*moss*image*a8w4*",
+    "*moss*image*mixed*",
+    "*moss*image*quantfunc*",
+    "*moss*image*nvfp4*",
+    "*moss*img*convrot*",
+    "*moss*img*w4a8*",
+    "*moss*img*a8w4*",
+    "*moss*img*mixed*",
+    "*moss*img*quantfunc*",
+    "*moss*img*nvfp4*"
+  ],
+  "exclude_file_hints": [
+    "*vae*",
+    "*text_encoder*",
+    "*qwen35*",
+    "*clip*"
+  ],
+  "tensor_hints": [
+    "shared_block_modulation.weight",
+    "video_head_modulation.weight"
+  ]
+}

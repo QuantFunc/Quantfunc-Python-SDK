@@ -43,6 +43,16 @@ from quantfunc.pipelines.minimax_h3 import (
     make_minimax_h3_two_stage_stages,
     reuse_h3_stage2_conditioning,
 )
+from quantfunc.pipelines.minimax_h3_image import (
+    QuantFuncMiniMaxH3ImagePipeline,
+    build_h3_image_sigmas,
+    load_minimax_h3_image_pipeline,
+)
+from quantfunc.pipelines.moss_image import (
+    QuantFuncMOSSImagePipeline,
+    build_moss_image_sigmas,
+    load_moss_image_pipeline,
+)
 from quantfunc.pipelines.qwenimage21 import encode_qwen3_vl_pre_norm, load_qwenimage21_pipeline
 from quantfunc.pipelines.serving import ServingPipeline
 
@@ -58,6 +68,8 @@ __all__ = [
     "LTX25_STAGE2_SIGMAS",
     "LTX2NeuralLatentUpscaler",
     "MiniMaxH3NeuralLatentUpscaler",
+    "QuantFuncMOSSImagePipeline",
+    "QuantFuncMiniMaxH3ImagePipeline",
     "ServingHTTPController",
     "ServingPipeline",
     "VIDEO_ASPECT_RATIOS",
@@ -65,6 +77,8 @@ __all__ = [
     "VideoResolution",
     "build_app",
     "build_h3_flex_sigmas",
+    "build_h3_image_sigmas",
+    "build_moss_image_sigmas",
     "build_stdlib_server",
     "clear_h3_upscaler_cache",
     "encode_h3_image_latent",
@@ -73,7 +87,9 @@ __all__ = [
     "export_av_mp4",
     "load_krea2_pipeline",
     "load_ltx25_pipeline",
+    "load_minimax_h3_image_pipeline",
     "load_minimax_h3_pipeline",
+    "load_moss_image_pipeline",
     "load_qwenimage21_pipeline",
     "make_krea2_two_stage_stages",
     "make_ltx25_two_stage_stages",

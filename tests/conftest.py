@@ -30,6 +30,7 @@ from quantfunc.native.capi import (  # noqa: E402
     QF_ERR_AUTH,
     QF_ERR_BUSY,
     QF_ERR_INVALID_ARG,
+    QF_ERR_UNSUPPORTED,
     QF_MAX_STEP_REF_AREA,
     QF_MAX_STEP_REFS,
     QF_OK,
@@ -62,9 +63,33 @@ _DTYPE_ITEMSIZE: dict[int, int] = {
     QF_DTYPE_FP8_E4M3: 1,
 }
 
-_VALID_MODEL_ARCHES = frozenset({"auto", "krea2", "qwenimage21", "ltx25", "minimax_h3"})
+_TRACK2_MODEL_ARCHES = frozenset({"minimax_h3_image", "moss_image"})
+_VALID_MODEL_ARCHES = frozenset(
+    {"auto", "krea2", "qwenimage21", "ltx25", "minimax_h3", "minimax_h3_image", "moss_image"}
+)
+_IMAGE_ONLY_MODEL_ARCHES = frozenset({"krea2", "qwenimage21", "minimax_h3_image", "moss_image"})
+_AUDIO_REJECTED_MODEL_ARCHES = frozenset({"minimax_h3_image", "moss_image"})
 _VALID_OFFLOAD_MODES = frozenset({"auto", "resident", "block_offload"})
 _VALID_ATTN_BACKENDS = frozenset({"auto", "int8", "int4_pv8", "i4xi8", "int4", "fp16"})
+
+_TRACK2_IMAGE_SESSION_KEYS = frozenset(
+    {"sample_sigmas", "rope_options", "ref_latents_method", "context_attention_biases"}
+)
+_MAX_SAMPLE_SIGMAS_LEN = 1024
+_ROPE_OPTIONS_SUBKEYS = frozenset({"scale_x", "scale_y", "shift_t", "shift_y", "shift_x"})
+_ROPE_SCALE_MIN_F32 = struct.unpack("<f", struct.pack("<f", 1e-3))[0]
+_ROPE_SCALE_MAX_F32 = struct.unpack("<f", struct.pack("<f", 1e3))[0]
+_REF_LATENTS_METHODS = frozenset(
+    {"index_timestep_zero_isolated", "index_timestep_zero_text_start", "index_timestep_zero", "index"}
+)
+_MAX_CONTEXT_BIAS_ENTRIES = 16
+_MAX_CONTEXT_BIAS_LEN = 4096
+_CONTEXT_BIAS_KEYS = frozenset({"cfg_context_key", "bias"})
+_QF_UINT64_MAX = (1 << 64) - 1
+_MOSS_LATENT_CHANNELS = 128
+_MOSS_ALLOWED_IN_CHANNELS = frozenset({128, 256, 384, 512})
+_H3_IMAGE_LATENT_CHANNELS = 24
+_STEP_REFS_SUPPORTED_ARCHES = frozenset({"qwenimage21", "moss_image"})
 
 
 def _deref(arg: Any) -> Any:
@@ -94,7 +119,38 @@ def _decode_cstr(val: Any) -> str:
     return str(val)
 
 
+def _reject_json_constant(val: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant {val!r} is forbidden")
+
+
+def _to_f32_finite(val: Any) -> float | None:
+    """Convert int/float (excluding bool) to IEEE-754 float32, returning None on overflow/non-finite."""
+    if isinstance(val, bool) or not isinstance(val, int | float):
+        return None
+    try:
+        d = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(d):
+        return None
+    try:
+        packed = struct.pack("<f", d)
+    except OverflowError:
+        return None
+    f32 = struct.unpack("<f", packed)[0]
+    return f32 if math.isfinite(f32) else None
+
+
+def _output_dims_for_step(model_arch: str, dims: list[int]) -> list[int]:
+    """Compute velocity_out tensor shape from validated latent_in dims for the active model_arch."""
+    if model_arch == "moss_image":
+        return [dims[0], _MOSS_LATENT_CHANNELS, dims[2], dims[3]]
+    return dims
+
+
 def _json_depth(obj: Any, depth: int = 0) -> int:
+    if depth > MAX_API_JSON_DEPTH:
+        return depth
     if isinstance(obj, dict):
         if not obj:
             return depth + 1
@@ -198,6 +254,8 @@ class FakeQFLib:
         estimate_min_offload_bytes: int = 2 * (1 << 30),
         estimate_working_floor_bytes: int = 512 * (1 << 20),
         estimate_recommended_offload_mode: int = 0,
+        legacy_v0024: bool = False,
+        engine_version: tuple[int, int, int] | None = None,
     ) -> None:
         self.busy_once: bool = bool(busy_once)
         self.fail_status: int | None = fail_status
@@ -208,6 +266,12 @@ class FakeQFLib:
         self.estimate_min_offload_bytes: int = int(estimate_min_offload_bytes)
         self.estimate_working_floor_bytes: int = int(estimate_working_floor_bytes)
         self.estimate_recommended_offload_mode: int = int(estimate_recommended_offload_mode)
+        self.legacy_v0024: bool = bool(legacy_v0024)
+        self._qf_engine_version: tuple[int, int, int] | None = (
+            (int(engine_version[0]), int(engine_version[1]), int(engine_version[2]))
+            if engine_version is not None
+            else None
+        )
 
         self.resident_bytes: int = 0
         self.log_level: int = 3
@@ -338,7 +402,7 @@ class FakeQFLib:
         if len(raw_bytes) > MAX_CREATE_JSON_BYTES:
             return None, QF_ERR_INVALID_ARG, "config_json exceeds 256 KiB limit"
         try:
-            parsed = json.loads(raw_bytes.decode("utf-8"))
+            parsed = json.loads(raw_bytes.decode("utf-8"), parse_constant=_reject_json_constant)
         except Exception as exc:  # noqa: BLE001
             return None, QF_ERR_INVALID_ARG, f"config_json parse error: {exc}"
         if not isinstance(parsed, dict):
@@ -351,8 +415,15 @@ class FakeQFLib:
         for k, v in parsed.items():
             if k not in CREATE_CONFIG_ALLOWLIST:
                 return None, QF_ERR_INVALID_ARG, f"disallowed config_json key: {k}"
-            if k == "model_arch" and v not in _VALID_MODEL_ARCHES:
-                return None, QF_ERR_INVALID_ARG, f"unsupported config_json.model_arch: {v}"
+            if k == "model_arch":
+                if v not in _VALID_MODEL_ARCHES:
+                    return None, QF_ERR_INVALID_ARG, f"unsupported config_json.model_arch: {v}"
+                if self.legacy_v0024 and v in _TRACK2_MODEL_ARCHES:
+                    return (
+                        None,
+                        QF_ERR_UNSUPPORTED,
+                        f"unsupported config_json.model_arch on v0.0.24 engine: {v}",
+                    )
             if k == "offload_mode" and v not in _VALID_OFFLOAD_MODES:
                 return None, QF_ERR_INVALID_ARG, f"invalid config_json.offload_mode: {v}"
             if k == "attention_backend" and v not in _VALID_ATTN_BACKENDS:
@@ -505,6 +576,10 @@ class FakeQFLib:
 
     # ── 21..25: Session & Denoise Steps ──
 
+    def _session_arch(self, sess_rec: dict[str, Any]) -> str:
+        xfm_rec = self._live_xfms.get(sess_rec["xfm"])
+        return str(xfm_rec["model_arch"]) if xfm_rec is not None else "auto"
+
     def _validate_session_json(
         self,
         raw_json: Any,
@@ -516,19 +591,24 @@ class FakeQFLib:
         if len(raw_bytes) > MAX_SESSION_JSON_BYTES:
             return None, QF_ERR_INVALID_ARG, "options_json exceeds 1 MiB limit"
         try:
-            parsed = json.loads(raw_bytes.decode("utf-8"))
+            parsed = json.loads(raw_bytes.decode("utf-8"), parse_constant=_reject_json_constant)
         except Exception as exc:  # noqa: BLE001
             return None, QF_ERR_INVALID_ARG, f"options_json parse error: {exc}"
         if not isinstance(parsed, dict):
             return None, QF_ERR_INVALID_ARG, "options_json must be a JSON object"
         if _json_depth(parsed) > MAX_API_JSON_DEPTH:
             return None, QF_ERR_INVALID_ARG, "options_json exceeds max depth 16"
+        allowed_keys = (
+            (SESSION_OPTIONS_ALLOWLIST - _TRACK2_IMAGE_SESSION_KEYS)
+            if self.legacy_v0024
+            else (SESSION_OPTIONS_ALLOWLIST | _TRACK2_IMAGE_SESSION_KEYS)
+        )
         for k, v in parsed.items():
             if k in REJECTED_LEGACY_OPTION_KEYS:
                 return None, QF_ERR_INVALID_ARG, f"removed legacy option key: {k}"
-            if k not in SESSION_OPTIONS_ALLOWLIST:
+            if k not in allowed_keys:
                 return None, QF_ERR_INVALID_ARG, f"unknown options_json key: {k}"
-            if k == "audio_dims" and model_arch in ("krea2", "qwenimage21"):
+            if k == "audio_dims" and model_arch in _IMAGE_ONLY_MODEL_ARCHES:
                 return None, QF_ERR_INVALID_ARG, f"audio_dims refused on image-only model: {model_arch}"
             if k == "sparse" and v is not None:
                 if not isinstance(v, dict):
@@ -537,10 +617,13 @@ class FakeQFLib:
                     if sk not in SPARSE_SUBKEY_ALLOWLIST:
                         return None, QF_ERR_INVALID_ARG, f"unknown sparse key: {sk}"
             if k in ("av_sigma_shift_video", "av_sigma_shift_audio"):
-                if not isinstance(v, int | float) or isinstance(v, bool) or not math.isfinite(v) or v < 0:
+                vf = _to_f32_finite(v)
+                if vf is None or vf < 0.0:
                     return None, QF_ERR_INVALID_ARG, f"invalid {k}"
-            if k in ("audio_ref_step_gating", "audio_cond_noise_aug") and model_arch == "minimax_h3_image":
-                return None, QF_ERR_INVALID_ARG, f"{k} refused on minimax_h3_image"
+            if k in ("audio_ref_step_gating", "audio_cond_noise_aug", "audio_frame_t_scales") and (
+                model_arch in _AUDIO_REJECTED_MODEL_ARCHES
+            ):
+                return None, QF_ERR_INVALID_ARG, f"{k} refused on {model_arch}"
             if k == "audio_ref_step_gating" and not isinstance(v, bool):
                 return None, QF_ERR_INVALID_ARG, "audio_ref_step_gating must be boolean"
             if k == "audio_cond_noise_aug":
@@ -552,6 +635,87 @@ class FakeQFLib:
                     return None, QF_ERR_INVALID_ARG, f"invalid audio_cond_noise_aug: {v!r}"
                 if not math.isfinite(vf) or not (0.0 <= vf <= 1.0):
                     return None, QF_ERR_INVALID_ARG, f"invalid audio_cond_noise_aug: {v!r}"
+            if k == "av_conds":
+                if model_arch == "moss_image":
+                    return None, QF_ERR_INVALID_ARG, "av_conds refused on moss_image"
+                if not isinstance(v, list):
+                    return None, QF_ERR_INVALID_ARG, "av_conds must be an array"
+                if model_arch == "minimax_h3_image":
+                    for item in v:
+                        if not isinstance(item, dict) or item.get("kind") != "image":
+                            return None, QF_ERR_INVALID_ARG, "minimax_h3_image av_conds only allows kind=='image'"
+                        if any(ak in item for ak in ("audio_latent_ptr", "audio_latent_dims", "audio_latent_dtype")):
+                            return None, QF_ERR_INVALID_ARG, "minimax_h3_image av_conds refuses audio_latent fields"
+            if k == "text_vision_row_ranges" and model_arch == "moss_image":
+                return None, QF_ERR_INVALID_ARG, "text_vision_row_ranges refused on moss_image"
+            if k == "sample_sigmas":
+                if model_arch not in ("minimax_h3", "minimax_h3_image"):
+                    return None, QF_ERR_INVALID_ARG, "sample_sigmas is only allowed on minimax_h3/minimax_h3_image"
+                if not isinstance(v, list) or not (2 <= len(v) <= _MAX_SAMPLE_SIGMAS_LEN):
+                    return None, QF_ERR_INVALID_ARG, "sample_sigmas must be array of 2..1024 numbers"
+                prev_f32: float | None = None
+                for el in v:
+                    f32 = _to_f32_finite(el)
+                    if f32 is None or f32 < 0.0:
+                        return None, QF_ERR_INVALID_ARG, "sample_sigmas element must be finite >= 0"
+                    if prev_f32 is not None and prev_f32 < f32:
+                        return None, QF_ERR_INVALID_ARG, "sample_sigmas must be non-increasing"
+                    prev_f32 = f32
+            if k == "rope_options":
+                if model_arch != "moss_image":
+                    return None, QF_ERR_INVALID_ARG, "rope_options is only allowed on moss_image"
+                if not isinstance(v, dict):
+                    return None, QF_ERR_INVALID_ARG, "rope_options must be JSON object"
+                for rk, rv in v.items():
+                    if rk not in _ROPE_OPTIONS_SUBKEYS:
+                        return None, QF_ERR_INVALID_ARG, f"unknown rope_options key: {rk}"
+                    f32 = _to_f32_finite(rv)
+                    if f32 is None:
+                        return None, QF_ERR_INVALID_ARG, f"rope_options.{rk} value must be finite float32"
+                    if rk in ("scale_x", "scale_y") and f32 != 0.0 and (
+                        f32 < _ROPE_SCALE_MIN_F32 or f32 > _ROPE_SCALE_MAX_F32
+                    ):
+                        return None, QF_ERR_INVALID_ARG, f"rope_options.{rk} must be 0 or in [1e-3, 1e3]"
+            if k == "ref_latents_method":
+                if model_arch != "moss_image":
+                    return None, QF_ERR_INVALID_ARG, "ref_latents_method is only allowed on moss_image"
+                if not isinstance(v, str):
+                    return None, QF_ERR_INVALID_ARG, "ref_latents_method must be string"
+                if v not in _REF_LATENTS_METHODS:
+                    return None, QF_ERR_INVALID_ARG, f"unsupported ref_latents_method: {v}"
+            if k == "context_attention_biases":
+                if model_arch != "moss_image":
+                    return None, QF_ERR_INVALID_ARG, "context_attention_biases is only allowed on moss_image"
+                if not isinstance(v, list) or len(v) > _MAX_CONTEXT_BIAS_ENTRIES:
+                    return None, QF_ERR_INVALID_ARG, "context_attention_biases must be array of <= 16 entries"
+                seen_keys: set[int] = set()
+                for item in v:
+                    if not isinstance(item, dict) or set(item.keys()) != _CONTEXT_BIAS_KEYS:
+                        return (
+                            None,
+                            QF_ERR_INVALID_ARG,
+                            "context_attention_biases item must be object with exact keys {cfg_context_key, bias}",
+                        )
+                    ck = item["cfg_context_key"]
+                    if isinstance(ck, bool) or not isinstance(ck, int) or ck < 0 or ck > _QF_UINT64_MAX:
+                        return None, QF_ERR_INVALID_ARG, "context_attention_biases.cfg_context_key must be uint64"
+                    if ck in seen_keys:
+                        return None, QF_ERR_INVALID_ARG, "duplicate cfg_context_key in context_attention_biases"
+                    seen_keys.add(ck)
+                    bias = item["bias"]
+                    if not isinstance(bias, list) or not (1 <= len(bias) <= _MAX_CONTEXT_BIAS_LEN):
+                        return (
+                            None,
+                            QF_ERR_INVALID_ARG,
+                            "context_attention_biases.bias must be array of 1..4096 numbers",
+                        )
+                    for el in bias:
+                        if _to_f32_finite(el) is None:
+                            return (
+                                None,
+                                QF_ERR_INVALID_ARG,
+                                "context_attention_biases.bias element must be finite float32",
+                            )
         return parsed, QF_OK, ""
 
     def _qf_xfm_session_begin(self, xfm: Any, params_ptr: Any, out_session_ptr: Any) -> int:
@@ -577,6 +741,15 @@ class FakeQFLib:
         if st != QF_OK or opts is None:
             return self._fail(st, err)
 
+        context_biases: dict[int, list[float]] = {}
+        raw_biases = opts.get("context_attention_biases")
+        if isinstance(raw_biases, list):
+            for entry in raw_biases:
+                ck = int(entry["cfg_context_key"])
+                context_biases[ck] = [
+                    f32 for el in entry["bias"] if (f32 := _to_f32_finite(el)) is not None
+                ]
+
         self._next_session_id += 1
         sid = self._next_session_id
         sess_rec = {
@@ -589,6 +762,7 @@ class FakeQFLib:
             "cond_dtype": int(params.cond_dtype),
             "producer_stream": int(params.producer_stream),
             "options": dict(opts),
+            "context_biases": context_biases,
             "ended": False,
         }
         self._active_sessions[sid] = sess_rec
@@ -617,11 +791,28 @@ class FakeQFLib:
         dims = _parse_dims(base.dims, 5)
         if dims is None:
             return None, QF_ERR_INVALID_ARG, "step: invalid latent dims"
-        numel = math.prod(dims)
+        model_arch = self._session_arch(sess_rec)
+        if model_arch == "moss_image":
+            if len(dims) != 4 or dims[0] != 1 or dims[1] not in _MOSS_ALLOWED_IN_CHANNELS:
+                return (
+                    None,
+                    QF_ERR_INVALID_ARG,
+                    f"step: moss_image latent_in must be [1, 128|256|384|512, H, W], got {dims}",
+                )
+        elif model_arch == "minimax_h3_image":
+            if len(dims) != 5 or dims[0] != 1 or dims[1] != _H3_IMAGE_LATENT_CHANNELS or dims[2] != 1:
+                return (
+                    None,
+                    QF_ERR_INVALID_ARG,
+                    f"step: minimax_h3_image latent_in must be [1, 24, 1, H, W], got {dims}",
+                )
+
+        out_dims = _output_dims_for_step(model_arch, dims)
+        out_numel = math.prod(out_dims)
         itemsize = _DTYPE_ITEMSIZE.get(int(base.dtype))
         if itemsize is None:
             return None, QF_ERR_INVALID_ARG, f"step: unsupported dtype {base.dtype}"
-        if int(base.velocity_out_capacity) < numel * itemsize:
+        if int(base.velocity_out_capacity) < out_numel * itemsize:
             return None, QF_ERR_INVALID_ARG, "step: velocity_out_capacity too small"
         if _ptr_int(base.latent_in) == 0 or _ptr_int(base.velocity_out) == 0:
             return None, QF_ERR_INVALID_ARG, "step: null latent_in or velocity_out"
@@ -640,6 +831,16 @@ class FakeQFLib:
             if _ptr_int(base.context) != 0 or any(d != 0 for d in c_dims):
                 return None, QF_ERR_INVALID_ARG, "step: unexpected context when max_context_dims is zero"
 
+        context_biases = sess_rec.get("context_biases") or {}
+        if context_biases:
+            bias = context_biases.get(int(base.cfg_context_key))
+            if bias is not None and (not expect_ctx or len(bias) != c_dims[1]):
+                return (
+                    None,
+                    QF_ERR_INVALID_ARG,
+                    "step: context_attention_bias length does not match context_dims[1]",
+                )
+
         return dims, QF_OK, ""
 
     def _qf_xfm_step(self, session: Any, params_ptr: Any) -> int:
@@ -651,10 +852,12 @@ class FakeQFLib:
         dims, st, err = self._validate_base_step(sess_rec, params)
         if st != QF_OK or dims is None:
             return self._fail(st, err)
+        model_arch = self._session_arch(sess_rec)
+        out_dims = _output_dims_for_step(model_arch, dims)
         _echo_cpu_buffer(
             _ptr_int(params.latent_in),
             _ptr_int(params.velocity_out),
-            math.prod(dims),
+            math.prod(out_dims),
             int(params.dtype),
             self.echo_scale,
         )
@@ -683,6 +886,12 @@ class FakeQFLib:
             return self._fail(QF_ERR_INVALID_ARG, "qf_xfm_step_av: invalid or closed session")
         if int(params.struct_size) != ctypes.sizeof(QFStepAvParams):
             return self._fail(QF_ERR_INVALID_ARG, "qf_xfm_step_av: struct_size mismatch")
+        model_arch = self._session_arch(sess_rec)
+        if model_arch in _IMAGE_ONLY_MODEL_ARCHES:
+            return self._fail(
+                QF_ERR_UNSUPPORTED,
+                f"qf_xfm_step_av unsupported on image model: {model_arch}",
+            )
         dims, st, err = self._validate_base_step(sess_rec, params.base)
         if st != QF_OK or dims is None:
             return self._fail(st, err)
@@ -743,13 +952,20 @@ class FakeQFLib:
             return self._fail(QF_ERR_INVALID_ARG, "qf_xfm_step_refs: invalid or closed session")
         if int(params.struct_size) != ctypes.sizeof(QFStepRefsParams):
             return self._fail(QF_ERR_INVALID_ARG, "qf_xfm_step_refs: struct_size mismatch")
+        model_arch = self._session_arch(sess_rec)
+        if model_arch not in _STEP_REFS_SUPPORTED_ARCHES:
+            return self._fail(
+                QF_ERR_UNSUPPORTED,
+                f"qf_xfm_step_refs unsupported on model: {model_arch}",
+            )
+        is_moss_refs = model_arch == "moss_image"
         dims, st, err = self._validate_base_step(sess_rec, params.base)
         if st != QF_OK or dims is None:
             return self._fail(st, err)
         nrefs = int(params.num_refs)
         if not 1 <= nrefs <= QF_MAX_STEP_REFS:
             return self._fail(QF_ERR_INVALID_ARG, f"qf_xfm_step_refs: num_refs {nrefs} out of [1, {QF_MAX_STEP_REFS}]")
-        if not params.ref_latents or not params.ref_dims or not params.image_slots:
+        if not params.ref_latents or not params.ref_dims or (not is_moss_refs and not params.image_slots):
             return self._fail(QF_ERR_INVALID_ARG, "qf_xfm_step_refs: null ref_latents/ref_dims/image_slots")
 
         txt_len = int(params.base.context_dims[1])
@@ -757,6 +973,7 @@ class FakeQFLib:
         slots_list: list[int] = []
         total_area = 0
         prev_slot = 0
+        has_slots = bool(params.image_slots)
         for i in range(nrefs):
             rptr = _ptr_int(params.ref_latents[i])
             if rptr == 0:
@@ -764,20 +981,34 @@ class FakeQFLib:
             rd = [int(params.ref_dims[4 * i + j]) for j in range(4)]
             if rd[0] != 1 or any(v <= 0 for v in rd):
                 return self._fail(QF_ERR_INVALID_ARG, f"qf_xfm_step_refs: invalid ref_dims[{i}]={rd}")
+            if is_moss_refs and rd[1] != dims[1]:
+                return self._fail(
+                    QF_ERR_INVALID_ARG,
+                    f"qf_xfm_step_refs: moss_image ref_dims[{i}][1]={rd[1]} must equal in_channels={dims[1]}",
+                )
             total_area += rd[2] * rd[3]
             if total_area > QF_MAX_STEP_REF_AREA:
                 return self._fail(QF_ERR_INVALID_ARG, "qf_xfm_step_refs: total ref area exceeds 2^24")
-            slot = int(params.image_slots[i])
-            if slot < prev_slot or slot > txt_len:
-                return self._fail(QF_ERR_INVALID_ARG, f"qf_xfm_step_refs: invalid image_slot {slot}")
-            prev_slot = slot
+            if is_moss_refs:
+                slot = int(params.image_slots[i]) if has_slots else 0
+                if slot != 0:
+                    return self._fail(
+                        QF_ERR_INVALID_ARG,
+                        f"qf_xfm_step_refs: moss_image image_slots must be null or all 0, got {slot}",
+                    )
+            else:
+                slot = int(params.image_slots[i])
+                if slot < prev_slot or slot > txt_len:
+                    return self._fail(QF_ERR_INVALID_ARG, f"qf_xfm_step_refs: invalid image_slot {slot}")
+                prev_slot = slot
             ref_dims_list.append(rd)
             slots_list.append(slot)
 
+        out_dims = _output_dims_for_step(model_arch, dims)
         _echo_cpu_buffer(
             _ptr_int(params.base.latent_in),
             _ptr_int(params.base.velocity_out),
-            math.prod(dims),
+            math.prod(out_dims),
             int(params.base.dtype),
             self.echo_scale,
         )
