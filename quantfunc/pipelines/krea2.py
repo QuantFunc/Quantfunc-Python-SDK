@@ -104,12 +104,12 @@ def make_krea2_two_stage_stages(
     height: int = 1024,
     scale_by: float = 1.5,
     stage1_steps: int = 8,
-    stage2_steps: int = 8,
-    denoise: float = 0.55,
+    stage2_steps: int = 3,
+    denoise: float = 0.3,
     stage2_quality_enhance: bool = True,
     guidance_scale: float | None = None,
     output_type: str = "pil",
-    mode: str = "bilinear",
+    mode: str = "nearest-exact",
     canvas_multiple: int = 16,
 ) -> list[StageSpec]:
     """Create a 2-stage Krea-2 generation schedule (base -> upscaled refine)."""

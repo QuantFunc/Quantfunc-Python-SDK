@@ -64,6 +64,97 @@ def build_linear_sigmas(num_steps: int, shift: float = 1.0) -> list[float]:
     return result
 
 
+_MAX_ANCHOR_STEPS: int = 10000
+
+
+def interpolate_anchor_sigmas(
+    num_steps: int,
+    anchors: Sequence[float],
+    *,
+    shift: float = 1.0,
+) -> list[float]:
+    """Interpolate a flow-matching sigma schedule from normalized anchor knots.
+
+    Uses exact integer ``divmod`` knot interpolation across ``anchors`` in
+    ``[0, 1]`` (strictly decreasing), then applies the flow-matching time-shift
+    warp ``(shift * q) / (1 + (shift - 1) * q)``. Returns ``num_steps + 1``
+    strictly decreasing float64 sigma endpoints.
+    """
+    if (
+        isinstance(num_steps, bool)
+        or not isinstance(num_steps, int)
+        or num_steps < 1
+        or num_steps > _MAX_ANCHOR_STEPS
+    ):
+        raise ValueError(
+            f"num_steps must be an int in [1, {_MAX_ANCHOR_STEPS}], got {num_steps!r}."
+        )
+
+    if isinstance(shift, bool) or not isinstance(shift, int | float):
+        raise ValueError(f"shift must be a finite positive float, got {shift!r}.")
+    try:
+        shift_f = float(shift)
+    except OverflowError as exc:
+        raise ValueError(f"shift out of float64 range: {shift!r}.") from exc
+    if not math.isfinite(shift_f) or shift_f <= 0.0:
+        raise ValueError(f"shift must be finite and > 0, got {shift!r}.")
+
+    if (
+        anchors is None
+        or isinstance(anchors, str | bytes | bytearray)
+        or not isinstance(anchors, Sequence)
+        or len(anchors) < 2
+    ):
+        raise ValueError("anchors must be a sequence of at least 2 finite real numbers.")
+
+    anchor_vals: list[float] = []
+    for idx, item in enumerate(anchors):
+        if isinstance(item, bool) or not isinstance(item, int | float):
+            raise ValueError(f"anchors[{idx}] must be a real number, got {item!r}.")
+        try:
+            val = float(item)
+        except OverflowError as exc:
+            raise ValueError(f"anchors[{idx}] out of float64 range: {item!r}.") from exc
+        if not math.isfinite(val) or val < 0.0 or val > 1.0:
+            raise ValueError(f"anchors[{idx}] must be finite and in [0, 1], got {item!r}.")
+        anchor_vals.append(val)
+
+    for idx in range(len(anchor_vals) - 1):
+        if anchor_vals[idx] <= anchor_vals[idx + 1]:
+            raise ValueError(
+                f"anchors must be strictly decreasing, but anchors[{idx}]={anchor_vals[idx]} "
+                f"<= anchors[{idx + 1}]={anchor_vals[idx + 1]}."
+            )
+
+    m = len(anchor_vals) - 1
+    knots: list[float] = []
+    for i in range(num_steps + 1):
+        idx, rem = divmod(i * m, num_steps)
+        if rem == 0:
+            knots.append(anchor_vals[idx])
+        else:
+            frac = rem / num_steps
+            knots.append((1.0 - frac) * anchor_vals[idx] + frac * anchor_vals[idx + 1])
+
+    sigmas: list[float] = []
+    for q in knots:
+        if q <= 0.0:
+            sigma = 0.0
+        elif q >= 1.0:
+            sigma = 1.0
+        else:
+            sigma = (shift_f * q) / (1.0 + (shift_f - 1.0) * q)
+        sigmas.append(float(sigma))
+
+    for idx in range(len(sigmas) - 1):
+        if not (sigmas[idx] > sigmas[idx + 1]):
+            raise ValueError(
+                f"Generated sigmas must be strictly decreasing, but sigmas[{idx}]={sigmas[idx]} "
+                f"<= sigmas[{idx + 1}]={sigmas[idx + 1]}."
+            )
+    return sigmas
+
+
 def split_sigmas(
     sigmas: Sequence[float] | Any,
     split_step: int,

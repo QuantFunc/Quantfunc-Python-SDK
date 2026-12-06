@@ -11,7 +11,7 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
-__version__ = "0.1.3"
+__version__ = "0.1.4"
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # L0: quantfunc.native
@@ -51,6 +51,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "validate_api_key": ("quantfunc.core.config", "validate_api_key"),
     "redact_api_key": ("quantfunc.core.config", "redact_api_key"),
     "save_api_key": ("quantfunc.core.config", "save_api_key"),
+    "clear_api_key": ("quantfunc.core.config", "clear_api_key"),
     "StagedSchedule": ("quantfunc.core.session", "StagedSchedule"),
     "SamplingSession": ("quantfunc.core.session", "SamplingSession"),
     "AutoSessionTracker": ("quantfunc.core.session", "AutoSessionTracker"),
@@ -94,15 +95,23 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "split_sigmas": ("quantfunc.sampling.sigmas", "split_sigmas"),
     "denoise_sigmas": ("quantfunc.sampling.sigmas", "denoise_sigmas"),
     "build_linear_sigmas": ("quantfunc.sampling.sigmas", "build_linear_sigmas"),
+    "interpolate_anchor_sigmas": ("quantfunc.sampling.sigmas", "interpolate_anchor_sigmas"),
     "FlowMatchRenoise": ("quantfunc.sampling.renoise", "FlowMatchRenoise"),
     "FlowMatchResMultistepScheduler": (
         "quantfunc.sampling.res_multistep",
         "FlowMatchResMultistepScheduler",
     ),
+    "bypass_explicit_sigma_shift": (
+        "quantfunc.sampling.res_multistep",
+        "bypass_explicit_sigma_shift",
+    ),
     "use_res_multistep_scheduler": (
         "quantfunc.sampling.res_multistep",
         "use_res_multistep_scheduler",
     ),
+    "FlowMatchLCMScheduler": ("quantfunc.sampling.lcm", "FlowMatchLCMScheduler"),
+    "use_lcm_scheduler": ("quantfunc.sampling.lcm", "use_lcm_scheduler"),
+    "apply_image_cas": ("quantfunc.sampling.postprocess", "apply_image_cas"),
     "LatentUpscaler": ("quantfunc.sampling.upscalers", "LatentUpscaler"),
     "InterpolateLatentUpscaler": ("quantfunc.sampling.upscalers", "InterpolateLatentUpscaler"),
     "video_only_upscaler": ("quantfunc.sampling.upscalers", "video_only_upscaler"),
@@ -115,17 +124,49 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "make_krea2_two_stage_stages": ("quantfunc.pipelines.krea2", "make_krea2_two_stage_stages"),
     "encode_qwen3_vl_pre_norm": ("quantfunc.pipelines.qwenimage21", "encode_qwen3_vl_pre_norm"),
     "load_qwenimage21_pipeline": ("quantfunc.pipelines.qwenimage21", "load_qwenimage21_pipeline"),
+    "LTX25_STAGE1_DISTILLED_SIGMAS": ("quantfunc.pipelines.ltx25", "LTX25_STAGE1_DISTILLED_SIGMAS"),
+    "LTX25_STAGE2_SIGMAS": ("quantfunc.pipelines.ltx25", "LTX25_STAGE2_SIGMAS"),
     "LTX2NeuralLatentUpscaler": ("quantfunc.pipelines.ltx25", "LTX2NeuralLatentUpscaler"),
     "ensure_deterministic_scheduler": ("quantfunc.pipelines.ltx25", "ensure_deterministic_scheduler"),
     "make_ltx25_two_stage_stages": ("quantfunc.pipelines.ltx25", "make_ltx25_two_stage_stages"),
     "load_ltx25_pipeline": ("quantfunc.pipelines.ltx25", "load_ltx25_pipeline"),
+    "H3_LATENTS_MEAN": ("quantfunc.pipelines.h3_upscaler", "H3_LATENTS_MEAN"),
+    "H3_LATENTS_STD": ("quantfunc.pipelines.h3_upscaler", "H3_LATENTS_STD"),
+    "DEFAULT_H3_UPSCALER_REPO": ("quantfunc.pipelines.h3_upscaler", "DEFAULT_H3_UPSCALER_REPO"),
+    "DEFAULT_H3_UPSCALER_SUBFOLDER": (
+        "quantfunc.pipelines.h3_upscaler",
+        "DEFAULT_H3_UPSCALER_SUBFOLDER",
+    ),
+    "DEFAULT_H3_UPSCALER_FILENAME": (
+        "quantfunc.pipelines.h3_upscaler",
+        "DEFAULT_H3_UPSCALER_FILENAME",
+    ),
+    "MiniMaxH3NeuralLatentUpscaler": (
+        "quantfunc.pipelines.h3_upscaler",
+        "MiniMaxH3NeuralLatentUpscaler",
+    ),
+    "resolve_h3_upscaler_path": ("quantfunc.pipelines.h3_upscaler", "resolve_h3_upscaler_path"),
+    "clear_h3_upscaler_cache": ("quantfunc.pipelines.h3_upscaler", "clear_h3_upscaler_cache"),
+    "H3_FLEX_STEP_CHOICES": ("quantfunc.pipelines.minimax_h3", "H3_FLEX_STEP_CHOICES"),
+    "H3_FLEX_SCHEDULES": ("quantfunc.pipelines.minimax_h3", "H3_FLEX_SCHEDULES"),
+    "build_h3_flex_sigmas": ("quantfunc.pipelines.minimax_h3", "build_h3_flex_sigmas"),
+    "encode_h3_image_latent": ("quantfunc.pipelines.minimax_h3", "encode_h3_image_latent"),
     "reuse_h3_stage2_conditioning": ("quantfunc.pipelines.minimax_h3", "reuse_h3_stage2_conditioning"),
     "make_minimax_h3_two_stage_stages": (
         "quantfunc.pipelines.minimax_h3",
         "make_minimax_h3_two_stage_stages",
     ),
     "load_minimax_h3_pipeline": ("quantfunc.pipelines.minimax_h3", "load_minimax_h3_pipeline"),
+    "VIDEO_RESOLUTION_TIERS": ("quantfunc.pipelines.media", "VIDEO_RESOLUTION_TIERS"),
+    "VIDEO_ASPECT_RATIOS": ("quantfunc.pipelines.media", "VIDEO_ASPECT_RATIOS"),
+    "VideoResolution": ("quantfunc.pipelines.media", "VideoResolution"),
+    "resolve_video_resolution": ("quantfunc.pipelines.media", "resolve_video_resolution"),
+    "pil_to_tensor": ("quantfunc.pipelines.media", "pil_to_tensor"),
+    "export_av_mp4": ("quantfunc.pipelines.media", "export_av_mp4"),
     "ServingPipeline": ("quantfunc.pipelines.serving", "ServingPipeline"),
+    "ServingHTTPController": ("quantfunc.pipelines.http_server", "ServingHTTPController"),
+    "build_app": ("quantfunc.pipelines.http_server", "build_app"),
+    "build_stdlib_server": ("quantfunc.pipelines.http_server", "build_stdlib_server"),
 }
 
 _LAZY_SUBMODULES: frozenset[str] = frozenset(

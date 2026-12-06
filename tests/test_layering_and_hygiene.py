@@ -211,9 +211,12 @@ def check_no_real_api_keys(repo_root: Path) -> list[str]:
         repo_root / "quantfunc",
         repo_root / "examples",
         repo_root / "tests",
+        repo_root / "docs",
+        repo_root / "skills",
     ]
     single_files = [
         repo_root / "README.md",
+        repo_root / "README_zh.md",
         repo_root / "SECURITY.md",
         repo_root / "pyproject.toml",
     ]
@@ -303,6 +306,70 @@ def check_examples_ast_and_exports(repo_root: Path) -> list[str]:
     return errors
 
 
+def check_docs_and_skill_hygiene(repo_root: Path) -> list[str]:
+    """Enforce zero internal/out-of-scope terms across docs, skills, code, and examples."""
+    errors: list[str] = []
+    forbidden_everywhere = (
+        ("SVDQ", re.compile(r"svdq", re.IGNORECASE)),
+        ("QuantFuncCloudClient", re.compile(r"QuantFuncCloudClient")),
+    )
+    forbidden_docs_only = (
+        ("SM80/SM90/SM100 marketing", re.compile(r"\bSM(?:80|90|100)\b", re.IGNORECASE)),
+    )
+
+    doc_roots = [repo_root / "docs", repo_root / "skills"]
+    doc_singles = [repo_root / "README.md", repo_root / "README_zh.md"]
+    code_roots = [repo_root / "quantfunc", repo_root / "examples"]
+
+    doc_files: list[Path] = [sf for sf in doc_singles if sf.is_file()]
+    for root in doc_roots:
+        if root.is_dir():
+            doc_files.extend(sorted(p for p in root.rglob("*") if p.is_file()))
+
+    code_files: list[Path] = []
+    for root in code_roots:
+        if root.is_dir():
+            code_files.extend(sorted(p for p in root.rglob("*") if p.is_file()))
+
+    for path in doc_files + code_files:
+        if "__pycache__" in path.parts or path.suffix in (".pyc", ".pyo", ".so", ".dll", ".whl"):
+            continue
+        raw = path.read_bytes()
+        if b"\x00" in raw:
+            continue
+        text = raw.decode("utf-8", errors="replace")
+        rel = path.relative_to(repo_root)
+        for label, pat in forbidden_everywhere:
+            if pat.search(text):
+                errors.append(f"Forbidden term {label!r} found in {rel}")
+        if path in doc_files:
+            for label, pat in forbidden_docs_only:
+                if pat.search(text):
+                    errors.append(f"Out-of-scope term {label!r} found in {rel}")
+
+    network_doc = repo_root / "docs" / "NETWORK.md"
+    if not network_doc.is_file():
+        errors.append("Missing required docs/NETWORK.md")
+    else:
+        net_text = network_doc.read_text(encoding="utf-8")
+        for required_url in (
+            "https://www.modelscope.cn/models/QuantFunc/Plugin/resolve/master",
+            "https://service.quantfunc.com",
+        ):
+            if required_url not in net_text:
+                errors.append(f"docs/NETWORK.md missing required endpoint {required_url!r}")
+
+    skill_doc = repo_root / "skills" / "quantfunc" / "SKILL.md"
+    if not skill_doc.is_file():
+        errors.append("Missing required skills/quantfunc/SKILL.md")
+    else:
+        skill_text = skill_doc.read_text(encoding="utf-8")
+        if "QuantFunc INT4" not in skill_text:
+            errors.append("skills/quantfunc/SKILL.md missing 'QuantFunc INT4' terminology")
+
+    return errors
+
+
 # ── Test 35: Public static gates ────────────────────────────────────────────
 
 
@@ -338,13 +405,19 @@ BLOCKED = (
     "modelscope",
     "fastapi",
     "uvicorn",
+    "pydantic",
+    "av",
+    "imageio_ffmpeg",
+    "PIL",
+    "numpy",
+    "safetensors",
 )
 for mod in BLOCKED:
     sys.modules[mod] = None
 
 import quantfunc
 
-assert quantfunc.__version__ == "0.1.3"
+assert quantfunc.__version__ == "0.1.4"
 assert quantfunc.SPARSE_PROFILES == ("off", "balanced", "quality", "fast")
 for mod in BLOCKED:
     assert sys.modules.get(mod) is None, f"Optional dependency eagerly imported: {mod}"
@@ -359,6 +432,13 @@ ov_prof = quantfunc.RuntimeOverrides.from_dict({"sol": "balanced"})
 assert ov_prof.sol == sol_prof
 for mod in BLOCKED:
     assert sys.modules.get(mod) is None, f"Optional dependency imported by L1 exports: {mod}"
+
+# Accessing quantfunc.pipelines must NOT export GenerateRequest or import optional deps
+import quantfunc.pipelines as qp
+assert not hasattr(qp, "GenerateRequest"), "quantfunc.pipelines must not export GenerateRequest"
+assert callable(qp.build_app) and callable(qp.build_stdlib_server) and callable(qp.export_av_mp4)
+for mod in BLOCKED:
+    assert sys.modules.get(mod) is None, f"Optional dependency imported by quantfunc.pipelines: {mod}"
 """
     env = dict(os.environ)
     env["CUDA_VISIBLE_DEVICES"] = ""
@@ -441,8 +521,13 @@ for mod in BLOCKED:
     )
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
 
-    # (2) Model-agnostic check on both L3a accelerate/serving.py and L4a pipelines/serving.py
-    for rel_path in ("quantfunc/accelerate/serving.py", "quantfunc/pipelines/serving.py"):
+    # (2) Model-agnostic check on L3a accelerate/serving.py and L4a serving/http_server/media
+    for rel_path in (
+        "quantfunc/accelerate/serving.py",
+        "quantfunc/pipelines/serving.py",
+        "quantfunc/pipelines/http_server.py",
+        "quantfunc/pipelines/media.py",
+    ):
         src = (REPO_ROOT / rel_path).read_text(encoding="utf-8")
         tree = ast.parse(src, filename=rel_path)
         for node in ast.walk(tree):
@@ -543,3 +628,99 @@ def test_mutation_m6_static_gates(tmp_path: Path) -> None:
         f"Expected geometry gate failure, got {geom_errs}"
     )
     krea_path.write_text(orig_krea, encoding="utf-8")
+
+
+# ── Row 44-46 & Mutation M12: Version/Packaging Parity & Docs/Skill Hygiene ─
+
+
+def test_version_and_packaging_metadata_parity() -> None:
+    import quantfunc
+
+    assert quantfunc.__version__ == "0.1.4"
+
+    pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    if sys.version_info >= (3, 11):
+        import tomllib
+
+        meta = tomllib.loads(pyproject_text)
+        project = meta["project"]
+        assert project["version"] == "0.1.4"
+        assert "Programming Language :: Python :: 3.13" in project["classifiers"]
+        opt = project["optional-dependencies"]
+        for extra in ("serve", "video", "all"):
+            assert extra in opt and len(opt[extra]) > 0
+        assert set(opt["serve"]).issubset(set(opt["all"]))
+        assert set(opt["video"]).issubset(set(opt["all"]))
+    else:
+        assert 'version = "0.1.4"' in pyproject_text
+        assert "Programming Language :: Python :: 3.13" in pyproject_text
+        for extra in ("serve =", "video =", "all ="):
+            assert extra in pyproject_text
+
+    req_text = (REPO_ROOT / "requirements.txt").read_text(encoding="utf-8")
+    assert "0.1.4" in req_text
+    assert "0.1.2" not in req_text
+    assert "0.1.03" not in req_text
+
+    for doc_name in ("README.md", "README_zh.md"):
+        doc_text = (REPO_ROOT / doc_name).read_text(encoding="utf-8")
+        assert "0.1.4" in doc_text
+        assert "0.1.03" not in doc_text
+
+    skill_text = (REPO_ROOT / "skills" / "quantfunc" / "SKILL.md").read_text(encoding="utf-8")
+    assert "0.1.4" in skill_text
+
+    http_src = (REPO_ROOT / "quantfunc" / "pipelines" / "http_server.py").read_text(encoding="utf-8")
+    assert '"0.1.2"' not in http_src
+    assert '"0.1.3"' not in http_src
+    assert "quantfunc.__version__" in http_src
+
+    # Verify every registered top-level lazy export resolves cleanly
+    for sym in sorted(_extract_top_level_exports(REPO_ROOT)):
+        assert getattr(quantfunc, sym) is not None
+
+
+def test_docs_and_skill_hygiene_and_scope(tmp_path: Path) -> None:
+    assert check_docs_and_skill_hygiene(REPO_ROOT) == []
+
+    # Mutation M12: injecting forbidden terms or L3b docstring model names MUST turn RED!
+    copy_root = tmp_path / "m12_copy"
+    for sub in ("quantfunc", "examples", "docs", "skills"):
+        shutil.copytree(REPO_ROOT / sub, copy_root / sub)
+    for sf in ("README.md", "README_zh.md"):
+        shutil.copy2(REPO_ROOT / sf, copy_root / sf)
+
+    assert check_docs_and_skill_hygiene(copy_root) == []
+    assert check_layering_dag(copy_root) == []
+
+    # M12(a): Injecting SVDQ into skills/quantfunc/SKILL.md -> RED
+    skill_copy = copy_root / "skills" / "quantfunc" / "SKILL.md"
+    orig_skill = skill_copy.read_text(encoding="utf-8")
+    skill_copy.write_text(orig_skill + "\nDo not use SVDQ.\n", encoding="utf-8")
+    errs_svdq = check_docs_and_skill_hygiene(copy_root)
+    assert any("SVDQ" in e for e in errs_svdq), f"Expected SVDQ rejection, got {errs_svdq}"
+    skill_copy.write_text(orig_skill, encoding="utf-8")
+
+    # M12(b): Injecting QuantFuncCloudClient into README.md -> RED
+    readme_copy = copy_root / "README.md"
+    orig_readme = readme_copy.read_text(encoding="utf-8")
+    readme_copy.write_text(orig_readme + "\nSee QuantFuncCloudClient.\n", encoding="utf-8")
+    errs_cloud = check_docs_and_skill_hygiene(copy_root)
+    assert any("QuantFuncCloudClient" in e for e in errs_cloud), f"Expected cloud rejection, got {errs_cloud}"
+
+    # M12(c): Injecting out-of-scope SM90 marketing copy into README.md -> RED
+    readme_copy.write_text(orig_readme + "\nEnterprise SM90 benchmark.\n", encoding="utf-8")
+    errs_sm = check_docs_and_skill_hygiene(copy_root)
+    assert any("SM80/SM90/SM100" in e for e in errs_sm), f"Expected SM90 rejection, got {errs_sm}"
+    readme_copy.write_text(orig_readme, encoding="utf-8")
+
+    # M12(d): Injecting model name inside L3b sampling docstring -> RED
+    sigmas_copy = copy_root / "quantfunc" / "sampling" / "sigmas.py"
+    orig_sigmas = sigmas_copy.read_text(encoding="utf-8")
+    sigmas_copy.write_text(
+        orig_sigmas + '\ndef _doc_leak():\n    """minimax_h3 helper."""\n    return 0\n',
+        encoding="utf-8",
+    )
+    errs_leak = check_layering_dag(copy_root)
+    assert any("Model-name leak" in e for e in errs_leak), f"Expected L3b docstring leak, got {errs_leak}"
+    sigmas_copy.write_text(orig_sigmas, encoding="utf-8")

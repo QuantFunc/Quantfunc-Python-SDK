@@ -1,0 +1,1331 @@
+"""Pure-PyTorch 2D neural latent upscaler for MiniMax-H3 two-stage workflows.
+
+Adapted from LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler (MIT License).
+Zero top-level optional-dependency imports (``huggingface_hub`` and
+``safetensors`` are imported lazily only when resolving/loading checkpoints).
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import os
+import re
+import stat
+import struct
+import threading
+from collections import OrderedDict
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+import torch
+
+from quantfunc.core.config import default_cache_dir
+from quantfunc.sampling.bundle import LatentBundle
+
+_log = logging.getLogger(__name__)
+
+DEFAULT_H3_UPSCALER_REPO: str = "LBH-123-AI/Minimax_h3_latent_Upscaler"
+DEFAULT_H3_UPSCALER_SUBFOLDER: str = "minimax_h3_latent_upscaler_2d_conv_v1"
+DEFAULT_H3_UPSCALER_FILENAME: str = "minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors"
+
+# 24-channel MiniMax-H3 video VAE latent normalization statistics
+H3_LATENTS_MEAN: tuple[float, ...] = (
+    0.858090341091156,
+    -0.9606591463088989,
+    1.0661640167236328,
+    -0.5090325474739075,
+    -0.2727581858634949,
+    -1.3675414323806763,
+    -0.2553254961967468,
+    -0.26907554268836975,
+    -0.5376840829849243,
+    -0.0464097298681736,
+    0.6657370328903198,
+    0.19690127670764923,
+    -0.5460608005523682,
+    -0.4035342037677765,
+    -0.23683024942874908,
+    0.25928452610969543,
+    -0.30133944749832153,
+    0.211341992020607,
+    -1.1206848621368408,
+    0.3581933379173279,
+    -0.04225143790245056,
+    0.2604829967021942,
+    0.22864092886447906,
+    0.7056031823158264,
+)
+
+H3_LATENTS_STD: tuple[float, ...] = (
+    1.2223774194717407,
+    1.2767263650894165,
+    1.68317747116088865,
+    1.7549455165863037,
+    1.5636216402053833,
+    2.194143533706665,
+    0.96531379222869875,
+    1.05698859691619875,
+    0.841948926448822,
+    0.7729952931404114,
+    1.8955937623977661,
+    0.946841835975647,
+    0.7996809482574463,
+    0.44988900423049925,
+    0.7197399735450745,
+    0.69362932443618775,
+    2.961095094680786,
+    2.7694199085235595,
+    3.0496184825897215,
+    2.1088054180145265,
+    3.276226282119751,
+    3.1627357006073,
+    2.28168129920959475,
+    2.6127843856811525,
+)
+
+SHARPNESS_MIN: int = 1
+SHARPNESS_MAX: int = 6
+SHARPNESS_DEFAULT: int = 3
+DEFAULT_CHUNK_FRAMES: int = 32
+_CANVAS_MULTIPLE: int = 32
+_DEFAULT_SPATIAL_COMPRESSION: int = 16
+_MAX_MODEL_CACHE_ENTRIES: int = 1
+_MAX_SAFETENSORS_HEADER_BYTES: int = 64 * 1024 * 1024
+
+_ALLOWED_SAFETENSORS_DTYPES: frozenset[str] = frozenset({"F16", "BF16", "F32", "F8_E4M3", "F8_E5M2"})
+_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
+_IN_BLOCK_RE = re.compile(r"^resizer\.in_blocks\.(\d+)\.")
+_OUT_BLOCK_RE = re.compile(r"^resizer\.out_blocks\.(\d+)\.")
+_NN_CLASS_NAMES: frozenset[str] = frozenset(
+    {"FourierScaleEmbedding2D", "ResBlockEmb", "TemporalConv", "LatentResizer", "VideoLatentResizer"}
+)
+
+_NN_CLASSES: dict[str, type[Any]] | None = None
+_NN_LOCK = threading.Lock()
+_MODEL_CACHE: OrderedDict[tuple[str, int, int, str], Any] = OrderedDict()
+_MODEL_CACHE_LOCK = threading.Lock()
+
+
+def _validate_sharpness(sharpness: Any) -> int:
+    if isinstance(sharpness, bool) or not isinstance(sharpness, int):
+        raise ValueError(
+            f"MiniMax-H3 neural upscaler: sharpness must be an int in "
+            f"[{SHARPNESS_MIN}, {SHARPNESS_MAX}], got {sharpness!r}."
+        )
+    if sharpness < SHARPNESS_MIN or sharpness > SHARPNESS_MAX:
+        raise ValueError(
+            f"MiniMax-H3 neural upscaler: sharpness={sharpness} must be in "
+            f"[{SHARPNESS_MIN}, {SHARPNESS_MAX}]."
+        )
+    return int(sharpness)
+
+
+def _validate_hf_path_part(
+    value: Any,
+    label: str,
+    *,
+    allow_empty: bool = False,
+    require_safetensors: bool = False,
+) -> str:
+    if value is None and allow_empty:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(f"MiniMax-H3 neural upscaler: {label} must be a string, got {type(value).__name__}.")
+    if "\x00" in value:
+        raise ValueError(f"MiniMax-H3 neural upscaler: {label} must not contain NUL bytes.")
+    if value == "":
+        if allow_empty:
+            return ""
+        raise ValueError(f"MiniMax-H3 neural upscaler: {label} must not be empty.")
+    if value != value.strip():
+        raise ValueError(
+            f"MiniMax-H3 neural upscaler: {label} must not have leading/trailing whitespace: {value!r}."
+        )
+    if _DRIVE_PREFIX_RE.match(value) or value.startswith(("/", "\\")) or "\\" in value:
+        raise ValueError(f"MiniMax-H3 neural upscaler: invalid {label}: {value!r}.")
+    parts = value.split("/")
+    for seg in parts:
+        if seg in ("", ".", ".."):
+            raise ValueError(f"MiniMax-H3 neural upscaler: invalid path segment in {label}: {value!r}.")
+    if require_safetensors:
+        base = parts[-1]
+        if not base.lower().endswith(".safetensors"):
+            raise ValueError(
+                f"MiniMax-H3 neural upscaler: {label} must end with '.safetensors', got {value!r}."
+            )
+        stem = base[: -len(".safetensors")]
+        if not stem or not stem.strip():
+            raise ValueError(
+                f"MiniMax-H3 neural upscaler: {label} must have a non-empty stem, got {value!r}."
+            )
+    return value
+
+
+def _assert_regular_file(path: str, label_path: str | None = None) -> os.stat_result:
+    display = label_path if label_path is not None else path
+    if os.path.islink(path) and not os.path.exists(path):
+        raise ValueError(f"MiniMax-H3 neural upscaler: checkpoint path is a broken symlink: {display!r}.")
+    real_path = os.path.realpath(path)
+    if not os.path.exists(real_path):
+        raise FileNotFoundError(f"MiniMax-H3 neural upscaler: checkpoint not found: {display!r}.")
+    try:
+        st = os.stat(real_path)
+    except OSError as exc:
+        raise ValueError(
+            f"MiniMax-H3 neural upscaler: cannot stat checkpoint {display!r}: {exc}."
+        ) from exc
+    if not stat.S_ISREG(st.st_mode) or not os.path.isfile(real_path):
+        raise ValueError(
+            f"MiniMax-H3 neural upscaler: checkpoint path is not a regular file: {display!r}."
+        )
+    return st
+
+
+def _validate_local_safetensors_file(candidate: str) -> Path:
+    if "\x00" in candidate:
+        raise ValueError("MiniMax-H3 neural upscaler: model_path must not contain NUL bytes.")
+    if os.path.islink(candidate) and not os.path.exists(candidate):
+        raise ValueError(f"MiniMax-H3 neural upscaler: broken symlink {candidate!r}.")
+    if os.path.isdir(candidate):
+        raise ValueError(
+            f"MiniMax-H3 neural upscaler: path resolves to a directory, expected a .safetensors file: {candidate!r}."
+        )
+    if not candidate.lower().endswith(".safetensors"):
+        raise ValueError(
+            f"MiniMax-H3 neural upscaler: checkpoint must end with '.safetensors', got {candidate!r}."
+        )
+    base = os.path.basename(candidate)
+    stem = base[: -len(".safetensors")]
+    if not stem or not stem.strip():
+        raise ValueError(
+            f"MiniMax-H3 neural upscaler: checkpoint must have a non-empty filename stem, got {candidate!r}."
+        )
+    _assert_regular_file(candidate, label_path=candidate)
+    return Path(candidate)
+
+
+def _looks_like_hf_repo_id(raw_path: str, was_pathlike: bool) -> bool:
+    if was_pathlike:
+        return False
+    if raw_path.startswith(("/", "\\", ".", "~")) or _DRIVE_PREFIX_RE.match(raw_path):
+        return False
+    if "\\" in raw_path or raw_path.lower().endswith(".safetensors"):
+        return False
+    parts = raw_path.split("/")
+    if len(parts) != 2:
+        return False
+    return all(seg not in ("", ".", "..") for seg in parts)
+
+
+def resolve_h3_upscaler_path(
+    model_path: str | os.PathLike[str] | None = None,
+    *,
+    repo_id: str = DEFAULT_H3_UPSCALER_REPO,
+    subfolder: str = DEFAULT_H3_UPSCALER_SUBFOLDER,
+    filename: str = DEFAULT_H3_UPSCALER_FILENAME,
+    cache_dir: str | os.PathLike[str] | None = None,
+    local_files_only: bool = False,
+) -> Path:
+    """Resolve a local ``.safetensors`` file/directory or download LBH 2D v1 weights from HF Hub."""
+    eff_repo_id = _validate_hf_path_part(repo_id, "repo_id")
+    eff_subfolder = _validate_hf_path_part(subfolder, "subfolder", allow_empty=True)
+    eff_filename = _validate_hf_path_part(filename, "filename", require_safetensors=True)
+
+    if model_path is not None:
+        was_pathlike = isinstance(model_path, os.PathLike)
+        if not isinstance(model_path, str | os.PathLike):
+            raise ValueError(
+                f"MiniMax-H3 neural upscaler: model_path must be a str or PathLike, got {type(model_path).__name__}."
+            )
+        raw_path = os.fspath(model_path)
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            raise ValueError("MiniMax-H3 neural upscaler: model_path must be a non-empty path.")
+        if "\x00" in raw_path:
+            raise ValueError("MiniMax-H3 neural upscaler: model_path must not contain NUL bytes.")
+
+        expanded = os.path.expanduser(raw_path)
+        if os.path.lexists(expanded):
+            if os.path.islink(expanded) and not os.path.exists(expanded):
+                raise ValueError(f"MiniMax-H3 neural upscaler: broken symlink {raw_path!r}.")
+            if os.path.isdir(expanded):
+                candidates = [os.path.join(expanded, eff_filename)]
+                if eff_subfolder:
+                    candidates.append(os.path.join(expanded, eff_subfolder, eff_filename))
+                for cand in candidates:
+                    if os.path.lexists(cand):
+                        return _validate_local_safetensors_file(cand)
+                entries = sorted(
+                    os.path.join(expanded, name)
+                    for name in os.listdir(expanded)
+                    if name.lower().endswith(".safetensors")
+                )
+                if len(entries) == 1:
+                    return _validate_local_safetensors_file(entries[0])
+                if len(entries) > 1:
+                    raise ValueError(
+                        f"MiniMax-H3 neural upscaler: multiple .safetensors files in directory {raw_path!r}; "
+                        f"specify the exact file path or filename."
+                    )
+                raise FileNotFoundError(
+                    f"MiniMax-H3 neural upscaler: no .safetensors checkpoint found in directory {raw_path!r}."
+                )
+            return _validate_local_safetensors_file(expanded)
+
+        if _looks_like_hf_repo_id(raw_path, was_pathlike=was_pathlike):
+            eff_repo_id = _validate_hf_path_part(raw_path, "repo_id")
+        else:
+            if not raw_path.lower().endswith(".safetensors") and "." in os.path.basename(raw_path):
+                raise ValueError(
+                    f"MiniMax-H3 neural upscaler: checkpoint must end with '.safetensors', got {raw_path!r}."
+                )
+            raise FileNotFoundError(
+                f"MiniMax-H3 neural upscaler: local checkpoint not found: {raw_path!r}."
+            )
+
+    if cache_dir is not None:
+        raw_cache = os.fspath(cache_dir)
+        if "\x00" in raw_cache:
+            raise ValueError("MiniMax-H3 neural upscaler: cache_dir must not contain NUL bytes.")
+        eff_cache_dir = Path(os.path.expanduser(raw_cache))
+    else:
+        eff_cache_dir = Path(default_cache_dir()) / "upscalers"
+
+    env_offline = os.environ.get("HF_HUB_OFFLINE", "").strip().lower() in ("1", "true", "yes")
+    eff_local_only = bool(local_files_only or env_offline)
+
+    try:
+        from huggingface_hub import hf_hub_download
+    except ImportError as exc:
+        raise ImportError(
+            "huggingface_hub is required to download MiniMax-H3 neural latent upscaler weights. "
+            "Install with `pip install quantfunc[hf]` or pass a local `model_path`."
+        ) from exc
+
+    dl_kwargs: dict[str, Any] = {
+        "repo_id": eff_repo_id,
+        "filename": eff_filename,
+        "cache_dir": str(eff_cache_dir),
+        "local_files_only": eff_local_only,
+    }
+    if eff_subfolder:
+        dl_kwargs["subfolder"] = eff_subfolder
+
+    downloaded = hf_hub_download(**dl_kwargs)
+    return _validate_local_safetensors_file(str(downloaded))
+
+
+def _read_safetensors_header(path: str) -> dict[str, tuple[str, tuple[int, ...]]]:
+    """Read and validate safetensors JSON header after verifying regular file status."""
+    real_path = os.path.realpath(path)
+    st = _assert_regular_file(real_path, label_path=path)
+    try:
+        with open(real_path, "rb") as fh:
+            fstat = os.fstat(fh.fileno())
+            if not stat.S_ISREG(fstat.st_mode):
+                raise ValueError(
+                    f"MiniMax-H3 neural upscaler: checkpoint is not a regular file: {path!r}."
+                )
+            st_size = int(fstat.st_size)
+            _ = st
+            raw_len = fh.read(8)
+            if len(raw_len) < 8:
+                raise ValueError(
+                    "MiniMax-H3 neural upscaler: truncated safetensors header (< 8 bytes)."
+                )
+            try:
+                header_len = struct.unpack("<Q", raw_len)[0]
+            except struct.error as exc:
+                raise ValueError(
+                    f"MiniMax-H3 neural upscaler: malformed safetensors header length: {exc}."
+                ) from exc
+            if header_len == 0 or header_len > _MAX_SAFETENSORS_HEADER_BYTES:
+                raise ValueError(
+                    f"MiniMax-H3 neural upscaler: invalid safetensors header size {header_len} bytes "
+                    f"(allowed 1..{_MAX_SAFETENSORS_HEADER_BYTES})."
+                )
+            if 8 + header_len > st_size:
+                raise ValueError(
+                    "MiniMax-H3 neural upscaler: safetensors header exceeds file size."
+                )
+            raw_hdr = fh.read(header_len)
+            if len(raw_hdr) != header_len:
+                raise ValueError(
+                    "MiniMax-H3 neural upscaler: incomplete safetensors header read."
+                )
+    except ValueError:
+        raise
+    except OSError as exc:
+        raise ValueError(
+            f"MiniMax-H3 neural upscaler: failed to read safetensors file: {exc}."
+        ) from exc
+
+    try:
+        header = json.loads(raw_hdr.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(
+            f"MiniMax-H3 neural upscaler: corrupt safetensors JSON header: {exc}."
+        ) from exc
+
+    if not isinstance(header, dict):
+        raise ValueError("MiniMax-H3 neural upscaler: safetensors header must be a JSON object.")
+
+    meta: dict[str, tuple[str, tuple[int, ...]]] = {}
+    for key, entry in header.items():
+        if key == "__metadata__":
+            continue
+        if not isinstance(key, str) or not isinstance(entry, dict):
+            raise ValueError(
+                f"MiniMax-H3 neural upscaler: malformed safetensors tensor entry {key!r}."
+            )
+        dtype = entry.get("dtype")
+        if not isinstance(dtype, str) or dtype not in _ALLOWED_SAFETENSORS_DTYPES:
+            raise ValueError(
+                f"MiniMax-H3 neural upscaler: unsupported tensor dtype {dtype!r} for {key!r} "
+                f"(expected one of {sorted(_ALLOWED_SAFETENSORS_DTYPES)})."
+            )
+        shape = entry.get("shape")
+        if not isinstance(shape, list) or not all(
+            isinstance(d, int) and not isinstance(d, bool) and d >= 0 for d in shape
+        ):
+            raise ValueError(
+                f"MiniMax-H3 neural upscaler: malformed tensor shape {shape!r} for {key!r}."
+            )
+        offsets = entry.get("data_offsets")
+        if (
+            not isinstance(offsets, list)
+            or len(offsets) != 2
+            or any(isinstance(o, bool) or not isinstance(o, int) for o in offsets)
+            or offsets[0] < 0
+            or offsets[1] < offsets[0]
+            or 8 + header_len + offsets[1] > st_size
+        ):
+            raise ValueError(
+                f"MiniMax-H3 neural upscaler: invalid data_offsets {offsets!r} for {key!r}."
+            )
+        meta[key] = (dtype, tuple(shape))
+
+    if not meta:
+        raise ValueError("MiniMax-H3 neural upscaler: safetensors file contains no tensors.")
+    return meta
+
+
+def _build_expected_shapes(cfg: dict[str, int]) -> dict[str, tuple[int, ...]]:
+    """Build exact expected key -> shape map for the validated LBH 2D architecture."""
+    in_ch = cfg["in_channels"]
+    ch = cfg["channels"]
+    emb_dim = cfg["embed_dim"]
+    emb_in = 4 * cfg["num_frequencies"] + cfg["tier_dim"]
+    expected: dict[str, tuple[int, ...]] = {
+        "resizer.embed.linear.0.weight": (emb_dim, emb_in),
+        "resizer.embed.linear.0.bias": (emb_dim,),
+        "resizer.embed.linear.2.weight": (emb_dim, emb_dim),
+        "resizer.embed.linear.2.bias": (emb_dim,),
+        "resizer.conv_in.weight": (ch, in_ch, 3, 3),
+        "resizer.conv_in.bias": (ch,),
+        "resizer.norm_out.weight": (ch,),
+        "resizer.norm_out.bias": (ch,),
+        "resizer.conv_out.weight": (in_ch, ch, 3, 3),
+        "resizer.conv_out.bias": (in_ch,),
+    }
+    for prefix, count in (
+        ("resizer.in_blocks", cfg["in_blocks"]),
+        ("resizer.out_blocks", cfg["out_blocks"]),
+    ):
+        for i in range(count):
+            expected[f"{prefix}.{i}.in_layers.0.weight"] = (ch,)
+            expected[f"{prefix}.{i}.in_layers.0.bias"] = (ch,)
+            expected[f"{prefix}.{i}.in_layers.2.weight"] = (ch, ch, 3, 3)
+            expected[f"{prefix}.{i}.in_layers.2.bias"] = (ch,)
+            expected[f"{prefix}.{i}.emb_layers.1.weight"] = (2 * ch, emb_dim)
+            expected[f"{prefix}.{i}.emb_layers.1.bias"] = (2 * ch,)
+            expected[f"{prefix}.{i}.out_norm.weight"] = (ch,)
+            expected[f"{prefix}.{i}.out_norm.bias"] = (ch,)
+            expected[f"{prefix}.{i}.out_layers.2.weight"] = (ch, ch, 3, 3)
+            expected[f"{prefix}.{i}.out_layers.2.bias"] = (ch,)
+    if cfg["temporal_every"] > 0:
+        tk = cfg["temporal_kernel"]
+        for j in (0, 1):
+            expected[f"temporal_blocks.{j}.norm.weight"] = (ch,)
+            expected[f"temporal_blocks.{j}.norm.bias"] = (ch,)
+            expected[f"temporal_blocks.{j}.dwconv.weight"] = (ch, 1, tk, 1, 1)
+            expected[f"temporal_blocks.{j}.dwconv.bias"] = (ch,)
+            expected[f"temporal_blocks.{j}.pwconv.weight"] = (ch, ch, 1, 1, 1)
+            expected[f"temporal_blocks.{j}.pwconv.bias"] = (ch,)
+    return expected
+
+
+def _detect_arch_from_header(
+    header_meta: dict[str, tuple[str, tuple[int, ...]]],
+    expected_in_channels: int | None = None,
+) -> tuple[dict[str, int], str, dict[str, tuple[int, ...]]]:
+    """Validate LBH 2D architecture purely from safetensors header metadata."""
+    if not isinstance(header_meta, dict) or not header_meta:
+        raise ValueError("MiniMax-H3 neural upscaler: empty safetensors header metadata.")
+
+    prefixed = [k for k in header_meta if k.startswith("upscaler.")]
+    if prefixed and len(prefixed) != len(header_meta):
+        raise ValueError(
+            "MiniMax-H3 neural upscaler: checkpoint mixes 'upscaler.'-prefixed and unprefixed keys."
+        )
+    strip_prefix = "upscaler." if prefixed else ""
+
+    shapes: dict[str, tuple[int, ...]] = {}
+    for raw_k, entry in header_meta.items():
+        dtype, shape = entry
+        if dtype not in _ALLOWED_SAFETENSORS_DTYPES:
+            raise ValueError(
+                f"MiniMax-H3 neural upscaler: unsupported tensor dtype {dtype!r} for {raw_k!r}."
+            )
+        shapes[raw_k[len(strip_prefix) :]] = tuple(shape)
+
+    required_core = (
+        "resizer.conv_in.weight",
+        "resizer.conv_in.bias",
+        "resizer.conv_out.weight",
+        "resizer.conv_out.bias",
+        "resizer.norm_out.weight",
+        "resizer.norm_out.bias",
+        "resizer.embed.linear.0.weight",
+        "resizer.embed.linear.0.bias",
+        "resizer.embed.linear.2.weight",
+        "resizer.embed.linear.2.bias",
+    )
+    missing_core = [k for k in required_core if k not in shapes]
+    if missing_core:
+        raise ValueError(
+            f"MiniMax-H3 neural upscaler: incompatible checkpoint (missing required keys: "
+            f"{missing_core[:5]}); expected {DEFAULT_H3_UPSCALER_FILENAME}."
+        )
+
+    cin_shape = shapes["resizer.conv_in.weight"]
+    cout_shape = shapes["resizer.conv_out.weight"]
+    if len(cin_shape) != 4 or len(cout_shape) != 4:
+        raise ValueError(
+            f"MiniMax-H3 neural upscaler: expected 4D conv_in/conv_out weights, "
+            f"got {cin_shape} and {cout_shape}."
+        )
+    channels, in_channels, kh_in, kw_in = cin_shape
+    if (
+        channels <= 0
+        or in_channels <= 0
+        or (kh_in, kw_in) != (3, 3)
+        or cout_shape != (in_channels, channels, 3, 3)
+    ):
+        raise ValueError(
+            f"MiniMax-H3 neural upscaler: incompatible conv_in/conv_out shapes "
+            f"{cin_shape} vs {cout_shape}."
+        )
+    if expected_in_channels is not None and in_channels != expected_in_channels:
+        raise ValueError(
+            f"MiniMax-H3 neural upscaler: checkpoint expects {in_channels} latent channels, "
+            f"got {expected_in_channels}."
+        )
+
+    emb_shape = shapes["resizer.embed.linear.0.weight"]
+    if len(emb_shape) != 2 or emb_shape[0] <= 0 or emb_shape[1] <= 0:
+        raise ValueError(
+            f"MiniMax-H3 neural upscaler: invalid embed.linear.0.weight shape {emb_shape}."
+        )
+    embed_dim, embed_in_dim = emb_shape
+    if embed_in_dim == 96:
+        num_frequencies, tier_dim = 16, 32
+    elif embed_in_dim % 6 == 0 and embed_in_dim % 4 != 0:
+        num_frequencies = embed_in_dim // 6
+        tier_dim = 2 * num_frequencies
+    elif embed_in_dim % 4 == 0:
+        num_frequencies = embed_in_dim // 4
+        tier_dim = 0
+    else:
+        raise ValueError(
+            f"MiniMax-H3 neural upscaler: unsupported embed input width {embed_in_dim}."
+        )
+
+    in_ids: set[int] = set()
+    out_ids: set[int] = set()
+    for k in shapes:
+        m = _IN_BLOCK_RE.match(k)
+        if m:
+            in_ids.add(int(m.group(1)))
+        m = _OUT_BLOCK_RE.match(k)
+        if m:
+            out_ids.add(int(m.group(1)))
+    if not in_ids or in_ids != set(range(len(in_ids))):
+        raise ValueError(
+            f"MiniMax-H3 neural upscaler: non-contiguous or empty resizer.in_blocks indices {sorted(in_ids)}."
+        )
+    if not out_ids or out_ids != set(range(len(out_ids))):
+        raise ValueError(
+            f"MiniMax-H3 neural upscaler: non-contiguous or empty resizer.out_blocks indices {sorted(out_ids)}."
+        )
+
+    has_temporal = any(k.startswith("temporal_blocks.") for k in shapes)
+    if has_temporal:
+        dw0 = shapes.get("temporal_blocks.0.dwconv.weight")
+        dw1 = shapes.get("temporal_blocks.1.dwconv.weight")
+        if dw0 is None or dw1 is None or len(dw0) != 5 or dw0 != dw1:
+            raise ValueError(
+                f"MiniMax-H3 neural upscaler: invalid temporal_blocks dwconv weights ({dw0}, {dw1})."
+            )
+        temporal_kernel = dw0[2]
+        if temporal_kernel < 1 or temporal_kernel % 2 == 0 or dw0 != (channels, 1, temporal_kernel, 1, 1):
+            raise ValueError(
+                f"MiniMax-H3 neural upscaler: invalid temporal kernel shape {dw0} (kernel must be odd >= 1)."
+            )
+        temporal_every = 2
+    else:
+        temporal_every = 0
+        temporal_kernel = 1
+
+    cfg = {
+        "in_channels": in_channels,
+        "channels": channels,
+        "in_blocks": len(in_ids),
+        "out_blocks": len(out_ids),
+        "embed_dim": embed_dim,
+        "num_frequencies": num_frequencies,
+        "tier_dim": tier_dim,
+        "temporal_every": temporal_every,
+        "temporal_kernel": temporal_kernel,
+    }
+    expected = _build_expected_shapes(cfg)
+    missing = sorted(set(expected) - set(shapes))
+    unexpected = sorted(set(shapes) - set(expected))
+    if missing or unexpected:
+        raise ValueError(
+            f"MiniMax-H3 neural upscaler: checkpoint key mismatch "
+            f"(missing={len(missing)} {missing[:4]}, unexpected={len(unexpected)} {unexpected[:4]})."
+        )
+    bad_shapes = [(k, shapes[k], expected[k]) for k in expected if shapes[k] != expected[k]]
+    if bad_shapes:
+        k, got, want = bad_shapes[0]
+        raise ValueError(
+            f"MiniMax-H3 neural upscaler: tensor shape mismatch for {k!r}: got {got}, expected {want}."
+        )
+    return cfg, strip_prefix, expected
+
+
+def _ensure_nn_classes() -> dict[str, type[Any]]:
+    """Lazily define PyTorch nn.Module classes for the LBH 2D v1 latent upscaler."""
+    global _NN_CLASSES
+    if _NN_CLASSES is not None:
+        return _NN_CLASSES
+    with _NN_LOCK:
+        if _NN_CLASSES is not None:
+            return _NN_CLASSES
+        import torch.nn as nn
+        import torch.nn.functional as F
+
+        def _group_norm(ch: int) -> nn.GroupNorm:
+            groups = 32 if (ch >= 32 and ch % 32 == 0) else ch
+            return nn.GroupNorm(groups, ch)
+
+        def _zero_module(module: nn.Module) -> nn.Module:
+            with torch.no_grad():
+                for p in module.parameters():
+                    if not p.is_meta:
+                        p.zero_()
+            return module
+
+        class FourierScaleEmbedding2D(nn.Module):
+            """Dual-axis scale_h/scale_w Fourier embedding with optional 1-based sharpness tier."""
+
+            def __init__(self, embed_dim: int, num_frequencies: int = 16, tier_dim: int = 0) -> None:
+                super().__init__()
+                self.num_frequencies = int(num_frequencies)
+                self.tier_dim = int(tier_dim)
+                in_dim = 4 * self.num_frequencies + self.tier_dim
+                self.linear = nn.Sequential(
+                    nn.Linear(in_dim, embed_dim),
+                    nn.SiLU(),
+                    nn.Linear(embed_dim, embed_dim),
+                )
+                if self.tier_dim > 0 and not self.linear[0].weight.is_meta:
+                    with torch.no_grad():
+                        self.linear[0].weight[:, 4 * self.num_frequencies :].zero_()
+
+            def forward(
+                self,
+                scale_h: float | int | torch.Tensor,
+                scale_w: float | int | torch.Tensor,
+                tier: float | int | torch.Tensor | None = None,
+            ) -> torch.Tensor:
+                dev = self.linear[0].weight.device
+                if isinstance(scale_h, float | int):
+                    scale_h_t = torch.tensor([float(scale_h)], device=dev, dtype=torch.float32)
+                else:
+                    scale_h_t = scale_h.to(device=dev, dtype=torch.float32)
+                if isinstance(scale_w, float | int):
+                    scale_w_t = torch.tensor([float(scale_w)], device=dev, dtype=torch.float32)
+                else:
+                    scale_w_t = scale_w.to(device=dev, dtype=torch.float32)
+                if scale_h_t.dim() == 0:
+                    scale_h_t = scale_h_t.unsqueeze(0)
+                if scale_w_t.dim() == 0:
+                    scale_w_t = scale_w_t.unsqueeze(0)
+
+                freqs = 2.0 ** torch.arange(self.num_frequencies, device=dev, dtype=torch.float32)
+                phase_h = scale_h_t.unsqueeze(1) * freqs.unsqueeze(0)
+                phase_w = scale_w_t.unsqueeze(1) * freqs.unsqueeze(0)
+                emb_h = torch.cat([torch.sin(phase_h), torch.cos(phase_h)], dim=1)
+                emb_w = torch.cat([torch.sin(phase_w), torch.cos(phase_w)], dim=1)
+                emb = torch.cat([emb_h, emb_w], dim=1)
+
+                if self.tier_dim > 0:
+                    if tier is None:
+                        t = torch.ones(scale_h_t.shape[0], device=dev, dtype=torch.float32)
+                    elif isinstance(tier, float | int):
+                        t = torch.full((scale_h_t.shape[0],), float(tier), device=dev, dtype=torch.float32)
+                    else:
+                        t = tier.to(device=dev, dtype=torch.float32)
+                        if t.dim() == 0:
+                            t = t.unsqueeze(0)
+                    t = t - 1.0
+                    tier_freqs = 2.0 ** torch.arange(self.tier_dim // 2, device=dev, dtype=torch.float32)
+                    phase_t = t.unsqueeze(1) * tier_freqs.unsqueeze(0)
+                    emb = torch.cat([emb, torch.sin(phase_t), torch.cos(phase_t)], dim=1)
+
+                return self.linear(emb.to(self.linear[0].weight.dtype))
+
+        class ResBlockEmb(nn.Module):
+            """2D residual block conditioned on scale+sharpness AdaGN embedding."""
+
+            def __init__(self, channels: int, emb_channels: int, out_channels: int | None = None) -> None:
+                super().__init__()
+                self.out_channels = out_channels or channels
+                self.in_layers = nn.Sequential(
+                    _group_norm(channels),
+                    nn.SiLU(),
+                    nn.Conv2d(channels, self.out_channels, 3, padding=1),
+                )
+                self.emb_layers = nn.Sequential(
+                    nn.SiLU(),
+                    nn.Linear(emb_channels, 2 * self.out_channels),
+                )
+                self.out_norm = _group_norm(self.out_channels)
+                self.out_layers = nn.Sequential(
+                    nn.SiLU(),
+                    nn.Identity(),
+                    _zero_module(nn.Conv2d(self.out_channels, self.out_channels, 3, padding=1)),
+                )
+                self.skip: nn.Module = (
+                    nn.Conv2d(channels, self.out_channels, 1)
+                    if self.out_channels != channels
+                    else nn.Identity()
+                )
+
+            def forward(self, x: torch.Tensor, emb: torch.Tensor) -> torch.Tensor:
+                h = self.in_layers(x)
+                emb_out = self.emb_layers(emb).to(h.dtype)
+                while emb_out.ndim < h.ndim:
+                    emb_out = emb_out[..., None]
+                scale, shift = torch.chunk(emb_out, 2, dim=1)
+                h = self.out_norm(h) * (1 + scale) + shift
+                h = self.out_layers(h)
+                return self.skip(x) + h
+
+        class TemporalConv(nn.Module):
+            """Depthwise+pointwise temporal 1D convolution over 5D ``[B, C, T, H, W]`` features."""
+
+            def __init__(self, ch: int, ks: int = 5) -> None:
+                super().__init__()
+                self.norm = _group_norm(ch)
+                self.dwconv = nn.Conv3d(ch, ch, (ks, 1, 1), padding=(ks // 2, 0, 0), groups=ch)
+                self.pwconv = _zero_module(nn.Conv3d(ch, ch, 1))
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                b, c, t, h_dim, w_dim = x.shape
+                h = x.permute(0, 2, 1, 3, 4).reshape(b * t, c, h_dim, w_dim)
+                h = self.norm(h)
+                h = h.reshape(b, t, c, h_dim, w_dim).permute(0, 2, 1, 3, 4)
+                return x + self.pwconv(self.dwconv(F.silu(h)))
+
+        class LatentResizer(nn.Module):
+            """2D LBH v1 latent upscaler backbone."""
+
+            def __init__(
+                self,
+                in_channels: int = 24,
+                in_blocks: int = 12,
+                out_blocks: int = 12,
+                channels: int = 640,
+                embed_dim: int = 128,
+                num_frequencies: int = 16,
+                tier_dim: int = 32,
+            ) -> None:
+                super().__init__()
+                self.tier_dim = int(tier_dim)
+                self.embed = FourierScaleEmbedding2D(embed_dim, num_frequencies, tier_dim=self.tier_dim)
+                self.conv_in = nn.Conv2d(in_channels, channels, 3, padding=1)
+                self.in_blocks = nn.ModuleList(
+                    [ResBlockEmb(channels, embed_dim) for _ in range(in_blocks)]
+                )
+                self.out_blocks = nn.ModuleList(
+                    [ResBlockEmb(channels, embed_dim) for _ in range(out_blocks)]
+                )
+                self.norm_out = _group_norm(channels)
+                self.conv_out = nn.Conv2d(channels, in_channels, 3, padding=1)
+
+            def forward(
+                self,
+                x: torch.Tensor,
+                scale_h: float | None = None,
+                scale_w: float | None = None,
+                target_hw: tuple[int, int] | None = None,
+                tier: float | int | torch.Tensor | None = None,
+            ) -> torch.Tensor:
+                if target_hw is not None:
+                    size = (int(target_hw[0]), int(target_hw[1]))
+                elif scale_h is not None and scale_w is not None:
+                    size = (int(round(x.shape[-2] * scale_h)), int(round(x.shape[-1] * scale_w)))
+                else:
+                    return x
+                if size == (x.shape[-2], x.shape[-1]):
+                    return x
+                eff_scale_h = (size[0] / x.shape[-2]) if scale_h is None else scale_h
+                eff_scale_w = (size[1] / x.shape[-1]) if scale_w is None else scale_w
+
+                emb = self.embed(eff_scale_h, eff_scale_w, tier=tier)
+                emb_exp = emb.expand(x.shape[0], -1)
+                h = self.conv_in(x)
+                for block in self.in_blocks:
+                    h = block(h, emb_exp)
+                h = F.interpolate(h, size=size, mode="bilinear", align_corners=False)
+                for block in self.out_blocks:
+                    h = block(h, emb_exp)
+                return self.conv_out(F.silu(self.norm_out(h)))
+
+        class VideoLatentResizer(nn.Module):
+            """5D video latent upscaler with shared TemporalConv blocks and exact-RF chunking."""
+
+            def __init__(
+                self,
+                in_channels: int = 24,
+                in_blocks: int = 12,
+                out_blocks: int = 12,
+                channels: int = 640,
+                embed_dim: int = 128,
+                num_frequencies: int = 16,
+                tier_dim: int = 32,
+                temporal_every: int = 2,
+                temporal_kernel: int = 5,
+            ) -> None:
+                super().__init__()
+                self.resizer = LatentResizer(
+                    in_channels=in_channels,
+                    in_blocks=in_blocks,
+                    out_blocks=out_blocks,
+                    channels=channels,
+                    embed_dim=embed_dim,
+                    num_frequencies=num_frequencies,
+                    tier_dim=tier_dim,
+                )
+                self.temporal_every = int(temporal_every)
+                self.temporal_blocks = nn.ModuleList()
+                if self.temporal_every > 0:
+                    self.temporal_blocks.append(TemporalConv(channels, temporal_kernel))
+                    self.temporal_blocks.append(TemporalConv(channels, temporal_kernel))
+
+            def temporal_overlap(self) -> int:
+                """Exact total temporal receptive-field half-width in latent frames."""
+                if len(self.temporal_blocks) == 0 or self.temporal_every <= 0:
+                    return 0
+                tk = int(self.temporal_blocks[0].dwconv.weight.shape[2])
+                radius = tk // 2
+                n_temporal = sum(
+                    1 for i in range(len(self.resizer.in_blocks)) if i % self.temporal_every == 0
+                )
+                if len(self.temporal_blocks) > 1:
+                    n_temporal += sum(
+                        1 for i in range(len(self.resizer.out_blocks)) if i % self.temporal_every == 0
+                    )
+                return radius * n_temporal
+
+            def forward(
+                self,
+                x: torch.Tensor,
+                scale: float | None = None,
+                target_hw: tuple[int, int] | None = None,
+                enable_chunking: bool = True,
+                chunk_frames: int | None = None,
+                tier: float | int | torch.Tensor | None = None,
+            ) -> torch.Tensor:
+                b, c, t, h_in, w_in = x.shape
+                if target_hw is not None:
+                    size = (int(target_hw[0]), int(target_hw[1]))
+                elif scale is not None:
+                    size = (int(round(h_in * scale)), int(round(w_in * scale)))
+                else:
+                    size = (h_in, w_in)
+
+                overlap = self.temporal_overlap()
+                chunk = max(1, int(chunk_frames)) if chunk_frames else DEFAULT_CHUNK_FRAMES
+
+                if not enable_chunking or len(self.temporal_blocks) == 0 or t <= chunk + overlap:
+                    return self._forward_full(x, size, tier=tier)
+
+                out_full = torch.empty((b, c, t, size[0], size[1]), device=x.device, dtype=x.dtype)
+                start = 0
+                while start < t:
+                    seg_start = start
+                    seg_end = min(t, start + chunk)
+                    lo = max(0, seg_start - overlap)
+                    hi = min(t, seg_end + overlap)
+                    seg = x[:, :, lo:hi].contiguous()
+                    seg_out = self._forward_full(seg, size, tier=tier)
+                    s0 = seg_start - lo
+                    out_full[:, :, seg_start:seg_end] = seg_out[:, :, s0 : s0 + (seg_end - seg_start)]
+                    start += chunk
+                    del seg, seg_out
+                return out_full
+
+            def _forward_full(
+                self,
+                x: torch.Tensor,
+                size: tuple[int, int],
+                tier: float | int | torch.Tensor | None = None,
+            ) -> torch.Tensor:
+                b, c, t, h_in, w_in = x.shape
+                x_flat = x.permute(0, 2, 1, 3, 4).reshape(b * t, c, h_in, w_in)
+                scale_h = size[0] / h_in
+                scale_w = size[1] / w_in
+
+                if len(self.temporal_blocks) == 0:
+                    out = self.resizer(
+                        x_flat, scale_h=scale_h, scale_w=scale_w, target_hw=size, tier=tier
+                    )
+                    return out.reshape(b, t, c, size[0], size[1]).permute(0, 2, 1, 3, 4)
+
+                emb = self.resizer.embed(scale_h, scale_w, tier=tier)
+                emb_bt = emb.expand(b * t, -1)
+                out = self.resizer.conv_in(x_flat)
+
+                for i, block in enumerate(self.resizer.in_blocks):
+                    out = block(out, emb_bt)
+                    if i % self.temporal_every == 0:
+                        _, ch, cur_h, cur_w = out.shape
+                        out_3d = out.reshape(b, t, ch, cur_h, cur_w).permute(0, 2, 1, 3, 4)
+                        out_3d = self.temporal_blocks[0](out_3d)
+                        out = out_3d.permute(0, 2, 1, 3, 4).reshape(b * t, ch, cur_h, cur_w)
+
+                out = F.interpolate(out, size=size, mode="bilinear", align_corners=False)
+
+                for i, block in enumerate(self.resizer.out_blocks):
+                    out = block(out, emb_bt)
+                    if i % self.temporal_every == 0 and len(self.temporal_blocks) > 1:
+                        _, ch, cur_h, cur_w = out.shape
+                        out_3d = out.reshape(b, t, ch, cur_h, cur_w).permute(0, 2, 1, 3, 4)
+                        out_3d = self.temporal_blocks[1](out_3d)
+                        out = out_3d.permute(0, 2, 1, 3, 4).reshape(b * t, ch, cur_h, cur_w)
+
+                out = self.resizer.conv_out(F.silu(self.resizer.norm_out(out)))
+                return out.reshape(b, t, c, size[0], size[1]).permute(0, 2, 1, 3, 4)
+
+        _NN_CLASSES = {
+            "FourierScaleEmbedding2D": FourierScaleEmbedding2D,
+            "ResBlockEmb": ResBlockEmb,
+            "TemporalConv": TemporalConv,
+            "LatentResizer": LatentResizer,
+            "VideoLatentResizer": VideoLatentResizer,
+        }
+        return _NN_CLASSES
+
+
+def __getattr__(name: str) -> Any:
+    if name in _NN_CLASS_NAMES:
+        return _ensure_nn_classes()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def clear_h3_upscaler_cache() -> None:
+    """Evict all cached CPU neural upscaler instances."""
+    with _MODEL_CACHE_LOCK:
+        _MODEL_CACHE.clear()
+
+
+def _load_cached_upscaler(
+    path: str | os.PathLike[str],
+    expected_in_channels: int | None,
+    compute_dtype: torch.dtype,
+) -> Any:
+    """Header-first validated, single-slot CPU-cached loader keyed by ``(realpath, mtime, size, dtype)``."""
+    raw_path = os.fspath(path)
+    real_path = os.path.realpath(raw_path)
+    st = _assert_regular_file(real_path, label_path=raw_path)
+
+    cache_key = (real_path, int(st.st_mtime_ns), int(st.st_size), str(compute_dtype))
+    with _MODEL_CACHE_LOCK:
+        cached = _MODEL_CACHE.get(cache_key)
+        if cached is not None:
+            model_in_ch = int(cached.resizer.conv_in.in_channels)
+            if expected_in_channels is not None and model_in_ch != expected_in_channels:
+                raise ValueError(
+                    f"MiniMax-H3 neural upscaler: cached model expects {model_in_ch} channels, "
+                    f"got {expected_in_channels}."
+                )
+            _MODEL_CACHE.move_to_end(cache_key)
+            return cached
+
+        header_meta = _read_safetensors_header(real_path)
+        cfg, strip_prefix, expected_shapes = _detect_arch_from_header(
+            header_meta, expected_in_channels=expected_in_channels
+        )
+
+        try:
+            import safetensors
+        except ImportError as exc:
+            raise ImportError(
+                "safetensors is required to load MiniMax-H3 neural upscaler weights. "
+                "Install with `pip install safetensors`."
+            ) from exc
+
+        st_exc_types = tuple(
+            t for t in (getattr(safetensors, "SafetensorError", None), OSError, RuntimeError) if t is not None
+        )
+        fp8_dtypes = tuple(
+            dt
+            for dt in (getattr(torch, "float8_e4m3fn", None), getattr(torch, "float8_e5m2", None))
+            if dt is not None
+        )
+
+        sd: dict[str, torch.Tensor] = {}
+        try:
+            with safetensors.safe_open(real_path, framework="pt", device="cpu") as sf:
+                for raw_k in header_meta:
+                    t = sf.get_tensor(raw_k)
+                    if fp8_dtypes and t.dtype in fp8_dtypes:
+                        t = t.to(torch.float16)
+                    if not t.is_floating_point():
+                        raise ValueError(
+                            f"MiniMax-H3 neural upscaler: non-floating weight tensor {raw_k!r} ({t.dtype})."
+                        )
+                    if not bool(torch.isfinite(t).all()):
+                        raise ValueError(
+                            f"MiniMax-H3 neural upscaler: non-finite values in weight tensor {raw_k!r}."
+                        )
+                    out_k = raw_k[len(strip_prefix) :] if strip_prefix else raw_k
+                    if tuple(t.shape) != expected_shapes[out_k]:
+                        raise ValueError(
+                            f"MiniMax-H3 neural upscaler: loaded shape mismatch for {out_k!r}: "
+                            f"{tuple(t.shape)} != {expected_shapes[out_k]}."
+                        )
+                    sd[out_k] = t.to(dtype=compute_dtype)
+        except ValueError:
+            raise
+        except st_exc_types as exc:
+            raise ValueError(
+                f"MiniMax-H3 neural upscaler: failed to load safetensors weights: {exc}."
+            ) from exc
+
+        nn_classes = _ensure_nn_classes()
+        try:
+            with torch.device("meta"):
+                model = nn_classes["VideoLatentResizer"](
+                    in_channels=cfg["in_channels"],
+                    in_blocks=cfg["in_blocks"],
+                    out_blocks=cfg["out_blocks"],
+                    channels=cfg["channels"],
+                    embed_dim=cfg["embed_dim"],
+                    num_frequencies=cfg["num_frequencies"],
+                    tier_dim=cfg["tier_dim"],
+                    temporal_every=cfg["temporal_every"],
+                    temporal_kernel=cfg["temporal_kernel"],
+                )
+            model.load_state_dict(sd, strict=True, assign=True)
+            model.eval().requires_grad_(False)
+        except RuntimeError as exc:
+            raise ValueError(
+                f"MiniMax-H3 neural upscaler: strict weight binding failed: {exc}."
+            ) from exc
+
+        while len(_MODEL_CACHE) >= _MAX_MODEL_CACHE_ENTRIES:
+            _MODEL_CACHE.popitem(last=False)
+        _MODEL_CACHE[cache_key] = model
+        return model
+
+
+def _validate_stat_vec(
+    vec: Any,
+    expected_channels: int,
+    label: str,
+    *,
+    require_positive: bool,
+) -> torch.Tensor:
+    if isinstance(vec, torch.Tensor):
+        if vec.ndim != 1:
+            raise ValueError(f"MiniMax-H3 neural upscaler: {label} must be 1D, got {vec.ndim}D.")
+        items = vec.detach().cpu().tolist()
+    elif isinstance(vec, list | tuple):
+        items = list(vec)
+    else:
+        raise ValueError(f"MiniMax-H3 neural upscaler: {label} is missing or invalid ({type(vec).__name__}).")
+
+    if len(items) != expected_channels:
+        raise ValueError(
+            f"MiniMax-H3 neural upscaler: {label} length {len(items)} != {expected_channels}."
+        )
+    vals: list[float] = []
+    for item in items:
+        if isinstance(item, bool) or not isinstance(item, int | float):
+            raise ValueError(
+                f"MiniMax-H3 neural upscaler: {label} contains non-numeric entry {item!r}."
+            )
+        fval = float(item)
+        if not math.isfinite(fval):
+            raise ValueError(
+                f"MiniMax-H3 neural upscaler: {label} contains non-finite value {item!r}."
+            )
+        if require_positive and fval <= 0.0:
+            raise ValueError(
+                f"MiniMax-H3 neural upscaler: {label} must be strictly > 0, got {fval!r}."
+            )
+        vals.append(fval)
+    return torch.tensor(vals, device="cpu", dtype=torch.float32).view(1, expected_channels, 1, 1, 1)
+
+
+def _try_empty_cuda_cache() -> None:
+    cuda_mod = getattr(torch, "cuda", None)
+    empty_fn = getattr(cuda_mod, "empty_cache", None) if cuda_mod is not None else None
+    if callable(empty_fn):
+        try:
+            empty_fn()
+        except Exception:
+            pass
+
+
+class MiniMaxH3NeuralLatentUpscaler:
+    """Pure-PyTorch LBH 2D v1 neural latent upscaler implementing L3 ``LatentUpscaler``.
+
+    Normalizes 24-channel video latents with MiniMax-H3 VAE statistics, passes
+    1-based ``sharpness`` (``1..6``) directly to ``FourierScaleEmbedding2D``
+    (which subtracts ``1.0`` internally), denormalizes the upscaled visual
+    stream, and preserves ``bundle.audio`` by exact reference.
+    """
+
+    def __init__(
+        self,
+        model_path: str | os.PathLike[str] | None = None,
+        *,
+        sharpness: int = SHARPNESS_DEFAULT,
+        chunk_frames: int = DEFAULT_CHUNK_FRAMES,
+        enable_chunking: bool = True,
+        compute_dtype: torch.dtype | None = None,
+        device: str | torch.device | None = None,
+        vae: Any | None = None,
+        latents_mean: Sequence[float] | torch.Tensor | None = None,
+        latents_std: Sequence[float] | torch.Tensor | None = None,
+        repo_id: str = DEFAULT_H3_UPSCALER_REPO,
+        subfolder: str = DEFAULT_H3_UPSCALER_SUBFOLDER,
+        filename: str = DEFAULT_H3_UPSCALER_FILENAME,
+        cache_dir: str | os.PathLike[str] | None = None,
+        local_files_only: bool = False,
+        spatial_compression: int = _DEFAULT_SPATIAL_COMPRESSION,
+    ) -> None:
+        self.model_path = model_path
+        self.sharpness = _validate_sharpness(sharpness)
+        if isinstance(chunk_frames, bool) or not isinstance(chunk_frames, int) or chunk_frames < 1:
+            raise ValueError(
+                f"MiniMax-H3 neural upscaler: chunk_frames must be an int >= 1, got {chunk_frames!r}."
+            )
+        self.chunk_frames = int(chunk_frames)
+        self.enable_chunking = bool(enable_chunking)
+        if compute_dtype is not None:
+            if not isinstance(compute_dtype, torch.dtype) or not compute_dtype.is_floating_point:
+                raise ValueError(
+                    f"MiniMax-H3 neural upscaler: compute_dtype must be a floating torch.dtype, got {compute_dtype!r}."
+                )
+        self.compute_dtype = compute_dtype
+        self.device = torch.device(device) if device is not None else None
+        self.vae = vae
+        self.latents_mean = latents_mean
+        self.latents_std = latents_std
+        self.repo_id = repo_id
+        self.subfolder = subfolder
+        self.filename = filename
+        self.cache_dir = cache_dir
+        self.local_files_only = bool(local_files_only)
+        if (
+            isinstance(spatial_compression, bool)
+            or not isinstance(spatial_compression, int)
+            or spatial_compression < 1
+        ):
+            raise ValueError(
+                f"MiniMax-H3 neural upscaler: spatial_compression must be an int >= 1, got {spatial_compression!r}."
+            )
+        self.spatial_compression = int(spatial_compression)
+        self._last_compute_dtype: torch.dtype | None = None
+
+    def _resolve_norm_stats_cpu(self, expected_channels: int) -> tuple[torch.Tensor, torch.Tensor]:
+        raw_mean = self.latents_mean
+        raw_std = self.latents_std
+        if raw_mean is None and self.vae is not None:
+            raw_mean = getattr(self.vae, "latents_mean", None)
+            if raw_mean is None:
+                raw_mean = getattr(getattr(self.vae, "config", None), "latents_mean", None)
+        if raw_std is None and self.vae is not None:
+            raw_std = getattr(self.vae, "latents_std", None)
+            if raw_std is None:
+                raw_std = getattr(getattr(self.vae, "config", None), "latents_std", None)
+
+        if raw_mean is None:
+            if expected_channels != len(H3_LATENTS_MEAN):
+                raise ValueError(
+                    f"MiniMax-H3 neural upscaler: default H3_LATENTS_MEAN has {len(H3_LATENTS_MEAN)} "
+                    f"channels, got {expected_channels}; pass explicit latents_mean/latents_std."
+                )
+            raw_mean = H3_LATENTS_MEAN
+        if raw_std is None:
+            if expected_channels != len(H3_LATENTS_STD):
+                raise ValueError(
+                    f"MiniMax-H3 neural upscaler: default H3_LATENTS_STD has {len(H3_LATENTS_STD)} "
+                    f"channels, got {expected_channels}; pass explicit latents_mean/latents_std."
+                )
+            raw_std = H3_LATENTS_STD
+
+        mean_t = _validate_stat_vec(raw_mean, expected_channels, "latents_mean", require_positive=False)
+        std_t = _validate_stat_vec(raw_std, expected_channels, "latents_std", require_positive=True)
+        return mean_t, std_t
+
+    def _resolve_compute_dtype(self, run_dev: torch.device) -> torch.dtype:
+        if self.compute_dtype is not None:
+            return self.compute_dtype
+        return torch.float32 if run_dev.type == "cpu" else torch.float16
+
+    def __call__(
+        self,
+        bundle: LatentBundle,
+        *,
+        target_height: int | None = None,
+        target_width: int | None = None,
+        **kwargs: Any,
+    ) -> LatentBundle:
+        del kwargs
+        video = bundle.video_or_image
+        if not isinstance(video, torch.Tensor) or video.ndim != 5:
+            raise ValueError(
+                "MiniMax-H3 neural upscaler: video latent must be a 5D torch.Tensor [B, C, F, H, W]."
+            )
+        if not video.is_floating_point():
+            raise ValueError(
+                f"MiniMax-H3 neural upscaler: video latent must be floating-point, got {video.dtype}."
+            )
+        b, c, t, in_h, in_w = video.shape
+        if b <= 0 or c <= 0 or t <= 0 or in_h <= 0 or in_w <= 0:
+            raise ValueError(
+                f"MiniMax-H3 neural upscaler: video latent dimensions must be positive, got {tuple(video.shape)}."
+            )
+        if target_height is None or target_width is None:
+            raise ValueError(
+                "MiniMax-H3 neural upscaler: both target_height and target_width must be provided."
+            )
+        for axis, val in (("target_height", target_height), ("target_width", target_width)):
+            if isinstance(val, bool) or not isinstance(val, int) or val < _CANVAS_MULTIPLE:
+                raise ValueError(
+                    f"MiniMax-H3 neural upscaler: {axis} must be an int >= {_CANVAS_MULTIPLE}, got {val!r}."
+                )
+            if val % _CANVAS_MULTIPLE != 0:
+                raise ValueError(
+                    f"MiniMax-H3 neural upscaler: {axis}={val} must be divisible by {_CANVAS_MULTIPLE}."
+                )
+            if val % self.spatial_compression != 0:
+                raise ValueError(
+                    f"MiniMax-H3 neural upscaler: {axis}={val} must be divisible by "
+                    f"spatial_compression={self.spatial_compression}."
+                )
+
+        lat_h = int(target_height) // self.spatial_compression
+        lat_w = int(target_width) // self.spatial_compression
+        if lat_h < in_h or lat_w < in_w:
+            raise ValueError(
+                f"MiniMax-H3 neural upscaler: target latent size {lat_h}x{lat_w} must be >= "
+                f"input latent size {in_h}x{in_w} on both axes (downscaling is unsupported)."
+            )
+        if not bool(torch.isfinite(video).all()):
+            raise ValueError("MiniMax-H3 neural upscaler: input video latent contains NaN or Inf values.")
+
+        run_dev = self.device if self.device is not None else video.device
+        eff_compute_dtype = self._resolve_compute_dtype(run_dev)
+        self._last_compute_dtype = eff_compute_dtype
+
+        ckpt_path = resolve_h3_upscaler_path(
+            self.model_path,
+            repo_id=self.repo_id,
+            subfolder=self.subfolder,
+            filename=self.filename,
+            cache_dir=self.cache_dir,
+            local_files_only=self.local_files_only,
+        )
+        model = _load_cached_upscaler(ckpt_path, expected_in_channels=int(c), compute_dtype=eff_compute_dtype)
+        mean_cpu, std_cpu = self._resolve_norm_stats_cpu(int(c))
+
+        if lat_h == in_h and lat_w == in_w:
+            new_meta = dict(bundle.meta)
+            new_meta["reference_latent"] = video
+            return LatentBundle(video_or_image=video.clone(), audio=bundle.audio, meta=new_meta)
+
+        tier_dim = int(getattr(model.resizer, "tier_dim", 0))
+        if tier_dim > 0:
+            # Pass 1-based sharpness directly: FourierScaleEmbedding2D subtracts 1.0 internally.
+            tier_val: float | None = float(self.sharpness)
+        else:
+            tier_val = None
+            if self.sharpness != 1:
+                _log.warning(
+                    "MiniMax-H3 neural upscaler checkpoint has no sharpness tier conditioning "
+                    "(tier_dim=0); ignoring sharpness=%d.",
+                    self.sharpness,
+                )
+
+        orig_device, orig_dtype = video.device, video.dtype
+        is_non_cpu = run_dev.type != "cpu"
+        try:
+            if is_non_cpu:
+                model.to(device=run_dev)
+            with torch.no_grad():
+                norm_mean = mean_cpu.to(device=run_dev, dtype=eff_compute_dtype)
+                norm_std = std_cpu.to(device=run_dev, dtype=eff_compute_dtype)
+                x = video.to(device=run_dev, dtype=eff_compute_dtype, copy=True)
+                x_norm = (x - norm_mean) / norm_std
+                del x
+                y_norm = model(
+                    x_norm,
+                    target_hw=(lat_h, lat_w),
+                    enable_chunking=self.enable_chunking,
+                    chunk_frames=self.chunk_frames,
+                    tier=tier_val,
+                )
+                del x_norm
+                y = y_norm * norm_std + norm_mean
+                del y_norm
+                if not bool(torch.isfinite(y).all()):
+                    raise RuntimeError(
+                        "MiniMax-H3 neural upscaler produced non-finite values."
+                    )
+                out = y.to(device=orig_device, dtype=orig_dtype)
+        finally:
+            if is_non_cpu:
+                model.to(device="cpu")
+                if run_dev.type == "cuda":
+                    _try_empty_cuda_cache()
+
+        new_meta = dict(bundle.meta)
+        new_meta["reference_latent"] = video
+        return LatentBundle(video_or_image=out, audio=bundle.audio, meta=new_meta)
+
+
+__all__ = [
+    "DEFAULT_CHUNK_FRAMES",
+    "DEFAULT_H3_UPSCALER_FILENAME",
+    "DEFAULT_H3_UPSCALER_REPO",
+    "DEFAULT_H3_UPSCALER_SUBFOLDER",
+    "H3_LATENTS_MEAN",
+    "H3_LATENTS_STD",
+    "SHARPNESS_DEFAULT",
+    "SHARPNESS_MAX",
+    "SHARPNESS_MIN",
+    "MiniMaxH3NeuralLatentUpscaler",
+    "clear_h3_upscaler_cache",
+    "resolve_h3_upscaler_path",
+]

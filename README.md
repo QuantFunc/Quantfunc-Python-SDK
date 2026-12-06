@@ -38,7 +38,7 @@ Drop-in, layered (`L0 -> L4`) Python acceleration runtime for `torch` & `diffuse
 
 - **Flagship `QuantFunc INT4` + 6 GB+ VRAM support:** Pure-Python wheel (`py3-none-any`), 1–3 line swap via `AutoQuantFuncTransformer` (`enable_offload(pipe, mode="low_vram")` runs on **6 GB+ GPUs**). Cuts MiniMax-H3 DiT latency **`2.10×–2.86×`** vs Diffusers and VRAM **`4.5×`** to `14.6 GiB`, **matches native `NVFP4` performance on RTX 50-series / Blackwell** (`1,008` vs `1,003 TFLOPS` Stock `NVFP4` GEMM; faster E2E on MiniMax-H3 `3.13 s` vs `4.06 s`), and sweeps **17/17 GEMM** & **48/48 attention** wins (up to **`1.75×`** vs ComfyUI `INT8` / **`5.33×`** vs SDPA, **`1,065 TFLOPS`**).
 - **Faster end-to-end even on official checkpoints (`INT8 ConvRot` / `A8W4` / `NVFP4`):** Drop in official ComfyUI quantized weights directly — beats HuggingFace Diffusers by **`1.50×–1.91×`** and Stock ComfyUI across **all 4 models** (**`1.09×–1.78×`** on `INT8`/`A8W4`, **`1.32×–4.26×`** on SM120 `NVFP4`, up to **`−11.0 GiB`** VRAM).
-- **Production-ready serving & sampling:** Zero-boilerplate `attach_session_hooks`, ComfyUI-aligned `FlowMatchResMultistepScheduler`, `1.8 ms` LoRA hot-swap, `MultiStageRunner`, and thread-safe `ServingPipeline` (`~0.19 s` cold init, `0.54–1.49 s` NVMe load).
+- **Production-ready serving & sampling:** Zero-boilerplate `attach_session_hooks`, ComfyUI-aligned `FlowMatchResMultistepScheduler` & `FlowMatchLCMScheduler`, `1.8 ms` LoRA hot-swap, `MultiStageRunner` (with `MiniMaxH3NeuralLatentUpscaler` LBH 2D v1 + `apply_image_cas` + `export_av_mp4`), and thread-safe `ServingPipeline` / `quantfunc serve` (`~0.19 s` cold init, `0.54–1.49 s` NVMe load).
 - **Offline-first & zero telemetry:** Official `INT8 ConvRot` / `A8W4` / `SM120 NVFP4` checkpoints run **100% offline with no API key**; `QuantFunc INT4` downloads and caches metadata once on first load and runs offline thereafter (zero heartbeats).
 
 ---
@@ -326,6 +326,7 @@ out = server.generate("ocean waves at sunset", overrides={"loras": [{"name": "st
 
 ```bash
 pip install "quantfunc[all] @ git+https://github.com/QuantFunc/Quantfunc-Python-SDK.git"
+# Targeted optional extras: [diffusers], [transformers], [hf], [modelscope], [video], [serve]
 quantfunc install-engine   # pre-download SHA-256-verified engine into ~/.cache/quantfunc/engine
 quantfunc doctor           # optional: `quantfunc auth set-key` (only for first-load QuantFunc INT4 metadata)
 ```
@@ -337,7 +338,9 @@ quantfunc doctor           # optional: `quantfunc auth set-key` (only for first-
 ## Recipes & Serving
 
 - **Hot-swap LoRAs (`1.8 ms`):** `transformer.set_loras([("style.safetensors", 0.7)])` · `transformer.unload_loras()` (auto-converts Kohya / PEFT / BFL).
-- **Schedulers & Multi-Stage:** ComfyUI-aligned `FlowMatchResMultistepScheduler` (`scheduler="res_multistep" | "euler" | "keep"`), `MultiStageRunner` ([`examples/custom_multi_stage.py`](examples/custom_multi_stage.py)), and FastAPI server ([`examples/12_http_fastapi_server.py`](examples/12_http_fastapi_server.py)).
+- **MiniMax-H3 HD Two-Stage AV (`LBH 2D v1` + Flex + CAS + `export_av_mp4`):** Pure-latent 2D neural upscaling via `MiniMaxH3NeuralLatentUpscaler` (`LBH-123-AI/Minimax_h3_latent_Upscaler` Apache-2.0 weights, `sharpness=1..6`, fallback `nearest-exact` / `bislerp`), 6–10 step Flex curves (`build_h3_flex_sigmas`, `two_stage_sharp` with `FlowMatchLCMScheduler` / `sampler="lcm"`), `resolve_video_resolution`, `encode_h3_image_latent`, post-decode `apply_image_cas`, and native `H.264 + AAC` MP4 export via `export_av_mp4` (32 kHz H3 / 24 kHz LTX-2.5 audio preserved).
+- **LTX-2.5, Krea-2 & Qwen-Image-2.1 Recipes:** LTX-2.5 deterministic scheduler guard (`LTX25_STAGE1_DISTILLED_SIGMAS` / `LTX25_STAGE2_SIGMAS` `(0.85, 0.725, 0.4219, 0.0)`), `SolConfig.from_profile` (`off`/`balanced`/`quality`/`fast`), attention backend compatibility aliases normalized to `int8`, Krea-2 8+3 two-stage (`denoise=0.3`, `nearest-exact`), and Qwen-Image-2.1 step guidance (**6 steps** with 4-step Lightning LoRA for `t2i`/`edit`; **25 steps without LoRA** for clean `transparent` RGBA alpha).
+- **HTTP Serving & Agent Skill:** `quantfunc serve` / `quantfunc render` / `quantfunc auth clear-key`, shared `quantfunc.pipelines.http_server` (`GET /health`, `GET /v1/status`, `POST /v1/generate`, automatic stdlib fallback; [`examples/12_http_fastapi_server.py`](examples/12_http_fastapi_server.py)), and Agent developer guide at [`skills/quantfunc/SKILL.md`](skills/quantfunc/SKILL.md).
 - <details><summary><strong>Architecture (`L0 -> L4`), CLI Commands &amp; Runnable Examples</strong></summary>
 
   <table width="100%">
@@ -357,7 +360,7 @@ quantfunc doctor           # optional: `quantfunc auth set-key` (only for first-
       <tr>
         <td align="left"><b>L1</b></td>
         <td align="left"><code>quantfunc.core</code></td>
-        <td align="left"><code>SolConfig</code>, <code>EngineConfig</code>, <code>RuntimeOverrides</code>, LoRA converter, <code>@register_model</code></td>
+        <td align="left"><code>SolConfig</code>, <code>EngineConfig</code>, <code>RuntimeOverrides</code>, <code>clear_api_key</code>, LoRA converter, <code>@register_model</code></td>
       </tr>
       <tr>
         <td align="left"><b>L2</b></td>
@@ -367,17 +370,17 @@ quantfunc doctor           # optional: `quantfunc auth set-key` (only for first-
       <tr>
         <td align="left"><b>L3</b></td>
         <td align="left"><code>quantfunc.accelerate</code>, <code>quantfunc.sampling</code></td>
-        <td align="left">Instance hooks, <code>request_scope</code>, <code>FlowMatchResMultistepScheduler</code>, <code>MultiStageRunner</code></td>
+        <td align="left">Instance hooks, <code>request_scope</code>, <code>FlowMatchResMultistepScheduler</code>, <code>FlowMatchLCMScheduler</code>, <code>apply_image_cas</code>, <code>MultiStageRunner</code></td>
       </tr>
       <tr>
         <td align="left"><b>L4</b></td>
         <td align="left"><code>quantfunc.pipelines</code>, <code>quantfunc.cli</code></td>
-        <td align="left">Pipeline loaders, two-stage factories, <code>ServingPipeline</code>, <code>quantfunc</code> CLI</td>
+        <td align="left">Pipeline loaders, <code>MiniMaxH3NeuralLatentUpscaler</code>, <code>export_av_mp4</code>, <code>ServingPipeline</code>, <code>http_server</code>, <code>quantfunc</code> CLI</td>
       </tr>
     </tbody>
   </table>
 
-  **CLI:** `quantfunc doctor` · `install-engine` · `update-engine` · `convert-lora` · `estimate-vram` · `auth set-key / status`
+  **CLI:** `quantfunc doctor` · `install-engine` · `update-engine` · `convert-lora` · `estimate-vram` · `render` · `serve` · `auth set-key / status / clear-key`
 
   **Examples ([`examples/`](examples/)):** [`krea2_t2i.py`](examples/krea2_t2i.py) · [`krea2_t2i_two_stage.py`](examples/krea2_t2i_two_stage.py) · [`qwen_image21_t2i.py`](examples/qwen_image21_t2i.py) · [`qwen_image21_transparent.py`](examples/qwen_image21_transparent.py) · [`qwen_image21_edit.py`](examples/qwen_image21_edit.py) · [`ltx25_t2v_two_stage.py`](examples/ltx25_t2v_two_stage.py) · [`minimax_h3_fl2va.py`](examples/minimax_h3_fl2va.py) · [`minimax_h3_fl2va_two_stage.py`](examples/minimax_h3_fl2va_two_stage.py) · [`minimax_h3_ref2va.py`](examples/minimax_h3_ref2va.py) · [`minimax_h3_ref2va_two_stage.py`](examples/minimax_h3_ref2va_two_stage.py) · [`custom_multi_stage.py`](examples/custom_multi_stage.py) · [`12_http_fastapi_server.py`](examples/12_http_fastapi_server.py)
 
@@ -417,14 +420,16 @@ quantfunc doctor           # optional: `quantfunc auth set-key` (only for first-
   </tbody>
 </table>
 
-SDK source: **Apache-2.0** ([`LICENSE`](LICENSE)) · Native engine: QuantFunc engine terms · Security: [`SECURITY.md`](SECURITY.md)
+Full network policy: [`docs/NETWORK.md`](docs/NETWORK.md) · SDK source: **Apache-2.0** ([`LICENSE`](LICENSE)) · Native engine: QuantFunc engine terms · Security: [`SECURITY.md`](SECURITY.md) · Agent skill: [`skills/quantfunc/SKILL.md`](skills/quantfunc/SKILL.md)
 
 ---
 
 ## Recent Updates
 
-### SDK 0.1.03 · Engine 0.0.24
+### SDK 0.1.4 · Engine 0.0.24
 
+- **MiniMax-H3 Two-Stage HD AV Parity:** Added `MiniMaxH3NeuralLatentUpscaler` (LBH 2D v1 pure-latent 2D neural upscaler), `build_h3_flex_sigmas` (6–10 steps, `standard` & `two_stage_sharp`), `FlowMatchLCMScheduler` (`sampler="lcm"`), `bislerp` & `canvas_multiple=32` latent interpolation, post-decode `apply_image_cas`, `resolve_video_resolution`, `encode_h3_image_latent`, H3 preset parity keys, and native `H.264 + AAC` MP4 export via `export_av_mp4` across all 5 video examples.
+- **LTX-2.5, Krea-2, Sol & CLI/Serving Parity:** Hardened `ensure_deterministic_scheduler` + LTX-2.5 distilled/Stage-2 sigmas (`(0.85, 0.725, 0.4219, 0.0)`), updated `SolConfig.from_profile` (`first_steps_dense=1`, `"fast"` `last_steps_dense=0`, short-schedule `plan_interval=1`) and Krea-2 8+3 (`denoise=0.3`, `nearest-exact`), expanded `normalize_attention_backend` compatibility aliases, added `quantfunc serve` / `quantfunc render` / `quantfunc auth clear-key`, `[serve]` & `[video]` extras, [`docs/NETWORK.md`](docs/NETWORK.md), and [`skills/quantfunc/SKILL.md`](skills/quantfunc/SKILL.md).
 - Auto-detection & native 4-SM support for official ComfyUI `INT8 ConvRot`, `A8W4` (Mixed & Asymmetric), and SM120 `NVFP4` across all 4 model families (**`1.09×–4.26×`** vs Stock ComfyUI, **`1.50×–2.86×`** vs Diffusers, up to **`−11.0 GiB`** VRAM), **100% offline with zero API key**; verified **6 GB+ low-VRAM streaming** (`2.19–3.61 GiB`).
 
 ---

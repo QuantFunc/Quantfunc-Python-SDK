@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+import re
 import warnings
 from collections.abc import Mapping, Sequence
 from types import SimpleNamespace
@@ -9,13 +11,33 @@ from typing import Any
 
 import torch
 
+from quantfunc.accelerate.hooks import _get_hook_state, attach_session_hooks
 from quantfunc.models.ltx25 import QuantFuncLTX25Transformer3DModel
 from quantfunc.pipelines._common import finalize_pipeline_load, import_diffusers_class
 from quantfunc.sampling.bundle import LatentBundle
+from quantfunc.sampling.lcm import FlowMatchLCMScheduler
 from quantfunc.sampling.renoise import FlowMatchRenoise
+from quantfunc.sampling.res_multistep import (
+    FlowMatchResMultistepScheduler,
+    _extract_scheduler_config,
+    bypass_explicit_sigma_shift,
+)
 from quantfunc.sampling.runner import StageSpec
 
-_DEFAULT_STAGE2_SIGMAS: tuple[float, ...] = (0.909375, 0.725, 0.421875, 0.0)
+LTX25_STAGE1_DISTILLED_SIGMAS: tuple[float, ...] = (
+    1.0,
+    0.99375,
+    0.9875,
+    0.98125,
+    0.975,
+    0.909375,
+    0.725,
+    0.421875,
+    0.0,
+)
+LTX25_STAGE2_SIGMAS: tuple[float, ...] = (0.85, 0.725, 0.4219, 0.0)
+_DEFAULT_STAGE2_SIGMAS: tuple[float, ...] = LTX25_STAGE2_SIGMAS
+_STOCHASTIC_SCHEDULER_CLASS_RE = re.compile(r"(?:lcm|ddpm|ancestral|sde)", re.IGNORECASE)
 
 
 class LTX2NeuralLatentUpscaler:
@@ -160,20 +182,79 @@ def _set_config_value(sched: Any, key: str, value: Any) -> bool:
     return True
 
 
-def ensure_deterministic_scheduler(pipe_or_scheduler: Any) -> Any:
-    """Neutralize stochastic scheduler parameters (``eta``, ``s_churn``, ``stochastic_sampling``).
+def _has_direct_attr(obj: Any, name: str) -> bool:
+    """Return True if ``name`` is a real instance or class attribute (avoiding ``ConfigMixin.__getattr__``)."""
+    inst_dict = getattr(obj, "__dict__", None)
+    if isinstance(inst_dict, dict) and name in inst_dict:
+        return True
+    return any(name in cls.__dict__ for cls in type(obj).__mro__)
 
-    Emits at most one ``UserWarning`` when any non-deterministic setting is neutralized.
+
+def ensure_deterministic_scheduler(pipe_or_scheduler: Any) -> Any:
+    """Force a deterministic trajectory for LTX-2.5 AV stability.
+
+    Intercepts stochastic scheduler classes (``LCM``/``DDPM``/``Ancestral``/``SDE``),
+    ``sampler_mode == "lcm"``, and ``algorithm_type`` containing ``"sde"`` —
+    switching or replacing them with deterministic
+    ``FlowMatchResMultistepScheduler(sampler_mode="euler")`` while preserving
+    runtime ``shift`` and re-attaching session hooks. Also neutralizes
+    ``eta``, ``s_churn``, and ``stochastic_sampling``.
+
+    Emits at most one ``UserWarning`` when any non-deterministic setting is changed.
     """
+    is_pipe = hasattr(pipe_or_scheduler, "scheduler")
     sched = getattr(pipe_or_scheduler, "scheduler", pipe_or_scheduler)
     if sched is None:
         return None
 
     changes: list[str] = []
 
+    cls_name = type(sched).__name__
+    sampler_mode = getattr(sched, "sampler_mode", None) if _has_direct_attr(sched, "sampler_mode") else None
+    cfg_init = getattr(sched, "config", None)
+    algo_type = (
+        cfg_init.get("algorithm_type", "")
+        if isinstance(cfg_init, Mapping)
+        else getattr(cfg_init, "algorithm_type", "")
+    )
+    is_lcm_mode = sampler_mode == "lcm"
+    is_stoch_class = bool(_STOCHASTIC_SCHEDULER_CLASS_RE.search(cls_name))
+    is_sde_algo = isinstance(algo_type, str) and "sde" in algo_type.lower()
+
+    if is_lcm_mode or is_stoch_class or is_sde_algo:
+        if isinstance(sched, FlowMatchResMultistepScheduler) and not isinstance(
+            sched, FlowMatchLCMScheduler
+        ):
+            sched.sampler_mode = "euler"
+            changes.append(f"sampler_mode:{sampler_mode}->euler")
+        else:
+            raw_cfg = _extract_scheduler_config(sched)
+            new_sched = FlowMatchResMultistepScheduler.from_config(raw_cfg, sampler_mode="euler")
+
+            orig_shift = getattr(sched, "shift", None) if _has_direct_attr(sched, "shift") else None
+            if (
+                isinstance(orig_shift, int | float)
+                and not isinstance(orig_shift, bool)
+                and math.isfinite(float(orig_shift))
+                and callable(getattr(new_sched, "set_shift", None))
+            ):
+                cur_shift = getattr(new_sched, "shift", None)
+                if cur_shift is None or float(orig_shift) != float(cur_shift):
+                    new_sched.set_shift(float(orig_shift))
+
+            if is_pipe:
+                hook_state = _get_hook_state(pipe_or_scheduler)
+                was_hooked_primary = hook_state is not None and hook_state.primary_scheduler is sched
+                pipe_or_scheduler.scheduler = new_sched
+                if was_hooked_primary:
+                    attach_session_hooks(pipe_or_scheduler)
+
+            sched = new_sched
+            changes.append(f"{cls_name}->FlowMatchResMultistepScheduler(euler)")
+
     for attr_name in ("eta", "s_churn"):
         changed = False
-        cur = getattr(sched, attr_name, None)
+        cur = getattr(sched, attr_name, None) if _has_direct_attr(sched, attr_name) else None
         if isinstance(cur, int | float) and not isinstance(cur, bool) and float(cur) != 0.0:
             setattr(sched, attr_name, 0.0)
             changed = True
@@ -186,7 +267,7 @@ def ensure_deterministic_scheduler(pipe_or_scheduler: Any) -> Any:
             changes.append(f"{attr_name}->0.0")
 
     stoch_changed = False
-    if bool(getattr(sched, "stochastic_sampling", False)):
+    if _has_direct_attr(sched, "stochastic_sampling") and bool(getattr(sched, "stochastic_sampling", False)):
         sched.stochastic_sampling = False
         stoch_changed = True
     cfg = getattr(sched, "config", None)
@@ -265,16 +346,54 @@ def _decode_ltx25_outputs(
     return SimpleNamespace(frames=video_out, audio=audio_out)
 
 
+def _to_diffusers_active_sigmas(sigmas: Sequence[float]) -> tuple[float, ...]:
+    """Convert an endpoint or active sigma sequence into Diffusers' ``N``-length active sigmas.
+
+    Strips a single trailing ``0.0`` endpoint when present and verifies every
+    active sigma is finite, strictly positive, and strictly decreasing.
+    """
+    if sigmas is None or isinstance(sigmas, str | bytes | bytearray):
+        raise ValueError("sigmas must be a sequence of real numbers.")
+    raw = sigmas.detach().cpu().reshape(-1).tolist() if isinstance(sigmas, torch.Tensor) else list(sigmas)
+    if not raw:
+        raise ValueError("sigmas must not be empty.")
+    vals: list[float] = []
+    for idx, item in enumerate(raw):
+        if isinstance(item, bool) or not isinstance(item, int | float):
+            raise ValueError(f"sigmas[{idx}] must be a real number, got {item!r}.")
+        fval = float(item)
+        if not math.isfinite(fval) or fval < 0.0:
+            raise ValueError(f"sigmas[{idx}] must be finite and >= 0, got {item!r}.")
+        vals.append(fval)
+    active = vals[:-1] if (len(vals) >= 2 and vals[-1] == 0.0) else vals
+    if not active:
+        raise ValueError("sigmas must contain at least one positive active sigma.")
+    for idx, fval in enumerate(active):
+        if fval <= 0.0:
+            raise ValueError(
+                f"Active sigmas must be strictly positive (got sigmas[{idx}]={fval!r})."
+            )
+    for idx in range(len(active) - 1):
+        if not (active[idx] > active[idx + 1]):
+            raise ValueError(
+                f"Active sigmas must be strictly decreasing, got sigmas[{idx}]={active[idx]} "
+                f"<= sigmas[{idx + 1}]={active[idx + 1]}."
+            )
+    return tuple(active)
+
+
 def make_ltx25_two_stage_stages(
     *,
     upscaler: Any,
     width: int = 768,
     height: int = 512,
     num_frames: int = 121,
-    stage1_steps: int = 20,
-    stage2_steps: int = 3,
+    stage1_steps: int | None = None,
+    stage2_steps: int | None = None,
+    stage1_sigmas: Sequence[float] | None = None,
     stage2_sigmas: Sequence[float] = _DEFAULT_STAGE2_SIGMAS,
-    guidance_scale: float = 3.0,
+    distilled: bool = False,
+    guidance_scale: float | None = None,
     stage2_guidance_scale: float = 1.0,
     freeze_audio_in_stage2: bool = True,
     audio_freeze_mask: torch.Tensor | None = None,
@@ -284,12 +403,66 @@ def make_ltx25_two_stage_stages(
 ) -> list[StageSpec]:
     """Create a 2-stage LTX-2.5 AV schedule with latent-level frozen audio restore.
 
-    Stage 2 always runs the pipeline with ``output_type="latent"`` (zero reliance
-    on ``callback_on_step_end`` for ``audio_latents``), applies
-    ``restore_frozen_audio`` to the audio latents before ``pipe.audio_vae.decode``
-    and ``pipe.vocoder``, and decodes the final video and audio cleanly.
+    Passes active sigmas (trailing ``0.0`` stripped) and wraps calibrated-sigma
+    stages in ``bypass_explicit_sigma_shift(pipe.scheduler)`` to avoid
+    divide-by-zero, duplicate ``0.0``, and ``mu``/``shift`` double-shifting on
+    ``diffusers``. Stage 2 always runs with ``output_type="latent"``, restores
+    frozen Stage-1 audio before decoding, and decodes video and audio cleanly.
     """
+    for name, val in (("stage1_steps", stage1_steps), ("stage2_steps", stage2_steps)):
+        if val is not None and (isinstance(val, bool) or not isinstance(val, int) or val <= 0):
+            raise ValueError(f"{name} must be a positive integer or None, got {val!r}.")
+
+    eff_stage1_sigmas: tuple[float, ...] | None
+    if stage1_sigmas is not None:
+        active_s1 = _to_diffusers_active_sigmas(stage1_sigmas)
+        if stage1_steps is None:
+            eff_stage1_steps = len(active_s1)
+        elif stage1_steps != len(active_s1):
+            raise ValueError(
+                f"stage1_steps ({stage1_steps}) conflicts with active stage1_sigmas length ({len(active_s1)})."
+            )
+        else:
+            eff_stage1_steps = stage1_steps
+        eff_stage1_sigmas = active_s1
+    elif distilled:
+        if stage1_steps is None or stage1_steps == 8:
+            eff_stage1_steps = 8
+            eff_stage1_sigmas = _to_diffusers_active_sigmas(LTX25_STAGE1_DISTILLED_SIGMAS)
+        else:
+            eff_stage1_steps = stage1_steps
+            eff_stage1_sigmas = None
+    else:
+        eff_stage1_steps = 20 if stage1_steps is None else stage1_steps
+        eff_stage1_sigmas = None
+
+    eff_guidance_scale = (1.0 if distilled else 3.0) if guidance_scale is None else guidance_scale
+
+    active_s2 = _to_diffusers_active_sigmas(stage2_sigmas)
+    if stage2_steps is None:
+        eff_stage2_steps = len(active_s2)
+    elif stage2_steps != len(active_s2):
+        raise ValueError(
+            f"stage2_steps ({stage2_steps}) conflicts with active stage2_sigmas length ({len(active_s2)})."
+        )
+    else:
+        eff_stage2_steps = stage2_steps
+
     requested_output_type = output_type
+
+    stage1_adapter = None
+    if eff_stage1_sigmas is not None:
+        def _stage1_adapter(
+            pipe: Any,
+            stage: StageSpec,
+            bundle: LatentBundle | None,
+            call_kwargs: dict[str, Any],
+        ) -> Any:
+            del stage, bundle
+            with bypass_explicit_sigma_shift(getattr(pipe, "scheduler", None)):
+                return pipe(**call_kwargs)
+
+        stage1_adapter = _stage1_adapter
 
     def _stage2_adapter(
         pipe: Any,
@@ -301,7 +474,8 @@ def make_ltx25_two_stage_stages(
         stage1_audio = bundle.audio if bundle is not None else call_kwargs.get("audio_latents")
         latent_kwargs = dict(call_kwargs)
         latent_kwargs["output_type"] = "latent"
-        raw_out = pipe(**latent_kwargs)
+        with bypass_explicit_sigma_shift(getattr(pipe, "scheduler", None)):
+            raw_out = pipe(**latent_kwargs)
 
         stage2_video, stage2_audio = _extract_video_audio(raw_out)
 
@@ -342,8 +516,10 @@ def make_ltx25_two_stage_stages(
         width=width,
         height=height,
         num_frames=num_frames,
-        num_inference_steps=stage1_steps,
-        guidance_scale=guidance_scale,
+        num_inference_steps=eff_stage1_steps,
+        sigmas=eff_stage1_sigmas,
+        guidance_scale=eff_guidance_scale,
+        stage_call_adapter=stage1_adapter,
         output_type="latent",
     )
     stage2 = StageSpec(
@@ -351,8 +527,8 @@ def make_ltx25_two_stage_stages(
         width=width * 2,
         height=height * 2,
         num_frames=num_frames,
-        num_inference_steps=stage2_steps,
-        sigmas=tuple(float(s) for s in stage2_sigmas),
+        num_inference_steps=eff_stage2_steps,
+        sigmas=active_s2,
         guidance_scale=stage2_guidance_scale,
         upscaler=upscaler,
         stage_call_adapter=_stage2_adapter,
@@ -401,11 +577,12 @@ def load_ltx25_pipeline(
         pipe_kwargs["torch_dtype"] = torch_dtype
     pipe = cls.from_pretrained(model_id_or_path, transformer=transformer, **pipe_kwargs)
 
-    if deterministic_scheduler:
-        ensure_deterministic_scheduler(pipe)
-    return finalize_pipeline_load(
+    pipe = finalize_pipeline_load(
         pipe,
         attach_hooks=attach_hooks,
         offload=offload_mode,
         scheduler=scheduler,
     )
+    if deterministic_scheduler:
+        ensure_deterministic_scheduler(pipe)
+    return pipe

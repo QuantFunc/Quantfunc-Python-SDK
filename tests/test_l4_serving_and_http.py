@@ -23,8 +23,10 @@ import pytest
 import torch
 from conftest import FakeQFLib
 
+import quantfunc
 import quantfunc.accelerate.serving as acc_serving_mod
 import quantfunc.core.lora as lora_mod
+import quantfunc.pipelines.http_server as http_server_mod
 import quantfunc.pipelines.serving as serving_pipe_mod
 from quantfunc import (
     UNSET,
@@ -405,8 +407,14 @@ def test_serving_pipeline_sync_async_stages_status_and_close(
 # ── Test 47: examples/12_http_fastapi_server.py E2E (stdlib + FastAPI + CLI) ─
 
 
-def test_http_server_example_endpoints_pos_neg(tmp_path: Path) -> None:
+def test_http_server_example_endpoints_pos_neg(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     ex = _load_http_example()
+    assert ex.ServingHTTPController is http_server_mod.ServingHTTPController
+    assert ex.build_app is http_server_mod.build_app
+    assert ex.build_stdlib_server is http_server_mod.build_stdlib_server
 
     lora_dir = tmp_path / "loras"
     media_dir = tmp_path / "media"
@@ -486,6 +494,19 @@ def test_http_server_example_endpoints_pos_neg(tmp_path: Path) -> None:
     try:
         code, h = _http_json(base_url, "GET", "/health")
         assert code == 200 and h["ready"] is True
+        assert h["version"] == quantfunc.__version__
+
+        # Only the 3 audited routes exist: unimplemented routes like /v1/models return 404
+        code_404, _ = _http_json(base_url, "GET", "/v1/models")
+        assert code_404 == 404
+
+        # Mutation Arm M11 (G11): health() tracks dynamic quantfunc.__version__, never hardcoded "0.1.2"
+        with monkeypatch.context() as mp:
+            mp.setattr(quantfunc, "__version__", "9.9.9-test")
+            code_dyn, h_dyn = _http_json(base_url, "GET", "/health")
+            assert code_dyn == 200 and h_dyn["version"] == "9.9.9-test"
+            with pytest.raises(AssertionError):
+                assert h_dyn["version"] == "0.1.2"
 
         code, st = _http_json(base_url, "GET", "/v1/status")
         assert code == 200 and st["lora_aliases"] == ["style"]
@@ -595,9 +616,13 @@ def test_http_server_example_endpoints_pos_neg(tmp_path: Path) -> None:
                     allowed_media_roots=[str(media_dir)],
                     max_media_bytes=256,
                 )
+                assert app.version == quantfunc.__version__
                 client = TestClient(app)
-                assert client.get("/health").status_code == 200
+                health_resp = client.get("/health")
+                assert health_resp.status_code == 200
+                assert health_resp.json()["version"] == quantfunc.__version__
                 assert client.get("/v1/status").status_code == 200
+                assert client.get("/v1/models").status_code == 404
                 # Explicit sol: null disables pipeline default Sol via model_dump(exclude_unset=True)
                 resp_null = client.post("/v1/generate", json={"prompt": "fa_null", "sol": None})
                 assert resp_null.status_code == 200
@@ -826,27 +851,28 @@ def test_serving_pipeline_and_http_online_sampler_switching_and_rollback(
         assert pipe.scheduler.sampler_mode == "res_multistep"
         assert pipe.scheduler._old_denoised is None
 
-        # (2) Per-request sampler="euler" via top-level arg & via overrides={"sampler": "euler"} + atomic restore
-        r_euler = server.generate("fast", sampler="euler")
-        assert r_euler["sampler_mode"] == "euler"
-        assert pipe.scheduler.sampler_mode == "res_multistep"
+        # (2) Per-request sampler="euler" and sampler="lcm" + atomic restore
+        for target_sampler in ("euler", "lcm"):
+            r_sw = server.generate(f"fast_{target_sampler}", sampler=target_sampler)
+            assert r_sw["sampler_mode"] == target_sampler
+            assert pipe.scheduler.sampler_mode == "res_multistep"
 
-        r_ov = server.generate("fast_ov", overrides={"sampler": "euler"})
-        assert r_ov["sampler_mode"] == "euler"
-        assert pipe.scheduler.sampler_mode == "res_multistep"
+            r_ov = server.generate(f"fast_ov_{target_sampler}", overrides={"sampler": target_sampler})
+            assert r_ov["sampler_mode"] == target_sampler
+            assert pipe.scheduler.sampler_mode == "res_multistep"
 
-        # Async agenerate switching & restore
-        r_async = asyncio.run(server.agenerate("async_euler", sampler="euler"))
-        assert r_async["sampler_mode"] == "euler"
-        assert pipe.scheduler.sampler_mode == "res_multistep"
+            r_async = asyncio.run(server.agenerate(f"async_{target_sampler}", sampler=target_sampler))
+            assert r_async["sampler_mode"] == target_sampler
+            assert pipe.scheduler.sampler_mode == "res_multistep"
 
         # (3) Exception rollback: sampler_mode restored to "res_multistep" AND history cleared!
         pipe.raise_on_call = True
-        with pytest.raises(RuntimeError, match="gen_failed_mid_loop"):
-            server.generate("boom", sampler="euler")
+        for target_sampler in ("euler", "lcm"):
+            with pytest.raises(RuntimeError, match="gen_failed_mid_loop"):
+                server.generate("boom", sampler=target_sampler)
+            assert pipe.scheduler.sampler_mode == "res_multistep"
+            assert pipe.scheduler._old_denoised is None
         pipe.raise_on_call = False
-        assert pipe.scheduler.sampler_mode == "res_multistep"
-        assert pipe.scheduler._old_denoised is None
 
         # (4) MultiStageRunner per-stage sampler override & restoration
         stage_modes: list[str] = []
@@ -908,6 +934,10 @@ def test_serving_pipeline_and_http_online_sampler_switching_and_rollback(
             assert code == 200 and r2["result"]["sampler_mode"] == "euler"
             assert pipe.scheduler.sampler_mode == "res_multistep"
 
+            code_lcm, r2_lcm = _http_json(base_url, "POST", "/v1/generate", {"prompt": "h2_lcm", "sampler": "lcm"})
+            assert code_lcm == 200 and r2_lcm["result"]["sampler_mode"] == "lcm"
+            assert pipe.scheduler.sampler_mode == "res_multistep"
+
             code, r3 = _http_json(base_url, "POST", "/v1/generate", {"prompt": "h3", "sampler": None})
             assert code == 200 and r3["result"]["sampler_mode"] == "res_multistep"
 
@@ -934,6 +964,7 @@ def test_serving_pipeline_and_http_online_sampler_switching_and_rollback(
 
                     client = TestClient(ex.build_app(server))
                     assert client.post("/v1/generate", json={"prompt": "fa", "sampler": "euler"}).json()["result"]["sampler_mode"] == "euler"
+                    assert client.post("/v1/generate", json={"prompt": "fa_lcm", "sampler": "lcm"}).json()["result"]["sampler_mode"] == "lcm"
                     assert pipe.scheduler.sampler_mode == "res_multistep"
                     assert client.post("/v1/generate", json={"prompt": "fa", "sampler": "bogus"}).status_code == 422
                 except ImportError:

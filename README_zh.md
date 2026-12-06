@@ -38,7 +38,7 @@
 
 - **旗舰 `QuantFunc INT4` + 最低 6 GB 显存可跑：** 纯 Python Wheel（`py3-none-any`），1–3 行代码接入 `AutoQuantFuncTransformer`（`enable_offload(pipe, mode="low_vram")` **6 GB 以上显存即可运行**）。MiniMax-H3 较 Diffusers 快 **`2.10×–2.86×`**、显存压降 **`4.5×`** 至 `14.6 GiB`，**在 RTX 50 系（Blackwell / SM120）显卡上 `INT4` 性能与原生 `NVFP4` 持平甚至更快**（GEMM `1,008` vs ComfyUI `NVFP4` `1,003 TFLOPS`，MiniMax-H3 端到端 `3.13 s` vs `4.06 s`），横扫 **17/17 GEMM** 与 **48/48 注意力**（较 ComfyUI `INT8` 快至 **`1.75×`**、较 SDPA **`5.33×`**，Blackwell 达 **`1,065 TFLOPS`**）。
 - **直接加载官方量化权重（`INT8 ConvRot` / `A8W4` / `NVFP4`）同样端到端更快：** 零转换直接加载官方 ComfyUI 权重，较 Diffusers 提速 **`1.50×–1.91×`**，在全部 4 个模型上均端到端快于 Stock ComfyUI（`INT8`/`A8W4` **`1.09×–1.78×`**，SM120 `NVFP4` **`1.32×–4.26×`**，最高省 **`11.0 GiB`** 显存）。
-- **面向生产的在线服务与采样对齐：** 无侵入 `attach_session_hooks`、对齐 ComfyUI 的 `FlowMatchResMultistepScheduler`、`1.8 ms` LoRA 热切换、`MultiStageRunner` 与线程安全 `ServingPipeline`（`~0.19 s` 冷启动、`0.54–1.49 s` NVMe 加载）。
+- **面向生产的在线服务与采样对齐：** 无侵入 `attach_session_hooks`、对齐 ComfyUI 的 `FlowMatchResMultistepScheduler` 与 `FlowMatchLCMScheduler`、`1.8 ms` LoRA 热切换、`MultiStageRunner`（集成 `MiniMaxH3NeuralLatentUpscaler` LBH 2D v1 + `apply_image_cas` + `export_av_mp4`）与线程安全 `ServingPipeline` / `quantfunc serve`（`~0.19 s` 冷启动、`0.54–1.49 s` NVMe 加载）。
 - **离线优先与零遥测：** 官方 `INT8 ConvRot` / `A8W4` / `SM120 NVFP4` **全程 100% 离线、无需 API Key**；`QuantFunc INT4` 仅首次加载缓存一次 metadata，后续全程离线、零心跳。
 
 ---
@@ -326,6 +326,7 @@ out = server.generate("ocean waves at sunset", overrides={"loras": [{"name": "st
 
 ```bash
 pip install "quantfunc[all] @ git+https://github.com/QuantFunc/Quantfunc-Python-SDK.git"
+# 按需安装可选分组：[diffusers]、[transformers]、[hf]、[modelscope]、[video]、[serve]
 quantfunc install-engine   # 预下载经 SHA-256 校验的原生引擎至 ~/.cache/quantfunc/engine
 quantfunc doctor           # 可选：`quantfunc auth set-key`（仅首次加载 QuantFunc INT4 拉取 metadata 需要）
 ```
@@ -337,7 +338,9 @@ quantfunc doctor           # 可选：`quantfunc auth set-key`（仅首次加载
 ## 进阶用法与线上服务
 
 - **毫秒级 LoRA 热切换（`1.8 ms`）：** `transformer.set_loras([("style.safetensors", 0.7)])` · `transformer.unload_loras()`（自动转换 Kohya / PEFT / BFL）。
-- **采样器与多阶段：** 默认对齐 ComfyUI 的 `FlowMatchResMultistepScheduler`（`scheduler="res_multistep" | "euler" | "keep"`）、`MultiStageRunner`（[`examples/custom_multi_stage.py`](examples/custom_multi_stage.py)）与异步 FastAPI 服务（[`examples/12_http_fastapi_server.py`](examples/12_http_fastapi_server.py)）。
+- **MiniMax-H3 两阶段高清音视频（`LBH 2D v1` + Flex + CAS + `export_av_mp4`）：** 内置纯潜空间 2D 神经超分 `MiniMaxH3NeuralLatentUpscaler`（`LBH-123-AI/Minimax_h3_latent_Upscaler` Apache-2.0 权重，`sharpness=1..6`，回退 `nearest-exact` / `bislerp`）、6–10 步 Flex 调度（`build_h3_flex_sigmas`、`two_stage_sharp` 搭配 `FlowMatchLCMScheduler` / `sampler="lcm"`）、`resolve_video_resolution`、`encode_h3_image_latent`、解码后 `apply_image_cas`，并通过 `export_av_mp4` 原生封装保留 32 kHz / 24 kHz 原生音频的 `H.264 + AAC` MP4。
+- **LTX-2.5、Krea-2 与 Qwen-Image-2.1 配方：** LTX-2.5 确定性调度器守卫（`LTX25_STAGE1_DISTILLED_SIGMAS` / `LTX25_STAGE2_SIGMAS` `(0.85, 0.725, 0.4219, 0.0)`）、`SolConfig.from_profile`（`off`/`balanced`/`quality`/`fast`）、扩展 `int8` 注意力后端兼容别名归一化、Krea-2 8+3 两阶段（`denoise=0.3`、`nearest-exact`），以及 Qwen-Image-2.1 步数说明（`t2i`/`edit` 配 4 步 Lightning LoRA 默认 **6 步**；`transparent` 透明图 **25 步且不挂接 Lightning LoRA** 以保证 Alpha 边缘纯净）。
+- **HTTP 服务与 Agent Skill：** `quantfunc serve` / `quantfunc render` / `quantfunc auth clear-key`、共享 `quantfunc.pipelines.http_server`（`GET /health`、`GET /v1/status`、`POST /v1/generate`，缺失 FastAPI/Uvicorn 时自动回退 stdlib 服务；[`examples/12_http_fastapi_server.py`](examples/12_http_fastapi_server.py)）以及开发者/Agent 指南 [`skills/quantfunc/SKILL.md`](skills/quantfunc/SKILL.md)。
 - <details><summary><strong>分层架构（`L0 -> L4`）、CLI 命令与全部可运行示例</strong></summary>
 
   <table width="100%">
@@ -357,7 +360,7 @@ quantfunc doctor           # 可选：`quantfunc auth set-key`（仅首次加载
       <tr>
         <td align="left"><b>L1</b></td>
         <td align="left"><code>quantfunc.core</code></td>
-        <td align="left"><code>SolConfig</code>、<code>EngineConfig</code>、<code>RuntimeOverrides</code>、LoRA 转换器、<code>@register_model</code></td>
+        <td align="left"><code>SolConfig</code>、<code>EngineConfig</code>、<code>RuntimeOverrides</code>、<code>clear_api_key</code>、LoRA 转换器、<code>@register_model</code></td>
       </tr>
       <tr>
         <td align="left"><b>L2</b></td>
@@ -367,17 +370,17 @@ quantfunc doctor           # 可选：`quantfunc auth set-key`（仅首次加载
       <tr>
         <td align="left"><b>L3</b></td>
         <td align="left"><code>quantfunc.accelerate</code>, <code>quantfunc.sampling</code></td>
-        <td align="left">实例级钩子、<code>request_scope</code>、<code>FlowMatchResMultistepScheduler</code>、<code>MultiStageRunner</code></td>
+        <td align="left">实例级钩子、<code>request_scope</code>、<code>FlowMatchResMultistepScheduler</code>、<code>FlowMatchLCMScheduler</code>、<code>apply_image_cas</code>、<code>MultiStageRunner</code></td>
       </tr>
       <tr>
         <td align="left"><b>L4</b></td>
         <td align="left"><code>quantfunc.pipelines</code>, <code>quantfunc.cli</code></td>
-        <td align="left">管线加载器、两阶段工厂、<code>ServingPipeline</code>、<code>quantfunc</code> 命令行</td>
+        <td align="left">管线加载器、<code>MiniMaxH3NeuralLatentUpscaler</code>、<code>export_av_mp4</code>、<code>ServingPipeline</code>、<code>http_server</code>、<code>quantfunc</code> 命令行</td>
       </tr>
     </tbody>
   </table>
 
-  **CLI：** `quantfunc doctor` · `install-engine` · `update-engine` · `convert-lora` · `estimate-vram` · `auth set-key / status`
+  **CLI：** `quantfunc doctor` · `install-engine` · `update-engine` · `convert-lora` · `estimate-vram` · `render` · `serve` · `auth set-key / status / clear-key`
 
   **示例（[`examples/`](examples/)）：** [`krea2_t2i.py`](examples/krea2_t2i.py) · [`krea2_t2i_two_stage.py`](examples/krea2_t2i_two_stage.py) · [`qwen_image21_t2i.py`](examples/qwen_image21_t2i.py) · [`qwen_image21_transparent.py`](examples/qwen_image21_transparent.py) · [`qwen_image21_edit.py`](examples/qwen_image21_edit.py) · [`ltx25_t2v_two_stage.py`](examples/ltx25_t2v_two_stage.py) · [`minimax_h3_fl2va.py`](examples/minimax_h3_fl2va.py) · [`minimax_h3_fl2va_two_stage.py`](examples/minimax_h3_fl2va_two_stage.py) · [`minimax_h3_ref2va.py`](examples/minimax_h3_ref2va.py) · [`minimax_h3_ref2va_two_stage.py`](examples/minimax_h3_ref2va_two_stage.py) · [`custom_multi_stage.py`](examples/custom_multi_stage.py) · [`12_http_fastapi_server.py`](examples/12_http_fastapi_server.py)
 
@@ -417,14 +420,16 @@ quantfunc doctor           # 可选：`quantfunc auth set-key`（仅首次加载
   </tbody>
 </table>
 
-SDK 源码：**Apache-2.0**（[`LICENSE`](LICENSE)） · 原生引擎：QuantFunc 引擎使用条款 · 安全说明：[`SECURITY.md`](SECURITY.md)
+完整网络与离线策略：[`docs/NETWORK.md`](docs/NETWORK.md) · SDK 源码：**Apache-2.0**（[`LICENSE`](LICENSE)） · 原生引擎：QuantFunc 引擎使用条款 · 安全说明：[`SECURITY.md`](SECURITY.md) · Agent 技能文档：[`skills/quantfunc/SKILL.md`](skills/quantfunc/SKILL.md)
 
 ---
 
 ## 近期更新
 
-### SDK 0.1.03 · Engine 0.0.24
+### SDK 0.1.4 · Engine 0.0.24
 
+- **MiniMax-H3 两阶段高清音视频全量对齐：** 新增 `MiniMaxH3NeuralLatentUpscaler`（LBH 2D v1 纯潜空间 2D 神经超分）、`build_h3_flex_sigmas`（6–10 步，`standard` 与 `two_stage_sharp`）、`FlowMatchLCMScheduler`（`sampler="lcm"`）、`bislerp` 与 `canvas_multiple=32` 潜空间插值、解码后 `apply_image_cas`、`resolve_video_resolution`、`encode_h3_image_latent`、H3 预设补齐键，并在全部 5 个视频示例中接入保留原生音轨的 `export_av_mp4`。
+- **LTX-2.5、Krea-2、Sol 与 CLI/服务对齐：** 强化 `ensure_deterministic_scheduler` 及 LTX-2.5 蒸馏/Stage-2 sigmas（`(0.85, 0.725, 0.4219, 0.0)`），更新 `SolConfig.from_profile`（`first_steps_dense=1`、`"fast"` 模式 `last_steps_dense=0`、短步数 `plan_interval=1`）与 Krea-2 8+3（`denoise=0.3`、`nearest-exact`），扩展 `normalize_attention_backend` 兼容别名，新增 `quantfunc serve` / `quantfunc render` / `quantfunc auth clear-key`、`[serve]` / `[video]` 依赖组、[`docs/NETWORK.md`](docs/NETWORK.md) 与 [`skills/quantfunc/SKILL.md`](skills/quantfunc/SKILL.md)。
 - 全自动识别并原生四代 GPU 支持 ComfyUI 官方 `INT8 ConvRot`、`A8W4`（混合与非对称）与 SM120 `NVFP4`，覆盖全部 4 大模型系列（对比 Stock ComfyUI **`1.09×–4.26×`**、对比 Diffusers **`1.50×–2.86×`**、最高省 **`11.0 GiB`** 显存），**全程 100% 离线、无需 API Key**；通过 **6 GB+ 低显存流式实测**（`2.19–3.61 GiB`）。
 
 ---

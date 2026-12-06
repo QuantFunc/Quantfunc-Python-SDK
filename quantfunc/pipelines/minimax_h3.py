@@ -1,10 +1,12 @@
-"""MiniMax-H3 AV pipeline loader, conditioning reuse, and two-stage helpers."""
+"""MiniMax-H3 AV pipeline loader, Flex sigmas, image encoding, and two-stage helpers."""
 
 from __future__ import annotations
 
+import math
+import os
 from collections.abc import Callable, Mapping, Sequence
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 
 import torch
 
@@ -14,10 +16,26 @@ from quantfunc.pipelines._common import (
     finalize_pipeline_load,
     import_diffusers_class,
 )
+from quantfunc.pipelines.h3_upscaler import MiniMaxH3NeuralLatentUpscaler
 from quantfunc.sampling.bundle import LatentBundle
+from quantfunc.sampling.postprocess import apply_image_cas
 from quantfunc.sampling.runner import StageSpec
-from quantfunc.sampling.sigmas import build_linear_sigmas, split_sigmas
-from quantfunc.sampling.upscalers import InterpolateLatentUpscaler, video_only_upscaler
+from quantfunc.sampling.sigmas import (
+    build_linear_sigmas,
+    interpolate_anchor_sigmas,
+    split_sigmas,
+)
+from quantfunc.sampling.upscalers import (
+    InterpolateLatentUpscaler,
+    LatentUpscaler,
+    video_only_upscaler,
+)
+
+H3_FLEX_STEP_CHOICES: tuple[int, ...] = (6, 7, 8, 9, 10)
+H3_FLEX_SCHEDULES: dict[str, tuple[float, ...]] = {
+    "standard": (1.0, 0.75, 0.5, 0.25, 0.1, 0.04, 0.0),
+    "two_stage_sharp": (1.0, 0.80, 0.60, 0.42, 0.15, 0.03, 0.0),
+}
 
 _DEFAULT_STALE_SPATIAL_KEYS: frozenset[str] = frozenset(
     {
@@ -37,6 +55,190 @@ _DEFAULT_STALE_SPATIAL_KEYS: frozenset[str] = frozenset(
         "before_denoise_conds",
     }
 )
+
+
+def build_h3_flex_sigmas(
+    steps: int | str = 6,
+    *,
+    schedule: str = "standard",
+    shift: float = 12.0,
+) -> list[float]:
+    """Build MiniMax-H3 Flex sigmas (6–10 steps) matching ``qf_h3_flex_scheduler``.
+
+    Accepts integer or string ``steps`` in ``{6, 7, 8, 9, 10}`` and ``schedule``
+    in ``("standard", "two_stage_sharp")``. Returns ``steps + 1`` strictly
+    decreasing float64 sigmas starting at ``1.0`` and ending at ``0.0``.
+    """
+    if isinstance(steps, bool):
+        raise ValueError(f"steps must be one of {H3_FLEX_STEP_CHOICES}, got {steps!r}.")
+    if isinstance(steps, str):
+        raw_s = steps.strip()
+        if raw_s not in {str(s) for s in H3_FLEX_STEP_CHOICES}:
+            raise ValueError(f"steps must be one of {H3_FLEX_STEP_CHOICES}, got {steps!r}.")
+        num_steps = int(raw_s)
+    elif isinstance(steps, int):
+        if steps not in H3_FLEX_STEP_CHOICES:
+            raise ValueError(f"steps must be one of {H3_FLEX_STEP_CHOICES}, got {steps!r}.")
+        num_steps = steps
+    else:
+        raise ValueError(f"steps must be one of {H3_FLEX_STEP_CHOICES}, got {steps!r}.")
+
+    if not isinstance(schedule, str) or schedule not in H3_FLEX_SCHEDULES:
+        raise ValueError(
+            f"schedule must be one of {tuple(H3_FLEX_SCHEDULES)}, got {schedule!r}."
+        )
+
+    return interpolate_anchor_sigmas(num_steps, H3_FLEX_SCHEDULES[schedule], shift=shift)
+
+
+def _coerce_channel_stat_vector(
+    raw: Any,
+    channels: int,
+    label: str,
+    *,
+    require_positive: bool,
+) -> torch.Tensor:
+    if isinstance(raw, torch.Tensor):
+        if raw.ndim != 1:
+            raise ValueError(f"VAE {label} must be 1D, got {raw.ndim}D.")
+        items = raw.detach().cpu().tolist()
+    elif isinstance(raw, list | tuple):
+        items = list(raw)
+    else:
+        raise ValueError(f"VAE {label} must be a 1D tensor or sequence, got {type(raw).__name__}.")
+    if len(items) != channels:
+        raise ValueError(f"VAE {label} length {len(items)} != latent channels {channels}.")
+    vals: list[float] = []
+    for item in items:
+        if isinstance(item, bool) or not isinstance(item, int | float):
+            raise ValueError(f"VAE {label} contains non-numeric entry {item!r}.")
+        val = float(item)
+        if not math.isfinite(val):
+            raise ValueError(f"VAE {label} contains non-finite value {item!r}.")
+        if require_positive and val <= 0.0:
+            raise ValueError(f"VAE {label} must be strictly positive, got {val!r}.")
+        vals.append(val)
+    return torch.tensor(vals, dtype=torch.float32)
+
+
+def encode_h3_image_latent(
+    pipe_or_vae: Any,
+    image: Any,
+    width: int,
+    height: int,
+    *,
+    device: torch.device | str | None = None,
+    dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Encode a ``PIL.Image`` or image path into a normalized MiniMax-H3 video VAE latent.
+
+    Fails closed with ``RuntimeError`` when no loaded VAE with ``encode()`` is
+    available. Supports both 24-channel ``latents_mean``/``latents_std`` and
+    scalar ``shift_factor``/``scaling_factor`` VAE normalization conventions.
+    """
+    for axis, val in (("width", width), ("height", height)):
+        if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+            raise ValueError(f"{axis} must be a positive integer, got {val!r}.")
+
+    vae = getattr(pipe_or_vae, "vae", pipe_or_vae)
+    if vae is None or not callable(getattr(vae, "encode", None)):
+        raise RuntimeError(
+            "MiniMax-H3 image latent encoding requires a loaded VAE with encode()."
+        )
+
+    from quantfunc.pipelines.media import pil_to_tensor
+
+    img_4d = pil_to_tensor(image, size=(width, height), dtype=torch.float32, normalize="neg1_pos1")
+    img_5d = img_4d.unsqueeze(2)  # [1, 3, 1, H, W]
+
+    eff_device: torch.device | None = torch.device(device) if device is not None else None
+    eff_dtype: torch.dtype | None = dtype
+    if eff_device is None:
+        raw_dev = getattr(vae, "device", None)
+        if isinstance(raw_dev, torch.device | str):
+            eff_device = torch.device(raw_dev)
+    if eff_dtype is None:
+        raw_dt = getattr(vae, "dtype", None)
+        if isinstance(raw_dt, torch.dtype):
+            eff_dtype = raw_dt
+    if (eff_device is None or eff_dtype is None) and callable(getattr(vae, "parameters", None)):
+        first_param = next(iter(vae.parameters()), None)
+        if first_param is not None:
+            if eff_device is None:
+                eff_device = first_param.device
+            if eff_dtype is None:
+                eff_dtype = first_param.dtype
+
+    to_kwargs: dict[str, Any] = {}
+    if eff_device is not None:
+        to_kwargs["device"] = eff_device
+    if eff_dtype is not None:
+        to_kwargs["dtype"] = eff_dtype
+    if to_kwargs:
+        img_5d = img_5d.to(**to_kwargs)
+
+    with torch.no_grad():
+        encoded = vae.encode(img_5d)
+        if hasattr(encoded, "latent_dist"):
+            dist = encoded.latent_dist
+            lat = dist.mode() if callable(getattr(dist, "mode", None)) else dist.sample()
+        elif hasattr(encoded, "latents"):
+            lat = encoded.latents
+        elif isinstance(encoded, tuple):
+            lat = encoded[0]
+        else:
+            lat = encoded
+
+        if not isinstance(lat, torch.Tensor) or lat.ndim < 4:
+            raise RuntimeError(
+                f"VAE encode() returned invalid latent tensor: {type(lat).__name__}."
+            )
+
+        vae_cfg = getattr(vae, "config", None)
+        raw_mean = getattr(vae, "latents_mean", None)
+        if raw_mean is None and vae_cfg is not None:
+            raw_mean = getattr(vae_cfg, "latents_mean", None)
+        raw_std = getattr(vae, "latents_std", None)
+        if raw_std is None and vae_cfg is not None:
+            raw_std = getattr(vae_cfg, "latents_std", None)
+
+        if raw_mean is not None or raw_std is not None:
+            if raw_mean is None or raw_std is None:
+                raise ValueError(
+                    "VAE must provide both latents_mean and latents_std when channelwise stats are used."
+                )
+            ch = int(lat.shape[1])
+            mean_1d = _coerce_channel_stat_vector(raw_mean, ch, "latents_mean", require_positive=False)
+            std_1d = _coerce_channel_stat_vector(raw_std, ch, "latents_std", require_positive=True)
+            view_shape = (1, ch) + (1,) * (lat.ndim - 2)
+            mean_t = mean_1d.view(view_shape).to(device=lat.device, dtype=lat.dtype)
+            std_t = std_1d.view(view_shape).to(device=lat.device, dtype=lat.dtype)
+            lat = (lat - mean_t) / std_t
+        else:
+            shift_factor = (
+                getattr(vae_cfg, "shift_factor", None) if vae_cfg is not None else None
+            )
+            if shift_factor is None:
+                shift_factor = getattr(vae, "shift_factor", None)
+            scaling_factor = (
+                getattr(vae_cfg, "scaling_factor", None) if vae_cfg is not None else None
+            )
+            if scaling_factor is None:
+                scaling_factor = getattr(vae, "scaling_factor", None)
+            if shift_factor is not None:
+                sf = float(shift_factor)
+                if not math.isfinite(sf):
+                    raise ValueError(f"VAE shift_factor must be finite, got {shift_factor!r}.")
+                lat = lat - sf
+            if scaling_factor is not None:
+                scf = float(scaling_factor)
+                if not math.isfinite(scf) or scf == 0.0:
+                    raise ValueError(
+                        f"VAE scaling_factor must be finite and non-zero, got {scaling_factor!r}."
+                    )
+                lat = lat * scf
+
+    return lat
 
 
 def reuse_h3_stage2_conditioning(
@@ -83,39 +285,195 @@ def _invoke_modular_stage(
     return pipe(**call_kwargs)
 
 
+def _is_cas_compatible_frames(frames: Any) -> bool:
+    if isinstance(frames, torch.Tensor):
+        if not frames.is_floating_point():
+            return False
+        if frames.ndim == 4:
+            return (
+                frames.shape[0] > 0
+                and ((frames.shape[-1] == 3 and frames.shape[1] > 0 and frames.shape[2] > 0)
+                     or (frames.shape[1] == 3 and frames.shape[2] > 0 and frames.shape[3] > 0))
+            )
+        if frames.ndim == 5:
+            return (
+                frames.shape[0] > 0
+                and (
+                    (frames.shape[-1] == 3 and frames.shape[1] > 0 and frames.shape[2] > 0 and frames.shape[3] > 0)
+                    or (frames.shape[2] == 3 and frames.shape[1] > 0 and frames.shape[3] > 0 and frames.shape[4] > 0)
+                    or (frames.shape[1] == 3 and frames.shape[2] > 0 and frames.shape[3] > 0 and frames.shape[4] > 0)
+                )
+            )
+        return False
+    if isinstance(frames, Sequence) and not isinstance(frames, str | bytes | bytearray):
+        if len(frames) == 0:
+            return False
+        head = frames[0]
+        if isinstance(head, Sequence) and not isinstance(head, str | bytes | bytearray):
+            if len(head) == 0:
+                return False
+            head = head[0]
+        return callable(getattr(head, "tobytes", None)) and isinstance(getattr(head, "size", None), tuple)
+    return False
+
+
+def _apply_h3_post_decode_cas(output: Any, *, strength: float, chunk_frames: int) -> Any:
+    if isinstance(output, Mapping):
+        for key in ("frames", "videos", "images"):
+            if key in output and _is_cas_compatible_frames(output[key]):
+                updated = dict(output)
+                updated[key] = apply_image_cas(
+                    output[key], strength=strength, chunk_frames=chunk_frames
+                )
+                return updated
+        return output
+
+    if isinstance(output, torch.Tensor) or (
+        isinstance(output, Sequence) and not isinstance(output, str | bytes | bytearray)
+    ):
+        if _is_cas_compatible_frames(output):
+            return apply_image_cas(output, strength=strength, chunk_frames=chunk_frames)
+        return output
+
+    for attr in ("frames", "videos", "images"):
+        val = getattr(output, attr, None)
+        if val is not None and _is_cas_compatible_frames(val):
+            sharpened = apply_image_cas(val, strength=strength, chunk_frames=chunk_frames)
+            try:
+                setattr(output, attr, sharpened)
+                return output
+            except (AttributeError, TypeError):
+                return SimpleNamespace(frames=sharpened, audio=getattr(output, "audio", None))
+    return output
+
+
 def make_minimax_h3_two_stage_stages(
     *,
-    width: int = 768,
-    height: int = 512,
-    num_frames: int = 81,
-    scale_by: float = 1.5,
-    total_steps: int = 20,
-    split_step: int = 12,
-    shift: float = 1.0,
+    variant: Literal["fl2va", "ref2va"] = "fl2va",
+    width: int | None = None,
+    height: int | None = None,
+    resolution: str | None = None,
+    aspect_ratio: str = "16:9",
+    num_frames: int = 124,
+    scale_by: float | None = None,
+    total_steps: int = 8,
+    split_step: int = 3,
+    schedule: str | None = None,
+    shift: float = 12.0,
     sigmas: Sequence[float] | None = None,
     stage2_quality_enhance: bool = True,
     guidance_scale: float | None = None,
     output_type: str = "pil",
-    mode: str = "bilinear",
-    canvas_multiple: int = 16,
+    mode: str = "nearest-exact",
+    canvas_multiple: int = 32,
+    upscaler: Literal["interp", "neural"] | LatentUpscaler | None = None,
+    upscaler_model_path: str | os.PathLike[str] | None = None,
+    upscaler_sharpness: int = 3,
+    cas_strength: float = 0.25,
+    cas_chunk_frames: int = 2,
     stage2_conditioning_builder: Callable[
         [Any, StageSpec, LatentBundle | None, dict[str, Any]], dict[str, Any] | None
     ]
     | None = None,
 ) -> list[StageSpec]:
-    """Create a 2-stage MiniMax-H3 AV schedule using split sigmas and video-only upscaling."""
-    full_sigmas = list(sigmas) if sigmas is not None else build_linear_sigmas(total_steps, shift=shift)
+    """Create a 2-stage MiniMax-H3 AV schedule with Flex/linear sigmas, video-only upscaling, and CAS."""
+    if variant not in ("fl2va", "ref2va"):
+        raise ValueError(f"variant must be 'fl2va' or 'ref2va', got {variant!r}.")
+
+    if scale_by is None:
+        eff_scale = 1.5 if variant == "ref2va" else 2.0
+    else:
+        if isinstance(scale_by, bool) or not isinstance(scale_by, int | float):
+            raise ValueError(f"scale_by must be a positive finite float, got {scale_by!r}.")
+        eff_scale = float(scale_by)
+        if not math.isfinite(eff_scale) or eff_scale <= 0.0:
+            raise ValueError(f"scale_by must be finite and > 0, got {scale_by!r}.")
+
+    if (width is None) != (height is None):
+        raise ValueError("width and height must both be provided or both be None.")
+
+    if width is not None and height is not None:
+        for axis, val in (("width", width), ("height", height)):
+            if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+                raise ValueError(f"{axis} must be a positive integer, got {val!r}.")
+        stage1_width, stage1_height = int(width), int(height)
+        stage2_width = align_size(stage1_width * eff_scale, canvas_multiple)
+        stage2_height = align_size(stage1_height * eff_scale, canvas_multiple)
+    else:
+        from quantfunc.pipelines.media import resolve_video_resolution
+
+        vr = resolve_video_resolution(
+            resolution or "768p",
+            aspect_ratio,
+            upscale_factor=eff_scale,
+        )
+        stage1_width, stage1_height = vr.stage1_width, vr.stage1_height
+        stage2_width, stage2_height = vr.output_width, vr.output_height
+
+    if isinstance(cas_strength, bool) or not isinstance(cas_strength, int | float):
+        raise ValueError(f"cas_strength must be a finite float in [0.0, 1.0], got {cas_strength!r}.")
+    cas_strength_f = float(cas_strength)
+    if not math.isfinite(cas_strength_f) or cas_strength_f < 0.0 or cas_strength_f > 1.0:
+        raise ValueError(f"cas_strength must be finite and in [0.0, 1.0], got {cas_strength!r}.")
+    if isinstance(cas_chunk_frames, bool) or not isinstance(cas_chunk_frames, int) or cas_chunk_frames < 1:
+        raise ValueError(f"cas_chunk_frames must be an int >= 1, got {cas_chunk_frames!r}.")
+
+    if sigmas is not None:
+        full_sigmas = list(sigmas)
+    elif schedule is None:
+        if (
+            isinstance(total_steps, int)
+            and not isinstance(total_steps, bool)
+            and total_steps in H3_FLEX_STEP_CHOICES
+        ):
+            full_sigmas = build_h3_flex_sigmas(total_steps, schedule="two_stage_sharp", shift=shift)
+        else:
+            full_sigmas = build_linear_sigmas(total_steps, shift=shift)
+    elif schedule in H3_FLEX_SCHEDULES:
+        full_sigmas = build_h3_flex_sigmas(total_steps, schedule=schedule, shift=shift)
+    elif schedule == "linear":
+        full_sigmas = build_linear_sigmas(total_steps, shift=shift)
+    else:
+        raise ValueError(
+            f"Unsupported schedule {schedule!r}; expected None, 'linear', or one of {tuple(H3_FLEX_SCHEDULES)}."
+        )
+
     stage1_sigmas, stage2_sigmas = split_sigmas(full_sigmas, split_step)
 
-    upscaler = video_only_upscaler(
-        InterpolateLatentUpscaler(
-            scale_by=scale_by,
-            mode=mode,
-            canvas_multiple=canvas_multiple,
+    eff_upscaler: LatentUpscaler
+    if upscaler is None:
+        if upscaler_model_path is not None:
+            eff_upscaler = MiniMaxH3NeuralLatentUpscaler(
+                model_path=upscaler_model_path,
+                sharpness=upscaler_sharpness,
+            )
+        else:
+            eff_upscaler = video_only_upscaler(
+                InterpolateLatentUpscaler(
+                    scale_by=eff_scale,
+                    mode=mode,
+                    canvas_multiple=canvas_multiple,
+                )
+            )
+    elif upscaler == "interp":
+        eff_upscaler = video_only_upscaler(
+            InterpolateLatentUpscaler(
+                scale_by=eff_scale,
+                mode=mode,
+                canvas_multiple=canvas_multiple,
+            )
         )
-    )
-    stage2_width = align_size(width * scale_by, canvas_multiple)
-    stage2_height = align_size(height * scale_by, canvas_multiple)
+    elif upscaler == "neural":
+        eff_upscaler = MiniMaxH3NeuralLatentUpscaler(
+            model_path=upscaler_model_path,
+            sharpness=upscaler_sharpness,
+        )
+    elif callable(upscaler):
+        eff_upscaler = video_only_upscaler(upscaler)
+    else:
+        raise ValueError(
+            f"Unsupported upscaler {upscaler!r}; expected 'interp', 'neural', a LatentUpscaler, or None."
+        )
 
     def _stage1_adapter(
         pipe: Any,
@@ -155,10 +513,22 @@ def make_minimax_h3_two_stage_stages(
                 return custom
         return updated
 
+    post_decode_cb: Callable[[Any, StageSpec], Any] | None = None
+    if cas_strength_f > 0.0 and output_type != "latent":
+        def _stage2_post_decode(output: Any, stage: StageSpec) -> Any:
+            del stage
+            return _apply_h3_post_decode_cas(
+                output,
+                strength=cas_strength_f,
+                chunk_frames=cas_chunk_frames,
+            )
+
+        post_decode_cb = _stage2_post_decode
+
     stage1 = StageSpec(
         name="base",
-        width=width,
-        height=height,
+        width=stage1_width,
+        height=stage1_height,
         num_frames=num_frames,
         num_inference_steps=len(stage1_sigmas) - 1,
         sigmas=stage1_sigmas,
@@ -174,10 +544,11 @@ def make_minimax_h3_two_stage_stages(
         num_inference_steps=len(stage2_sigmas) - 1,
         sigmas=stage2_sigmas,
         guidance_scale=guidance_scale,
-        upscaler=upscaler,
+        upscaler=eff_upscaler,
         stage_call_adapter=_stage2_adapter,
         conditioning_callback=_default_stage2_conditioning,
         transformer_overrides={"quality_enhance": True} if stage2_quality_enhance else None,
+        post_decode=post_decode_cb,
         output_type=output_type,
     )
     return [stage1, stage2]

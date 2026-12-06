@@ -7,12 +7,13 @@ from collections.abc import Sequence
 from typing import Any
 
 from quantfunc.accelerate.hooks import attach_session_hooks, enable_offload
+from quantfunc.sampling.lcm import use_lcm_scheduler
 from quantfunc.sampling.res_multistep import (
     FlowMatchResMultistepScheduler,
     use_res_multistep_scheduler,
 )
 
-_VALID_PIPELINE_SCHEDULERS: tuple[str, ...] = ("res_multistep", "euler", "keep")
+_VALID_PIPELINE_SCHEDULERS: tuple[str, ...] = ("res_multistep", "euler", "lcm", "keep")
 
 
 def import_diffusers_class(
@@ -80,6 +81,14 @@ def finalize_pipeline_load(
         target = primary_scheduler if primary_scheduler is not None else getattr(pipe, "scheduler", None)
         if isinstance(target, FlowMatchResMultistepScheduler):
             target.sampler_mode = "euler"
+    elif eff_scheduler == "lcm":
+        target = primary_scheduler if primary_scheduler is not None else getattr(pipe, "scheduler", None)
+        if isinstance(target, FlowMatchResMultistepScheduler):
+            target.sampler_mode = "lcm"
+        else:
+            active = use_lcm_scheduler(pipe, primary_scheduler=primary_scheduler)
+            if primary_scheduler is not None:
+                eff_primary = active
 
     if attach_hooks:
         attach_session_hooks(pipe, primary_scheduler=eff_primary)

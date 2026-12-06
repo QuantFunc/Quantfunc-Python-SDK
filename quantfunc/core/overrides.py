@@ -44,7 +44,7 @@ class _UnsetType:
 
 UNSET: Final[_UnsetType] = _UnsetType()
 
-VALID_SAMPLERS: tuple[str, ...] = ("res_multistep", "euler")
+VALID_SAMPLERS: tuple[str, ...] = ("res_multistep", "euler", "lcm")
 
 _CANONICAL_FIELDS: frozenset[str] = frozenset(
     {

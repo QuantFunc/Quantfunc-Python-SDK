@@ -17,6 +17,7 @@ import pytest
 from conftest import FakeQFLib
 
 from quantfunc.core import checkpoint, config, lora, overrides, registry, session, sol
+from quantfunc.core import clear_api_key as core_clear_api_key
 from quantfunc.native.capi import QF_DTYPE_BF16, QF_ERR_INTERNAL
 from quantfunc.native.handle import QFEngineHandle
 
@@ -763,7 +764,7 @@ for mod in ("diffusers", "transformers", "accelerate", "huggingface_hub", "model
     sys.modules[mod] = None
 from quantfunc.core.overrides import RuntimeOverrides, UNSET, VALID_SAMPLERS
 from quantfunc.core.sol import SolConfig
-assert VALID_SAMPLERS == ("res_multistep", "euler")
+assert VALID_SAMPLERS == ("res_multistep", "euler", "lcm")
 ov = RuntimeOverrides.from_dict({
     "fbcache": 0.05,
     "stepcache": 0.1,
@@ -850,7 +851,7 @@ assert ov.quality_enhance is UNSET
         lora.LoRAEntry("same", 1.0),
     )
     assert overrides.RuntimeOverrides.from_dict(full.to_dict()) == full
-    for valid_sampler in ("euler", "res_multistep"):
+    for valid_sampler in ("euler", "res_multistep", "lcm"):
         s_ov = overrides.RuntimeOverrides.from_dict({"sampler": valid_sampler})
         assert s_ov.is_empty() is False
         assert s_ov.to_dict() == {"sampler": valid_sampler}
@@ -1746,15 +1747,16 @@ def test_sol_engine_0022_profiles_and_overrides(monkeypatch: pytest.MonkeyPatch)
     sol._reset_no_sigmas_warning()
     assert sol.SPARSE_PROFILES == ("off", "balanced", "quality", "fast")
 
-    # Profile factory matches ComfyUI-QuantFunc 0.0.10 / Engine 0.0.22 wire contract
+    # Profile factory matches ComfyUI-QuantFunc 0.0.10+ / Engine 0.0.22 wire contract
     for prof in ("balanced", "quality", "fast"):
+        expected_last = 0 if prof == "fast" else 1
         cfg = sol.SolConfig.from_profile(f"  {prof.upper()} ")
         assert cfg.enabled is True
         assert cfg.profile == prof
         assert cfg.window_enabled is False
         assert cfg.min_sequence_length == 0
-        assert cfg.first_steps_dense == 0
-        assert cfg.last_steps_dense == 1
+        assert cfg.first_steps_dense == 1
+        assert cfg.last_steps_dense == expected_last
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             wire = cfg.to_native(sigmas=None)
@@ -1765,8 +1767,8 @@ def test_sol_engine_0022_profiles_and_overrides(monkeypatch: pytest.MonkeyPatch)
             "min_tokens": 0,
             "sink_conditioning": "exact_kv_and_rows",
             "window": None,
-            "first_steps_dense": 0,
-            "last_steps_dense": 1,
+            "first_steps_dense": 1,
+            "last_steps_dense": expected_last,
         }
         assert sol.SolConfig.from_dict(cfg.to_dict()) == cfg
         assert sol.SolConfig.from_dict({"profile": prof}) == cfg
@@ -1915,3 +1917,227 @@ def test_official_comfy_quant_file_hints_and_negatives() -> None:
     for fname in negatives:
         hits = [a for a, p in presets.items() if checkpoint.name_matches_hints(fname, p.file_hints)]
         assert hits == [], f"non-DiT {fname} falsely matched {hits}"
+
+
+# ── Parity Track A Tests: Sol total_steps, clear_api_key, qfa alias & mutations ──
+
+
+def test_sol_total_steps_tail_clamp_and_short_schedule(monkeypatch: pytest.MonkeyPatch) -> None:
+    sol._reset_no_sigmas_warning()
+    step_cases: tuple[int | None, ...] = (4, 5, 6, 7, 8, 20, 0, None)
+
+    for prof in ("off", "balanced", "quality", "fast"):
+        cfg = sol.SolConfig.from_profile(prof)
+        assert sol.SolConfig.from_dict({"profile": prof}) == cfg
+        for steps in step_cases:
+            wire = cfg.to_native(total_steps=steps)
+            if prof == "off":
+                assert wire is None
+                continue
+            assert wire is not None
+            assert wire["first_steps_dense"] == 1
+            eff_steps = steps if (steps is not None and steps > 0) else None
+            if prof == "fast":
+                expected_last = 0
+            elif eff_steps is None:
+                expected_last = 1
+            else:
+                expected_last = min(1, max(0, eff_steps - 1 - 4))
+            assert wire["last_steps_dense"] == expected_last
+            if eff_steps is not None and eff_steps <= 6:
+                assert wire["plan_interval"] == 1
+            else:
+                assert "plan_interval" not in wire
+
+    # Specific key boundary assertions
+    w5 = sol.SolConfig.from_profile("balanced").to_native(total_steps=5)
+    assert w5 is not None and w5["last_steps_dense"] == 0 and w5["plan_interval"] == 1
+    w6 = sol.SolConfig.from_profile("balanced").to_native(total_steps=6)
+    assert w6 is not None and w6["last_steps_dense"] == 1 and w6["plan_interval"] == 1
+    w7 = sol.SolConfig.from_profile("balanced").to_native(total_steps=7)
+    assert w7 is not None and w7["last_steps_dense"] == 1 and "plan_interval" not in w7
+
+    # Explicit plan_interval is never overwritten on short schedules
+    explicit_pi = sol.SolConfig.from_profile("balanced", plan_interval=2).to_native(total_steps=4)
+    assert explicit_pi is not None and explicit_pi["plan_interval"] == 2
+
+    # Explicit last_steps_dense=2 on profile gets clamped cleanly, explicit None is preserved
+    q_custom_tail = sol.SolConfig.from_profile("quality", last_steps_dense=2)
+    assert q_custom_tail.to_native(total_steps=5)["last_steps_dense"] == 0  # type: ignore[index]
+    assert q_custom_tail.to_native(total_steps=6)["last_steps_dense"] == 1  # type: ignore[index]
+    assert q_custom_tail.to_native(total_steps=8)["last_steps_dense"] == 2  # type: ignore[index]
+
+    fast_explicit = sol.SolConfig.from_profile("fast", last_steps_dense=1)
+    assert fast_explicit.last_steps_dense == 1
+    assert sol.SolConfig.from_dict({"profile": "fast", "last_steps_dense": 1}) == fast_explicit
+    fast_none = sol.SolConfig.from_profile("fast", last_steps_dense=None)
+    assert fast_none.last_steps_dense is None
+    assert "last_steps_dense" not in (fast_none.to_native(total_steps=5) or {})
+    assert sol.SolConfig.from_dict({"profile": "fast", "last_steps_dense": None}) == fast_none
+
+    # Explicit first_steps_dense=None uses 0 for tail clamp calculation
+    none_first = sol.SolConfig.from_profile("balanced", first_steps_dense=None, last_steps_dense=2)
+    assert none_first.to_native(total_steps=5)["last_steps_dense"] == 1  # type: ignore[index]
+
+    # Non-profile SolConfig does NOT clamp tail, but still adds plan_interval=1 on steps <= 6
+    non_prof = sol.SolConfig(enabled=True, window_enabled=False, last_steps_dense=2)
+    np_wire = non_prof.to_native(total_steps=5)
+    assert np_wire is not None
+    assert np_wire["last_steps_dense"] == 2
+    assert np_wire["plan_interval"] == 1
+
+    # Mutation M8 (core): reverting fast last_steps_dense to 1 or disabling short-schedule plan_interval turns assertions red
+    fast_mut = sol.SolConfig.from_profile("fast", last_steps_dense=1)
+    with pytest.raises(AssertionError):
+        assert fast_mut.to_native(total_steps=20)["last_steps_dense"] == 0  # type: ignore[index]
+
+    monkeypatch.setattr(sol, "_SHORT_SCHEDULE_MAX_STEPS", 0)
+    mut_short = sol.SolConfig.from_profile("balanced").to_native(total_steps=6)
+    with pytest.raises(AssertionError):
+        assert mut_short is not None and mut_short.get("plan_interval") == 1
+
+
+def test_sol_total_steps_rejects_invalid() -> None:
+    for cfg in (sol.SolConfig.from_profile("balanced"), sol.SolConfig.from_profile("off")):
+        for bad_steps in (True, False, -1, -10, 6.5, "6", [5]):
+            with pytest.raises(ValueError):
+                cfg.to_native(total_steps=bad_steps)  # type: ignore[arg-type]
+
+
+def test_clear_api_key_preserves_server_url_and_perms(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert core_clear_api_key is config.clear_api_key
+    kf = tmp_path / "secure_cfg" / "config.json"
+    valid_key = "qf_" + "a" * 64
+    custom_url = "https://custom.quantfunc.example"
+
+    config.save_api_key(valid_key, keyfile=kf, server_url=custom_url)
+    raw_obj = json.loads(kf.read_text(encoding="utf-8"))
+    raw_obj["cache_dir"] = str(tmp_path / "cache")
+    raw_obj["extra_meta"] = {"tier": "pro", "flags": [1, 2]}
+    config._atomic_write_config_json(str(kf), raw_obj)
+
+    cleared = config.clear_api_key(keyfile=kf)
+    assert cleared is True
+    after = json.loads(kf.read_text(encoding="utf-8"))
+    assert "api_key" not in after
+    assert after["server_url"] == custom_url
+    assert after["cache_dir"] == str(tmp_path / "cache")
+    assert after["extra_meta"] == {"tier": "pro", "flags": [1, 2]}
+    if os.name == "posix":
+        assert stat.S_IMODE(os.stat(kf.parent).st_mode) == 0o700
+        assert stat.S_IMODE(os.stat(kf).st_mode) == 0o600
+
+    monkeypatch.delenv("QUANTFUNC_API_KEY", raising=False)
+    monkeypatch.delenv("QF_SERVER_URL", raising=False)
+    auth = config.resolve_auth(keyfile=kf)
+    assert auth.api_key == ""
+    assert auth.source == "none"
+    assert auth.server_url == custom_url
+
+    # Second call sees api_key absent -> False
+    assert config.clear_api_key(keyfile=kf) is False
+
+    # Alias keyword `path=` and env-driven default path (`QF_CONFIG_PATH`) both work
+    kf_path = tmp_path / "via_path" / "config.json"
+    config.save_api_key(valid_key, keyfile=kf_path, server_url=custom_url)
+    assert core_clear_api_key(path=kf_path) is True
+    assert json.loads(kf_path.read_text(encoding="utf-8")) == {"server_url": custom_url}
+
+    kf_env = tmp_path / "via_env" / "config.json"
+    monkeypatch.setenv("QF_CONFIG_PATH", str(kf_env))
+    config.save_api_key(valid_key, server_url=custom_url)
+    assert core_clear_api_key() is True
+    assert json.loads(kf_env.read_text(encoding="utf-8")) == {"server_url": custom_url}
+    monkeypatch.delenv("QF_CONFIG_PATH", raising=False)
+
+    # Atomic failure during replace preserves old config.json and leaves zero tmp files
+    kf_atom = tmp_path / "atomic_cfg" / "config.json"
+    config.save_api_key(valid_key, keyfile=kf_atom, server_url=custom_url)
+    monkeypatch.setattr(
+        os,
+        "replace",
+        lambda src, dst: (_ for _ in ()).throw(OSError("simulated replace failure")),
+    )
+    with pytest.raises(OSError, match="simulated replace failure"):
+        config.clear_api_key(keyfile=kf_atom)
+    monkeypatch.undo()
+    assert json.loads(kf_atom.read_text(encoding="utf-8"))["api_key"] == valid_key
+    assert [p for p in kf_atom.parent.iterdir() if ".tmp-" in p.name] == []
+
+    # Windows mock branch (os.name == "nt", no O_NOFOLLOW, no fchmod)
+    kf_win = tmp_path / "win_clear" / "config.json"
+    config.save_api_key(valid_key, keyfile=kf_win, server_url=custom_url)
+    monkeypatch.setattr(config.os, "name", "nt")
+    monkeypatch.delattr(config.os, "O_NOFOLLOW", raising=False)
+    monkeypatch.delattr(config.os, "fchmod", raising=False)
+    monkeypatch.setattr(config.os, "O_BINARY", 0, raising=False)
+    assert config.clear_api_key(keyfile=kf_win) is True
+    assert json.loads(kf_win.read_text(encoding="utf-8")) == {"server_url": custom_url}
+    monkeypatch.undo()
+
+    # Mutation M11: dropping non-key fields (server_url) during atomic write in real clear_api_key turns assertion red
+    kf_mut = tmp_path / "mut_cfg" / "config.json"
+    config.save_api_key(valid_key, keyfile=kf_mut, server_url=custom_url)
+    orig_atomic_write = config._atomic_write_config_json
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            config,
+            "_atomic_write_config_json",
+            lambda target, _data: orig_atomic_write(target, {}),
+        )
+        assert config.clear_api_key(keyfile=kf_mut) is True
+    with pytest.raises(AssertionError):
+        assert json.loads(kf_mut.read_text(encoding="utf-8")).get("server_url") == custom_url
+
+
+def test_clear_api_key_absent_missing_key_and_corrupt(tmp_path: Path) -> None:
+    missing_dir = tmp_path / "never_created_dir"
+    missing_file = missing_dir / "config.json"
+    assert config.clear_api_key(keyfile=missing_file) is False
+    assert not missing_file.exists()
+    assert not missing_dir.exists()
+
+    no_key_file = tmp_path / "no_key.json"
+    no_key_file.write_text(json.dumps({"server_url": config.DEFAULT_SERVER_URL}), encoding="utf-8")
+    assert config.clear_api_key(keyfile=no_key_file) is False
+    assert json.loads(no_key_file.read_text(encoding="utf-8")) == {"server_url": config.DEFAULT_SERVER_URL}
+
+    for empty_val in ("", "   ", None):
+        empty_file = tmp_path / "already_empty.json"
+        empty_file.write_text(
+            json.dumps({"api_key": empty_val, "server_url": config.DEFAULT_SERVER_URL}),
+            encoding="utf-8",
+        )
+        assert config.clear_api_key(keyfile=empty_file) is False
+
+    for bad_payload in ("[]", '"just a string"', "123", "true", "null", "{corrupt"):
+        bad_file = tmp_path / "bad_config.json"
+        bad_file.write_text(bad_payload, encoding="utf-8")
+        with pytest.raises(ValueError):
+            config.clear_api_key(keyfile=bad_file)
+
+    with pytest.raises(TypeError):
+        config.clear_api_key(keyfile=no_key_file, path=no_key_file)
+
+    with pytest.raises(ValueError):
+        config.clear_api_key(keyfile=f"{tmp_path}/bad\x00cfg.json")
+
+
+def test_attention_backend_qfa_alias(monkeypatch: pytest.MonkeyPatch) -> None:
+    for raw in ("qfa", "QFA", "  qfa  ", " QfA "):
+        assert config.normalize_attention_backend(raw) == "int8"
+
+    ec = config.EngineConfig(attention_backend="qfa")
+    assert ec.attention_backend == "int8"
+    assert ec.to_create_dict()["attention_backend"] == "int8"
+
+    ov = overrides.RuntimeOverrides.from_dict({"attention_backend": "qfa"})
+    assert ov.attention_backend == "int8"
+
+    # Mutation M13 (G14): removing "qfa" alias must break normalization to "int8"
+    monkeypatch.delitem(config._ATTENTION_BACKEND_ALIASES, "qfa")
+    with pytest.raises((AssertionError, ValueError)):
+        assert config.normalize_attention_backend("qfa") == "int8"

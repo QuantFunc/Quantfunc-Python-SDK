@@ -43,11 +43,16 @@ class StageSpec:
     conditioning_callback: Callable[
         [Any, StageSpec, LatentBundle | None, dict[str, Any]], dict[str, Any] | None
     ] | None = None
+    post_decode: Callable[[Any, StageSpec], Any] | None = None
     extra_kwargs: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name.strip():
             raise ValueError("StageSpec.name must be a non-empty string.")
+        if self.post_decode is not None and not callable(self.post_decode):
+            raise TypeError(
+                f"StageSpec.post_decode must be callable or None, got {type(self.post_decode).__name__}."
+            )
         if isinstance(self.denoise, bool) or not isinstance(self.denoise, int | float):
             raise ValueError(f"StageSpec.denoise must be a float in (0, 1], got {self.denoise!r}.")
         denoise_f = float(self.denoise)
@@ -207,6 +212,9 @@ class MultiStageRunner:
                         output = pipe(**call_kwargs)
             finally:
                 _restore_transformer_overrides(saved_overrides)
+
+            if stage.post_decode is not None and stage.output_type != "latent":
+                output = stage.post_decode(output, stage)
 
             if idx < last_index or stage.output_type == "latent" or stage.latent_extractor is not None:
                 if stage.latent_extractor is not None:

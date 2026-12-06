@@ -23,5 +23,8 @@
   "qk_norm_eps": 1e-05,
   "final_norm_eps": 1e-05,
   "image_model": "minimax_h3",
-  "_class_name": "MiniMaxH3Transformer3DModel"
+  "_class_name": "MiniMaxH3Transformer3DModel",
+  "qf_adaln_fold_rank": 8,
+  "qf_adaln_fold_dropped_resq": 50,
+  "qf_refiner_a4w4": true
 }

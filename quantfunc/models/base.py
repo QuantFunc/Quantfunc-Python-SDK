@@ -921,6 +921,24 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
             return float(self._preset.default_quality_ratio)
         return float(DEFAULT_QUALITY_RATIO)
 
+    def _resolve_sol_total_steps(
+        self,
+        *,
+        total_steps: int | None = None,
+        eff_sigmas: Sequence[float] | None = None,
+    ) -> int | None:
+        if total_steps is not None:
+            return total_steps
+        if self._staged_schedule is not None:
+            return int(self._staged_schedule.num_steps)
+        if eff_sigmas is not None and len(eff_sigmas) > 0:
+            derived = len(eff_sigmas) - 1 if float(eff_sigmas[-1]) == 0.0 else len(eff_sigmas)
+            if derived > 0:
+                return derived
+        if self._default_steps != DEFAULT_AUTO_SESSION_MAX_STEPS:
+            return int(self._default_steps)
+        return None
+
     def _build_base_session_options(
         self,
         *,
@@ -928,6 +946,7 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         batch: int = 1,
         single_cond_group: bool = True,
         sigmas: Sequence[float] | None = None,
+        total_steps: int | None = None,
     ) -> dict[str, Any]:
         opts: dict[str, Any] = {
             "attention_backend": self._attention_backend,
@@ -949,7 +968,11 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
                 eff_sigmas = self._sol_sigmas
             if eff_sigmas is None and self._staged_schedule is not None:
                 eff_sigmas = self._staged_schedule.sigmas
-            sparse = self._sol_config.to_native(sigmas=eff_sigmas)
+            eff_total_steps = self._resolve_sol_total_steps(
+                total_steps=total_steps,
+                eff_sigmas=eff_sigmas,
+            )
+            sparse = self._sol_config.to_native(sigmas=eff_sigmas, total_steps=eff_total_steps)
             if sparse is not None:
                 opts["sparse"] = sparse
         return opts
@@ -985,6 +1008,7 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
             batch=batch,
             single_cond_group=not do_cfg and batch == 1,
             sigmas=sigmas,
+            total_steps=int(num_steps),
         )
         if options:
             merged_opts.update(dict(options))

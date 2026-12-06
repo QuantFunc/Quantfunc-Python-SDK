@@ -7,6 +7,7 @@ import math
 import os
 import re
 import secrets
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -24,6 +25,7 @@ ATTENTION_BACKENDS: tuple[str, ...] = ("auto", "int8", "i4xi8", "int4", "fp16")
 _ATTENTION_BACKEND_ALIASES: dict[str, str] = {
     "int4_pv8": "i4xi8",
     "sage": "int8",
+    "qfa": "int8",
     "fp16_native": "fp16",
     "native": "fp16",
     "flash": "fp16",
@@ -325,32 +327,27 @@ def resolve_auth(
     )
 
 
-def save_api_key(
-    key: str,
-    keyfile: str | os.PathLike[str] | None = None,
-    *,
-    server_url: str | None = None,
-) -> str:
-    """Validate and atomically persist an API key to ``config.json`` (POSIX ``0o700`` dir / ``0o600`` file)."""
-    validated_key = validate_api_key(key)
-    validated_url = validate_https_url(server_url) if server_url is not None and server_url.strip() else None
+def _resolve_config_target(keyfile: str | os.PathLike[str] | None) -> str:
+    if keyfile is None:
+        return default_config_path()
+    raw = os.fspath(keyfile)
+    if not isinstance(raw, str):
+        raise TypeError(f"keyfile must be a string or PathLike, got {type(raw).__name__}")
+    if "\x00" in raw:
+        raise ValueError("Config file path must not contain NUL bytes")
+    if not raw:
+        return default_config_path()
+    return os.path.abspath(os.path.expanduser(raw))
 
-    target = os.path.abspath(os.path.expanduser(os.fspath(keyfile))) if keyfile else default_config_path()
+
+def _atomic_write_config_json(target: str, data: Mapping[str, Any]) -> None:
+    """Atomically persist config JSON with restrictive POSIX permissions (``0o700`` dir / ``0o600`` file)."""
     parent = os.path.dirname(target) or "."
     os.makedirs(parent, exist_ok=True)
     if os.name == "posix":
         os.chmod(parent, 0o700)
 
-    existing: dict[str, Any] = {}
-    if os.path.exists(target):
-        existing = _read_config_json(target)
-    existing["api_key"] = validated_key
-    if validated_url is not None:
-        existing["server_url"] = validated_url
-    elif "server_url" not in existing:
-        existing["server_url"] = DEFAULT_SERVER_URL
-
-    payload = (json.dumps(existing, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    payload = (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     tmp_path = os.path.join(parent, f".{os.path.basename(target)}.tmp-{os.getpid()}-{secrets.token_hex(8)}")
     flags = (
         os.O_WRONLY
@@ -380,7 +377,53 @@ def save_api_key(
         except OSError:
             pass
         raise
+
+
+def save_api_key(
+    key: str,
+    keyfile: str | os.PathLike[str] | None = None,
+    *,
+    server_url: str | None = None,
+) -> str:
+    """Validate and atomically persist an API key to ``config.json`` (POSIX ``0o700`` dir / ``0o600`` file)."""
+    validated_key = validate_api_key(key)
+    validated_url = validate_https_url(server_url) if server_url is not None and server_url.strip() else None
+
+    target = _resolve_config_target(keyfile)
+    existing: dict[str, Any] = {}
+    if os.path.exists(target):
+        existing = _read_config_json(target)
+    existing["api_key"] = validated_key
+    if validated_url is not None:
+        existing["server_url"] = validated_url
+    elif "server_url" not in existing:
+        existing["server_url"] = DEFAULT_SERVER_URL
+
+    _atomic_write_config_json(target, existing)
     return target
+
+
+def clear_api_key(
+    keyfile: str | os.PathLike[str] | None = None,
+    *,
+    path: str | os.PathLike[str] | None = None,
+) -> bool:
+    """Atomically remove ``api_key`` from ``config.json`` while preserving ``server_url`` and extra fields."""
+    if keyfile is not None and path is not None:
+        raise TypeError("Pass at most one of 'keyfile' or 'path'")
+    target = _resolve_config_target(path if keyfile is None else keyfile)
+    if not os.path.exists(target):
+        return False
+    existing = _read_config_json(target)
+    if "api_key" not in existing:
+        return False
+    cur_key = existing.get("api_key")
+    if cur_key is None or (isinstance(cur_key, str) and not cur_key.strip()):
+        return False
+    updated = dict(existing)
+    updated.pop("api_key", None)
+    _atomic_write_config_json(target, updated)
+    return True
 
 
 __all__ = [
@@ -404,4 +447,5 @@ __all__ = [
     "validate_api_key",
     "redact_api_key",
     "save_api_key",
+    "clear_api_key",
 ]

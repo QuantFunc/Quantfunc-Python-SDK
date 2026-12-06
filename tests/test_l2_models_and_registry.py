@@ -19,6 +19,7 @@ import pytest
 import torch
 from conftest import FakeQFLib
 
+from quantfunc.core import checkpoint
 from quantfunc.core.config import WIRE_QUALITY_RATIO_KEY
 from quantfunc.core.registry import register_model, unregister_model
 from quantfunc.core.session import StagedSchedule
@@ -2375,7 +2376,7 @@ def test_base_transformer_sol_profile_shorthand_and_wire_session(tmp_path: Path)
             "min_tokens": 0,
             "sink_conditioning": "exact_kv_and_rows",
             "window": None,
-            "first_steps_dense": 0,
+            "first_steps_dense": 1,
             "last_steps_dense": 1,
         }
         # End-to-end forward triggers QFEngineHandle.session_begin through SPARSE_SUBKEY_ALLOWLIST
@@ -2394,5 +2395,162 @@ def test_base_transformer_sol_profile_shorthand_and_wire_session(tmp_path: Path)
             xfm.set_sol("unknown_profile")
         with pytest.raises(TypeError, match="sol_config"):
             xfm.set_sol({"profile": "balanced"})  # type: ignore[arg-type]
+    finally:
+        xfm.close()
+
+
+# ── Parity Track A Tests: H3 preset keys (G4) & base.py total_steps (G8) ─────
+
+
+def _assert_h3_preset_keys(cfg: Any) -> None:
+    assert cfg["qf_adaln_fold_rank"] == 8
+    assert cfg["qf_adaln_fold_dropped_resq"] == 50
+    assert cfg["qf_refiner_a4w4"] is True
+
+
+def test_minimax_h3_preset_contains_adaln_fold_and_refiner_keys(tmp_path: Path) -> None:
+    preset_path = (
+        Path(__file__).resolve().parent.parent
+        / "quantfunc"
+        / "presets"
+        / "minimax_h3"
+        / "transformer"
+        / "config.json"
+    )
+    raw = json.loads(preset_path.read_text(encoding="utf-8"))
+    _assert_h3_preset_keys(raw)
+
+    resolved_cfg, _ = checkpoint.resolve_transformer_config("minimax_h3")
+    _assert_h3_preset_keys(resolved_cfg)
+
+    ckpt = _make_dummy_checkpoint(tmp_path / "minimax_h3_preset_test.safetensors")
+    mh = QuantFuncMiniMaxH3Transformer3DModel.from_pretrained(ckpt, lib=FakeQFLib(), torch_dtype=torch.float32)
+    try:
+        _assert_h3_preset_keys(mh.config)
+    finally:
+        mh.close()
+
+    # Mutation M4: deleting or altering any of the 3 preset keys turns assertions red
+    for key, bad_val in (
+        ("qf_adaln_fold_rank", 4),
+        ("qf_adaln_fold_dropped_resq", 25),
+        ("qf_refiner_a4w4", False),
+    ):
+        mut_deleted = dict(raw)
+        del mut_deleted[key]
+        with pytest.raises((AssertionError, KeyError)):
+            _assert_h3_preset_keys(mut_deleted)
+
+        mut_wrong = dict(raw)
+        mut_wrong[key] = bad_val
+        with pytest.raises(AssertionError):
+            _assert_h3_preset_keys(mut_wrong)
+
+
+def test_base_transformer_passes_total_steps_to_sol(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ckpt = _write_safetensors(
+        tmp_path / "krea2-sol-steps.safetensors",
+        {"dummy.weight": ([2], "F32", struct.pack("<2f", 1.0, 2.0))},
+    )
+    lib = FakeQFLib()
+    xfm = QuantFuncKrea2Transformer2DModel.from_pretrained(
+        ckpt,
+        lib=lib,
+        torch_dtype=torch.float32,
+        sol_config="balanced",
+    )
+    try:
+        # 5. Fallback None when _default_steps == DEFAULT_AUTO_SESSION_MAX_STEPS (256)
+        opts_default = xfm._build_base_session_options()
+        assert opts_default["sparse"]["first_steps_dense"] == 1
+        assert opts_default["sparse"]["last_steps_dense"] == 1
+        assert "plan_interval" not in opts_default["sparse"]
+
+        # 4. Non-default _default_steps (5) -> tail clamped to 0, plan_interval=1
+        xfm.set_default_steps(5)
+        opts_ds5 = xfm._build_base_session_options()
+        assert opts_ds5["sparse"]["last_steps_dense"] == 0
+        assert opts_ds5["sparse"]["plan_interval"] == 1
+
+        # End-to-end forward uses non-default _default_steps for sparse options
+        x = torch.randn(1, 64, 4, 4, dtype=torch.float32)
+        ctx = torch.randn(1, 8, 2560, dtype=torch.float32)
+        xfm(x, encoder_hidden_states=ctx, timestep=0.5)
+        assert lib.sessions[-1]["options"]["sparse"]["plan_interval"] == 1
+        assert lib.sessions[-1]["options"]["sparse"]["last_steps_dense"] == 0
+        xfm.end_session_if_open()
+
+        # 3. eff_sigmas overrides non-default _default_steps (both trailing 0.0 and active-only forms)
+        xfm.set_sol_sigmas([1.0, 0.85, 0.7, 0.55, 0.4, 0.25, 0.1, 0.0])  # 7 steps
+        opts_sig7 = xfm._build_base_session_options()
+        assert opts_sig7["sparse"]["last_steps_dense"] == 1
+        assert "plan_interval" not in opts_sig7["sparse"]
+
+        # Active-only 5 sigmas (no trailing 0.0) overrides _default_steps=10 -> 5 steps
+        xfm.set_default_steps(10)
+        xfm.set_sol_sigmas([1.0, 0.8, 0.6, 0.4, 0.2])
+        opts_sig5_active = xfm._build_base_session_options()
+        assert opts_sig5_active["sparse"]["last_steps_dense"] == 0
+        assert opts_sig5_active["sparse"]["plan_interval"] == 1
+
+        # Explicit sigmas arg overrides _sol_sigmas
+        opts_explicit_sig = xfm._build_base_session_options(
+            sigmas=[1.0, 0.85, 0.7, 0.55, 0.4, 0.25, 0.1, 0.0]
+        )
+        assert opts_explicit_sig["sparse"]["last_steps_dense"] == 1
+        assert "plan_interval" not in opts_explicit_sig["sparse"]
+
+        # 2. _staged_schedule.num_steps overrides eff_sigmas and _default_steps
+        xfm.set_staged_schedule(
+            StagedSchedule(sigmas=(1.0, 0.85, 0.7, 0.55, 0.4, 0.25, 0.1, 0.0), num_steps=5)
+        )
+        opts_sched5 = xfm._build_base_session_options()
+        assert opts_sched5["sparse"]["last_steps_dense"] == 0
+        assert opts_sched5["sparse"]["plan_interval"] == 1
+
+        # 1. Explicit total_steps overrides _staged_schedule.num_steps, eff_sigmas, and _default_steps
+        opts_explicit_steps = xfm._build_base_session_options(total_steps=7)
+        assert opts_explicit_steps["sparse"]["last_steps_dense"] == 1
+        assert "plan_interval" not in opts_explicit_steps["sparse"]
+
+        # sampling_session forwards total_steps=int(num_steps)
+        xfm.set_staged_schedule(None)
+        xfm.set_sol_sigmas(None)
+        with xfm.sampling_session(width=256, height=256, num_steps=5, max_context_dims=(1, 64, 2560)):
+            assert lib.sessions[-1]["options"]["sparse"]["plan_interval"] == 1
+            assert lib.sessions[-1]["options"]["sparse"]["last_steps_dense"] == 0
+
+        with xfm.sampling_session(width=256, height=256, num_steps=8, max_context_dims=(1, 64, 2560)):
+            assert lib.sessions[-1]["options"]["sparse"]["last_steps_dense"] == 1
+            assert "plan_interval" not in lib.sessions[-1]["options"]["sparse"]
+
+        # fast profile through transformer preserves last_steps_dense=0 and short plan_interval=1
+        xfm.set_sol("fast")
+        assert xfm._build_base_session_options(total_steps=20)["sparse"]["last_steps_dense"] == 0
+        fast_6 = xfm._build_base_session_options(total_steps=6)["sparse"]
+        assert fast_6["last_steps_dense"] == 0 and fast_6["plan_interval"] == 1
+
+        # Negative / bool total_steps fail closed
+        for bad_steps in (-1, True):
+            with pytest.raises(ValueError):
+                xfm._build_base_session_options(total_steps=bad_steps)  # type: ignore[arg-type]
+
+        # Mutation M8 (base.py): dropping total_steps forwarding to to_native breaks sampling_session short-step sparse wire
+        xfm.set_sol("balanced")
+        orig_to_native = SolConfig.to_native
+        monkeypatch.setattr(
+            SolConfig,
+            "to_native",
+            lambda self, sigmas=None, percent_to_sigma_fn=None, *, total_steps=None: orig_to_native(
+                self, sigmas=sigmas, percent_to_sigma_fn=percent_to_sigma_fn
+            ),
+        )
+        with xfm.sampling_session(width=256, height=256, num_steps=5, max_context_dims=(1, 64, 2560)):
+            mut_sparse = lib.sessions[-1]["options"]["sparse"]
+        with pytest.raises(AssertionError):
+            assert mut_sparse["last_steps_dense"] == 0 and mut_sparse.get("plan_interval") == 1
     finally:
         xfm.close()

@@ -9,10 +9,11 @@ installed (with a lightweight pure-PyTorch fallback when absent).
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import inspect
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from types import SimpleNamespace
 from typing import Any, Literal
 
@@ -40,23 +41,88 @@ _DEGENERATE_EPS: float = 1e-12
 _SMALL_H_THRESHOLD: float = 1e-5
 _PER_TOKEN_LOWER_EPS: float = 1e-6
 _DEFAULT_MIN_STEP_RATIO: float = 0.35
+_SUPPORTED_SAMPLER_MODES: tuple[str, ...] = (
+    VALID_SAMPLERS if "lcm" in VALID_SAMPLERS else (*VALID_SAMPLERS, "lcm")
+)
+_BYPASS_CONFIG_NEUTRAL_VALUES: dict[str, Any] = {
+    "use_dynamic_shifting": False,
+    "shift": 1.0,
+    "shift_terminal": None,
+    "use_karras_sigmas": False,
+    "use_exponential_sigmas": False,
+    "use_beta_sigmas": False,
+}
 
 
-def _validate_sampler_mode(mode: Any) -> Literal["res_multistep", "euler"]:
-    if not isinstance(mode, str) or mode not in VALID_SAMPLERS:
+def _validate_sampler_mode(mode: Any) -> Literal["res_multistep", "euler", "lcm"]:
+    if not isinstance(mode, str) or mode not in _SUPPORTED_SAMPLER_MODES:
         raise ValueError(
-            f"Unsupported sampler_mode {mode!r}; expected one of {VALID_SAMPLERS}."
+            f"Unsupported sampler_mode {mode!r}; expected one of {_SUPPORTED_SAMPLER_MODES}."
         )
     return mode  # type: ignore[return-value]
 
 
-def _validate_min_step_ratio(value: Any) -> float:
+def _validate_nonneg_finite(value: Any, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, int | float):
-        raise ValueError(f"min_step_ratio must be a finite number >= 0, got {value!r}.")
-    val = float(value)
+        raise ValueError(f"{name} must be a finite number >= 0, got {value!r}.")
+    try:
+        val = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} out of float64 range: {value!r}.") from exc
     if not math.isfinite(val) or val < 0.0:
-        raise ValueError(f"min_step_ratio must be finite and >= 0, got {value!r}.")
+        raise ValueError(f"{name} must be finite and >= 0, got {value!r}.")
     return val
+
+
+def _validate_optional_nonneg_finite(value: Any, name: str) -> float | None:
+    if value is None:
+        return None
+    return _validate_nonneg_finite(value, name)
+
+
+def _validate_min_step_ratio(value: Any) -> float:
+    return _validate_nonneg_finite(value, "min_step_ratio")
+
+
+def _sample_randn(
+    shape: tuple[int, ...] | torch.Size,
+    *,
+    device: torch.device,
+    dtype: torch.dtype,
+    generator: torch.Generator | None = None,
+) -> torch.Tensor:
+    """Sample Gaussian noise safely across CPU generators and accelerator/low-precision latents."""
+    gen_device = generator.device if isinstance(generator, torch.Generator) else device
+    sample_dtype = (
+        torch.float32
+        if (gen_device.type == "cpu" and dtype == torch.float16)
+        else dtype
+    )
+    noise = torch.randn(shape, generator=generator, device=gen_device, dtype=sample_dtype)
+    if noise.device != device or noise.dtype != dtype:
+        noise = noise.to(device=device, dtype=dtype)
+    return noise
+
+
+def _coerce_raw_sigmas_list(sigmas: Sequence[float] | torch.Tensor) -> list[float]:
+    if isinstance(sigmas, torch.Tensor):
+        return [float(x) for x in sigmas.detach().cpu().reshape(-1).tolist()]
+    return [float(x) for x in sigmas]
+
+
+def _strip_single_trailing_zero(
+    sigmas: Sequence[float] | torch.Tensor,
+    num_inference_steps: int | None,
+    timesteps: Sequence[float] | torch.Tensor | None,
+) -> tuple[list[float], bool]:
+    raw = _coerce_raw_sigmas_list(sigmas)
+    if len(raw) >= 2 and raw[-1] == 0.0:
+        ts_len = None if timesteps is None else len(timesteps)
+        steps_match = num_inference_steps is None or num_inference_steps == len(raw) - 1
+        ts_match = ts_len is None or ts_len == len(raw) - 1
+        if steps_match and ts_match:
+            return raw[:-1], True
+    return raw, False
 
 
 def _phi1_phi2(neg_h: float) -> tuple[float, float]:
@@ -412,10 +478,11 @@ _BaseScheduler: type[Any] = _DiffusersFlowMatchEuler if _HAS_DIFFUSERS else _Pur
 class FlowMatchResMultistepScheduler(_BaseScheduler):  # type: ignore[valid-type,misc]
     """2nd-order exponential multistep scheduler for Flow Matching (``res_multistep``).
 
-    Matches ComfyUI's ``sample_res_multistep`` (``eta=0.0``, ``cfg_pp=False``)
-    while remaining a drop-in ``FlowMatchEulerDiscreteScheduler`` subclass when
-    ``diffusers`` is installed. Supports zero-cost online per-request switching
-    between ``"res_multistep"`` and ``"euler"`` via :attr:`sampler_mode`.
+    Matches deterministic 2nd-order exponential multistep integration
+    (``eta=0.0``, ``cfg_pp=False``) while remaining a drop-in
+    ``FlowMatchEulerDiscreteScheduler`` subclass when ``diffusers`` is
+    installed. Supports zero-cost online per-request switching between
+    ``"res_multistep"``, ``"euler"``, and ``"lcm"`` via :attr:`sampler_mode`.
     """
 
     order: int = 2
@@ -423,25 +490,35 @@ class FlowMatchResMultistepScheduler(_BaseScheduler):  # type: ignore[valid-type
     def __init__(
         self,
         *args: Any,
-        sampler_mode: Literal["res_multistep", "euler"] = "res_multistep",
+        sampler_mode: Literal["res_multistep", "euler", "lcm"] = "res_multistep",
         min_step_ratio: float = _DEFAULT_MIN_STEP_RATIO,
+        s_noise: float = 1.0,
+        s_noise_end: float | None = None,
+        noise_clip_std: float = 0.0,
         **kwargs: Any,
     ) -> None:
         validated_mode = _validate_sampler_mode(sampler_mode)
         validated_min_step_ratio = _validate_min_step_ratio(min_step_ratio)
+        validated_s_noise = _validate_nonneg_finite(s_noise, "s_noise")
+        validated_s_noise_end = _validate_optional_nonneg_finite(s_noise_end, "s_noise_end")
+        validated_noise_clip_std = _validate_nonneg_finite(noise_clip_std, "noise_clip_std")
         super().__init__(*args, **kwargs)
-        self._sampler_mode: Literal["res_multistep", "euler"] = validated_mode
+        self._sampler_mode: Literal["res_multistep", "euler", "lcm"] = validated_mode
         self._min_step_ratio: float = validated_min_step_ratio
+        self._s_noise: float = validated_s_noise
+        self._s_noise_end: float | None = validated_s_noise_end
+        self._noise_clip_std: float = validated_noise_clip_std
         self._old_denoised: torch.Tensor | None = None
         self._prev_sigma: float | None = None
+        self._bypass_shift_for_explicit_sigmas: bool = False
 
     @property
-    def sampler_mode(self) -> Literal["res_multistep", "euler"]:
-        """Active integration mode: ``"res_multistep"`` (default) or ``"euler"``."""
+    def sampler_mode(self) -> Literal["res_multistep", "euler", "lcm"]:
+        """Active integration mode: ``"res_multistep"``, ``"euler"``, or ``"lcm"``."""
         return self._sampler_mode
 
     @sampler_mode.setter
-    def sampler_mode(self, value: Literal["res_multistep", "euler"]) -> None:
+    def sampler_mode(self, value: Literal["res_multistep", "euler", "lcm"]) -> None:
         self._sampler_mode = _validate_sampler_mode(value)
         self.reset_history()
 
@@ -459,6 +536,33 @@ class FlowMatchResMultistepScheduler(_BaseScheduler):  # type: ignore[valid-type
     @min_step_ratio.setter
     def min_step_ratio(self, value: float) -> None:
         self._min_step_ratio = _validate_min_step_ratio(value)
+
+    @property
+    def s_noise(self) -> float:
+        """Initial per-step noise multiplier for ``"lcm"`` mode."""
+        return self._s_noise
+
+    @s_noise.setter
+    def s_noise(self, value: float) -> None:
+        self._s_noise = _validate_nonneg_finite(value, "s_noise")
+
+    @property
+    def s_noise_end(self) -> float | None:
+        """Optional terminal noise multiplier linearly interpolated from ``s_noise``."""
+        return self._s_noise_end
+
+    @s_noise_end.setter
+    def s_noise_end(self, value: float | None) -> None:
+        self._s_noise_end = _validate_optional_nonneg_finite(value, "s_noise_end")
+
+    @property
+    def noise_clip_std(self) -> float:
+        """Optional Gaussian noise clamp in standard deviations (``0.0`` disables)."""
+        return self._noise_clip_std
+
+    @noise_clip_std.setter
+    def noise_clip_std(self, value: float) -> None:
+        self._noise_clip_std = _validate_nonneg_finite(value, "noise_clip_std")
 
     def reset_history(self) -> None:
         """Clear cached multistep history tensors and previous sigma."""
@@ -485,10 +589,38 @@ class FlowMatchResMultistepScheduler(_BaseScheduler):  # type: ignore[valid-type
         timesteps: Sequence[float] | torch.Tensor | None = None,
         **kwargs: Any,
     ) -> None:
+        eff_sigmas: Any = sigmas
+        if sigmas is not None:
+            active_list, stripped = _strip_single_trailing_zero(sigmas, num_inference_steps, timesteps)
+            if getattr(self, "_bypass_shift_for_explicit_sigmas", False):
+                if timesteps is not None and len(timesteps) != len(active_list):
+                    raise ValueError("`sigmas` and `timesteps` should have the same length.")
+                if num_inference_steps is not None and len(active_list) != num_inference_steps:
+                    raise ValueError(
+                        "`sigmas` and `timesteps` should have the same length as `num_inference_steps`."
+                    )
+                active_t = torch.tensor(active_list, dtype=torch.float32, device=device)
+                self.num_inference_steps = int(active_t.numel())
+                num_train = float(getattr(self.config, "num_train_timesteps", 1000))
+                if timesteps is not None:
+                    ts_out = torch.as_tensor(timesteps, dtype=torch.float32, device=device)
+                else:
+                    ts_out = active_t * num_train
+                self.sigmas = torch.cat(
+                    [active_t, torch.zeros(1, device=active_t.device, dtype=torch.float32)]
+                )
+                self.timesteps = ts_out
+                self._step_index = None
+                self._begin_index = None
+                self.reset_history()
+                return
+            if stripped:
+                eff_sigmas = active_list
+
         super().set_timesteps(
             num_inference_steps=num_inference_steps,
             device=device,
-            sigmas=sigmas,
+            sigmas=eff_sigmas,
             mu=mu,
             timesteps=timesteps,
             **kwargs,
@@ -509,6 +641,8 @@ class FlowMatchResMultistepScheduler(_BaseScheduler):  # type: ignore[valid-type
         for key, value in self.__dict__.items():
             if key in ("_old_denoised", "_prev_sigma"):
                 clone.__dict__[key] = None
+            elif key == "_bypass_shift_for_explicit_sigmas":
+                clone.__dict__[key] = bool(value)
             else:
                 clone.__dict__[key] = copy.deepcopy(value, memo)
         return clone
@@ -521,7 +655,7 @@ class FlowMatchResMultistepScheduler(_BaseScheduler):  # type: ignore[valid-type
         s_churn: float = 0.0,
         s_tmin: float = 0.0,
         s_tmax: float = float("inf"),
-        s_noise: float = 1.0,
+        s_noise: float | None = None,
         generator: torch.Generator | None = None,
         per_token_timesteps: torch.Tensor | None = None,
         return_dict: bool = True,
@@ -536,6 +670,10 @@ class FlowMatchResMultistepScheduler(_BaseScheduler):  # type: ignore[valid-type
                 "`scheduler.timesteps` as a timestep."
             )
 
+        explicit_s_noise = (
+            _validate_nonneg_finite(s_noise, "s_noise") if s_noise is not None else None
+        )
+
         # Delegate per-token schedules and explicit stochastic sampling cleanly to base
         if per_token_timesteps is not None or bool(getattr(self.config, "stochastic_sampling", False)):
             self.reset_history()
@@ -546,7 +684,7 @@ class FlowMatchResMultistepScheduler(_BaseScheduler):  # type: ignore[valid-type
                 s_churn=s_churn,
                 s_tmin=s_tmin,
                 s_tmax=s_tmax,
-                s_noise=s_noise,
+                s_noise=1.0 if explicit_s_noise is None else explicit_s_noise,
                 generator=generator,
                 per_token_timesteps=per_token_timesteps,
                 return_dict=return_dict,
@@ -581,6 +719,31 @@ class FlowMatchResMultistepScheduler(_BaseScheduler):  # type: ignore[valid-type
         if self._sampler_mode == "euler":
             self.reset_history()
             x_next = x + (sigma_next - sigma) * v
+        elif self._sampler_mode == "lcm":
+            self.reset_history()
+            denoised = x - sigma * v
+            if sigma_next <= 0.0:
+                x_next = denoised
+            else:
+                noise = _sample_randn(
+                    x.shape,
+                    device=x.device,
+                    dtype=torch.float32,
+                    generator=generator,
+                )
+                if self._noise_clip_std > 0.0 and noise.numel() > 1:
+                    clip_val = self._noise_clip_std * noise.std()
+                    clip_f = float(clip_val.item())
+                    if math.isfinite(clip_f) and clip_f > 0.0:
+                        noise = noise.clamp(-clip_val, clip_val)
+                base_s = self._s_noise if explicit_s_noise is None else explicit_s_noise
+                if self._s_noise_end is not None:
+                    n_steps = max(1, len(self.sigmas) - 1)
+                    t_prog = sigma_idx / max(1, n_steps - 1)
+                    eff_s_noise = base_s + t_prog * (self._s_noise_end - base_s)
+                else:
+                    eff_s_noise = base_s
+                x_next = (1.0 - sigma_next) * denoised + (sigma_next * eff_s_noise) * noise
         else:
             denoised = x - sigma * v
             invert = bool(getattr(self.config, "invert_sigmas", False))
@@ -633,14 +796,22 @@ class FlowMatchResMultistepScheduler(_BaseScheduler):  # type: ignore[valid-type
         return _make_step_output(prev_sample)
 
 
-def _attach_base_init_signature() -> None:
+_RES_MULTISTEP_EXTRA_INIT_PARAMS: tuple[tuple[str, Any], ...] = (
+    ("sampler_mode", "res_multistep"),
+    ("min_step_ratio", _DEFAULT_MIN_STEP_RATIO),
+    ("s_noise", 1.0),
+    ("s_noise_end", None),
+    ("noise_clip_std", 0.0),
+)
+
+
+def _attach_base_init_signature(
+    target_cls: type[Any] = FlowMatchResMultistepScheduler,
+    extra_params: Sequence[tuple[str, Any]] = _RES_MULTISTEP_EXTRA_INIT_PARAMS,
+) -> None:
     """Expose base ``__init__`` parameters + QuantFunc kwargs for ``ConfigMixin.from_config``."""
     base_sig = inspect.signature(_BaseScheduler.__init__)
     params = list(base_sig.parameters.values())
-    extra_params = [
-        ("sampler_mode", "res_multistep"),
-        ("min_step_ratio", _DEFAULT_MIN_STEP_RATIO),
-    ]
     insert_at = len(params)
     for idx, p in enumerate(params):
         if p.kind == inspect.Parameter.VAR_KEYWORD:
@@ -657,10 +828,105 @@ def _attach_base_init_signature() -> None:
                 ),
             )
             insert_at += 1
-    FlowMatchResMultistepScheduler.__init__.__signature__ = base_sig.replace(parameters=params)  # type: ignore[attr-defined]
+    target_cls.__init__.__signature__ = base_sig.replace(parameters=params)  # type: ignore[attr-defined]
 
 
-_attach_base_init_signature()
+_attach_base_init_signature(FlowMatchResMultistepScheduler, _RES_MULTISTEP_EXTRA_INIT_PARAMS)
+
+
+def _apply_config_overrides(sched: Any, updates: Mapping[str, Any]) -> None:
+    if not updates:
+        return
+    if callable(getattr(sched, "register_to_config", None)):
+        sched.register_to_config(**updates)
+        return
+    cfg = getattr(sched, "config", None)
+    if isinstance(cfg, dict):
+        try:
+            for k, v in updates.items():
+                cfg[k] = v
+            return
+        except TypeError:
+            pass
+    if isinstance(cfg, Mapping):
+        merged = dict(cfg)
+        merged.update(updates)
+        if hasattr(sched, "_internal_dict"):
+            try:
+                sched._internal_dict = type(cfg)(merged)
+                return
+            except Exception:
+                sched._internal_dict = merged
+                return
+        try:
+            object.__setattr__(sched, "config", type(cfg)(merged))
+        except Exception:
+            object.__setattr__(sched, "config", merged)
+        return
+    if cfg is not None:
+        for k, v in updates.items():
+            setattr(cfg, k, v)
+
+
+@contextlib.contextmanager
+def bypass_explicit_sigma_shift(scheduler: Any) -> Iterator[Any]:
+    """Temporarily prevent double-shifting when passing pre-calibrated explicit sigmas.
+
+    On ``FlowMatchResMultistepScheduler`` (including subclasses), sets an internal
+    flag so ``set_timesteps(sigmas=...)`` stores the calibrated sigmas verbatim
+    with a single terminal ``0.0``. On raw ``FlowMatchEulerDiscreteScheduler``
+    instances, temporarily neutralizes shifting config fields and restores them
+    unconditionally on exit.
+    """
+    if scheduler is None:
+        yield None
+        return
+
+    if isinstance(scheduler, FlowMatchResMultistepScheduler):
+        prev_flag = bool(getattr(scheduler, "_bypass_shift_for_explicit_sigmas", False))
+        scheduler._bypass_shift_for_explicit_sigmas = True
+        try:
+            yield scheduler
+        finally:
+            scheduler._bypass_shift_for_explicit_sigmas = prev_flag
+        return
+
+    cfg = getattr(scheduler, "config", None)
+    saved_cfg: dict[str, Any] = {}
+    neutral_updates: dict[str, Any] = {}
+    if cfg is not None:
+        for key, neutral_val in _BYPASS_CONFIG_NEUTRAL_VALUES.items():
+            has_key = key in cfg if isinstance(cfg, Mapping) else hasattr(cfg, key)
+            if has_key:
+                cur_val = cfg[key] if isinstance(cfg, Mapping) else getattr(cfg, key)
+                if cur_val != neutral_val:
+                    saved_cfg[key] = cur_val
+                    neutral_updates[key] = neutral_val
+
+    has_runtime_shift = False
+    orig_shift: float | None = None
+    raw_shift = getattr(scheduler, "shift", None)
+    if (
+        isinstance(raw_shift, int | float)
+        and not isinstance(raw_shift, bool)
+        and math.isfinite(float(raw_shift))
+        and float(raw_shift) != 1.0
+        and callable(getattr(scheduler, "set_shift", None))
+    ):
+        has_runtime_shift = True
+        orig_shift = float(raw_shift)
+
+    if neutral_updates:
+        _apply_config_overrides(scheduler, neutral_updates)
+    if has_runtime_shift:
+        scheduler.set_shift(1.0)
+    try:
+        yield scheduler
+    finally:
+        if saved_cfg:
+            _apply_config_overrides(scheduler, saved_cfg)
+        if has_runtime_shift and orig_shift is not None:
+            scheduler.set_shift(orig_shift)
 
 
 def _extract_scheduler_config(sched: Any) -> dict[str, Any]:
@@ -733,5 +999,6 @@ def use_res_multistep_scheduler(
 
 __all__ = [
     "FlowMatchResMultistepScheduler",
+    "bypass_explicit_sigma_shift",
     "use_res_multistep_scheduler",
 ]

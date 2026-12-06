@@ -20,6 +20,9 @@ _VALID_SELECTORS = ("off", "meansim", "svg2", "whist_cdf", "unified")
 _VALID_SINK_MODES = ("off", "exact_kv", "exact_kv_and_rows")
 _MAX_MIN_SEQUENCE_LENGTH = 1 << 20
 _MAX_INT32 = (1 << 31) - 1
+_SHORT_SCHEDULE_MAX_STEPS = 6
+_MIN_SPARSE_STEPS_BEFORE_TAIL = 4
+_UNSET_STEP: Any = object()
 
 _NO_SIGMAS_WINDOW_WARNED = False
 
@@ -295,8 +298,8 @@ class SolConfig:
         profile: str = "balanced",
         *,
         min_sequence_length: int = 0,
-        first_steps_dense: int | None = 0,
-        last_steps_dense: int | None = 1,
+        first_steps_dense: int | None = 1,
+        last_steps_dense: Any = _UNSET_STEP,
         sink_conditioning: str = "exact_kv_and_rows",
         window_enabled: bool = False,
         **kwargs: Any,
@@ -305,13 +308,14 @@ class SolConfig:
         norm = _normalize_profile(profile)
         if "enabled" in kwargs:
             raise ValueError("SolConfig.from_profile does not accept 'enabled' override")
+        eff_last = (0 if norm == "fast" else 1) if last_steps_dense is _UNSET_STEP else last_steps_dense
         return cls(
             enabled=(norm != "off"),
             profile=norm,
             window_enabled=window_enabled,
             min_sequence_length=min_sequence_length,
             first_steps_dense=first_steps_dense,
-            last_steps_dense=last_steps_dense,
+            last_steps_dense=eff_last,
             sink_conditioning=sink_conditioning,
             **kwargs,
         )
@@ -369,9 +373,9 @@ class SolConfig:
             if not has_min_len and not has_min_tok:
                 kwargs["min_sequence_length"] = 0
             if "first_steps_dense" not in data and "first_steps_dense_frac" not in data:
-                kwargs["first_steps_dense"] = 0
+                kwargs["first_steps_dense"] = 1
             if "last_steps_dense" not in data:
-                kwargs["last_steps_dense"] = 1
+                kwargs["last_steps_dense"] = 0 if norm_profile == "fast" else 1
 
         return cls(**kwargs)
 
@@ -408,9 +412,18 @@ class SolConfig:
         self,
         sigmas: Sequence[float] | None = None,
         percent_to_sigma_fn: Callable[[float], float] | None = None,
+        *,
+        total_steps: int | None = None,
     ) -> dict[str, Any] | None:
         """Serialize into the native engine ``options_json["sparse"]`` dictionary."""
         global _NO_SIGMAS_WINDOW_WARNED
+        steps: int | None = None
+        if total_steps is not None:
+            ts = _require_int(total_steps, "total_steps")
+            if ts < 0:
+                raise ValueError(f"Sol total_steps must be >= 0, got {ts!r}")
+            if ts > 0:
+                steps = ts
         if not self.enabled:
             return None
 
@@ -461,6 +474,17 @@ class SolConfig:
                 "sink_conditioning": self.sink_conditioning,
                 "window": window,
             }
+        eff_last_steps_dense = self.last_steps_dense
+        if (
+            self.profile is not None
+            and steps is not None
+            and eff_last_steps_dense is not None
+            and eff_last_steps_dense > 0
+        ):
+            first_dense = 0 if self.first_steps_dense is None else int(self.first_steps_dense)
+            avail = max(0, steps - first_dense - _MIN_SPARSE_STEPS_BEFORE_TAIL)
+            eff_last_steps_dense = min(eff_last_steps_dense, avail)
+
         if self.top_p is not None:
             payload["top_p"] = float(self.top_p)
         if self.cdf is not None:
@@ -473,10 +497,12 @@ class SolConfig:
             payload["first_steps_dense_frac"] = float(self.first_steps_dense_frac)
         if self.last_layers_dense is not None:
             payload["last_layers_dense"] = int(self.last_layers_dense)
-        if self.last_steps_dense is not None:
-            payload["last_steps_dense"] = int(self.last_steps_dense)
+        if eff_last_steps_dense is not None:
+            payload["last_steps_dense"] = int(eff_last_steps_dense)
         if self.plan_interval is not None:
             payload["plan_interval"] = int(self.plan_interval)
+        elif steps is not None and steps <= _SHORT_SCHEDULE_MAX_STEPS:
+            payload["plan_interval"] = 1
         if self.auto_dense_guard is not None:
             payload["auto_dense_guard"] = bool(self.auto_dense_guard)
         if self.require_permute is not None:

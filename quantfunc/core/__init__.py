@@ -27,6 +27,7 @@ from .config import (
     CacheConfig,
     EngineConfig,
     QualityConfig,
+    clear_api_key,
     default_cache_dir,
     default_config_path,
     normalize_attention_backend,
@@ -100,6 +101,7 @@ __all__ = [
     "validate_api_key",
     "redact_api_key",
     "save_api_key",
+    "clear_api_key",
     # session
     "DEFAULT_AUTO_SESSION_MAX_STEPS",
     "CtxKeyAssigner",
