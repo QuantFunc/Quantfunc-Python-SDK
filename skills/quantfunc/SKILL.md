@@ -51,7 +51,7 @@ quantfunc doctor --json    # inspect SDK version, GPU/engine status, auth, optio
   - `build_h3_flex_sigmas(steps, schedule="standard"|"two_stage_sharp", shift=12.0)` supports `6..10` steps (`6` steps with `--flex-6step`, `8` steps `3+5` with default two-stage).
   - Use `scheduler="lcm"` (`FlowMatchLCMScheduler`) when running Flex 6-step or `two_stage_sharp`.
 - **Two-stage Pure-Latent Neural Upscaler & CAS:**
-  - `make_minimax_h3_two_stage_stages(variant="fl2va"|"ref2va", upscaler="neural"|"interp", upscaler_model_path=..., upscaler_sharpness=3, cas_strength=0.25, num_frames=124)` uses the LBH 2D v1 upscaler (`LBH-123-AI/Minimax_h3_latent_Upscaler`, fallback `nearest-exact` / `bislerp`, `canvas_multiple=32`) and applies post-decode `apply_image_cas(strength=0.25)` while preserving `result.audio`.
+  - `make_minimax_h3_two_stage_stages(variant="fl2va"|"ref2va", upscaler="neural"|"interp", upscaler_model_path=..., upscaler_sharpness=3, cas_strength=None, num_frames=124)` uses the LBH 2D v1 upscaler (`LBH-123-AI/Minimax_h3_latent_Upscaler`, fallback `nearest-exact` / `bislerp`, `canvas_multiple=32`) and runs post-decode `apply_image_cas(strength=0.12)` for non-neural paths (`0.0` after neural upscaling while preserving finiteness checks; overridable via `QUANTFUNC_H3_CAS_STRENGTH`) while preserving `result.audio`.
 - **Export:** `export_av_mp4(result.frames, audio=result.audio, output_path="out.mp4", fps=24.0, audio_sample_rate=32000)`.
 
 ### LTX-2.5 (`22B AV`, 24 kHz AV)
@@ -105,7 +105,7 @@ quantfunc render --model minimax_h3 --model-id MiniMaxAI/MiniMax-H3 \
   --transformer-path h3.safetensors --prompt "..." --output out.mp4 \
   --resolution 768p --aspect-ratio 16:9 --two-stage \
   --upscaler neural --upscaler-sharpness 3 --two-stage-sharp \
-  --sampler lcm --cas-strength 0.25 --sol-profile fast --attention-backend int8
+  --sampler lcm --cas-strength 0.12 --sol-profile fast --attention-backend int8
 
 # HTTP server (FastAPI/Uvicorn with automatic stdlib ThreadingHTTPServer fallback)
 # Routes: GET /health, GET /v1/status, POST /v1/generate (supports sampler="lcm")

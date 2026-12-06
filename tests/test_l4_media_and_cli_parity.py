@@ -963,9 +963,14 @@ def test_cli_render_local_weights_flags_and_negative_errors(
     assert meta_ltx["audio"] == {"codec": "aac", "sample_rate": 24000, "channels": 1}
 
     # (2) MiniMax-H3 two-stage render with --transformer-path, --upscaler neural, --upscaler-path, --upscaler-sharpness 5
+    seen_audio_aug: list[float] = []
+
     class _FakeH3Pipe:
         def __init__(self) -> None:
-            self.transformer = SimpleNamespace(set_av_conditions=lambda **kw: None)
+            self.transformer = SimpleNamespace(
+                set_av_conditions=lambda **kw: None,
+                set_audio_cond_noise_aug=lambda v: seen_audio_aug.append(float(v)),
+            )
             self.audio_vae = SimpleNamespace(sample_rate=32000)
 
         def __call__(self, **kw: Any) -> Any:
@@ -1026,6 +1031,8 @@ def test_cli_render_local_weights_flags_and_negative_errors(
             "5",
             "--cas-strength",
             "0.25",
+            "--audio-cond-noise-aug",
+            "0.4",
             "--output",
             str(h3_out),
         ]
@@ -1038,6 +1045,32 @@ def test_cli_render_local_weights_flags_and_negative_errors(
     assert stage_calls[-1]["upscaler_sharpness"] == 5
     assert stage_calls[-1]["cas_strength"] == pytest.approx(0.25)
     assert stage_calls[-1]["schedule"] == "two_stage_sharp"
+    assert seen_audio_aug == [pytest.approx(0.4)]
+
+    # Omitting --cas-strength forwards None so neural two-stage auto-routes to 0.0
+    h3_auto_out = tmp_path / "h3_auto_render.mp4"
+    assert (
+        cli.main(
+            [
+                "render",
+                "--model",
+                "minimax_h3",
+                "--model-id",
+                "MiniMaxAI/MiniMax-H3",
+                "--transformer-path",
+                str(ckpt_path),
+                "--two-stage",
+                "--upscaler",
+                "neural",
+                "--prompt",
+                "harbor auto",
+                "--output",
+                str(h3_auto_out),
+            ]
+        )
+        == 0
+    )
+    assert stage_calls[-1]["cas_strength"] is None
     meta_h3 = _inspect_mp4_with_pyav(h3_out)
     assert meta_h3["audio"] == {"codec": "aac", "sample_rate": 32000, "channels": 2}
 
@@ -1069,6 +1102,8 @@ def test_cli_render_local_weights_flags_and_negative_errors(
     for bad_argv in (
         ["render", "--model", "minimax_h3", "--model-id", "m", "--prompt", "p", "--upscaler-sharpness", "7"],
         ["render", "--model", "minimax_h3", "--model-id", "m", "--prompt", "p", "--cas-strength", "1.5"],
+        ["render", "--model", "minimax_h3", "--model-id", "m", "--prompt", "p", "--audio-cond-noise-aug", "-0.1"],
+        ["render", "--model", "krea2", "--model-id", "m", "--prompt", "p", "--audio-cond-noise-aug", "0.5"],
         ["render", "--model", "minimax_h3", "--model-id", "m", "--prompt", "p", "--steps", "0"],
         ["render", "--model", "minimax_h3", "--model-id", "m", "--prompt", "p", "--steps", "-3"],
         ["render", "--model", "minimax_h3", "--model-id", "m", "--prompt", "p", "--stage2-steps", "0"],
@@ -1086,6 +1121,7 @@ def test_cli_render_local_weights_flags_and_negative_errors(
 def test_cli_render_h3_flex6step_euler_cas_containers_and_qwen_transparent(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     pytest.importorskip("diffusers")
     from diffusers import FlowMatchEulerDiscreteScheduler
@@ -1164,6 +1200,43 @@ def test_cli_render_h3_flex6step_euler_cas_containers_and_qwen_transparent(
     for got_sig in seen_sigmas:
         assert len(got_sig) == 7
         assert got_sig == pytest.approx(expected_flex6, abs=1e-5)
+
+    # (1b) Single-stage minimax_h3 at --cas-strength 0.0 still enforces NaN/Inf validation before writing video
+    import torch
+
+    class _NanH3Pipe:
+        def __init__(self) -> None:
+            self.transformer = SimpleNamespace(_is_quantfunc_transformer=True)
+            self.scheduler = FlowMatchEulerDiscreteScheduler(use_dynamic_shifting=True, shift=3.0)
+
+        def __call__(self, **kw: Any) -> Any:
+            return torch.full((4, 32, 32, 3), float("nan"), dtype=torch.float32)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(minimax_h3_mod, "load_minimax_h3_pipeline", lambda *a, **kw: _NanH3Pipe())
+        capsys.readouterr()
+        rc_nan = cli.main(
+            [
+                "render",
+                "--model",
+                "minimax_h3",
+                "--model-id",
+                "MiniMaxAI/MiniMax-H3",
+                "--prompt",
+                "nan guard test",
+                "--resolution",
+                "320p",
+                "--num-frames",
+                "4",
+                "--cas-strength",
+                "0.0",
+                "--output",
+                str(tmp_path / "h3_nan_fail.mp4"),
+            ]
+        )
+        assert rc_nan != 0
+        nan_err = capsys.readouterr().err
+        assert "apply_image_cas: frames tensor contains NaN or Inf values." in nan_err
 
     # (2) qwenimage21 --variant transparent defaults to 25 steps (matching G16 / example semantics)
     qwen_seen_steps: list[int] = []
@@ -1478,7 +1551,10 @@ def test_h3_examples_cli_flags_and_default_lcm() -> None:
         assert a_def.sampler == "res_multistep"
         assert a_def.num_frames == 124
         assert a_def.fps == pytest.approx(24.0)
-        assert a_def.cas_strength == pytest.approx(0.25)
+        if "two_stage" in ex_name:
+            assert a_def.cas_strength is None
+        else:
+            assert a_def.cas_strength == pytest.approx(0.12)
         assert a_def.upscaler_sharpness == 3
 
         a_flex = mod.parse_args([*base_argv, "--flex-6step"])

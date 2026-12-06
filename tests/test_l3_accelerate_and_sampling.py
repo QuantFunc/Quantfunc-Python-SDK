@@ -1085,6 +1085,17 @@ def test_request_scope_sticky_loras_dials_and_conditions(tmp_path: Path) -> None
         assert xfm_h3._av_conditions is None
         assert xfm_h3._av_cond_device_cache == {}
 
+        # audio_cond_noise_aug in av_conditions forwards cleanly and resets on scope exit
+        with request_scope(pipe_h3, {}, av_conditions={"keyframes": kf, "audio_cond_noise_aug": 0.4}):
+            assert xfm_h3._av_conditions is not None
+            assert xfm_h3.audio_cond_noise_aug == pytest.approx(0.4)
+        assert xfm_h3._av_conditions is None
+        assert xfm_h3.audio_cond_noise_aug == pytest.approx(1.0)
+
+        with pytest.raises(ValueError, match="audio_cond_noise_aug"):
+            with request_scope(pipe_h3, {}, av_conditions={"audio_cond_noise_aug": 1.5}):
+                pass
+
         with pytest.raises(RuntimeError, match="h3_boom"):
             with request_scope(pipe_h3, {}, av_conditions={"keyframes": kf}):
                 assert xfm_h3._av_conditions is not None

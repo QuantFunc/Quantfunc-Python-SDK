@@ -835,6 +835,13 @@ def _cmd_render(args: argparse.Namespace) -> int:
             SolConfig.from_profile(args.sol_profile)
         if args.connectors is not None and arch != "ltx25":
             raise ValueError("--connectors is only supported for --model ltx25.")
+        if args.audio_cond_noise_aug is not None:
+            if arch != "minimax_h3":
+                raise ValueError("--audio-cond-noise-aug is only supported for --model minimax_h3.")
+            if not math.isfinite(args.audio_cond_noise_aug) or not (0.0 <= args.audio_cond_noise_aug <= 1.0):
+                raise ValueError(
+                    f"--audio-cond-noise-aug must be in [0.0, 1.0], got {args.audio_cond_noise_aug!r}"
+                )
         if (args.width is None) != (args.height is None):
             raise ValueError("Pass both --width and --height, or omit both.")
         if args.width is not None and (args.width <= 0 or args.height <= 0):
@@ -850,7 +857,7 @@ def _cmd_render(args: argparse.Namespace) -> int:
                 f"--upscaler-sharpness must be in [{_SHARPNESS_MIN}, {_SHARPNESS_MAX}], "
                 f"got {args.upscaler_sharpness!r}"
             )
-        if not math.isfinite(args.cas_strength) or not (0.0 <= args.cas_strength <= 1.0):
+        if args.cas_strength is not None and (not math.isfinite(args.cas_strength) or not (0.0 <= args.cas_strength <= 1.0)):
             raise ValueError(f"--cas-strength must be in [0.0, 1.0], got {args.cas_strength!r}")
         if not math.isfinite(args.fps) or args.fps <= 0.0:
             raise ValueError(f"--fps must be a positive finite number, got {args.fps!r}")
@@ -903,6 +910,13 @@ def _cmd_render(args: argparse.Namespace) -> int:
         lora_specs = _parse_lora_cli_specs(args.lora)
         if lora_specs and hasattr(pipe, "transformer") and callable(getattr(pipe.transformer, "set_loras", None)):
             pipe.transformer.set_loras(lora_specs)
+        if (
+            arch == "minimax_h3"
+            and args.audio_cond_noise_aug is not None
+            and hasattr(pipe, "transformer")
+            and callable(getattr(pipe.transformer, "set_audio_cond_noise_aug", None))
+        ):
+            pipe.transformer.set_audio_cond_noise_aug(args.audio_cond_noise_aug)
 
         generator = torch.Generator(device="cpu").manual_seed(int(args.seed))
         default_out = "output.mp4" if arch in ("minimax_h3", "ltx25") else "output.png"
@@ -1019,11 +1033,12 @@ def _cmd_render(args: argparse.Namespace) -> int:
                         result = pipe(**call_kw)
                 else:
                     result = pipe(**call_kw)
-                if args.cas_strength > 0.0:
-                    from quantfunc.sampling.postprocess import apply_image_cas
+                from quantfunc.sampling.postprocess import apply_image_cas, resolve_cas_strength
 
-                    frames_raw = _extract_media_frames(result)
-                    sharpened = apply_image_cas(frames_raw, strength=args.cas_strength)
+                eff_cas = resolve_cas_strength(args.cas_strength, neural_upscaled=False)
+                frames_raw = _extract_media_frames(result)
+                sharpened = apply_image_cas(frames_raw, strength=eff_cas)
+                if eff_cas > 0.0:
                     if hasattr(result, "frames"):
                         result.frames = sharpened
                     elif isinstance(result, list):
@@ -1419,7 +1434,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_render.add_argument("--upscaler-sharpness", type=int, default=3, help="Neural upscaler sharpness tier (1..6).")
     p_render.add_argument("--flex-6step", action="store_true", default=False, help="Use Flex 6-step schedule (defaults sampler to lcm).")
     p_render.add_argument("--two-stage-sharp", action="store_true", default=False, help="Use Flex two_stage_sharp curve (defaults sampler to lcm).")
-    p_render.add_argument("--cas-strength", type=float, default=0.25, help="Post-decode CAS sharpening strength in [0, 1].")
+    p_render.add_argument(
+        "--cas-strength",
+        type=float,
+        default=None,
+        help="Post-decode CAS sharpening strength in [0, 1] (default: 0.12, or 0.0 after neural upscaling).",
+    )
+    p_render.add_argument(
+        "--audio-cond-noise-aug",
+        type=float,
+        default=None,
+        help="MiniMax-H3 reference audio conditioning blend weight in [0, 1] (default: 1.0).",
+    )
     p_render.add_argument("--sol-profile", default=None, help="Optional Sol sparse attention profile.")
     p_render.add_argument("--sampler", choices=("res_multistep", "euler", "lcm"), default=None, help="Sampling algorithm.")
     p_render.add_argument("--attention-backend", default="auto", help="Attention backend.")

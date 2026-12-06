@@ -18,7 +18,7 @@ from quantfunc.pipelines._common import (
 )
 from quantfunc.pipelines.h3_upscaler import MiniMaxH3NeuralLatentUpscaler
 from quantfunc.sampling.bundle import LatentBundle
-from quantfunc.sampling.postprocess import apply_image_cas
+from quantfunc.sampling.postprocess import apply_image_cas, resolve_cas_strength
 from quantfunc.sampling.runner import StageSpec
 from quantfunc.sampling.sigmas import (
     build_linear_sigmas,
@@ -395,7 +395,7 @@ def make_minimax_h3_two_stage_stages(
     upscaler: Literal["interp", "neural"] | LatentUpscaler | None = None,
     upscaler_model_path: str | os.PathLike[str] | None = None,
     upscaler_sharpness: int = 3,
-    cas_strength: float = 0.25,
+    cas_strength: float | None = None,
     cas_chunk_frames: int = 2,
     stage2_conditioning_builder: Callable[
         [Any, StageSpec, LatentBundle | None, dict[str, Any]], dict[str, Any] | None
@@ -436,11 +436,12 @@ def make_minimax_h3_two_stage_stages(
         stage1_width, stage1_height = vr.stage1_width, vr.stage1_height
         stage2_width, stage2_height = vr.output_width, vr.output_height
 
-    if isinstance(cas_strength, bool) or not isinstance(cas_strength, int | float):
-        raise ValueError(f"cas_strength must be a finite float in [0.0, 1.0], got {cas_strength!r}.")
-    cas_strength_f = float(cas_strength)
-    if not math.isfinite(cas_strength_f) or cas_strength_f < 0.0 or cas_strength_f > 1.0:
-        raise ValueError(f"cas_strength must be finite and in [0.0, 1.0], got {cas_strength!r}.")
+    is_neural_upscaler = (
+        upscaler == "neural"
+        or (upscaler is None and upscaler_model_path is not None)
+        or isinstance(upscaler, MiniMaxH3NeuralLatentUpscaler)
+    )
+    cas_strength_f = resolve_cas_strength(cas_strength, neural_upscaled=is_neural_upscaler)
     if isinstance(cas_chunk_frames, bool) or not isinstance(cas_chunk_frames, int) or cas_chunk_frames < 1:
         raise ValueError(f"cas_chunk_frames must be an int >= 1, got {cas_chunk_frames!r}.")
 
@@ -540,7 +541,7 @@ def make_minimax_h3_two_stage_stages(
         return updated
 
     post_decode_cb: Callable[[Any, StageSpec], Any] | None = None
-    if cas_strength_f > 0.0 and output_type != "latent":
+    if output_type != "latent":
         def _stage2_post_decode(output: Any, stage: StageSpec) -> Any:
             del stage
             return _apply_h3_post_decode_cas(

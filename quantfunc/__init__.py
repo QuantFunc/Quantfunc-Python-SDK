@@ -121,6 +121,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "FlowMatchLCMScheduler": ("quantfunc.sampling.lcm", "FlowMatchLCMScheduler"),
     "use_lcm_scheduler": ("quantfunc.sampling.lcm", "use_lcm_scheduler"),
     "apply_image_cas": ("quantfunc.sampling.postprocess", "apply_image_cas"),
+    "resolve_cas_strength": ("quantfunc.sampling.postprocess", "resolve_cas_strength"),
     "LatentUpscaler": ("quantfunc.sampling.upscalers", "LatentUpscaler"),
     "InterpolateLatentUpscaler": ("quantfunc.sampling.upscalers", "InterpolateLatentUpscaler"),
     "video_only_upscaler": ("quantfunc.sampling.upscalers", "video_only_upscaler"),

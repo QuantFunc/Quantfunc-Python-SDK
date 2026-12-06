@@ -17,6 +17,7 @@ from quantfunc.models.base import (
     _parse_to_args,
     _torch_dtype_to_qf,
 )
+from quantfunc.native.errors import UnsupportedError
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +26,7 @@ _RANK_3D = 3
 _RANK_4D = 4
 _RANK_5D = 5
 _VALID_REF_KINDS = frozenset({"image", "audio", "video", "video_audio"})
+_MAX_AV_COND_EXPLICIT_CACHE = 8
 
 
 def _derive_text_vision_row_ranges(text_token_tags: Any) -> list[list[int]]:
@@ -60,6 +62,120 @@ def _seq_len(seq: Any) -> int:
     return len(seq)
 
 
+def _validate_audio_cond_noise_aug(val: Any) -> float:
+    """Validate audio_cond_noise_aug as a finite scalar float in [0.0, 1.0]."""
+    if isinstance(val, bool):
+        raise ValueError(
+            f"MiniMax-H3 audio_cond_noise_aug must be a finite scalar in [0.0, 1.0], got bool {val!r}"
+        )
+    if torch.is_tensor(val):
+        if val.dtype == torch.bool or val.ndim != 0 or val.numel() != 1:
+            raise ValueError(
+                f"MiniMax-H3 audio_cond_noise_aug tensor must be a 0-D non-bool scalar, "
+                f"got dtype={val.dtype} shape={tuple(val.shape)}"
+            )
+        try:
+            fval = float(val.item())
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(f"MiniMax-H3 audio_cond_noise_aug tensor unreadable: {exc}") from exc
+    elif isinstance(val, int | float):
+        try:
+            fval = float(val)
+        except OverflowError as exc:
+            raise ValueError(f"MiniMax-H3 audio_cond_noise_aug out of float range: {val!r}") from exc
+    else:
+        raise ValueError(
+            f"MiniMax-H3 audio_cond_noise_aug must be a finite scalar in [0.0, 1.0], got {type(val).__name__}"
+        )
+    if not math.isfinite(fval) or fval < 0.0 or fval > 1.0:
+        raise ValueError(
+            f"MiniMax-H3 audio_cond_noise_aug must be finite and in [0.0, 1.0], got {fval!r}"
+        )
+    return fval
+
+
+def _av_condition_sigs(
+    cond: Mapping[str, Any] | None,
+) -> tuple[tuple[Any, Any], tuple[Any, Any], bool]:
+    """Return (visual_subsequence_sig, full_av_sig, has_audio_refs) in a single pass."""
+    pl = cond or {}
+    kf_sig = tuple(
+        (
+            0 if int(e.get("frame_index", 0)) == 0 else -1,
+            tuple(int(d) for d in e["latent"].shape),
+            e["latent"].dtype,
+        )
+        for e in (pl.get("keyframes") or ())
+        if e.get("latent") is not None
+    )
+    vis_refs: list[tuple[Any, Any]] = []
+    full_refs: list[tuple[Any, Any, Any]] = []
+    has_aud = False
+    for r in (pl.get("refs") or ()):
+        kind = r.get("kind")
+        lat = r.get("latent")
+        alat = r.get("audio_latent")
+        lat_sig = (tuple(int(d) for d in lat.shape), lat.dtype) if lat is not None else None
+        alat_sig = (tuple(int(d) for d in alat.shape), alat.dtype) if alat is not None else None
+        full_refs.append((kind, lat_sig, alat_sig))
+        if kind in ("audio", "video_audio"):
+            has_aud = True
+        if kind != "audio":
+            vis_refs.append(("video" if kind == "video_audio" else kind, lat_sig))
+    return (kf_sig, tuple(vis_refs)), (kf_sig, tuple(full_refs)), has_aud
+
+
+def _normalize_audio_ref_active_flags(val: Any, batch: int) -> list[bool] | None:
+    if val is None:
+        return None
+
+    def _one(item: Any) -> bool:
+        if isinstance(item, bool):
+            return item
+        if isinstance(item, int) and item in (0, 1):
+            return bool(item)
+        raise ValueError(
+            f"MiniMax-H3 audio_reference_active must be bool or 0/1 int, got {item!r}"
+        )
+
+    if isinstance(val, Sequence) and not isinstance(val, str | bytes | bytearray):
+        if len(val) != batch:
+            raise ValueError(
+                f"MiniMax-H3 audio_reference_active sequence length ({len(val)}) must match batch ({batch})"
+            )
+        return [_one(v) for v in val]
+    return [_one(val)] * batch
+
+
+def _tensor_cache_identity(t: torch.Tensor) -> tuple[Any, ...]:
+    ver = -1 if t.is_inference() else int(getattr(t, "_version", 0))
+    return (
+        id(t),
+        int(t.data_ptr()),
+        ver,
+        tuple(int(d) for d in t.shape),
+        tuple(int(s) for s in t.stride()),
+        str(t.dtype),
+        str(t.device),
+    )
+
+
+def _spec_source_cache_key(spec: Mapping[str, Any]) -> tuple[Any, ...]:
+    kf_key = tuple(
+        (int(e["frame_index"]), _tensor_cache_identity(e["latent"]))
+        for e in spec.get("keyframes", ())
+    )
+    ref_key = tuple(
+        (
+            e["kind"],
+            _tensor_cache_identity(e["latent"]) if "latent" in e else None,
+            _tensor_cache_identity(e["audio_latent"]) if "audio_latent" in e else None,
+        )
+        for e in spec.get("refs", ())
+    )
+    return (kf_key, ref_key)
+
+
 @register_model(
     arch="minimax_h3",
     pipeline_classes=("MiniMaxH3ModularPipeline", "MiniMaxH3Pipeline"),
@@ -78,6 +194,7 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
         av_sigma_shift_video: float | None = None,
         av_sigma_shift_audio: float | None = None,
         audio_enhance: bool = False,
+        audio_cond_noise_aug: float = 1.0,
         **kwargs: Any,
     ) -> None:
         super().__init__(**kwargs)
@@ -90,11 +207,22 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
         )
         self._audio_enhance: bool = False
         self._audio_enhance_warned: bool = False
+        self._audio_cond_noise_aug: float = _validate_audio_cond_noise_aug(audio_cond_noise_aug)
         self._av_conditions: dict[str, Any] | None = None
+        self._av_cond_branches: list[dict[str, Any] | None] | None = None
+        self._av_branch_has_audio: list[bool] = []
+        self._av_seen_audio_split: bool = False
         self._av_cond_version: int = 0
         self._av_cond_device_cache: dict[
-            tuple[str, int], tuple[list[dict[str, Any]], list[torch.Tensor]]
+            tuple[Any, ...], tuple[list[dict[str, Any]], list[torch.Tensor]]
         ] = {}
+        self._session_audio_ref_gating: bool = False
+        self._bound_av_session_ref: Any = None
+        self._bound_av_template: dict[str, Any] | None = None
+        self._bound_av_has_audio: bool = False
+        self._bound_av_visual_sig: Any = None
+        self._bound_av_full_sig: Any = None
+        self._bound_audio_cond_noise_aug: float = 1.0
 
         if audio_enhance:
             self.set_audio_enhance(True)
@@ -257,13 +385,28 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
             warnings.warn(msg, DeprecationWarning, stacklevel=2)
             logger.warning(msg)
 
-    def set_av_conditions(
+    def _engine_supports_track6_av(self) -> bool:
+        lib = getattr(self._handle, "lib", None) or self._lib
+        return callable(getattr(lib, "qf_set_host_oom_reclaim_cb", None))
+
+    @property
+    def audio_cond_noise_aug(self) -> float:
+        return self._audio_cond_noise_aug
+
+    @audio_cond_noise_aug.setter
+    def audio_cond_noise_aug(self, value: float | torch.Tensor) -> None:
+        self.set_audio_cond_noise_aug(value)
+
+    def set_audio_cond_noise_aug(self, value: float | torch.Tensor) -> None:
+        """Set reference-audio noise augmentation blending weight in [0.0, 1.0]."""
+        self._audio_cond_noise_aug = _validate_audio_cond_noise_aug(value)
+
+    def _validate_av_condition_spec(
         self,
         keyframes: Sequence[Mapping[str, Any]] | None = None,
         refs: Sequence[Mapping[str, Any]] | None = None,
         text_token_tags: Any = None,
-    ) -> None:
-        """Bind clean (un-noised) visual/audio conditions and optional text vision token tags."""
+    ) -> dict[str, Any] | None:
         in_ch = self._video_in_channels()
         aud_ch = self._audio_in_channels()
         stereo = self._audio_stereo_channels()
@@ -354,20 +497,132 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
                 validated_refs.append(item)
 
         vision_ranges = _derive_text_vision_row_ranges(text_token_tags)
-        self._av_cond_version += 1
-        self._av_cond_device_cache.clear()
         if not validated_kf and not validated_refs and not vision_ranges:
-            self._av_conditions = None
-            return
-        self._av_conditions = {
+            return None
+        return {
             "keyframes": validated_kf,
             "refs": validated_refs,
             "text_vision_row_ranges": vision_ranges,
         }
 
+    def _validate_av_condition_mapping(
+        self, raw: Mapping[str, Any] | None
+    ) -> tuple[dict[str, Any] | None, float | None]:
+        if raw is None:
+            return None, None
+        if not isinstance(raw, Mapping):
+            raise ValueError(f"MiniMax-H3 av_conditions entry must be a mapping or None, got {type(raw).__name__}")
+        raw_aug = raw.get("audio_cond_noise_aug")
+        aug = _validate_audio_cond_noise_aug(raw_aug) if raw_aug is not None else None
+        spec = self._validate_av_condition_spec(
+            keyframes=raw.get("keyframes"),
+            refs=raw.get("refs"),
+            text_token_tags=raw.get("text_token_tags"),
+        )
+        return spec, aug
+
+    def _freeze_av_branch_specs(
+        self,
+        branches: Sequence[Mapping[str, Any] | None],
+    ) -> tuple[dict[str, Any] | None, list[dict[str, Any] | None], list[bool], bool, float | None]:
+        if not branches:
+            raise ValueError("MiniMax-H3 av_conditions branch list must be non-empty")
+        validated_specs: list[dict[str, Any] | None] = []
+        branch_augs: list[float | None] = []
+        branch_has_aud: list[bool] = []
+        frozen_template: dict[str, Any] | None = None
+        prev_vis_sig: Any = None
+        frozen_has_aud = False
+        frozen_full_sig: Any = None
+        seen_audio_split = False
+
+        for entry in branches:
+            spec, aug = self._validate_av_condition_mapping(entry)
+            validated_specs.append(spec)
+            branch_augs.append(aug)
+            vis_sig, full_sig, has_aud = _av_condition_sigs(spec)
+            branch_has_aud.append(has_aud)
+            if prev_vis_sig is None:
+                frozen_template = spec
+                frozen_has_aud = has_aud
+                prev_vis_sig = vis_sig
+                frozen_full_sig = full_sig
+            else:
+                if vis_sig != prev_vis_sig:
+                    raise ValueError(
+                        "MiniMax-H3 cond branches carry mismatched visual av_conds - "
+                        "av_conds bind session-wide."
+                    )
+                if has_aud:
+                    if not frozen_has_aud:
+                        frozen_template = spec
+                        frozen_has_aud = True
+                        frozen_full_sig = full_sig
+                        seen_audio_split = True
+                    elif full_sig != frozen_full_sig:
+                        raise ValueError(
+                            "MiniMax-H3 cond branches carry mismatched audio av_conds - "
+                            "av_conds bind session-wide."
+                        )
+                elif frozen_has_aud:
+                    seen_audio_split = True
+
+        non_none_augs = [a for a in branch_augs if a is not None]
+        if non_none_augs and any(a != non_none_augs[0] for a in non_none_augs[1:]):
+            raise ValueError(
+                f"MiniMax-H3 audio_cond_noise_aug differs across cond branches "
+                f"({non_none_augs[0]!r} vs {non_none_augs[1:]!r}) - audio_cond_noise_aug binds session-wide."
+            )
+        branch_aug = non_none_augs[0] if non_none_augs else None
+        return frozen_template, validated_specs, branch_has_aud, seen_audio_split, branch_aug
+
+    def set_av_conditions(
+        self,
+        keyframes: Sequence[Mapping[str, Any]] | None = None,
+        refs: Sequence[Mapping[str, Any]] | None = None,
+        text_token_tags: Any = None,
+        *,
+        audio_cond_noise_aug: float | torch.Tensor | None = None,
+    ) -> None:
+        """Bind clean (un-noised) visual/audio conditions and optional text vision token tags."""
+        if audio_cond_noise_aug is not None:
+            self._audio_cond_noise_aug = _validate_audio_cond_noise_aug(audio_cond_noise_aug)
+        spec = self._validate_av_condition_spec(
+            keyframes=keyframes,
+            refs=refs,
+            text_token_tags=text_token_tags,
+        )
+        self._av_cond_version += 1
+        self._av_cond_device_cache.clear()
+        self._av_cond_branches = None
+        self._av_branch_has_audio = []
+        self._av_seen_audio_split = False
+        self._av_conditions = spec
+
+    def set_av_condition_branches(
+        self,
+        branches: Sequence[Mapping[str, Any] | None],
+    ) -> None:
+        """Bind per-CFG-branch AV condition mappings, freezing canonical audio superset template."""
+        frozen_template, validated_specs, branch_has_aud, seen_audio_split, branch_aug = (
+            self._freeze_av_branch_specs(branches)
+        )
+        if branch_aug is not None:
+            self._audio_cond_noise_aug = branch_aug
+        self._av_cond_version += 1
+        self._av_cond_device_cache.clear()
+        self._av_conditions = frozen_template
+        self._av_cond_branches = validated_specs
+        self._av_branch_has_audio = branch_has_aud
+        self._av_seen_audio_split = seen_audio_split
+
     def clear_av_conditions(self) -> None:
-        """Remove bound AV conditions for subsequent sessions."""
+        """Remove bound AV conditions and reset audio_cond_noise_aug for subsequent sessions."""
         self._av_conditions = None
+        self._av_cond_branches = None
+        self._av_branch_has_audio = []
+        self._av_seen_audio_split = False
+        self._audio_cond_noise_aug = 1.0
         self._av_cond_version += 1
         self._av_cond_device_cache.clear()
 
@@ -375,6 +630,11 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
         """Clear per-request session, schedule, and bound AV conditions / GPU keepalive cache."""
         super().reset_request_state()
         self.clear_av_conditions()
+
+    def _end_session_if_open(self) -> tuple[bool, bool]:
+        for k in [k for k in self._av_cond_device_cache if len(k) >= 2 and k[1] == "explicit"]:
+            self._av_cond_device_cache.pop(k, None)
+        return super()._end_session_if_open()
 
     def close(self) -> None:
         """Close any active session, clear cached condition tensors, and destroy the engine handle."""
@@ -407,17 +667,29 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
             return False
         return bool(self._av_conditions.get("keyframes") or self._av_conditions.get("refs"))
 
-    def _serialize_av_conditions(self, device: torch.device) -> tuple[list[dict[str, Any]], list[list[int]]]:
-        if not self._av_conditions:
+    def _serialize_av_conditions(
+        self,
+        device: torch.device,
+        spec: Mapping[str, Any] | None = ...,  # type: ignore[assignment]
+    ) -> tuple[list[dict[str, Any]], list[list[int]]]:
+        eff_spec = self._av_conditions if spec is ... else spec
+        if not eff_spec:
             return [], []
 
-        cache_key = (str(device), self._av_cond_version)
+        is_explicit = spec is not ...
+        cache_key: tuple[Any, ...] = (
+            (str(device), "explicit", _spec_source_cache_key(eff_spec))
+            if is_explicit
+            else (str(device), self._av_cond_version)
+        )
         cached = self._av_cond_device_cache.get(cache_key)
         if cached is None:
             conds: list[dict[str, Any]] = []
             keepalive: list[torch.Tensor] = []
-            for entry in self._av_conditions.get("keyframes", ()):
-                lat = entry["latent"].to(device=device).contiguous()
+            for entry in eff_spec.get("keyframes", ()):
+                src_lat = entry["latent"]
+                lat = src_lat.to(device=device).contiguous()
+                keepalive.append(src_lat)
                 keepalive.append(lat)
                 conds.append(
                     {
@@ -429,29 +701,37 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
                     }
                 )
 
-            for entry in self._av_conditions.get("refs", ()):
+            for entry in eff_spec.get("refs", ()):
                 rec: dict[str, Any] = {"kind": entry["kind"]}
                 if "latent" in entry:
-                    lat = entry["latent"].to(device=device).contiguous()
+                    src_lat = entry["latent"]
+                    lat = src_lat.to(device=device).contiguous()
+                    keepalive.append(src_lat)
                     keepalive.append(lat)
                     rec["latent_ptr"] = hex(lat.data_ptr())
                     rec["latent_dims"] = [int(d) for d in lat.shape]
                     rec["latent_dtype"] = int(_torch_dtype_to_qf(lat.dtype))
                 if "audio_latent" in entry:
-                    alat = entry["audio_latent"].to(device=device).contiguous()
+                    src_alat = entry["audio_latent"]
+                    alat = src_alat.to(device=device).contiguous()
+                    keepalive.append(src_alat)
                     keepalive.append(alat)
                     rec["audio_latent_ptr"] = hex(alat.data_ptr())
                     rec["audio_latent_dims"] = [int(d) for d in alat.shape]
                     rec["audio_latent_dtype"] = int(_torch_dtype_to_qf(alat.dtype))
                 conds.append(rec)
 
+            if is_explicit:
+                explicit_keys = [k for k in self._av_cond_device_cache if len(k) >= 2 and k[1] == "explicit"]
+                while len(explicit_keys) >= _MAX_AV_COND_EXPLICIT_CACHE:
+                    self._av_cond_device_cache.pop(explicit_keys.pop(0), None)
             self._av_cond_device_cache[cache_key] = (conds, keepalive)
             cached_conds = conds
         else:
             cached_conds = cached[0]
 
         conds_out = [dict(rec) for rec in cached_conds]
-        ranges = [list(r) for r in self._av_conditions.get("text_vision_row_ranges", ())]
+        ranges = [list(r) for r in eff_spec.get("text_vision_row_ranges", ())]
         return conds_out, ranges
 
     # ── Timestep & packed-sequence decoding ─────────────────────────────────
@@ -732,6 +1012,9 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
         av_sigma_shift_video: float | None = None,
         av_sigma_shift_audio: float | None = None,
         audio_scale: float = 1.0,
+        av_conditions: Mapping[str, Any] | Sequence[Mapping[str, Any] | None] | None = None,
+        audio_reference_active: bool | int | Sequence[bool | int] | None = None,
+        audio_cond_noise_aug: float | torch.Tensor | None = None,
         denoise_mask: Any = None,
         inpaint_mask: Any = None,
         mask: Any = None,
@@ -756,6 +1039,12 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
         if not math.isfinite(eff_audio_scale) or eff_audio_scale <= 0.0:
             raise ValueError(f"MiniMax-H3 audio_scale must be finite and > 0, got {audio_scale!r}")
 
+        explicit_aug = (
+            _validate_audio_cond_noise_aug(audio_cond_noise_aug)
+            if audio_cond_noise_aug is not None
+            else None
+        )
+
         shift_v, shift_a = self._resolve_sigma_shifts(av_sigma_shift_video, av_sigma_shift_audio)
         eff_data_dir = self._data_direction if data_direction is None else bool(data_direction)
 
@@ -763,6 +1052,123 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
         orig_aud_dtype = audio_hidden_states.dtype if audio_hidden_states is not None else orig_vid_dtype
         dev = hidden_states.device
         batch = int(hidden_states.shape[0])
+        explicit_ref_flags = _normalize_audio_ref_active_flags(audio_reference_active, batch)
+
+        session_open = (
+            self._session_is_open()
+            and getattr(self._handle, "current_session", None) is self._bound_av_session_ref
+        )
+        branch_aug: float | None = None
+        spec_is_bound = False
+        template_cond: dict[str, Any] | None
+        per_batch_has_audio: list[bool]
+        audio_split_detected = False
+
+        if av_conditions is not None:
+            if isinstance(av_conditions, Sequence) and not isinstance(av_conditions, str | bytes | bytearray):
+                if len(av_conditions) != batch:
+                    raise ValueError(
+                        f"MiniMax-H3 av_conditions branch count ({len(av_conditions)}) must match batch ({batch})"
+                    )
+                template_cond, _, per_batch_has_audio, audio_split_detected, branch_aug = (
+                    self._freeze_av_branch_specs(av_conditions)
+                )
+            else:
+                single_spec, branch_aug = self._validate_av_condition_mapping(av_conditions)
+                vis_sig, full_sig, has_aud = _av_condition_sigs(single_spec)
+                if session_open:
+                    if self._bound_av_visual_sig is not None and vis_sig != self._bound_av_visual_sig:
+                        raise ValueError(
+                            "MiniMax-H3 forward carries mismatched visual av_conds vs bound session - "
+                            "av_conds bind session-wide."
+                        )
+                    if has_aud:
+                        if not self._bound_av_has_audio or (
+                            self._bound_av_full_sig is not None and full_sig != self._bound_av_full_sig
+                        ):
+                            raise ValueError(
+                                "MiniMax-H3 forward carries mismatched audio av_conds vs bound session - "
+                                "av_conds bind session-wide."
+                            )
+                    elif self._bound_av_has_audio:
+                        audio_split_detected = True
+                        if not self._session_audio_ref_gating:
+                            raise UnsupportedError(
+                                "MiniMax-H3 cond group omits audio refs while session bound audio refs "
+                                "without audio_ref_step_gating; update QuantFunc PC Engine."
+                            )
+                    template_cond = self._bound_av_template
+                    spec_is_bound = template_cond is self._av_conditions
+                    per_batch_has_audio = [has_aud] * batch
+                else:
+                    bound_vis_sig, bound_full_sig, bound_has_aud = _av_condition_sigs(self._av_conditions)
+                    if self._av_conditions is not None and vis_sig == bound_vis_sig:
+                        if bound_has_aud and not has_aud:
+                            template_cond = self._av_conditions
+                            spec_is_bound = True
+                            audio_split_detected = True
+                        elif has_aud and not bound_has_aud:
+                            template_cond = single_spec
+                            audio_split_detected = True
+                        elif has_aud and bound_has_aud and full_sig != bound_full_sig:
+                            raise ValueError(
+                                "MiniMax-H3 forward carries mismatched audio av_conds vs bound conditions."
+                            )
+                        else:
+                            template_cond = self._av_conditions
+                            spec_is_bound = True
+                        audio_split_detected = audio_split_detected or self._av_seen_audio_split
+                    else:
+                        template_cond = single_spec
+                    per_batch_has_audio = [has_aud] * batch
+        else:
+            spec_is_bound = True
+            template_cond = self._av_conditions
+            if self._av_cond_branches is not None and len(self._av_cond_branches) == batch:
+                per_batch_has_audio = list(self._av_branch_has_audio)
+                audio_split_detected = self._av_seen_audio_split
+            else:
+                _, _, has_bound_aud = _av_condition_sigs(template_cond)
+                per_batch_has_audio = [has_bound_aud] * batch
+                audio_split_detected = self._av_seen_audio_split
+
+        tmpl_vis_sig, tmpl_full_sig, tmpl_has_aud = _av_condition_sigs(template_cond)
+        if explicit_ref_flags is not None:
+            if any(explicit_ref_flags) and not tmpl_has_aud:
+                raise ValueError(
+                    "MiniMax-H3 audio_reference_active=True requires bound audio or video_audio refs"
+                )
+            if tmpl_has_aud and not all(explicit_ref_flags):
+                audio_split_detected = True
+            per_batch_has_audio = explicit_ref_flags
+
+        eff_aug = (
+            explicit_aug
+            if explicit_aug is not None
+            else (branch_aug if branch_aug is not None else self._audio_cond_noise_aug)
+        )
+        if session_open:
+            if eff_aug != self._bound_audio_cond_noise_aug:
+                raise ValueError(
+                    f"MiniMax-H3 audio_cond_noise_aug binds session-wide "
+                    f"({self._bound_audio_cond_noise_aug!r} vs {eff_aug!r})."
+                )
+            if tmpl_has_aud and not self._bound_av_has_audio:
+                raise ValueError(
+                    "MiniMax-H3 audio refs cannot be enabled mid-session when session opened without audio refs."
+                )
+
+        supports_track6 = self._engine_supports_track6_av()
+        if eff_aug != 1.0 and not supports_track6:
+            raise UnsupportedError(
+                f"MiniMax-H3 audio_cond_noise_aug={eff_aug!r} (!= 1.0) is not supported by this "
+                "engine version; update QuantFunc PC Engine."
+            )
+        if audio_split_detected and not supports_track6:
+            raise UnsupportedError(
+                "MiniMax-H3 cond branches differ in audio references, which requires an updated "
+                "QuantFunc PC Engine with audio_ref_step_gating - av_conds bind session-wide."
+            )
 
         vid_gen, vid_was_5d, vid_prefix_len, t_lat, lat_h, lat_w, eff_frames, spatial_scale = (
             self._resolve_video_geometry(
@@ -824,6 +1230,22 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
             torch.empty(aud_gen.shape, dtype=torch.float32, device=dev) if aud_gen is not None else None
         )
 
+        if spec_is_bound:
+            cond_list, vision_ranges = self._serialize_av_conditions(dev)
+        else:
+            cond_list, vision_ranges = self._serialize_av_conditions(dev, template_cond)
+        cond_sig = (
+            tuple(
+                (
+                    c.get("kind"),
+                    c.get("frame_index"),
+                    c.get("latent_ptr"),
+                    c.get("audio_latent_ptr"),
+                )
+                for c in cond_list
+            ),
+            tuple(tuple(r) for r in vision_ranges),
+        )
         geom_key = (
             t_lat,
             lat_h,
@@ -832,11 +1254,21 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
             shift_v,
             shift_a,
             eff_fps,
-            bool(self._av_conditions),
-            self._av_cond_version,
+            bool(template_cond),
+            cond_sig,
+            eff_aug,
         )
         stream_ptr = self._producer_stream_ptr(vid_in)
         cond_qf_dtype = _torch_dtype_to_qf(ctx_in.dtype)
+
+        def _after_h3_session_begin() -> None:
+            self._session_audio_ref_gating = bool(supports_track6)
+            self._bound_av_session_ref = getattr(self._handle, "current_session", None)
+            self._bound_av_template = template_cond
+            self._bound_av_has_audio = tmpl_has_aud
+            self._bound_av_visual_sig = tmpl_vis_sig
+            self._bound_av_full_sig = tmpl_full_sig
+            self._bound_audio_cond_noise_aug = eff_aug
 
         for i in range(batch):
             with self._step_error_cleanup():
@@ -856,12 +1288,15 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
                 opts["av_sigma_shift_audio"] = float(shift_a)
                 if aud_gen is not None:
                     opts["audio_dims"] = [1, int(aud_ch), int(stereo), int(audio_t)]
+                if supports_track6:
+                    opts["audio_ref_step_gating"] = True
+                if eff_aug != 1.0:
+                    opts["audio_cond_noise_aug"] = eff_aug
 
-                cond_list, vision_ranges = self._serialize_av_conditions(dev)
                 if cond_list:
-                    opts["av_conds"] = cond_list
+                    opts["av_conds"] = [dict(rec) for rec in cond_list]
                 if vision_ranges:
-                    opts["text_vision_row_ranges"] = vision_ranges
+                    opts["text_vision_row_ranges"] = [list(r) for r in vision_ranges]
 
                 step_idx, total_steps, ctx_key = self._ensure_session_step(
                     width=pixel_w,
@@ -873,11 +1308,15 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
                     geometry_key=geom_key,
                     ctx_identity_factory=lambda idx=i: self._context_fingerprint(encoder_hidden_states, idx),
                     producer_stream=stream_ptr,
+                    after_begin=_after_h3_session_begin,
                 )
 
                 if aud_gen is not None and out_aud_gen is not None:
                     ai = aud_gen[i : i + 1].to(device=dev, dtype=torch.float32).contiguous()
                     ao = self._ensure_scratch("h3_aud_out", tuple(ai.shape), torch.float32, dev)
+                    eff_ref_active = (
+                        1 if (self._session_audio_ref_gating and per_batch_has_audio[i]) else 0
+                    )
                     self._run_step_av(
                         latent_in=vi,
                         velocity_out=vo,
@@ -889,7 +1328,7 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
                         context=ci,
                         cfg_context_key=ctx_key,
                         audio_scale=eff_audio_scale,
-                        audio_reference_active=0,
+                        audio_reference_active=eff_ref_active,
                         producer_stream=stream_ptr,
                     )
                     out_aud_gen[i : i + 1] = ao

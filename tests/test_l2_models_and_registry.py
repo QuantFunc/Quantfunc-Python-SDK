@@ -35,7 +35,7 @@ from quantfunc.models import (
     restore_frozen_audio,
 )
 from quantfunc.native.capi import QF_MAX_STEP_REF_AREA, QF_MAX_STEP_REFS, QF_UINT64_MAX
-from quantfunc.native.errors import InvalidArgError, OutOfMemoryError
+from quantfunc.native.errors import InvalidArgError, OutOfMemoryError, UnsupportedError
 
 
 def _write_safetensors(path: Path, tensors: dict[str, tuple[list[int], str, bytes]], metadata: dict[str, str] | None = None) -> Path:
@@ -2469,10 +2469,10 @@ def test_base_transformer_passes_total_steps_to_sol(
         assert opts_default["sparse"]["last_steps_dense"] == 1
         assert "plan_interval" not in opts_default["sparse"]
 
-        # 4. Non-default _default_steps (5) -> tail clamped to 0, plan_interval=1
+        # 4. Non-default _default_steps (5) -> Track 6 F5 recovers tail 1, plan_interval=1; tiny (2) -> tail 0
         xfm.set_default_steps(5)
         opts_ds5 = xfm._build_base_session_options()
-        assert opts_ds5["sparse"]["last_steps_dense"] == 0
+        assert opts_ds5["sparse"]["last_steps_dense"] == 1
         assert opts_ds5["sparse"]["plan_interval"] == 1
 
         # End-to-end forward uses non-default _default_steps for sparse options
@@ -2480,8 +2480,14 @@ def test_base_transformer_passes_total_steps_to_sol(
         ctx = torch.randn(1, 8, 2560, dtype=torch.float32)
         xfm(x, encoder_hidden_states=ctx, timestep=0.5)
         assert lib.sessions[-1]["options"]["sparse"]["plan_interval"] == 1
-        assert lib.sessions[-1]["options"]["sparse"]["last_steps_dense"] == 0
+        assert lib.sessions[-1]["options"]["sparse"]["last_steps_dense"] == 1
         xfm.end_session_if_open()
+
+        # Tiny schedule (2 steps) clamps tail to 0 while keeping plan_interval=1
+        xfm.set_default_steps(2)
+        opts_ds2 = xfm._build_base_session_options()
+        assert opts_ds2["sparse"]["last_steps_dense"] == 0
+        assert opts_ds2["sparse"]["plan_interval"] == 1
 
         # 3. eff_sigmas overrides non-default _default_steps (both trailing 0.0 and active-only forms)
         xfm.set_sol_sigmas([1.0, 0.85, 0.7, 0.55, 0.4, 0.25, 0.1, 0.0])  # 7 steps
@@ -2489,12 +2495,18 @@ def test_base_transformer_passes_total_steps_to_sol(
         assert opts_sig7["sparse"]["last_steps_dense"] == 1
         assert "plan_interval" not in opts_sig7["sparse"]
 
-        # Active-only 5 sigmas (no trailing 0.0) overrides _default_steps=10 -> 5 steps
+        # Active-only 2 sigmas overrides _default_steps=10 -> 2 steps -> tail 0, plan_interval=1
         xfm.set_default_steps(10)
-        xfm.set_sol_sigmas([1.0, 0.8, 0.6, 0.4, 0.2])
-        opts_sig5_active = xfm._build_base_session_options()
-        assert opts_sig5_active["sparse"]["last_steps_dense"] == 0
-        assert opts_sig5_active["sparse"]["plan_interval"] == 1
+        xfm.set_sol_sigmas([1.0, 0.5])
+        opts_sig2_active = xfm._build_base_session_options()
+        assert opts_sig2_active["sparse"]["last_steps_dense"] == 0
+        assert opts_sig2_active["sparse"]["plan_interval"] == 1
+
+        # Active-only 3 sigmas overrides _default_steps=10 -> 3 steps -> F5 tail 1, plan_interval=1
+        xfm.set_sol_sigmas([1.0, 0.6, 0.2])
+        opts_sig3_active = xfm._build_base_session_options()
+        assert opts_sig3_active["sparse"]["last_steps_dense"] == 1
+        assert opts_sig3_active["sparse"]["plan_interval"] == 1
 
         # Explicit sigmas arg overrides _sol_sigmas
         opts_explicit_sig = xfm._build_base_session_options(
@@ -2505,23 +2517,27 @@ def test_base_transformer_passes_total_steps_to_sol(
 
         # 2. _staged_schedule.num_steps overrides eff_sigmas and _default_steps
         xfm.set_staged_schedule(
-            StagedSchedule(sigmas=(1.0, 0.85, 0.7, 0.55, 0.4, 0.25, 0.1, 0.0), num_steps=5)
+            StagedSchedule(sigmas=(1.0, 0.85, 0.7, 0.55, 0.4, 0.25, 0.1, 0.0), num_steps=2)
         )
-        opts_sched5 = xfm._build_base_session_options()
-        assert opts_sched5["sparse"]["last_steps_dense"] == 0
-        assert opts_sched5["sparse"]["plan_interval"] == 1
+        opts_sched2 = xfm._build_base_session_options()
+        assert opts_sched2["sparse"]["last_steps_dense"] == 0
+        assert opts_sched2["sparse"]["plan_interval"] == 1
 
         # 1. Explicit total_steps overrides _staged_schedule.num_steps, eff_sigmas, and _default_steps
         opts_explicit_steps = xfm._build_base_session_options(total_steps=7)
         assert opts_explicit_steps["sparse"]["last_steps_dense"] == 1
         assert "plan_interval" not in opts_explicit_steps["sparse"]
 
-        # sampling_session forwards total_steps=int(num_steps)
+        # sampling_session forwards total_steps=int(num_steps) across 2, 3, 5, and 8 steps
         xfm.set_staged_schedule(None)
         xfm.set_sol_sigmas(None)
-        with xfm.sampling_session(width=256, height=256, num_steps=5, max_context_dims=(1, 64, 2560)):
+        with xfm.sampling_session(width=256, height=256, num_steps=2, max_context_dims=(1, 64, 2560)):
             assert lib.sessions[-1]["options"]["sparse"]["plan_interval"] == 1
             assert lib.sessions[-1]["options"]["sparse"]["last_steps_dense"] == 0
+
+        with xfm.sampling_session(width=256, height=256, num_steps=3, max_context_dims=(1, 64, 2560)):
+            assert lib.sessions[-1]["options"]["sparse"]["plan_interval"] == 1
+            assert lib.sessions[-1]["options"]["sparse"]["last_steps_dense"] == 1
 
         with xfm.sampling_session(width=256, height=256, num_steps=8, max_context_dims=(1, 64, 2560)):
             assert lib.sessions[-1]["options"]["sparse"]["last_steps_dense"] == 1
@@ -2548,9 +2564,366 @@ def test_base_transformer_passes_total_steps_to_sol(
                 self, sigmas=sigmas, percent_to_sigma_fn=percent_to_sigma_fn
             ),
         )
-        with xfm.sampling_session(width=256, height=256, num_steps=5, max_context_dims=(1, 64, 2560)):
+        with xfm.sampling_session(width=256, height=256, num_steps=2, max_context_dims=(1, 64, 2560)):
             mut_sparse = lib.sessions[-1]["options"]["sparse"]
         with pytest.raises(AssertionError):
             assert mut_sparse["last_steps_dense"] == 0 and mut_sparse.get("plan_interval") == 1
     finally:
         xfm.close()
+
+
+# ── Track 6 F1 + F2d + F4c (L2): Audio ref gating, noise_aug, LoRA preflight ─
+
+
+def test_minimax_h3_f1_audio_ref_step_gating_and_f2d_noise_aug(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ckpt = _write_safetensors(
+        tmp_path / "minimax-h3-track6.safetensors",
+        {"dummy.weight": ([2], "F32", struct.pack("<2f", 1.0, 2.0))},
+    )
+    img_ref = torch.randn(1, 24, 4, 4, dtype=torch.float32)
+    aud_ref = torch.randn(1, 32, 2, 3, dtype=torch.float32)
+    kf_lat = torch.randn(1, 24, 1, 4, 4, dtype=torch.float32)
+    vid_1 = torch.randn(1, 24, 2, 4, 4, dtype=torch.float32)
+    aud_1 = torch.randn(1, 32, 2, 3, dtype=torch.float32)
+    ctx_1 = torch.randn(1, 6, 5120, dtype=torch.float32)
+
+    neg_spec = {"keyframes": [{"latent": kf_lat, "frame_index": 0}], "refs": [{"kind": "image", "latent": img_ref}]}
+    pos_spec = {
+        "keyframes": [{"latent": kf_lat, "frame_index": 0}],
+        "refs": [{"kind": "image", "latent": img_ref}, {"kind": "audio", "audio_latent": aud_ref}],
+    }
+    va_spec = {
+        "keyframes": [{"latent": kf_lat, "frame_index": 0}],
+        "refs": [{"kind": "video_audio", "latent": img_ref.unsqueeze(2), "audio_latent": aud_ref}],
+    }
+    neg_va_spec = {
+        "keyframes": [{"latent": kf_lat, "frame_index": 0}],
+        "refs": [{"kind": "video", "latent": img_ref.unsqueeze(2)}],
+    }
+
+    # ── (1) Track 6+ engine (qf_set_host_oom_reclaim_cb present) ─────────────
+    lib_new = FakeQFLib(echo_scale=1.0)
+    lib_new.qf_set_host_oom_reclaim_cb = lambda _cb, _ud: 0  # type: ignore[attr-defined]
+    m_new = QuantFuncMiniMaxH3Transformer3DModel.from_pretrained(ckpt, lib=lib_new, torch_dtype=torch.float32)
+    try:
+        # Batch=2 CFG negative-branch-first freezes canonical audio superset + emits 0 then 1 in ONE session
+        vid_2 = torch.cat([vid_1, vid_1], dim=0)
+        aud_2 = torch.cat([aud_1, aud_1], dim=0)
+        ctx_2 = torch.cat([ctx_1, ctx_1], dim=0)
+        m_new(
+            vid_2,
+            audio_hidden_states=aud_2,
+            encoder_hidden_states=ctx_2,
+            timestep=0.5,
+            av_conditions=[neg_spec, pos_spec],
+        )
+        assert len(lib_new.sessions) == 1
+        s0_opts = lib_new.sessions[0]["options"]
+        assert s0_opts["audio_ref_step_gating"] is True
+        assert "audio_cond_noise_aug" not in s0_opts  # default 1.0 omitted!
+        assert [c["kind"] for c in s0_opts["av_conds"]] == ["keyframe", "image", "audio"]
+        assert [st["audio_reference_active"] for st in lib_new.steps[-2:]] == [0, 1]
+
+        # Sequential CFG negative-branch-first via set_av_condition_branches + video_audio coupled ref order
+        m_new.end_session_if_open()
+        m_new.set_av_condition_branches([neg_va_spec, va_spec])
+        m_new(vid_1, audio_hidden_states=aud_1, encoder_hidden_states=ctx_1, timestep=0.8, av_conditions=neg_va_spec)
+        m_new(vid_1, audio_hidden_states=aud_1, encoder_hidden_states=ctx_1, timestep=0.8, av_conditions=va_spec)
+        assert len(lib_new.sessions) == 2  # single session for both branches (ZERO reopen!)
+        assert [c["kind"] for c in lib_new.sessions[-1]["options"]["av_conds"]] == ["keyframe", "video_audio"]
+        assert [st["audio_reference_active"] for st in lib_new.steps[-2:]] == [0, 1]
+
+        # audio_cond_noise_aug = 0.0 and 0.45 forwarded, including 0-D tensor scalar; reset restores 1.0
+        m_new.end_session_if_open()
+        m_new.set_av_conditions(refs=[{"kind": "audio", "audio_latent": aud_ref}], audio_cond_noise_aug=torch.tensor(0.0))
+        m_new(vid_1, audio_hidden_states=aud_1, encoder_hidden_states=ctx_1, timestep=0.5)
+        assert lib_new.sessions[-1]["options"]["audio_cond_noise_aug"] == pytest.approx(0.0)
+        assert lib_new.steps[-1]["audio_reference_active"] == 1
+
+        # Changing audio_cond_noise_aug mid-session fails closed
+        with pytest.raises(ValueError, match="audio_cond_noise_aug binds session-wide"):
+            m_new(vid_1, audio_hidden_states=aud_1, encoder_hidden_states=ctx_1, timestep=0.4, audio_cond_noise_aug=0.5)
+
+        m_new.reset_request_state()
+        assert m_new.audio_cond_noise_aug == pytest.approx(1.0)
+        m_new(vid_1, audio_hidden_states=aud_1, encoder_hidden_states=ctx_1, timestep=0.5, audio_cond_noise_aug=0.35)
+        assert lib_new.sessions[-1]["options"]["audio_cond_noise_aug"] == pytest.approx(0.35)
+        assert lib_new.steps[-1]["audio_reference_active"] == 0  # no bound audio refs!
+
+        # Mid-session visual mismatch or late audio addition after audio-free session open fails closed
+        m_new.end_session_if_open()
+        m_new.set_av_conditions(refs=[{"kind": "image", "latent": img_ref}])
+        m_new(vid_1, audio_hidden_states=aud_1, encoder_hidden_states=ctx_1, timestep=0.5)
+        with pytest.raises(ValueError, match="mismatched audio|audio refs"):
+            m_new(
+                vid_1,
+                audio_hidden_states=aud_1,
+                encoder_hidden_states=ctx_1,
+                timestep=0.5,
+                av_conditions={"refs": [{"kind": "image", "latent": img_ref}, {"kind": "audio", "audio_latent": aud_ref}]},
+            )
+        with pytest.raises(ValueError, match="mismatched visual"):
+            m_new(vid_1, audio_hidden_states=aud_1, encoder_hidden_states=ctx_1, timestep=0.5, av_conditions=neg_va_spec)
+
+        # Fail-closed invalid audio_cond_noise_aug domain checks (bool, multi-elem tensor, nan/inf/oob/overflow/str)
+        for bad_aug in (
+            True,
+            False,
+            torch.tensor(True),
+            torch.tensor([0.5]),
+            torch.empty(0),
+            float("nan"),
+            float("inf"),
+            -0.01,
+            1.01,
+            "0.5",
+            10**400,
+        ):
+            with pytest.raises(ValueError, match="audio_cond_noise_aug"):
+                m_new.set_audio_cond_noise_aug(bad_aug)  # type: ignore[arg-type]
+
+        # Mutation M_F1: breaking track6 probe causes audio_ref_step_gating omission & audio_reference_active=0 -> RED
+        m_new.end_session_if_open()
+        m_new.clear_av_conditions()
+        m_new.set_av_conditions(refs=[{"kind": "audio", "audio_latent": aud_ref}])
+        with monkeypatch.context() as mp:
+            mp.setattr(m_new, "_engine_supports_track6_av", lambda: False)
+            m_new(vid_1, audio_hidden_states=aud_1, encoder_hidden_states=ctx_1, timestep=0.5)
+        with pytest.raises(AssertionError):
+            assert lib_new.sessions[-1]["options"].get("audio_ref_step_gating") is True
+            assert lib_new.steps[-1]["audio_reference_active"] == 1
+    finally:
+        m_new.close()
+
+    # ── (2) Legacy v0.0.24 25-symbol FakeQFLib (no qf_set_host_oom_reclaim_cb) ──
+    lib_old = FakeQFLib(echo_scale=1.0)
+    m_old = QuantFuncMiniMaxH3Transformer3DModel.from_pretrained(ckpt, lib=lib_old, torch_dtype=torch.float32)
+    try:
+        # Uniform bound audio works cleanly on 25-symbol engine without new session keys
+        m_old.set_av_conditions(refs=[{"kind": "audio", "audio_latent": aud_ref}])
+        m_old(vid_1, audio_hidden_states=aud_1, encoder_hidden_states=ctx_1, timestep=0.5)
+        assert "audio_ref_step_gating" not in lib_old.sessions[-1]["options"]
+        assert "audio_cond_noise_aug" not in lib_old.sessions[-1]["options"]
+        assert lib_old.steps[-1]["audio_reference_active"] == 0
+
+        # Non-default audio_cond_noise_aug != 1.0 fails closed on old engine
+        m_old.end_session_if_open()
+        with pytest.raises(UnsupportedError, match="audio_cond_noise_aug"):
+            m_old(vid_1, audio_hidden_states=aud_1, encoder_hidden_states=ctx_1, timestep=0.5, audio_cond_noise_aug=0.5)
+        assert len(lib_old.sessions) == 1  # never opened invalid session!
+
+        # Audio split across CFG branches fails closed on old engine
+        with pytest.raises(UnsupportedError, match="audio_ref_step_gating"):
+            m_old(
+                torch.cat([vid_1, vid_1], dim=0),
+                audio_hidden_states=torch.cat([aud_1, aud_1], dim=0),
+                encoder_hidden_states=torch.cat([ctx_1, ctx_1], dim=0),
+                timestep=0.5,
+                av_conditions=[neg_spec, pos_spec],
+            )
+    finally:
+        m_old.close()
+
+    # ── (3) CR #1 + CR #6 closures: non-contiguous multi-step reuse, zero cross-request ABA, and full branch validation ──
+    from quantfunc.models.minimax_h3 import _MAX_AV_COND_EXPLICIT_CACHE, _normalize_audio_ref_active_flags
+
+    lib_aba = FakeQFLib(echo_scale=1.0)
+    lib_aba.qf_set_host_oom_reclaim_cb = lambda _cb, _ud: 0  # type: ignore[attr-defined]
+    m_aba = QuantFuncMiniMaxH3Transformer3DModel.from_pretrained(ckpt, lib=lib_aba, torch_dtype=torch.float32)
+    try:
+        # 3a. 4-step CFG loop with non-contiguous CPU source tensors & fresh per-step wrapper dicts -> 1 session & stable cache len 1
+        m_aba.set_default_steps(4)
+        nc_kf = torch.randn(1, 24, 1, 4, 8)[..., ::2]
+        nc_aud = torch.randn(1, 32, 2, 6)[..., ::2]
+        assert not nc_kf.is_contiguous() and not nc_aud.is_contiguous()
+        for step_idx in range(4):
+            t_step = 0.2 + 0.2 * step_idx  # data_direction=True -> engine sigma decreases 0.8 -> 0.6 -> 0.4 -> 0.2
+            step_neg = {"keyframes": [{"latent": nc_kf, "frame_index": 0}]}
+            step_pos = {
+                "keyframes": [{"latent": nc_kf, "frame_index": 0}],
+                "refs": [{"kind": "audio", "audio_latent": nc_aud}],
+            }
+            m_aba(
+                torch.cat([vid_1, vid_1], dim=0),
+                audio_hidden_states=torch.cat([aud_1, aud_1], dim=0),
+                encoder_hidden_states=torch.cat([ctx_1, ctx_1], dim=0),
+                timestep=t_step,
+                av_conditions=[step_neg, step_pos],
+            )
+        assert len(lib_aba.sessions) == 1
+        assert len(m_aba._av_cond_device_cache) == 1
+        assert [s["audio_reference_active"] for s in lib_aba.steps] == [0, 1] * 4
+
+        # 3b. Cross-request ABA immunity: 30 requests allocating fresh tensors (deleting previous each iter) never hit stale ptrs
+        m_aba.end_session_if_open()
+        assert len(m_aba._av_cond_device_cache) == 0
+        for req_i in range(30):
+            req_kf = torch.randn(1, 24, 1, 4, 4, dtype=torch.float32)
+            req_aud = torch.randn(1, 32, 2, 3, dtype=torch.float32)
+            exp_kf_ptr = hex(req_kf.data_ptr())
+            exp_aud_ptr = hex(req_aud.data_ptr())
+            req_neg = {"keyframes": [{"latent": req_kf, "frame_index": 0}]}
+            req_pos = {
+                "keyframes": [{"latent": req_kf, "frame_index": 0}],
+                "refs": [{"kind": "audio", "audio_latent": req_aud}],
+            }
+            m_aba(
+                torch.cat([vid_1, vid_1], dim=0),
+                audio_hidden_states=torch.cat([aud_1, aud_1], dim=0),
+                encoder_hidden_states=torch.cat([ctx_1, ctx_1], dim=0),
+                timestep=0.5,
+                av_conditions=[req_neg, req_pos],
+            )
+            av_conds_sent = lib_aba.sessions[-1]["options"]["av_conds"]
+            assert av_conds_sent[0]["latent_ptr"] == exp_kf_ptr, f"req {req_i} keyframe ABA pointer mismatch"
+            assert av_conds_sent[1]["audio_latent_ptr"] == exp_aud_ptr, f"req {req_i} audio ABA pointer mismatch"
+            explicit_count = sum(1 for k in m_aba._av_cond_device_cache if len(k) >= 2 and k[1] == "explicit")
+            assert explicit_count <= _MAX_AV_COND_EXPLICIT_CACHE
+            del req_neg, req_pos, req_kf, req_aud
+            if req_i % 10 == 9:
+                m_aba.end_session_if_open()
+                assert len(m_aba._av_cond_device_cache) == 0
+            else:
+                gc.collect()
+        m_aba.end_session_if_open()
+
+        # 3c. Explicit audio_reference_active forwarding & _normalize_audio_ref_active_flags edge validation
+        assert _normalize_audio_ref_active_flags(None, 2) is None
+        assert _normalize_audio_ref_active_flags(1, 2) == [True, True]
+        assert _normalize_audio_ref_active_flags([0, True], 2) == [False, True]
+        for bad_flag, b_size in ((2, 1), (-1, 1), ("1", 1), ([True], 2)):
+            with pytest.raises(ValueError, match="audio_reference_active"):
+                _normalize_audio_ref_active_flags(bad_flag, b_size)
+
+        lib_aba.steps.clear()
+        m_aba.clear_av_conditions()
+        m_aba.set_av_conditions(keyframes=[{"latent": kf_lat, "frame_index": 0}], refs=[{"kind": "audio", "audio_latent": aud_ref}])
+        m_aba(
+            torch.cat([vid_1, vid_1], dim=0),
+            audio_hidden_states=torch.cat([aud_1, aud_1], dim=0),
+            encoder_hidden_states=torch.cat([ctx_1, ctx_1], dim=0),
+            timestep=0.5,
+            audio_reference_active=[False, True],
+        )
+        assert [s["audio_reference_active"] for s in lib_aba.steps] == [0, 1]
+        m_aba.end_session_if_open()
+
+        m_aba.clear_av_conditions()
+        m_aba.set_av_conditions(keyframes=[{"latent": kf_lat, "frame_index": 0}])
+        with pytest.raises(ValueError, match="requires bound audio"):
+            m_aba(vid_1, audio_hidden_states=aud_1, encoder_hidden_states=ctx_1, timestep=0.5, audio_reference_active=True)
+
+        # 3d. Branch helper validation: empty, mismatched aug/audio, positive-first ordering, batch mismatch, session_open=False merge
+        with pytest.raises(ValueError, match="non-empty"):
+            m_aba.set_av_condition_branches([])
+        with pytest.raises(ValueError, match="audio_cond_noise_aug differs"):
+            m_aba.set_av_condition_branches(
+                [
+                    {**neg_spec, "audio_cond_noise_aug": 0.2},
+                    {**pos_spec, "audio_cond_noise_aug": 0.5},
+                ]
+            )
+        aud_alt = torch.randn(1, 32, 2, 5, dtype=torch.float32)
+        with pytest.raises(ValueError, match="mismatched audio"):
+            m_aba.set_av_condition_branches(
+                [
+                    pos_spec,
+                    {"keyframes": [{"latent": kf_lat, "frame_index": 0}], "refs": [{"kind": "image", "latent": img_ref}, {"kind": "audio", "audio_latent": aud_alt}]},
+                ]
+            )
+        tmpl, _specs, has_aud_list, split_flag, b_aug = m_aba._freeze_av_branch_specs([pos_spec, neg_spec])
+        assert tmpl is not None and any(r.get("kind") == "audio" for r in tmpl["refs"])
+        assert has_aud_list == [True, False] and split_flag is True and b_aug is None
+
+        with pytest.raises(ValueError, match="must match batch"):
+            m_aba(vid_1, audio_hidden_states=aud_1, encoder_hidden_states=ctx_1, timestep=0.5, av_conditions=[neg_spec, pos_spec])
+
+        # session_open=False sequential visual-bound -> audio forward merge, and audio-bound -> neg forward merge
+        m_aba.clear_av_conditions()
+        m_aba.set_av_conditions(**neg_spec)
+        lib_aba.sessions.clear()
+        lib_aba.steps.clear()
+        m_aba(vid_1, audio_hidden_states=aud_1, encoder_hidden_states=ctx_1, timestep=0.5, av_conditions=pos_spec)
+        assert lib_aba.sessions[-1]["options"].get("audio_ref_step_gating") is True
+        assert any(c.get("kind") == "audio" for c in lib_aba.sessions[-1]["options"]["av_conds"])
+        assert lib_aba.steps[-1]["audio_reference_active"] == 1
+
+        m_aba.end_session_if_open()
+        m_aba.clear_av_conditions()
+        m_aba.set_av_conditions(**pos_spec)
+        lib_aba.sessions.clear()
+        lib_aba.steps.clear()
+        m_aba(vid_1, audio_hidden_states=aud_1, encoder_hidden_states=ctx_1, timestep=0.5, av_conditions=neg_spec)
+        assert any(c.get("kind") == "audio" for c in lib_aba.sessions[-1]["options"]["av_conds"])
+        assert lib_aba.steps[-1]["audio_reference_active"] == 0
+    finally:
+        m_aba.close()
+
+    # 3e. Legacy v0.0.24 positive-first then same-session negative forward raises UnsupportedError("audio_ref_step_gating")
+    lib_old_seq = FakeQFLib(echo_scale=1.0)
+    m_old_seq = QuantFuncMiniMaxH3Transformer3DModel.from_pretrained(ckpt, lib=lib_old_seq, torch_dtype=torch.float32)
+    try:
+        m_old_seq.set_av_conditions(**pos_spec)
+        m_old_seq(vid_1, audio_hidden_states=aud_1, encoder_hidden_states=ctx_1, timestep=0.5, av_conditions=pos_spec)
+        with pytest.raises(UnsupportedError, match="audio_ref_step_gating"):
+            m_old_seq(vid_1, audio_hidden_states=aud_1, encoder_hidden_states=ctx_1, timestep=0.5, av_conditions=neg_spec)
+    finally:
+        m_old_seq.close()
+
+
+def test_f4c_base_transformer_lora_preflight_family_and_trunk_warnings(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    lib = FakeQFLib()
+    raw = struct.pack("<4f", 1.0, 2.0, 3.0, 4.0)
+    lora_tensors = {
+        "transformer_blocks.0.attn.to_q.lora_A.weight": ([2, 2], "F32", raw),
+        "transformer_blocks.0.attn.to_q.lora_B.weight": ([2, 2], "F32", raw),
+    }
+
+    ckpt_fl2va = _write_safetensors(tmp_path / "minimax-h3-fl2va-bf16.safetensors", {"dummy.weight": ([2], "F32", raw[:8])})
+    ckpt_ref2va = _write_safetensors(tmp_path / "minimax-h3-ref2va-r128-4step.safetensors", {"dummy.weight": ([2], "F32", raw[:8])})
+
+    lora_ref2va = _write_safetensors(tmp_path / "style_ref2va.safetensors", lora_tensors, metadata={"ss_h3_training_mode": "ref2va"})
+    lora_fl2va = _write_safetensors(tmp_path / "style_fl2va.safetensors", lora_tensors, metadata={"ss_h3_training_mode": "fl2va"})
+    lora_flex = _write_safetensors(tmp_path / "style_flex.safetensors", lora_tensors, metadata={"qf_lora_trunk": "flex_ref2va"})
+    lora_ltx = _write_safetensors(tmp_path / "style_ltx.safetensors", lora_tensors, metadata={"base_model": "ltx-2.5"})
+
+    m_fl = QuantFuncMiniMaxH3Transformer3DModel.from_pretrained(ckpt_fl2va, lib=lib, torch_dtype=torch.float32)
+    m_ref = QuantFuncMiniMaxH3Transformer3DModel.from_pretrained(ckpt_ref2va, lib=lib, torch_dtype=torch.float32)
+    try:
+        with caplog.at_level(logging.WARNING):
+            caplog.clear()
+            m_fl.load_lora(lora_ref2va, scale=0.8)
+            assert any("Ref2VA trunk" in r.message and "FL2VA" in r.message for r in caplog.records)
+
+            caplog.clear()
+            m_fl.load_lora(lora_ltx, scale=0.5)
+            assert any("family mismatch" in r.message and "ltx25" in r.message for r in caplog.records)
+
+            caplog.clear()
+            m_fl.load_lora(lora_fl2va, scale=0.8)
+            assert not any("mismatch" in r.message for r in caplog.records)
+
+            caplog.clear()
+            m_ref.load_lora(lora_fl2va, scale=0.8)
+            assert any("FL2VA trunk" in r.message and "Ref2VA" in r.message for r in caplog.records)
+
+            caplog.clear()
+            m_ref.load_lora(lora_flex, scale=0.7)
+            assert any("Flex LoRA" in r.message and "distilled" in r.message for r in caplog.records)
+
+            # Malformed / truncated / dangling-symlink LoRA safe preflight never crashes
+            dangling = tmp_path / "dangling.safetensors"
+            dangling.symlink_to(tmp_path / "missing.safetensors")
+            bad_trunc = tmp_path / "bad_trunc.safetensors"
+            bad_trunc.write_bytes(struct.pack("<Q", 4096) + b'{"x": 1}')
+            assert any("skipped" in w for w in m_fl.preflight_lora(dangling))
+            assert any("skipped" in w for w in m_fl.preflight_lora(bad_trunc))
+    finally:
+        m_fl.close()
+        m_ref.close()

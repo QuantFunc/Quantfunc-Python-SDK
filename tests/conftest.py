@@ -539,6 +539,19 @@ class FakeQFLib:
             if k in ("av_sigma_shift_video", "av_sigma_shift_audio"):
                 if not isinstance(v, int | float) or isinstance(v, bool) or not math.isfinite(v) or v < 0:
                     return None, QF_ERR_INVALID_ARG, f"invalid {k}"
+            if k in ("audio_ref_step_gating", "audio_cond_noise_aug") and model_arch == "minimax_h3_image":
+                return None, QF_ERR_INVALID_ARG, f"{k} refused on minimax_h3_image"
+            if k == "audio_ref_step_gating" and not isinstance(v, bool):
+                return None, QF_ERR_INVALID_ARG, "audio_ref_step_gating must be boolean"
+            if k == "audio_cond_noise_aug":
+                if isinstance(v, bool) or not isinstance(v, int | float):
+                    return None, QF_ERR_INVALID_ARG, f"invalid audio_cond_noise_aug: {v!r}"
+                try:
+                    vf = float(v)
+                except (TypeError, ValueError, OverflowError):
+                    return None, QF_ERR_INVALID_ARG, f"invalid audio_cond_noise_aug: {v!r}"
+                if not math.isfinite(vf) or not (0.0 <= vf <= 1.0):
+                    return None, QF_ERR_INVALID_ARG, f"invalid audio_cond_noise_aug: {v!r}"
         return parsed, QF_OK, ""
 
     def _qf_xfm_session_begin(self, xfm: Any, params_ptr: Any, out_session_ptr: Any) -> int:

@@ -15,6 +15,36 @@ from quantfunc.native.errors import EngineBusyError
 DEFAULT_AUTO_SESSION_MAX_STEPS: int = 256
 _DEFAULT_BUSY_RETRY_DELAY_S: float = 0.05
 _SIGMA_EPS: float = 1e-6
+_TORCH_CACHE_SOFT_EMPTY_MIN_BYTES: int = 256 << 20
+
+
+def _normalize_cuda_device(dev_or_none: Any = None) -> Any:
+    """Normalize a CUDA device index or device object, rejecting bool, negative int, and non-CUDA values."""
+    if dev_or_none is None or isinstance(dev_or_none, bool):
+        return None
+    if isinstance(dev_or_none, int):
+        return dev_or_none if dev_or_none >= 0 else None
+    return dev_or_none if getattr(dev_or_none, "type", None) == "cuda" else None
+
+
+def _maybe_soft_empty_torch_cache(dev_or_none: Any = None) -> bool:
+    """Release excess PyTorch CUDA caching-allocator headroom (>= 256 MiB) before session_begin."""
+    try:
+        import torch  # noqa: PLC0415
+    except Exception:  # noqa: BLE001
+        return False
+    try:
+        if not torch.cuda.is_available():
+            return False
+        dev = _normalize_cuda_device(dev_or_none)
+        reserved = int(torch.cuda.memory_reserved(dev) if dev is not None else torch.cuda.memory_reserved())
+        allocated = int(torch.cuda.memory_allocated(dev) if dev is not None else torch.cuda.memory_allocated())
+        if (reserved - allocated) < _TORCH_CACHE_SOFT_EMPTY_MIN_BYTES:
+            return False
+        torch.cuda.empty_cache()
+        return True
+    except Exception:  # noqa: BLE001
+        return False
 
 
 class CtxKeyAssigner:
@@ -171,6 +201,7 @@ class SamplingSession:
                 and self.max_context_dims is not None
                 and self.cond_dtype is not None
             ):
+                _maybe_soft_empty_torch_cache(getattr(self.handle, "device_id", None))
                 self.session_handle = self.handle.session_begin(
                     self.width,
                     self.height,
@@ -517,6 +548,7 @@ class AutoSessionTracker:
         def _open(num_steps: int, opts: dict[str, Any]) -> Any:
             if before_begin is not None:
                 before_begin()
+            _maybe_soft_empty_torch_cache(getattr(self._handle, "device_id", None))
             sess = self._handle.session_begin(
                 int(width),
                 int(height),

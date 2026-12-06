@@ -50,7 +50,9 @@ _KNOWN_OVERRIDE_KEYS: frozenset[str] = frozenset(
         "sampler",
     }
 )
-_VALID_AV_CONDITION_KEYS: frozenset[str] = frozenset({"keyframes", "refs", "text_token_tags"})
+_VALID_AV_CONDITION_KEYS: frozenset[str] = frozenset(
+    {"keyframes", "refs", "text_token_tags", "audio_cond_noise_aug"}
+)
 
 
 def get_pipeline_lock(pipe: Any) -> threading.RLock:
@@ -574,11 +576,14 @@ def _apply_av_conditions(transformers: Sequence[Any], av_conditions: dict[str, A
             else:
                 transformer.set_av_conditions(keyframes=None, refs=None, text_token_tags=None)
         else:
-            transformer.set_av_conditions(
-                keyframes=av_conditions.get("keyframes"),
-                refs=av_conditions.get("refs"),
-                text_token_tags=av_conditions.get("text_token_tags"),
-            )
+            av_kw: dict[str, Any] = {
+                "keyframes": av_conditions.get("keyframes"),
+                "refs": av_conditions.get("refs"),
+                "text_token_tags": av_conditions.get("text_token_tags"),
+            }
+            if "audio_cond_noise_aug" in av_conditions:
+                av_kw["audio_cond_noise_aug"] = av_conditions["audio_cond_noise_aug"]
+            transformer.set_av_conditions(**av_kw)
 
 
 def _reset_transformer_request_state(transformer: Any) -> None:

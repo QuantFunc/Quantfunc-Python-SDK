@@ -24,6 +24,7 @@ from quantfunc import (
     encode_h3_image_latent,
     export_av_mp4,
     load_minimax_h3_pipeline,
+    resolve_cas_strength,
     resolve_video_resolution,
 )
 
@@ -64,7 +65,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--upscaler-path", default=None, help="Optional local LBH 2D v1 upscaler .safetensors path.")
     parser.add_argument("--upscaler-sharpness", type=int, default=3, help="Neural upscaler sharpness tier (1..6).")
-    parser.add_argument("--cas-strength", type=float, default=0.25, help="Post-decode CAS sharpening strength in [0, 1].")
+    parser.add_argument("--cas-strength", type=float, default=0.12, help="Post-decode CAS sharpening strength in [0, 1].")
     parser.add_argument(
         "--sol-profile",
         choices=("off", "balanced", "quality", "fast"),
@@ -194,8 +195,8 @@ def main() -> None:
     if frames is None:
         frames = getattr(result, "videos", getattr(result, "images", result))
 
-    cas_strength = float(getattr(args, "cas_strength", 0.25))
-    if cas_strength > 0.0 and _is_cas_compatible_frames(frames):
+    cas_strength = resolve_cas_strength(getattr(args, "cas_strength", None), neural_upscaled=False)
+    if _is_cas_compatible_frames(frames):
         frames = apply_image_cas(frames, strength=cas_strength)
 
     audio = getattr(result, "audio", None)

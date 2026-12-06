@@ -85,7 +85,7 @@ FORBIDDEN_CREATE_KEYS: frozenset[str] = frozenset(
     }
 )
 
-# Strict 19-key session options_json allowlist
+# Strict 21-key session options_json allowlist
 SESSION_OPTIONS_ALLOWLIST: frozenset[str] = frozenset(
     {
         "attention_backend",
@@ -106,6 +106,8 @@ SESSION_OPTIONS_ALLOWLIST: frozenset[str] = frozenset(
         "audio_frame_t_scales",
         "stg_blocks",
         "disable_av_cross_attn",
+        "audio_ref_step_gating",
+        "audio_cond_noise_aug",
         "idle_timeout_ms",
     }
 )
@@ -343,7 +345,7 @@ def validate_create_config(
 def validate_session_options(
     options_json: Mapping[str, Any] | str | bytes | bytearray | None,
 ) -> bytes | None:
-    """Validate session ``options_json`` against the 19-key allowlist, 11 legacy rejections, size, and depth bounds."""
+    """Validate session ``options_json`` against the 21-key allowlist, 11 legacy rejections, size, and depth bounds."""
     if options_json is None:
         return None
     if isinstance(options_json, str | bytes | bytearray) and not options_json:
@@ -359,6 +361,24 @@ def validate_session_options(
             raise InvalidArgError(f"Removed legacy session option key is not supported: {k!r}")
         if k not in SESSION_OPTIONS_ALLOWLIST:
             raise InvalidArgError(f"Unknown or disallowed session options_json key: {k!r}")
+    if "audio_ref_step_gating" in parsed and not isinstance(parsed["audio_ref_step_gating"], bool):
+        raise InvalidArgError("session options_json.audio_ref_step_gating must be a boolean")
+    if "audio_cond_noise_aug" in parsed:
+        aug = parsed["audio_cond_noise_aug"]
+        if isinstance(aug, bool) or not isinstance(aug, int | float):
+            raise InvalidArgError(
+                f"session options_json.audio_cond_noise_aug must be a finite number in [0.0, 1.0], got {aug!r}"
+            )
+        try:
+            aug_f = float(aug)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise InvalidArgError(
+                f"session options_json.audio_cond_noise_aug out of float range: {aug!r}"
+            ) from exc
+        if not math.isfinite(aug_f) or not (0.0 <= aug_f <= 1.0):
+            raise InvalidArgError(
+                f"session options_json.audio_cond_noise_aug must be a finite number in [0.0, 1.0], got {aug!r}"
+            )
     sparse = parsed.get("sparse")
     if sparse is not None:
         if not isinstance(sparse, dict):

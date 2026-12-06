@@ -69,7 +69,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--upscaler-path", default=None, help="Optional local LBH 2D v1 upscaler .safetensors path.")
     parser.add_argument("--upscaler-sharpness", type=int, default=3, help="Neural upscaler sharpness tier (1..6).")
-    parser.add_argument("--cas-strength", type=float, default=0.25, help="Post-decode CAS sharpening strength in [0, 1].")
+    parser.add_argument(
+        "--cas-strength",
+        type=float,
+        default=None,
+        help="Post-decode CAS sharpening strength in [0, 1] (default: 0.12, or 0.0 after neural upscaling).",
+    )
     parser.add_argument(
         "--sol-profile",
         choices=("off", "balanced", "quality", "fast"),
@@ -211,7 +216,7 @@ def main() -> None:
         upscaler=upscaler_arg,
         upscaler_model_path=upscaler_path if upscaler_arg == "neural" else None,
         upscaler_sharpness=int(getattr(args, "upscaler_sharpness", 3)),
-        cas_strength=float(getattr(args, "cas_strength", 0.25)),
+        cas_strength=getattr(args, "cas_strength", None),
         stage2_quality_enhance=True,
         stage2_conditioning_builder=_rebuild_stage2_refs,
         output_type="pil",

@@ -52,7 +52,7 @@ from quantfunc.sampling.lcm import FlowMatchLCMScheduler
 from quantfunc.sampling.postprocess import apply_image_cas
 from quantfunc.sampling.res_multistep import FlowMatchResMultistepScheduler
 from quantfunc.sampling.runner import MultiStageRunner
-from quantfunc.sampling.upscalers import LatentUpscaler
+from quantfunc.sampling.upscalers import InterpolateLatentUpscaler, LatentUpscaler
 
 # ── Synthetic LBH 2D v1 Safetensors Checkpoint Builder ──────────────────────
 
@@ -588,7 +588,10 @@ def test_finalize_pipeline_load_lcm() -> None:
 # ── Row 13: make_minimax_h3_two_stage_stages defaults, neural + CAS + audio ─
 
 
-def test_h3_two_stage_defaults_neural_cas_audio_and_explicit_reject(tmp_path: Path) -> None:
+def test_h3_two_stage_defaults_neural_cas_audio_and_explicit_reject(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     clear_h3_upscaler_cache()
 
     # (1) FL2VA & Ref2VA defaults
@@ -614,13 +617,15 @@ def test_h3_two_stage_defaults_neural_cas_audio_and_explicit_reject(tmp_path: Pa
     with pytest.raises(ValueError, match="steps"):
         make_minimax_h3_two_stage_stages(total_steps=20, split_step=12, schedule="two_stage_sharp")
 
-    # (3) Full integration: upscaler="neural" + cas_strength=0.25 preserves result.audio
+    # (3) Full integration: Track 6 F6 — upscaler="neural" default cas_strength=None routes to 0.0
+    #     while preserving NaN/Inf validation & result.audio; upscaler="interp" runs Luma-Coring CAS 0.12;
+    #     QUANTFUNC_H3_CAS_STRENGTH env overrides & non-H3 pipelines remain unaffected.
     ckpt, _ = _build_tiny_h3_upscaler_ckpt(tmp_path / "h3_2s_neural.safetensors")
     stage2_seen_latent_shape: list[tuple[int, ...]] = []
     audio_lat = torch.randn(1, 4, 8, 8)
     audio_wav = torch.sin(torch.linspace(0.0, 20.0, 3200)).unsqueeze(0)
 
-    # High-contrast non-clipping RGB frame so CAS produces measurable sharpening
+    # High-contrast non-clipping RGB frame so CAS produces measurable sharpening when active
     decoded_rgb = torch.full((1, 2, 16, 16, 3), 0.25, dtype=torch.float32)
     decoded_rgb[:, :, ::2, ::2, :] = 0.85
     decoded_rgb[:, :, 1::2, 1::2, :] = 0.35
@@ -636,8 +641,9 @@ def test_h3_two_stage_defaults_neural_cas_audio_and_explicit_reject(tmp_path: Pa
             return (False, True)
 
     class _MockH3NeuralPipe:
-        def __init__(self) -> None:
+        def __init__(self, inject_nan: bool = False) -> None:
             self.transformer = _MiniXfm()
+            self.inject_nan = inject_nan
 
         def run_denoise(self, **kw: Any) -> dict[str, Any]:
             del kw
@@ -649,8 +655,12 @@ def test_h3_two_stage_defaults_neural_cas_audio_and_explicit_reject(tmp_path: Pa
         def __call__(self, **kw: Any) -> Any:
             stage2_seen_latent_shape.append(tuple(kw["latents"].shape))
             assert kw["audio_latents"] is audio_lat
-            return SimpleNamespace(frames=decoded_rgb.clone(), audio=audio_wav)
+            frames = decoded_rgb.clone()
+            if self.inject_nan:
+                frames[0, 0, 2, 2, 0] = float("nan")
+            return SimpleNamespace(frames=frames, audio=audio_wav)
 
+    monkeypatch.delenv("QUANTFUNC_H3_CAS_STRENGTH", raising=False)
     neural_stages = make_minimax_h3_two_stage_stages(
         width=64,
         height=64,
@@ -661,7 +671,6 @@ def test_h3_two_stage_defaults_neural_cas_audio_and_explicit_reject(tmp_path: Pa
         upscaler="neural",
         upscaler_model_path=ckpt,
         upscaler_sharpness=4,
-        cas_strength=0.25,
         output_type="pil",
     )
     assert isinstance(neural_stages[1].upscaler, MiniMaxH3NeuralLatentUpscaler)
@@ -672,10 +681,57 @@ def test_h3_two_stage_defaults_neural_cas_audio_and_explicit_reject(tmp_path: Pa
     assert stage2_seen_latent_shape == [(1, 24, 2, 8, 8)]
     # Audio preserved by exact reference!
     assert result.audio is audio_wav
-    # Post-decode CAS actually ran and matches apply_image_cas(..., strength=0.25)
-    expected_cas = apply_image_cas(decoded_rgb, strength=0.25, device="cpu")
-    assert (result.frames - expected_cas).abs().max().item() < 1e-6
-    assert (result.frames - decoded_rgb).abs().max().item() > 1e-4
+    # Neural upscaling routes to strength=0.0 (unsharpened) while keeping NaN/Inf validation active!
+    assert (result.frames - decoded_rgb).abs().max().item() < 1e-6
+    with pytest.raises(ValueError, match="NaN or Inf"):
+        MultiStageRunner(neural_stages).run(_MockH3NeuralPipe(inject_nan=True), prompt="harbor")
+
+    # Classic interp two-stage defaults to Luma-Coring CAS strength=0.12
+    interp_stages = make_minimax_h3_two_stage_stages(
+        width=64,
+        height=64,
+        scale_by=2.0,
+        num_frames=2,
+        total_steps=6,
+        split_step=3,
+        upscaler="interp",
+        output_type="pil",
+    )
+    assert interp_stages[1].post_decode is not None
+    res_interp = MultiStageRunner(interp_stages).run(_MockH3NeuralPipe(), prompt="harbor")
+    expected_cas_default = apply_image_cas(decoded_rgb, strength=0.12, device="cpu")
+    assert (res_interp.frames - expected_cas_default).abs().max().item() < 1e-6
+    assert (res_interp.frames - decoded_rgb).abs().max().item() > 1e-4
+
+    # QUANTFUNC_H3_CAS_STRENGTH env override applies cleanly; invalid env raises ValueError
+    monkeypatch.setenv("QUANTFUNC_H3_CAS_STRENGTH", "0.25")
+    env_neural_stages = make_minimax_h3_two_stage_stages(
+        width=64,
+        height=64,
+        scale_by=2.0,
+        num_frames=2,
+        total_steps=6,
+        split_step=3,
+        upscaler="neural",
+        upscaler_model_path=ckpt,
+        output_type="pil",
+    )
+    res_env = MultiStageRunner(env_neural_stages).run(_MockH3NeuralPipe(), prompt="harbor")
+    expected_cas_025 = apply_image_cas(decoded_rgb, strength=0.25, device="cpu")
+    assert (res_env.frames - expected_cas_025).abs().max().item() < 1e-6
+    monkeypatch.setenv("QUANTFUNC_H3_CAS_STRENGTH", "not_a_float")
+    with pytest.raises(ValueError, match="QUANTFUNC_H3_CAS_STRENGTH"):
+        make_minimax_h3_two_stage_stages(upscaler="interp")
+    monkeypatch.delenv("QUANTFUNC_H3_CAS_STRENGTH", raising=False)
+
+    # Non-H3 two-stage workflows (Krea-2, LTX-2.5) NEVER attach H3 CAS post_decode
+    assert all(s.post_decode is None for s in make_krea2_two_stage_stages())
+    assert all(s.post_decode is None for s in make_ltx25_two_stage_stages(upscaler=InterpolateLatentUpscaler(scale_by=2.0)))
+
+    # Mutation M14: skipping neural post_decode (setting None) lets NaN frames escape without ValueError!
+    neural_stages[1].post_decode = None
+    mut_nan_out = MultiStageRunner(neural_stages).run(_MockH3NeuralPipe(inject_nan=True), prompt="harbor")
+    assert torch.isnan(mut_nan_out.frames).any()
     clear_h3_upscaler_cache()
 
 

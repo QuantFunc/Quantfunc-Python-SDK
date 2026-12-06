@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import math
+import os
 from collections.abc import Sequence
 from typing import Any
 
@@ -12,10 +13,39 @@ import torch.nn.functional as F
 
 CAS_STRENGTH_MIN: float = 0.0
 CAS_STRENGTH_MAX: float = 1.0
-CAS_STRENGTH_DEFAULT: float = 0.25
+CAS_STRENGTH_DEFAULT: float = 0.12
 CAS_CHUNK_FRAMES: int = 2
 _CAS_PEAK: float = -0.125
 _CAS_EPS: float = 1e-6
+_CAS_LUMA_R: float = 0.2126
+_CAS_LUMA_G: float = 0.7152
+_CAS_LUMA_B: float = 0.0722
+_CAS_CORING_LO: float = 0.02
+_CAS_CORING_HI: float = 0.08
+_CAS_ENV_STRENGTH: str = "QUANTFUNC_H3_CAS_STRENGTH"
+
+
+def resolve_cas_strength(
+    cas_strength: float | None = None,
+    *,
+    neural_upscaled: bool = False,
+) -> float:
+    """Resolve post-decode CAS strength from QUANTFUNC_H3_CAS_STRENGTH, caller value, or neural-upscale state."""
+    raw = os.environ.get(_CAS_ENV_STRENGTH)
+    if raw is not None:
+        try:
+            env_val = float(raw)
+        except (ValueError, OverflowError) as exc:
+            raise ValueError(
+                f"resolve_cas_strength: {_CAS_ENV_STRENGTH} must be a finite real number in "
+                f"[{CAS_STRENGTH_MIN}, {CAS_STRENGTH_MAX}], got {raw!r}."
+            ) from exc
+        return _validate_cas_strength(env_val)
+    if cas_strength is not None:
+        return _validate_cas_strength(cas_strength)
+    if neural_upscaled:
+        return 0.0
+    return CAS_STRENGTH_DEFAULT
 
 
 def _validate_cas_strength(strength: Any) -> float:
@@ -84,13 +114,18 @@ def _cas_chunk(
     orig_device: torch.device,
     orig_dtype: torch.dtype,
 ) -> torch.Tensor:
-    """Validate finiteness and run 5-tap cross FidelityFX CAS on one ``[N, H, W, 3]`` chunk."""
+    """Validate finiteness and run Rec.709 luma-only 5-tap cross FidelityFX CAS with smoothstep coring."""
     x = chunk.to(device=compute_dev, dtype=torch.float32, copy=True)
     if not bool(torch.isfinite(x).all()):
         raise ValueError("apply_image_cas: frames tensor contains NaN or Inf values.")
     x.clamp_(0.0, 1.0)
-    p = F.pad(x.permute(0, 3, 1, 2), (1, 1, 1, 1), mode="replicate")
-    del x
+    y = (
+        x[..., 0] * _CAS_LUMA_R
+        + x[..., 1] * _CAS_LUMA_G
+        + x[..., 2] * _CAS_LUMA_B
+    ).unsqueeze(1)
+    p = F.pad(y, (1, 1, 1, 1), mode="replicate")
+    del y
     c = p[:, :, 1:-1, 1:-1]
     u = p[:, :, :-2, 1:-1]
     d = p[:, :, 2:, 1:-1]
@@ -104,19 +139,25 @@ def _cas_chunk(
     torch.maximum(mx, left, out=mx)
     torch.maximum(mx, r, out=mx)
     torch.maximum(mx, c, out=mx)
+    contrast = mx - mn
+    coring_t = contrast.sub_(_CAS_CORING_LO).div_(_CAS_CORING_HI - _CAS_CORING_LO).clamp_(0.0, 1.0)
+    gate = coring_t * coring_t * (3.0 - 2.0 * coring_t)
+    del contrast, coring_t
     torch.minimum(mn, 1.0 - mx, out=mn)
     mx.clamp_min_(_CAS_EPS)
     mn.div_(mx)
     del mx
     w = mn.clamp_(0.0, 1.0).sqrt_().mul_(_CAS_PEAK)
     del mn
-    cas0 = (u + d).add_(left).add_(r).mul_(w).add_(c)
-    cas0.div_(w.mul_(4.0).add_(1.0))
+    cas_y = (u + d).add_(left).add_(r).mul_(w).add_(c)
+    cas_y.div_(w.mul_(4.0).add_(1.0))
     del w
-    blended = cas0.mul_(s).add_(c, alpha=1.0 - s).clamp_(0.0, 1.0).permute(0, 2, 3, 1)
-    del p, c, u, d, left, r
-    res = blended.to(device=orig_device, dtype=orig_dtype)
-    del blended, cas0
+    delta_y = cas_y.sub_(c).mul_(gate).mul_(s).permute(0, 2, 3, 1)
+    del p, c, u, d, left, r, gate, cas_y
+    x.add_(delta_y).clamp_(0.0, 1.0)
+    del delta_y
+    res = x.to(device=orig_device, dtype=orig_dtype)
+    del x
     return res
 
 
@@ -322,10 +363,11 @@ def apply_image_cas(
     chunk_frames: int = CAS_CHUNK_FRAMES,
     device: str | torch.device | None = None,
 ) -> Any:
-    """Apply chunked 5-tap cross AMD FidelityFX Contrast-Adaptive Sharpening (CAS).
+    """Apply chunked Rec.709 luma-only 5-tap cross FidelityFX CAS with smoothstep contrast coring.
 
-    Matches full-strength ``_CAS_PEAK = -0.125`` replicate-padded cross CAS
-    followed by linear blend ``clamp(strength * cas0 + (1 - strength) * c, 0, 1)``.
+    Computes Rec.709 luminance ``Y = 0.2126*R + 0.7152*G + 0.0722*B``, applies
+    replicate-padded cross CAS in luminance with smoothstep coring over
+    ``[0.02, 0.08]``, and adds ``gate * strength * (cas_y - Y)`` equally across RGB.
     Preserves the input container and tensor layout across:
     - 4D tensors ``[N, H, W, 3]`` and ``[N, 3, H, W]``
     - 5D tensors ``[B, T, H, W, 3]``, ``[B, T, 3, H, W]``, and ``[B, 3, T, H, W]``
@@ -355,4 +397,5 @@ __all__ = [
     "CAS_STRENGTH_MAX",
     "CAS_STRENGTH_MIN",
     "apply_image_cas",
+    "resolve_cas_strength",
 ]

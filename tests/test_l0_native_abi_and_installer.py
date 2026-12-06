@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import gc
 import hashlib
+import inspect
 import io
 import json
 import os
@@ -12,6 +13,7 @@ import stat
 import struct
 import subprocess
 import sys
+import textwrap
 import threading
 import time
 import types
@@ -693,13 +695,13 @@ def test_pe_guard_windows_dll_dir_dlinfo_and_log_level(
     assert loader.get_log_level() == 2
 
 
-# ── Test 9: 12/19 allowlists, 25/11 rejections, 256KiB / 1MiB / depth 16 ─────
+# ── Test 9: 12/21 allowlists, 25/11 rejections, 256KiB / 1MiB / depth 16 ─────
 
 
 def test_allowlists_legacy_rejection_and_json_bounds(fake_qf_lib: FakeQFLib) -> None:
     assert len(handle.CREATE_CONFIG_ALLOWLIST) == 12
     assert len(handle.FORBIDDEN_CREATE_KEYS) == 25
-    assert len(handle.SESSION_OPTIONS_ALLOWLIST) == 19
+    assert len(handle.SESSION_OPTIONS_ALLOWLIST) == 21
     assert len(handle.REJECTED_LEGACY_OPTION_KEYS) == 11
     assert WIRE_QUALITY_RATIO_KEY in handle.FORBIDDEN_CREATE_KEYS
     assert WIRE_QUALITY_RATIO_KEY in handle.SESSION_OPTIONS_ALLOWLIST
@@ -733,7 +735,7 @@ def test_allowlists_legacy_rejection_and_json_bounds(fake_qf_lib: FakeQFLib) -> 
     with pytest.raises(errors.InvalidArgError):
         handle.validate_create_config({"unknown_key": True})
 
-    # All 19 valid session keys pass
+    # All 21 valid session keys pass
     valid_session = {
         "attention_backend": "int8",
         "step_cache_thresh": 0.1,
@@ -753,9 +755,28 @@ def test_allowlists_legacy_rejection_and_json_bounds(fake_qf_lib: FakeQFLib) -> 
         "audio_frame_t_scales": [1.0],
         "stg_blocks": [0, 1],
         "disable_av_cross_attn": False,
+        "audio_ref_step_gating": True,
+        "audio_cond_noise_aug": 0.5,
         "idle_timeout_ms": 60000,
     }
     assert handle.validate_session_options(valid_session) is not None
+    for bad_gating in ("true", 1, None):
+        with pytest.raises(errors.InvalidArgError, match="audio_ref_step_gating"):
+            handle.validate_session_options({"audio_ref_step_gating": bad_gating})
+    for bad_aug in (True, False, -0.01, 1.01, "0.5", None, 10**400, 10**500):
+        with pytest.raises(errors.InvalidArgError, match="audio_cond_noise_aug"):
+            handle.validate_session_options({"audio_cond_noise_aug": bad_aug})
+    with pytest.raises(errors.InvalidArgError, match="audio_cond_noise_aug"):
+        handle.validate_session_options(f'{{"audio_cond_noise_aug":{"9" * 400}}}')
+
+    # FakeQFLib enforces minimax_h3_image rejection for audio_ref_step_gating and audio_cond_noise_aug
+    for disallowed_key, disallowed_val in (("audio_ref_step_gating", True), ("audio_cond_noise_aug", 0.5)):
+        parsed_img, st_img, msg_img = fake_qf_lib._validate_session_json(
+            json.dumps({disallowed_key: disallowed_val}),
+            "minimax_h3_image",
+        )
+        assert parsed_img is None and st_img == capi.QF_ERR_INVALID_ARG
+        assert disallowed_key in msg_img and "minimax_h3_image" in msg_img
 
     # Every one of the 11 REJECTED_LEGACY_OPTION_KEYS is rejected
     for leg_key in handle.REJECTED_LEGACY_OPTION_KEYS:
@@ -2617,3 +2638,199 @@ def test_sparse_subkey_allowlist_engine_0022_parity(fake_qf_lib: FakeQFLib) -> N
             )
     finally:
         eng.destroy()
+
+
+# ── Track 6 U2: Optional qf_set_host_oom_reclaim_cb & v0.0.24 25-sym compat ─
+
+
+def test_u2_host_oom_reclaim_cb_registration_trampoline_drain_and_compat(
+    fake_qf_lib: FakeQFLib,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import atexit as _atexit
+    import sys as _sys
+
+    import torch
+
+    # Reset module callback state cleanly for isolated test
+    monkeypatch.setattr(loader, "_HOST_OOM_CB_REF", None)
+    monkeypatch.setattr(loader, "_HOST_OOM_CB_FN", None)
+    monkeypatch.setattr(loader, "_HOST_OOM_CB_ATEXIT_REGISTERED", False)
+
+    # 1. Legacy v0.0.24 25-symbol FakeQFLib WITHOUT qf_set_host_oom_reclaim_cb binds cleanly!
+    assert getattr(fake_qf_lib, "qf_set_host_oom_reclaim_cb", None) is None
+    assert loader._bind(fake_qf_lib) is fake_qf_lib
+    assert loader._HOST_OOM_CB_FN is None
+    assert loader._HOST_OOM_CB_ATEXIT_REGISTERED is False
+
+    # 2. New Track-6 engine WITH qf_set_host_oom_reclaim_cb registers CFUNCTYPE + strong ref + deduped atexit
+    atexit_calls: list[Any] = []
+    monkeypatch.setattr(_atexit, "register", lambda fn: atexit_calls.append(fn))
+
+    registered_events: list[tuple[Any, Any, bool]] = []
+
+    def _register_cb(cb: Any, user_data: Any) -> int:
+        # Must keep module strong ref alive BEFORE invoking unregister!
+        registered_events.append((cb, user_data, loader._HOST_OOM_CB_REF is not None))
+        return capi.QF_OK
+
+    fake_qf_lib.qf_set_host_oom_reclaim_cb = _register_cb
+    assert loader._bind(fake_qf_lib) is fake_qf_lib
+    assert loader._HOST_OOM_CB_REF is not None
+    assert loader._HOST_OOM_CB_FN is _register_cb
+    assert len(atexit_calls) == 1 and atexit_calls[0] is loader._unregister_host_oom_reclaim_cb
+    assert registered_events[-1][0] is loader._HOST_OOM_CB_REF
+    assert registered_events[-1][1] is None
+
+    # Second bind on same process stays idempotent on atexit registration
+    assert loader._bind(fake_qf_lib) is fake_qf_lib
+    assert len(atexit_calls) == 1
+    assert len(registered_events) == 2
+
+    # 3. Trampoline calls torch.cuda.empty_cache() only when cuda available and interpreter NOT finalizing
+    empty_calls: list[int] = []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: empty_calls.append(1))
+    loader._host_oom_reclaim_trampoline(None)
+    assert len(empty_calls) == 1
+
+    # No-op when CUDA unavailable
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    loader._host_oom_reclaim_trampoline(None)
+    assert len(empty_calls) == 1
+
+    # No-op during interpreter shutdown (sys.is_finalizing() == True)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(_sys, "is_finalizing", lambda: True)
+    loader._host_oom_reclaim_trampoline(None)
+    assert len(empty_calls) == 1
+    monkeypatch.setattr(_sys, "is_finalizing", lambda: False)
+
+    # Swallows BaseException cleanly (never unwinds across extern "C")
+    def _boom_base() -> None:
+        raise KeyboardInterrupt("simulated interrupt inside empty_cache")
+
+    monkeypatch.setattr(torch.cuda, "empty_cache", _boom_base)
+    loader._host_oom_reclaim_trampoline(None)  # must not raise
+
+    # 4. Unregister drains C++ via fn(None, None) WHILE _HOST_OOM_CB_REF is STILL alive, then clears ref
+    drain_observed_ref: list[bool] = []
+
+    def _drain_aware_cb(cb: Any, user_data: Any) -> int:
+        if cb is None:
+            drain_observed_ref.append(loader._HOST_OOM_CB_REF is not None)
+        return capi.QF_OK
+
+    loader._HOST_OOM_CB_FN = _drain_aware_cb
+    loader._unregister_host_oom_reclaim_cb()
+    assert drain_observed_ref == [True]
+    assert loader._HOST_OOM_CB_REF is None and loader._HOST_OOM_CB_FN is None
+    # Idempotent double-unregister & exception safety inside unregister
+    loader._unregister_host_oom_reclaim_cb()
+    loader._HOST_OOM_CB_FN = lambda _a, _b: (_ for _ in ()).throw(RuntimeError("drain boom"))
+    loader._unregister_host_oom_reclaim_cb()
+    assert loader._HOST_OOM_CB_FN is None and loader._HOST_OOM_CB_REF is None
+
+    # 5. Non-QF_OK or exception during registration cleanly returns False without breaking _bind
+    monkeypatch.setattr(loader, "_HOST_OOM_CB_FN", None)
+    fake_qf_lib.qf_set_host_oom_reclaim_cb = lambda _cb, _ud: capi.QF_ERR_INTERNAL
+    assert loader._register_host_oom_reclaim_cb(fake_qf_lib) is False
+    assert loader._HOST_OOM_CB_FN is None
+    fake_qf_lib.qf_set_host_oom_reclaim_cb = lambda _cb, _ud: (_ for _ in ()).throw(OSError("cb fail"))
+    assert loader._register_host_oom_reclaim_cb(fake_qf_lib) is False
+    assert loader._HOST_OOM_CB_FN is None
+
+    # 6. Mutation M_U2 (real source-mutated AST/body verification, zero tautology):
+    #    (a) Mutating _unregister_host_oom_reclaim_cb to clear _HOST_OOM_CB_REF before fn(None, None) drain turns RED
+    unreg_src = textwrap.dedent(inspect.getsource(loader._unregister_host_oom_reclaim_cb))
+    assert "        _HOST_OOM_CB_REF = None\n" in unreg_src
+    assert "        if fn is not None:\n" in unreg_src
+    mut_unreg_src = (
+        unreg_src.replace(
+            "def _unregister_host_oom_reclaim_cb",
+            "def _mut_unregister_early_drop",
+            1,
+        )
+        .replace(
+            "        _HOST_OOM_CB_REF = None\n",
+            "",
+            1,
+        )
+        .replace(
+            "        if fn is not None:\n",
+            "        _HOST_OOM_CB_REF = None\n        if fn is not None:\n",
+            1,
+        )
+    )
+    mut_ns: dict[str, Any] = {}
+    exec(mut_unreg_src, loader.__dict__, mut_ns)
+    monkeypatch.setattr(loader, "_HOST_OOM_CB_REF", loader._HOST_OOM_CB_TYPE(loader._host_oom_reclaim_trampoline))
+    monkeypatch.setattr(
+        loader,
+        "_HOST_OOM_CB_FN",
+        lambda cb, _ud: drain_observed_ref.append(loader._HOST_OOM_CB_REF is not None) if cb is None else 0,
+    )
+    drain_observed_ref.clear()
+    mut_ns["_mut_unregister_early_drop"]()
+    assert drain_observed_ref == [False]
+    with pytest.raises(AssertionError):
+        assert drain_observed_ref == [True]
+
+    #    (b) Mutating _unregister_host_oom_reclaim_cb to skip fn(None, None) drain leaves C++ undrained -> RED
+    mut_skip_drain_src = unreg_src.replace(
+        "def _unregister_host_oom_reclaim_cb",
+        "def _mut_unregister_skip_drain",
+        1,
+    ).replace("                fn(None, None)\n", "                pass\n", 1)
+    assert mut_skip_drain_src != unreg_src
+    exec(mut_skip_drain_src, loader.__dict__, mut_ns)
+    monkeypatch.setattr(loader, "_HOST_OOM_CB_REF", loader._HOST_OOM_CB_TYPE(loader._host_oom_reclaim_trampoline))
+    monkeypatch.setattr(
+        loader,
+        "_HOST_OOM_CB_FN",
+        lambda cb, _ud: drain_observed_ref.append(loader._HOST_OOM_CB_REF is not None) if cb is None else 0,
+    )
+    drain_observed_ref.clear()
+    mut_ns["_mut_unregister_skip_drain"]()
+    with pytest.raises(AssertionError):
+        assert drain_observed_ref == [True]
+
+    #    (c) Mutating _host_oom_reclaim_trampoline BaseException / is_finalizing guards breaks C-FFI safety -> RED
+    tramp_src = textwrap.dedent(inspect.getsource(loader._host_oom_reclaim_trampoline))
+    mut_no_base_src = tramp_src.replace(
+        "def _host_oom_reclaim_trampoline",
+        "def _mut_tramp_no_base_exc",
+        1,
+    ).replace("except BaseException:", "except Exception:", 1)
+    assert mut_no_base_src != tramp_src
+    mut_no_fin_src = tramp_src.replace(
+        "def _host_oom_reclaim_trampoline",
+        "def _mut_tramp_no_finalizing",
+        1,
+    ).replace("if _sys is None or _sys.is_finalizing():", "if False:", 1)
+    assert mut_no_fin_src != tramp_src
+    exec(mut_no_base_src, loader.__dict__, mut_ns)
+    exec(mut_no_fin_src, loader.__dict__, mut_ns)
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "empty_cache", _boom_base)
+    with pytest.raises(KeyboardInterrupt, match="simulated interrupt"):
+        mut_ns["_mut_tramp_no_base_exc"](None)
+
+    fin_calls: list[int] = []
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: fin_calls.append(1))
+    monkeypatch.setattr(_sys, "is_finalizing", lambda: True)
+    try:
+        mut_ns["_mut_tramp_no_finalizing"](None)
+        with pytest.raises(AssertionError):
+            assert fin_calls == []
+    finally:
+        monkeypatch.setattr(_sys, "is_finalizing", lambda: False)
+
+    # 7. Subprocess L0 zero-torch check for loader + handle remains clean
+    repo_root = Path(__file__).resolve().parent.parent
+    probe = "import sys; sys.modules['torch'] = None; import quantfunc.native.loader; assert sys.modules.get('torch') is None"
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(repo_root) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    proc = subprocess.run([sys.executable, "-c", probe], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"STDERR:\n{proc.stderr}"

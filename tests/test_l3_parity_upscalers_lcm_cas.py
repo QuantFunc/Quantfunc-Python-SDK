@@ -18,7 +18,7 @@ from quantfunc.accelerate.hooks import attach_session_hooks
 from quantfunc.accelerate.serving import request_scope
 from quantfunc.sampling.bundle import LatentBundle
 from quantfunc.sampling.lcm import FlowMatchLCMScheduler, use_lcm_scheduler
-from quantfunc.sampling.postprocess import apply_image_cas
+from quantfunc.sampling.postprocess import CAS_STRENGTH_DEFAULT, apply_image_cas, resolve_cas_strength
 from quantfunc.sampling.res_multistep import (
     FlowMatchResMultistepScheduler,
     bypass_explicit_sigma_shift,
@@ -85,9 +85,10 @@ def _ref_comfy_bislerp(samples: torch.Tensor, width: int, height: int) -> torch.
 
 
 def _ref_comfy_cas_nhwc(images: torch.Tensor, strength: float) -> torch.Tensor:
-    """Reference matching qf_image_cas.py:135-163."""
+    """Reference matching Track 6 Rec.709 Luma-only 5-tap CAS with smoothstep coring [0.02, 0.08]."""
     x = images.to(dtype=torch.float32, copy=True).clamp_(0.0, 1.0)
-    p = F.pad(x.permute(0, 3, 1, 2), (1, 1, 1, 1), mode="replicate")
+    y = (x[..., 0] * 0.2126 + x[..., 1] * 0.7152 + x[..., 2] * 0.0722).unsqueeze(1)
+    p = F.pad(y, (1, 1, 1, 1), mode="replicate")
     c = p[:, :, 1:-1, 1:-1]
     u = p[:, :, :-2, 1:-1]
     d = p[:, :, 2:, 1:-1]
@@ -95,11 +96,13 @@ def _ref_comfy_cas_nhwc(images: torch.Tensor, strength: float) -> torch.Tensor:
     r = p[:, :, 1:-1, 2:]
     mn = torch.minimum(torch.minimum(torch.minimum(u, d), torch.minimum(left, r)), c)
     mx = torch.maximum(torch.maximum(torch.maximum(u, d), torch.maximum(left, r)), c)
+    t = ((mx - mn - 0.02) / (0.08 - 0.02)).clamp_(0.0, 1.0)
+    gate = t * t * (3.0 - 2.0 * t)
     mn = torch.minimum(mn, 1.0 - mx)
     w = (mn / mx.clamp_min(1e-6)).clamp_(0.0, 1.0).sqrt_() * (-0.125)
-    cas0 = (c + w * (u + d + left + r)) / (1.0 + 4.0 * w)
-    out = (cas0 * strength + c * (1.0 - strength)).clamp_(0.0, 1.0).permute(0, 2, 3, 1)
-    return out.to(dtype=images.dtype)
+    cas_y = (c + w * (u + d + left + r)) / (1.0 + 4.0 * w)
+    delta_y = ((cas_y - c) * gate * strength).permute(0, 2, 3, 1)
+    return (x + delta_y).clamp_(0.0, 1.0).to(dtype=images.dtype)
 
 
 def _ref_comfy_lcm_trajectory(
@@ -646,7 +649,9 @@ def test_apply_image_cas_exact_formula_border_and_oom_fallback(
     img[:, 0, :, 0] = 0.8
     img[:, 1, :, 0] = 0.2
 
-    for s in (0.25, 0.5, 1.0):
+    assert CAS_STRENGTH_DEFAULT == pytest.approx(0.12)
+
+    for s in (0.12, 0.25, 0.5, 1.0):
         ref = _ref_comfy_cas_nhwc(img, strength=s)
         got = apply_image_cas(img, strength=s, chunk_frames=2, device="cpu")
         assert (got - ref).abs().max().item() < 1e-6, f"CAS strength={s} mismatch"
@@ -654,6 +659,17 @@ def test_apply_image_cas_exact_formula_border_and_oom_fallback(
     # Border pixels ARE sharpened (not identical to input)
     got_05 = apply_image_cas(img, strength=0.5, device="cpu")
     assert (got_05[:, :, 0, 2] - img[:, :, 0, 2]).abs().max().item() > 1e-4
+
+    # Track 6 F6: smooth low-contrast region (contrast <= 0.02) has zero noise amplification
+    smooth = torch.full((1, 8, 8, 3), 0.50, dtype=torch.float32)
+    smooth[:, ::2, ::2, :] = 0.515  # max-min = 0.015 < coring lo=0.02 -> gate == 0
+    assert torch.allclose(apply_image_cas(smooth, strength=1.0, device="cpu"), smooth, atol=1e-7)
+
+    # Track 6 F6: exact chroma conservation (R-G and B-G unchanged away from [0,1] bounds)
+    mid_img = torch.rand(2, 10, 10, 3, generator=torch.Generator().manual_seed(7), dtype=torch.float32) * 0.4 + 0.3
+    out_mid = apply_image_cas(mid_img, strength=0.8, device="cpu")
+    assert ((out_mid[..., 0] - out_mid[..., 1]) - (mid_img[..., 0] - mid_img[..., 1])).abs().max().item() < 1e-6
+    assert ((out_mid[..., 2] - out_mid[..., 1]) - (mid_img[..., 2] - mid_img[..., 1])).abs().max().item() < 1e-6
 
     # Tiny 2x2 and 1x1 images work with replicate padding and match reference
     tiny2 = torch.tensor(
@@ -718,6 +734,26 @@ def test_apply_image_cas_exact_formula_border_and_oom_fallback(
         mut_no_border = apply_image_cas(img, strength=0.5, device="cpu")
     with pytest.raises(AssertionError):
         assert (mut_no_border[:, :, 0, 2] - img[:, :, 0, 2]).abs().max().item() > 1e-4
+
+    # Mutation arm M14(c): disabling smoothstep coring (_CAS_CORING_LO=-1) breaks zero low-contrast amplification
+    with monkeypatch.context() as mp:
+        mp.setattr(pp_mod, "_CAS_CORING_LO", -1.0)
+        mp.setattr(pp_mod, "_CAS_CORING_HI", -0.5)
+        mut_no_coring = apply_image_cas(smooth, strength=1.0, device="cpu")
+    with pytest.raises(AssertionError):
+        assert torch.allclose(mut_no_coring, smooth, atol=1e-7)
+
+    # resolve_cas_strength matrix & strict QUANTFUNC_H3_CAS_STRENGTH env validation
+    monkeypatch.delenv("QUANTFUNC_H3_CAS_STRENGTH", raising=False)
+    assert resolve_cas_strength() == pytest.approx(0.12)
+    assert resolve_cas_strength(neural_upscaled=True) == pytest.approx(0.0)
+    assert resolve_cas_strength(0.35, neural_upscaled=True) == pytest.approx(0.35)
+    monkeypatch.setenv("QUANTFUNC_H3_CAS_STRENGTH", "0.22")
+    assert resolve_cas_strength(neural_upscaled=True) == pytest.approx(0.22)
+    for bad_env in ("abc", "nan", "inf", "-0.1", "1.2", "1e500"):
+        monkeypatch.setenv("QUANTFUNC_H3_CAS_STRENGTH", bad_env)
+        with pytest.raises(ValueError):
+            resolve_cas_strength()
 
 
 # ── Row 20 & Mutation M5(lifecycle): all 7 layouts + StageSpec.post_decode ──
@@ -862,7 +898,7 @@ def test_apply_image_cas_layouts_and_stage_post_decode_lifecycle() -> None:
 def test_apply_image_cas_rejects_invalid_including_zero_strength() -> None:
     valid = torch.rand(1, 4, 4, 3, dtype=torch.float32)
 
-    for bad_s in (-0.1, 1.1, float("nan"), float("inf"), True, False, "0.25"):
+    for bad_s in (-0.1, 1.1, float("nan"), float("inf"), True, False, "0.25", 10**400):
         with pytest.raises(ValueError, match="strength"):
             apply_image_cas(valid, strength=bad_s)  # type: ignore[arg-type]
 

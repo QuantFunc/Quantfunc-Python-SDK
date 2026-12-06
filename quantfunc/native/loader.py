@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import ctypes
 import glob
 import os
@@ -10,7 +11,7 @@ import sys
 import threading
 from typing import Any
 
-from .capi import _CAPI_SIGNATURES, QFDeviceCaps
+from .capi import _CAPI_SIGNATURES, QF_OK, QFDeviceCaps
 from .errors import console_safe, raise_for_status
 from .installer import (
     _BIN_SUBDIR,
@@ -105,8 +106,71 @@ def last_err(lib: Any) -> str:
     return console_safe(str(raw)) if raw else "(none)"
 
 
+_HOST_OOM_CB_TYPE = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+_HOST_OOM_CB_LOCK = threading.Lock()
+_HOST_OOM_CB_REF: Any = None
+_HOST_OOM_CB_FN: Any = None
+_HOST_OOM_CB_ATEXIT_REGISTERED: bool = False
+
+
+def _host_oom_reclaim_trampoline(_user_data: Any) -> None:
+    """Host OOM reclaim callback invoked by the engine outside allocator locks; never raises into C."""
+    try:
+        _sys = sys
+        if _sys is None or _sys.is_finalizing():
+            return
+        import torch  # noqa: PLC0415
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except BaseException:  # noqa: BLE001
+        pass
+
+
+def _unregister_host_oom_reclaim_cb() -> None:
+    """Unregister host OOM callback so C++ drains in-flight calls before dropping the trampoline ref."""
+    global _HOST_OOM_CB_REF, _HOST_OOM_CB_FN
+    with _HOST_OOM_CB_LOCK:
+        fn = _HOST_OOM_CB_FN
+        _HOST_OOM_CB_FN = None
+        if fn is not None:
+            try:
+                fn(None, None)
+            except BaseException:  # noqa: BLE001
+                pass
+        _HOST_OOM_CB_REF = None
+
+
+def _register_host_oom_reclaim_cb(lib: Any) -> bool:
+    """Optionally probe and register qf_set_host_oom_reclaim_cb (compatible with 25-symbol 0.0.24 engines)."""
+    global _HOST_OOM_CB_REF, _HOST_OOM_CB_FN, _HOST_OOM_CB_ATEXIT_REGISTERED
+    fn = getattr(lib, "qf_set_host_oom_reclaim_cb", None)
+    if fn is None or not callable(fn):
+        return False
+    try:
+        fn.restype = ctypes.c_int
+        fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    except (AttributeError, TypeError):
+        pass
+    with _HOST_OOM_CB_LOCK:
+        if _HOST_OOM_CB_REF is None:
+            _HOST_OOM_CB_REF = _HOST_OOM_CB_TYPE(_host_oom_reclaim_trampoline)
+        cb = _HOST_OOM_CB_REF
+        try:
+            st = fn(cb, None)
+        except Exception:  # noqa: BLE001
+            return False
+        if st is not None and st != QF_OK:
+            return False
+        _HOST_OOM_CB_FN = fn
+        if not _HOST_OOM_CB_ATEXIT_REGISTERED:
+            atexit.register(_unregister_host_oom_reclaim_cb)
+            _HOST_OOM_CB_ATEXIT_REGISTERED = True
+        return True
+
+
 def _bind(lib: Any) -> Any:
-    """Bind exact 25 frozen C-API symbols; fail-closed if any symbol is absent."""
+    """Bind exact 25 frozen C-API symbols (plus optional Track-6 OOM cb); fail-closed if required symbol is absent."""
     missing = [name for name, _, _ in _CAPI_SIGNATURES if not hasattr(lib, name)]
     if missing:
         raise RuntimeError(
@@ -117,6 +181,7 @@ def _bind(lib: Any) -> Any:
         fn = getattr(lib, name)
         fn.restype = restype
         fn.argtypes = argtypes
+    _register_host_oom_reclaim_cb(lib)
     return lib
 
 

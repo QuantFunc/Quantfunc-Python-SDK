@@ -482,7 +482,10 @@ class SolConfig:
             and eff_last_steps_dense > 0
         ):
             first_dense = 0 if self.first_steps_dense is None else int(self.first_steps_dense)
-            avail = max(0, steps - first_dense - _MIN_SPARSE_STEPS_BEFORE_TAIL)
+            if steps in (3, 4, 5):
+                avail = max(0, steps - first_dense - 1)
+            else:
+                avail = max(0, steps - first_dense - _MIN_SPARSE_STEPS_BEFORE_TAIL)
             eff_last_steps_dense = min(eff_last_steps_dense, avail)
 
         if self.top_p is not None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import os
 import stat
 import struct
@@ -1924,7 +1925,7 @@ def test_official_comfy_quant_file_hints_and_negatives() -> None:
 
 def test_sol_total_steps_tail_clamp_and_short_schedule(monkeypatch: pytest.MonkeyPatch) -> None:
     sol._reset_no_sigmas_warning()
-    step_cases: tuple[int | None, ...] = (4, 5, 6, 7, 8, 20, 0, None)
+    step_cases: tuple[int | None, ...] = (1, 2, 3, 4, 5, 6, 7, 8, 20, 0, None)
 
     for prof in ("off", "balanced", "quality", "fast"):
         cfg = sol.SolConfig.from_profile(prof)
@@ -1941,6 +1942,8 @@ def test_sol_total_steps_tail_clamp_and_short_schedule(monkeypatch: pytest.Monke
                 expected_last = 0
             elif eff_steps is None:
                 expected_last = 1
+            elif eff_steps in (3, 4, 5):
+                expected_last = min(1, max(0, eff_steps - 1 - 1))
             else:
                 expected_last = min(1, max(0, eff_steps - 1 - 4))
             assert wire["last_steps_dense"] == expected_last
@@ -1949,9 +1952,17 @@ def test_sol_total_steps_tail_clamp_and_short_schedule(monkeypatch: pytest.Monke
             else:
                 assert "plan_interval" not in wire
 
-    # Specific key boundary assertions
-    w5 = sol.SolConfig.from_profile("balanced").to_native(total_steps=5)
-    assert w5 is not None and w5["last_steps_dense"] == 0 and w5["plan_interval"] == 1
+    # Specific key boundary assertions (Track 6 F5: steps in {3, 4, 5} restore last_steps_dense == 1)
+    for tiny_s in (1, 2):
+        w_tiny = sol.SolConfig.from_profile("balanced").to_native(total_steps=tiny_s)
+        assert w_tiny is not None and w_tiny["last_steps_dense"] == 0 and w_tiny["plan_interval"] == 1
+    for short_s in (3, 4, 5):
+        w_bal = sol.SolConfig.from_profile("balanced").to_native(total_steps=short_s)
+        w_qual = sol.SolConfig.from_profile("quality").to_native(total_steps=short_s)
+        w_fast = sol.SolConfig.from_profile("fast").to_native(total_steps=short_s)
+        assert w_bal is not None and w_bal["last_steps_dense"] == 1 and w_bal["plan_interval"] == 1
+        assert w_qual is not None and w_qual["last_steps_dense"] == 1 and w_qual["plan_interval"] == 1
+        assert w_fast is not None and w_fast["last_steps_dense"] == 0 and w_fast["plan_interval"] == 1
     w6 = sol.SolConfig.from_profile("balanced").to_native(total_steps=6)
     assert w6 is not None and w6["last_steps_dense"] == 1 and w6["plan_interval"] == 1
     w7 = sol.SolConfig.from_profile("balanced").to_native(total_steps=7)
@@ -1961,9 +1972,11 @@ def test_sol_total_steps_tail_clamp_and_short_schedule(monkeypatch: pytest.Monke
     explicit_pi = sol.SolConfig.from_profile("balanced", plan_interval=2).to_native(total_steps=4)
     assert explicit_pi is not None and explicit_pi["plan_interval"] == 2
 
-    # Explicit last_steps_dense=2 on profile gets clamped cleanly, explicit None is preserved
+    # Explicit last_steps_dense=2 on profile gets clamped cleanly across {3,4,5,6,8}, explicit None preserved
     q_custom_tail = sol.SolConfig.from_profile("quality", last_steps_dense=2)
-    assert q_custom_tail.to_native(total_steps=5)["last_steps_dense"] == 0  # type: ignore[index]
+    assert q_custom_tail.to_native(total_steps=3)["last_steps_dense"] == 1  # type: ignore[index]
+    assert q_custom_tail.to_native(total_steps=4)["last_steps_dense"] == 2  # type: ignore[index]
+    assert q_custom_tail.to_native(total_steps=5)["last_steps_dense"] == 2  # type: ignore[index]
     assert q_custom_tail.to_native(total_steps=6)["last_steps_dense"] == 1  # type: ignore[index]
     assert q_custom_tail.to_native(total_steps=8)["last_steps_dense"] == 2  # type: ignore[index]
 
@@ -1977,7 +1990,7 @@ def test_sol_total_steps_tail_clamp_and_short_schedule(monkeypatch: pytest.Monke
 
     # Explicit first_steps_dense=None uses 0 for tail clamp calculation
     none_first = sol.SolConfig.from_profile("balanced", first_steps_dense=None, last_steps_dense=2)
-    assert none_first.to_native(total_steps=5)["last_steps_dense"] == 1  # type: ignore[index]
+    assert none_first.to_native(total_steps=5)["last_steps_dense"] == 2  # type: ignore[index]
 
     # Non-profile SolConfig does NOT clamp tail, but still adds plan_interval=1 on steps <= 6
     non_prof = sol.SolConfig(enabled=True, window_enabled=False, last_steps_dense=2)
@@ -1995,6 +2008,32 @@ def test_sol_total_steps_tail_clamp_and_short_schedule(monkeypatch: pytest.Monke
     mut_short = sol.SolConfig.from_profile("balanced").to_native(total_steps=6)
     with pytest.raises(AssertionError):
         assert mut_short is not None and mut_short.get("plan_interval") == 1
+
+    # Mutation M13 (Track 6 F5): bumping _MIN_SPARSE_STEPS_BEFORE_TAIL or breaking (3,4,5) tail formula turns assertions RED
+    monkeypatch.setattr(sol, "_MIN_SPARSE_STEPS_BEFORE_TAIL", 6)
+    with pytest.raises(AssertionError):
+        # 6 steps no longer recovers tail == 1 when min sparse steps raised to 6
+        assert sol.SolConfig.from_profile("balanced").to_native(total_steps=6)["last_steps_dense"] == 1  # type: ignore[index]
+    monkeypatch.undo()
+    # Direct source mutation arm: replacing `if steps in (3, 4, 5):` with old universal subtraction fails 3-step balanced
+    import inspect as _inspect
+
+    sol_src = _inspect.getsource(sol.SolConfig.to_native)
+    assert "steps in (3, 4, 5)" in sol_src
+    mut_src = sol_src.replace("if steps in (3, 4, 5):", "if False:")
+    ns: dict[str, Any] = {
+        "SolConfig": sol.SolConfig,
+        "_MIN_SPARSE_STEPS_BEFORE_TAIL": sol._MIN_SPARSE_STEPS_BEFORE_TAIL,
+        "_SHORT_SCHEDULE_MAX_STEPS": sol._SHORT_SCHEDULE_MAX_STEPS,
+        "_require_int": sol._require_int,
+        "_warn_no_sigmas_once": lambda: None,
+        "percent_to_sigma": sol.percent_to_sigma,
+    }
+    exec("import math\n" + mut_src.lstrip(), ns)
+    mut_fn = ns["to_native"]
+    mut_3 = mut_fn(sol.SolConfig.from_profile("balanced"), total_steps=3)
+    with pytest.raises(AssertionError):
+        assert mut_3["last_steps_dense"] == 1
 
 
 def test_sol_total_steps_rejects_invalid() -> None:
@@ -2141,3 +2180,302 @@ def test_attention_backend_qfa_alias(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delitem(config._ATTENTION_BACKEND_ALIASES, "qfa")
     with pytest.raises((AssertionError, ValueError)):
         assert config.normalize_attention_backend("qfa") == "int8"
+
+
+# ── Track 6 U4 & F4c: Pre-session CUDA empty_cache + Safe LoRA preflight ───
+
+
+def test_u4_pre_session_soft_empty_torch_cache_and_zero_torch(
+    fake_qf_lib: FakeQFLib,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import torch
+
+    assert session._TORCH_CACHE_SOFT_EMPTY_MIN_BYTES == (256 << 20)
+
+    # _normalize_cuda_device rejects bool, negative int, and CPU devices
+    assert session._normalize_cuda_device(None) is None
+    assert session._normalize_cuda_device(True) is None
+    assert session._normalize_cuda_device(False) is None
+    assert session._normalize_cuda_device(-1) is None
+    assert session._normalize_cuda_device(0) == 0
+    assert session._normalize_cuda_device(2) == 2
+    assert session._normalize_cuda_device(torch.device("cpu")) is None
+    assert session._normalize_cuda_device(torch.device("cuda:1")) == torch.device("cuda:1")
+
+    # Isolated subprocess verifies quantfunc.core.session has zero top-level torch import
+    repo_root = Path(__file__).resolve().parent.parent
+    probe = "import sys; sys.modules['torch'] = None; import quantfunc.core.session; assert sys.modules.get('torch') is None"
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(repo_root) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    proc = subprocess.run([sys.executable, "-c", probe], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"STDERR:\n{proc.stderr}"
+
+    events: list[str] = []
+    seen_devs: list[Any] = []
+    mem_state = {"reserved": (512 << 20), "allocated": (256 << 20), "avail": True}
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: mem_state["avail"])
+    monkeypatch.setattr(
+        torch.cuda,
+        "memory_reserved",
+        lambda *a: (seen_devs.append(("r", a)), mem_state["reserved"])[1],
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "memory_allocated",
+        lambda *a: (seen_devs.append(("a", a)), mem_state["allocated"])[1],
+    )
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: events.append("empty_cache"))
+
+    eng = QFEngineHandle.create(fake_qf_lib, "/fake/m.safetensors", {"model_arch": "krea2"})
+    orig_session_begin = eng.session_begin
+
+    def _spy_begin(*args: Any, **kwargs: Any) -> Any:
+        events.append("session_begin")
+        return orig_session_begin(*args, **kwargs)
+
+    monkeypatch.setattr(eng, "session_begin", _spy_begin)
+    try:
+        # 1. Exact >= 256 MiB slack triggers empty_cache BEFORE session_begin on SamplingSession
+        with session.SamplingSession(
+            eng,
+            width=512,
+            height=512,
+            num_steps=4,
+            max_context_dims=(1, 16, 64),
+            cond_dtype=QF_DTYPE_BF16,
+        ):
+            assert events == ["empty_cache", "session_begin"]
+            assert seen_devs == [("r", (0,)), ("a", (0,))]
+
+        # 2. 256 MiB - 1 byte does NOT trigger empty_cache!
+        events.clear()
+        mem_state["reserved"] = (512 << 20) - 1
+        mem_state["allocated"] = (256 << 20)
+        with session.SamplingSession(
+            eng,
+            width=512,
+            height=512,
+            num_steps=4,
+            max_context_dims=(1, 16, 64),
+            cond_dtype=QF_DTYPE_BF16,
+        ):
+            assert events == ["session_begin"]
+
+        # 3. AutoSessionTracker triggers empty_cache on session open ONLY (never per-step)
+        events.clear()
+        mem_state["reserved"] = (600 << 20)
+        mem_state["allocated"] = (200 << 20)
+        tracker = session.AutoSessionTracker(eng, default_steps=3)
+        tracker.prepare_step(
+            width=512,
+            height=512,
+            sigma=1.0,
+            max_context_dims=(1, 16, 64),
+            cond_dtype=QF_DTYPE_BF16,
+            options={},
+            geometry_key="g1",
+            ctx_identity="c1",
+        )
+        tracker.prepare_step(
+            width=512,
+            height=512,
+            sigma=0.5,
+            max_context_dims=(1, 16, 64),
+            cond_dtype=QF_DTYPE_BF16,
+            options={},
+            geometry_key="g1",
+            ctx_identity="c1",
+        )
+        assert events == ["empty_cache", "session_begin"]
+        tracker.close_if_open()
+
+        # 4. dev=None no-arg branch + CUDA unavailable / query error clean degradation
+        seen_devs.clear()
+        events.clear()
+        mem_state["avail"] = True
+        mem_state["reserved"] = (512 << 20)
+        mem_state["allocated"] = (256 << 20)
+        assert session._maybe_soft_empty_torch_cache(None) is True
+        assert seen_devs == [("r", ()), ("a", ())]
+        assert events == ["empty_cache"]
+
+        events.clear()
+        mem_state["avail"] = False
+        assert session._maybe_soft_empty_torch_cache(0) is False
+        mem_state["avail"] = True
+        monkeypatch.setattr(torch.cuda, "empty_cache", lambda: (_ for _ in ()).throw(RuntimeError("cache err")))
+        assert session._maybe_soft_empty_torch_cache(0) is False
+
+        # Mutation M_U4: with working empty_cache and exact 256 MiB slack, baseline is True;
+        # raising threshold to (256 MiB + 1) or 512 MiB kills exact boundary trim -> RED
+        monkeypatch.setattr(torch.cuda, "empty_cache", lambda: events.append("empty_cache"))
+        mem_state["reserved"] = (512 << 20)
+        mem_state["allocated"] = (256 << 20)
+        events.clear()
+        assert session._maybe_soft_empty_torch_cache(0) is True
+        assert events == ["empty_cache"]
+
+        events.clear()
+        monkeypatch.setattr(session, "_TORCH_CACHE_SOFT_EMPTY_MIN_BYTES", (256 << 20) + 1)
+        with pytest.raises(AssertionError):
+            assert session._maybe_soft_empty_torch_cache(0) is True
+        assert events == []
+
+        monkeypatch.setattr(session, "_TORCH_CACHE_SOFT_EMPTY_MIN_BYTES", 512 << 20)
+        with pytest.raises(AssertionError):
+            assert session._maybe_soft_empty_torch_cache(0) is True
+        assert events == []
+    finally:
+        eng.destroy()
+
+
+def test_f4c_lora_safe_header_preflight_bounds_and_malformed_guards(
+    fake_qf_lib: FakeQFLib,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    assert lora._MAX_HEADER_BYTES == 128 * 1024 * 1024
+
+    # 1. File < 8 bytes, oversized > 128 MiB header, header len > st_size - 8, non-dict JSON, bad __metadata__
+    tiny = tmp_path / "tiny.safetensors"
+    tiny.write_bytes(b"1234")
+    with pytest.raises(ValueError, match="too small"):
+        lora._read_safetensors_header(str(tiny))
+
+    oversized_claim = tmp_path / "oversized_claim.safetensors"
+    oversized_claim.write_bytes(struct.pack("<Q", lora._MAX_HEADER_BYTES + 1) + b"{}")
+    with pytest.raises(ValueError, match="Implausible safetensors header size"):
+        lora._read_safetensors_header(str(oversized_claim))
+
+    trunc_fstat = tmp_path / "trunc_fstat.safetensors"
+    trunc_fstat.write_bytes(struct.pack("<Q", 512) + b'{"a":1}')
+    with pytest.raises(ValueError, match="exceeds file size"):
+        lora._read_safetensors_header(str(trunc_fstat))
+
+    non_dict = tmp_path / "non_dict.safetensors"
+    payload = b"[1, 2, 3]"
+    non_dict.write_bytes(struct.pack("<Q", len(payload)) + payload)
+    with pytest.raises(ValueError, match="JSON object"):
+        lora._read_safetensors_header(str(non_dict))
+
+    bad_meta = tmp_path / "bad_meta.safetensors"
+    meta_bytes = json.dumps({"__metadata__": {"rank": 16}}).encode("utf-8")
+    bad_meta.write_bytes(struct.pack("<Q", len(meta_bytes)) + meta_bytes)
+    with pytest.raises(ValueError, match="dict\\[str, str\\]"):
+        lora._read_safetensors_header(str(bad_meta))
+
+    # 2. Dangling symlink, missing file, and all malformed files NEVER crash preflight_lora_compatibility!
+    dangling = tmp_path / "dangling.safetensors"
+    dangling.symlink_to(tmp_path / "nonexistent_target.safetensors")
+
+    raw = struct.pack("<4f", 1.0, 2.0, 3.0, 4.0)
+    mismatch_lora = _write_synthetic_safetensors(
+        tmp_path / "other_family_lora.safetensors",
+        {"transformer_blocks.0.attn.to_q.lora_A.weight": ("F32", [2, 2], raw)},
+        metadata={"base_model": "arch_alpha_v1"},
+    )
+    policy = lora.LoRACompatibilityPolicy(
+        model_family="arch_beta",
+        model_name="beta_v1",
+        family_aliases={"arch_alpha": ("arch_alpha",), "arch_beta": ("arch_beta",)},
+    )
+
+    with caplog.at_level(logging.WARNING):
+        for bad_path in (tiny, oversized_claim, trunc_fstat, non_dict, bad_meta, dangling, tmp_path / "missing.safetensors"):
+            warns = lora.preflight_lora_compatibility(bad_path, policy=policy)
+            assert len(warns) == 1 and "skipped" in warns[0]
+        family_warns = lora.preflight_lora_compatibility(mismatch_lora, policy=policy)
+        assert len(family_warns) == 1 and "family mismatch" in family_warns[0]
+
+    # Unreadable PermissionError never crashes preflight
+    with monkeypatch.context() as mp:
+        mp.setattr(lora, "_read_safetensors_header", lambda _p: (_ for _ in ()).throw(PermissionError("denied")))
+        perm_warns = lora.preflight_lora_compatibility(mismatch_lora, policy=policy)
+        assert len(perm_warns) == 1 and "denied" in perm_warns[0]
+
+    # Matching metadata produces zero warnings
+    ok_lora = _write_synthetic_safetensors(
+        tmp_path / "matching_lora.safetensors",
+        {"transformer_blocks.0.attn.to_q.lora_A.weight": ("F32", [2, 2], raw)},
+        metadata={"base_model": "arch_beta_base"},
+    )
+    assert lora.preflight_lora_compatibility(ok_lora, policy=policy) == []
+
+    # Mutation M_F4c: raising cap back to 512 MiB would let a 200 MiB header claim pass size cap -> RED
+    claim_200m = tmp_path / "claim_200m.safetensors"
+    claim_200m.write_bytes(struct.pack("<Q", 200 * 1024 * 1024) + b"{}")
+    with pytest.raises(ValueError, match="Implausible safetensors header size"):
+        lora._read_safetensors_header(str(claim_200m))
+    with monkeypatch.context() as mp:
+        mp.setattr(lora, "_MAX_HEADER_BYTES", 512 * 1024 * 1024)
+        with pytest.raises(ValueError, match="exceeds file size"):  # no longer rejected at size cap!
+            lora._read_safetensors_header(str(claim_200m))
+
+    # 3. CR closures: dead symbol removed, FIFO non-blocking guard, direct metadata=, load_lora policy forwarding, strict_registry block
+    assert not hasattr(lora, "read_lora_header_safe")
+    assert "read_lora_header_safe" not in lora.__all__
+
+    # Direct metadata= valid & invalid paths (bypassing disk file read)
+    direct_warns = lora.preflight_lora_compatibility(
+        tmp_path / "does_not_exist.safetensors",
+        policy=policy,
+        metadata={"base_model": "arch_alpha_v2"},
+    )
+    assert len(direct_warns) == 1 and "family mismatch" in direct_warns[0]
+    direct_bad_meta = lora.preflight_lora_compatibility(
+        tmp_path / "does_not_exist.safetensors",
+        policy=policy,
+        metadata={"rank": 16},  # type: ignore[dict-item]
+    )
+    assert len(direct_bad_meta) == 1 and "skipped" in direct_bad_meta[0]
+
+    # FIFO / named pipe returns immediately without blocking (os.O_NONBLOCK + fstat S_ISREG)
+    if hasattr(os, "mkfifo"):
+        fifo_path = tmp_path / "blocking_pipe.safetensors"
+        os.mkfifo(fifo_path)
+        with pytest.raises(ValueError, match="not a regular file"):
+            lora._read_safetensors_header(str(fifo_path))
+        fifo_warns = lora.preflight_lora_compatibility(fifo_path, policy=policy)
+        assert len(fifo_warns) == 1 and "not a regular file" in fifo_warns[0]
+
+    # LoRAManager.load_lora forwards compatibility_policy identically to set_loras; strict_registry safely warns
+    eng_lora = QFEngineHandle.create(fake_qf_lib, "/fake/lora_host.safetensors", {"model_arch": "krea2"})
+    try:
+        mgr = lora.LoRAManager(eng_lora, compatibility_policy=None)
+        override_policy = lora.LoRACompatibilityPolicy(
+            model_family="arch_beta",
+            model_name="beta_v1",
+            family_aliases={"arch_alpha": ("arch_alpha",), "arch_beta": ("arch_beta",)},
+        )
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            mgr.load_lora(mismatch_lora, scale=0.8, compatibility_policy=override_policy)
+        load_warnings = [r.message for r in caplog.records if "family mismatch" in r.message]
+        assert len(load_warnings) == 1
+
+        mgr2 = lora.LoRAManager(eng_lora, compatibility_policy=None)
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            mgr2.set_loras([lora.LoRAEntry(path=str(mismatch_lora), scale=0.7)], compatibility_policy=override_policy)
+        set_warnings = [r.message for r in caplog.records if "family mismatch" in r.message]
+        assert len(set_warnings) == 1
+        assert load_warnings[0] == set_warnings[0]
+
+        if hasattr(os, "mkfifo"):
+            fifo_mgr_warns = mgr.preflight_lora(tmp_path / "blocking_pipe.safetensors", compatibility_policy=override_policy)
+            assert len(fifo_mgr_warns) == 1 and "not a regular file" in fifo_mgr_warns[0]
+
+        mgr_strict = lora.LoRAManager(
+            eng_lora,
+            lora_registry={"ok": str(ok_lora)},
+            allowed_lora_roots=[str(tmp_path)],
+            strict_registry=True,
+            compatibility_policy=override_policy,
+        )
+        strict_warns = mgr_strict.preflight_lora(mismatch_lora)
+        assert len(strict_warns) == 1 and "skipped" in strict_warns[0]
+    finally:
+        eng_lora.destroy()

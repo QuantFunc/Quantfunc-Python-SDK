@@ -32,7 +32,13 @@ from quantfunc.core.config import (
     normalize_attention_backend,
     resolve_auth,
 )
-from quantfunc.core.lora import LoRAEntry, LoRAManager, normalize_lora_entries
+from quantfunc.core.lora import (
+    LoRACompatibilityPolicy,
+    LoRAEntry,
+    LoRAManager,
+    LoRATrunkMismatchRule,
+    normalize_lora_entries,
+)
 from quantfunc.core.registry import get_model_spec
 from quantfunc.core.session import (
     DEFAULT_AUTO_SESSION_MAX_STEPS,
@@ -184,6 +190,59 @@ def _extract_execution_device(hook: Any, seen: set[int]) -> torch.device | None:
     return None
 
 
+_LORA_FAMILY_ALIASES: dict[str, tuple[str, ...]] = {
+    "minimax_h3": ("minimax-h3", "minimax_h3", "minimaxh3"),
+    "ltx25": ("ltx25", "ltx-2.5", "ltx_2_5", "ltx2", "ltx-2", "ltx_2", "ltxv"),
+    "qwenimage21": ("qwen-image", "qwen_image", "qwenimage"),
+    "krea2": ("krea2", "krea-2", "krea_2"),
+}
+
+_H3_LORA_TRUNK_RULES: tuple[LoRATrunkMismatchRule, ...] = (
+    LoRATrunkMismatchRule(
+        lora_tokens=("ref2va", "ref2av", "transformer_ref"),
+        exclude_lora_tokens=("fl2va", "fl2av", "fl2v_"),
+        base_tokens=("fl2va", "fl2av"),
+        exclude_base_tokens=("ref2va", "ref2av"),
+        warning_detail="LoRA targets Ref2VA trunk, but base transformer is FL2VA; output quality may degrade.",
+    ),
+    LoRATrunkMismatchRule(
+        lora_tokens=("fl2va", "fl2av", "fl2v_"),
+        exclude_lora_tokens=("ref2va", "ref2av", "transformer_ref"),
+        base_tokens=("ref2va", "ref2av"),
+        exclude_base_tokens=("fl2va", "fl2av"),
+        warning_detail="LoRA targets FL2VA trunk, but base transformer is Ref2VA; output quality may degrade.",
+    ),
+    LoRATrunkMismatchRule(
+        lora_tokens=("flex_ref2av", "flex_fl2av", "flex_ref2va", "flex_fl2va"),
+        base_tokens=("4step", "8step", "turbo", "r128"),
+        warning_detail="Flex LoRA targets an un-distilled base checkpoint, but base transformer appears distilled.",
+    ),
+)
+
+
+def _build_lora_compatibility_policy(
+    model_arch: str,
+    weights_path: str | os.PathLike[str] | None,
+) -> LoRACompatibilityPolicy:
+    base_name = os.path.basename(os.fspath(weights_path)) if weights_path else ""
+    return LoRACompatibilityPolicy(
+        model_family=str(model_arch or "").strip().lower(),
+        model_name=base_name,
+        family_aliases=_LORA_FAMILY_ALIASES,
+        trunk_meta_keys=(
+            "source_file",
+            "ss_h3_training_mode",
+            "ss_sd_model_name",
+            "base_model",
+            "qf_lora_trunk",
+            "trunk",
+        ),
+        trunk_target_family="minimax_h3",
+        trunk_family_match_tokens=("fl2va", "ref2va", "fl2av", "ref2av"),
+        trunk_rules=_H3_LORA_TRUNK_RULES,
+    )
+
+
 def _parse_to_args(*args: Any, **kwargs: Any) -> tuple[torch.device | None, torch.dtype | None]:
     """Parse PyTorch Module.to(*args, **kwargs) into (device, dtype)."""
     try:
@@ -267,9 +326,12 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         self._auth_config: AuthConfig | None = auth_config
         self._extra_create_config: dict[str, Any] = dict(extra_create_config or {})
 
+        eff_arch = self._engine_config.model_arch or self.model_arch
         self._lora_manager: LoRAManager = LoRAManager(
             self._handle,
+            model_path=self._weights_path,
             on_before_rebind=self._end_session_if_open,
+            compatibility_policy=_build_lora_compatibility_policy(eff_arch, self._weights_path),
         )
 
         self._default_steps: int = int(DEFAULT_AUTO_SESSION_MAX_STEPS)
@@ -638,6 +700,7 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         saved_registry = old_lora_mgr.lora_registry
         saved_roots = old_lora_mgr.allowed_lora_roots
         saved_strict = old_lora_mgr.strict_registry
+        saved_policy = old_lora_mgr._compatibility_policy
         if self._lib is None or not self._weights_path:
             raise RuntimeError(
                 "Cannot migrate transformer to another GPU without native library and weights_path"
@@ -670,10 +733,12 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         self._lora_manager = LoRAManager(
             new_handle,
             cache_dir=saved_cache_dir,
+            model_path=self._weights_path,
             lora_registry=saved_registry,
             allowed_lora_roots=saved_roots,
             strict_registry=saved_strict,
             on_before_rebind=self._end_session_if_open,
+            compatibility_policy=saved_policy,
         )
         self._session_tracker = AutoSessionTracker(
             new_handle,
@@ -791,6 +856,10 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
     def unload_loras(self, *, force: bool = False) -> None:
         """Clear all active LoRA adapters by sending [] to the engine (O(1) no-op when already empty)."""
         self._lora_manager.unload_loras(force=force)
+
+    def preflight_lora(self, path: str | os.PathLike[str]) -> list[str]:
+        """Safely preflight a LoRA header against this transformer's family/trunk policy without crashing."""
+        return self._lora_manager.preflight_lora(path)
 
     def load_lora_adapter(self, *args: Any, **kwargs: Any) -> None:
         """Unsupported diffusers PEFT entrypoint; directs users to native load_lora()."""

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from quantfunc.sampling.bundle import LatentBundle
 from quantfunc.sampling.lcm import FlowMatchLCMScheduler, use_lcm_scheduler
-from quantfunc.sampling.postprocess import apply_image_cas
+from quantfunc.sampling.postprocess import apply_image_cas, resolve_cas_strength
 from quantfunc.sampling.renoise import FlowMatchRenoise
 from quantfunc.sampling.res_multistep import (
     FlowMatchResMultistepScheduler,
@@ -39,6 +39,7 @@ __all__ = [
     "bypass_explicit_sigma_shift",
     "denoise_sigmas",
     "interpolate_anchor_sigmas",
+    "resolve_cas_strength",
     "run_stages",
     "split_sigmas",
     "use_lcm_scheduler",

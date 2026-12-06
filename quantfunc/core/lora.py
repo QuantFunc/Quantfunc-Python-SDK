@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -14,12 +15,13 @@ import secrets
 import stat
 import struct
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from .config import default_cache_dir
 
-_MAX_HEADER_BYTES = 512 * 1024 * 1024
+_MAX_HEADER_BYTES = 128 * 1024 * 1024
+logger = logging.getLogger(__name__)
 
 # Multi-token module names whose internal underscores must survive Kohya dot->underscore flattening.
 _PROTECTED_TOKENS = sorted(
@@ -306,39 +308,169 @@ def resolve_lora_path(
     return real_path
 
 
-def _read_safetensors_header(path: str) -> dict[str, Any]:
-    with open(path, "rb") as fh:
+def _validate_header_metadata(raw_meta: Any, path: str) -> dict[str, str]:
+    if raw_meta is None:
+        return {}
+    if isinstance(raw_meta, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in raw_meta.items()):
+        return raw_meta
+    raise ValueError(f"Safetensors __metadata__ in {path!r} must be a dict[str, str]")
+
+
+def _read_safetensors_core(path: str, *, read_blob: bool = False) -> tuple[dict[str, Any], dict[str, str], bytes]:
+    max_bytes = globals().get("_MAX_HEADER_BYTES", 128 * 1024 * 1024)
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Safetensors path is not a regular file: {path!r}")
+        if st.st_size < 8:
+            raise ValueError(f"File too small for safetensors header in {path!r} ({st.st_size} bytes)")
+        fh = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with fh:
         raw_len = fh.read(8)
-        if len(raw_len) < 8:
+        if len(raw_len) != 8:
             raise ValueError(f"Truncated safetensors header in {path!r}")
         n = struct.unpack("<Q", raw_len)[0]
-        if n == 0 or n > _MAX_HEADER_BYTES:
+        if n == 0 or n > max_bytes:
             raise ValueError(f"Implausible safetensors header size {n} in {path!r}")
+        if n > st.st_size - 8:
+            raise ValueError(f"Safetensors header length {n} exceeds file size {st.st_size} in {path!r}")
         raw_hdr = fh.read(n)
-        if len(raw_hdr) < n:
-            raise ValueError(f"Truncated safetensors header JSON in {path!r}")
+        if len(raw_hdr) != n:
+            raise ValueError(f"Truncated safetensors header JSON in {path!r} (read {len(raw_hdr)} of {n} bytes)")
+        blob = fh.read() if read_blob else b""
     hdr = json.loads(raw_hdr.decode("utf-8"))
     if not isinstance(hdr, dict):
-        raise ValueError(f"Safetensors header in {path!r} must be a JSON object")
+        raise ValueError(f"Safetensors header in {path!r} must be a JSON object, got {type(hdr).__name__}")
+    meta = _validate_header_metadata(hdr.get("__metadata__"), path)
+    return hdr, meta, blob
+
+
+def _read_safetensors_header(path: str) -> dict[str, Any]:
+    hdr, _meta, _blob = _read_safetensors_core(path, read_blob=False)
     return hdr
 
 
 def _read_safetensors(path: str) -> tuple[dict[str, Any], bytes]:
-    with open(path, "rb") as fh:
-        raw_len = fh.read(8)
-        if len(raw_len) < 8:
-            raise ValueError(f"Truncated safetensors header in {path!r}")
-        n = struct.unpack("<Q", raw_len)[0]
-        if n == 0 or n > _MAX_HEADER_BYTES:
-            raise ValueError(f"Implausible safetensors header size {n} in {path!r}")
-        raw_hdr = fh.read(n)
-        if len(raw_hdr) < n:
-            raise ValueError(f"Truncated safetensors header JSON in {path!r}")
-        hdr = json.loads(raw_hdr.decode("utf-8"))
-        if not isinstance(hdr, dict):
-            raise ValueError(f"Safetensors header in {path!r} must be a JSON object")
-        blob = fh.read()
+    hdr, _meta, blob = _read_safetensors_core(path, read_blob=True)
     return hdr, blob
+
+
+@dataclass(frozen=True)
+class LoRATrunkMismatchRule:
+    """Data-driven trunk/variant mismatch detection rule supplied by model adapters."""
+
+    lora_tokens: tuple[str, ...]
+    base_tokens: tuple[str, ...]
+    warning_detail: str
+    exclude_lora_tokens: tuple[str, ...] = ()
+    exclude_base_tokens: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class LoRACompatibilityPolicy:
+    """Model-agnostic descriptor for non-crashing LoRA header preflight compatibility checks."""
+
+    model_family: str = ""
+    model_name: str = ""
+    family_aliases: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    family_meta_keys: tuple[str, ...] = (
+        "ss_base_model_version",
+        "base_model",
+        "target_format",
+        "modelspec.architecture",
+    )
+    trunk_meta_keys: tuple[str, ...] = (
+        "source_file",
+        "ss_sd_model_name",
+        "base_model",
+        "trunk",
+    )
+    trunk_target_family: str = ""
+    trunk_family_match_tokens: tuple[str, ...] = ()
+    trunk_rules: tuple[LoRATrunkMismatchRule, ...] = ()
+
+
+def preflight_lora_compatibility(
+    path: str | os.PathLike[str],
+    *,
+    policy: LoRACompatibilityPolicy | None = None,
+    metadata: Mapping[str, str] | None = None,
+    log: logging.Logger | None = None,
+) -> list[str]:
+    """Safely preflight a LoRA header and emit clear warnings on malformed headers or family/trunk mismatches."""
+    lg = log if log is not None else logger
+    path_str = os.fspath(path)
+    bname = os.path.basename(path_str)
+    warnings_out: list[str] = []
+
+    def _warn(msg: str, *args: Any) -> None:
+        formatted = msg % args if args else msg
+        warnings_out.append(formatted)
+        if lg is not None:
+            lg.warning(formatted)
+
+    meta: dict[str, str]
+    if metadata is not None:
+        try:
+            meta = _validate_header_metadata(dict(metadata), path_str)
+        except Exception as exc:  # noqa: BLE001
+            _warn("[quantfunc] LoRA header preflight skipped for '%s': %s", bname, exc)
+            return warnings_out
+    else:
+        try:
+            hdr = _read_safetensors_header(path_str)
+            meta = _validate_header_metadata(hdr.get("__metadata__"), path_str)
+        except Exception as exc:  # noqa: BLE001
+            _warn("[quantfunc] LoRA header preflight skipped for '%s': %s", bname, exc)
+            return warnings_out
+
+    if policy is None:
+        return warnings_out
+
+    model_family = str(policy.model_family or "").strip().lower()
+    model_name = str(policy.model_name or "").strip().lower()
+    if policy.family_aliases:
+        family_fields = " ".join(str(meta.get(k, "")) for k in policy.family_meta_keys).lower()
+        lora_families = {
+            fam
+            for fam, tokens in policy.family_aliases.items()
+            if any(tok.lower() in family_fields for tok in tokens)
+        }
+        if model_family and lora_families and model_family not in lora_families:
+            _warn(
+                "[quantfunc] LoRA model family mismatch: '%s' metadata targets %s, but base model family is '%s'.",
+                bname,
+                "/".join(sorted(lora_families)),
+                model_family,
+            )
+
+    trunk_applies = bool(policy.trunk_rules) and (
+        (bool(policy.trunk_target_family) and model_family == policy.trunk_target_family.lower())
+        or any(tok.lower() in model_name for tok in policy.trunk_family_match_tokens)
+    )
+    if trunk_applies:
+        trunk_fields = " ".join(
+            (*(str(meta.get(k, "")) for k in policy.trunk_meta_keys), bname)
+        ).lower()
+        for rule in policy.trunk_rules:
+            lora_match = any(tok.lower() in trunk_fields for tok in rule.lora_tokens)
+            lora_excluded = any(tok.lower() in trunk_fields for tok in rule.exclude_lora_tokens)
+            base_match = any(tok.lower() in model_name for tok in rule.base_tokens)
+            base_excluded = any(tok.lower() in model_name for tok in rule.exclude_base_tokens)
+            if lora_match and not lora_excluded and base_match and not base_excluded:
+                _warn(
+                    "[quantfunc] LoRA trunk mismatch for '%s' against base '%s': %s",
+                    bname,
+                    model_name or model_family,
+                    rule.warning_detail,
+                )
+
+    return warnings_out
 
 
 def _write_safetensors_atomic(
@@ -689,6 +821,7 @@ class LoRAManager:
         allowed_lora_roots: Sequence[str | os.PathLike[str]] | None = None,
         strict_registry: bool = False,
         on_before_rebind: Callable[[], Any] | None = None,
+        compatibility_policy: LoRACompatibilityPolicy | None = None,
     ) -> None:
         if not isinstance(strict_registry, bool):
             raise ValueError(f"strict_registry must be bool, got {strict_registry!r}")
@@ -703,6 +836,7 @@ class LoRAManager:
         self._allowed_lora_roots: tuple[str, ...] | None = _copy_allowed_roots(allowed_lora_roots)
         self._strict_registry: bool = strict_registry
         self._on_before_rebind: Callable[[], Any] | None = on_before_rebind
+        self._compatibility_policy: LoRACompatibilityPolicy | None = compatibility_policy
 
         self._active_loras: list[LoRAEntry] = []
         self._bound_stack_sig: tuple[tuple[str, int, int, int, float], ...] | None = ()
@@ -782,9 +916,13 @@ class LoRAManager:
         st: os.stat_result,
         model_path: str | None = None,
         force: bool = False,
+        compatibility_policy: LoRACompatibilityPolicy | None = None,
     ) -> str:
         hdr = _read_safetensors_header(abs_path)
-        meta = hdr.get("__metadata__", {})
+        meta = _validate_header_metadata(hdr.get("__metadata__"), abs_path)
+        eff_policy = compatibility_policy if compatibility_policy is not None else self._compatibility_policy
+        if eff_policy is not None:
+            preflight_lora_compatibility(raw_label, policy=eff_policy, metadata=meta)
         keys = [k for k in hdr if k != "__metadata__"]
 
         kind = unsupported_lora_kind(keys)
@@ -844,6 +982,7 @@ class LoRAManager:
         allowed_lora_roots: Sequence[str | os.PathLike[str]] | None = None,
         strict_registry: bool | None = None,
         force: bool = False,
+        compatibility_policy: LoRACompatibilityPolicy | None = None,
     ) -> list[LoRAEntry]:
         """Validate/convert entries with O(1) stat-cached no-op and apply via ``qf_xfm_set_loras``."""
         normalized = normalize_lora_entries(entries)
@@ -907,6 +1046,7 @@ class LoRAManager:
                     st=st,
                     model_path=eff_model_real or None,
                     force=force,
+                    compatibility_policy=compatibility_policy,
                 )
                 # Evict stale stat snapshots for the same (real_path, model_sig)
                 stale_keys = [
@@ -941,6 +1081,7 @@ class LoRAManager:
         allowed_lora_roots: Sequence[str | os.PathLike[str]] | None = None,
         strict_registry: bool | None = None,
         force: bool = False,
+        compatibility_policy: LoRACompatibilityPolicy | None = None,
     ) -> list[LoRAEntry]:
         """Hot-load a single LoRA adapter."""
         path_str = _require_nonempty_path_str(path, "LoRA path")
@@ -951,7 +1092,32 @@ class LoRAManager:
             allowed_lora_roots=allowed_lora_roots,
             strict_registry=strict_registry,
             force=force,
+            compatibility_policy=compatibility_policy,
         )
+
+    def preflight_lora(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        compatibility_policy: LoRACompatibilityPolicy | None = None,
+    ) -> list[str]:
+        """Non-crashing header preflight check (resolving registry aliases/symlinks safely when possible)."""
+        eff_policy = compatibility_policy if compatibility_policy is not None else self._compatibility_policy
+        raw_str = os.fspath(path)
+        target = raw_str
+        try:
+            target = resolve_lora_path(
+                raw_str,
+                lora_registry=self._lora_registry,
+                allowed_lora_roots=self._allowed_lora_roots,
+                strict_registry=self._strict_registry,
+            )
+        except Exception as exc:  # noqa: BLE001
+            bname = os.path.basename(raw_str)
+            msg = f"[quantfunc] LoRA header preflight skipped for '{bname}': {exc}"
+            logger.warning(msg)
+            return [msg]
+        return preflight_lora_compatibility(target, policy=eff_policy)
 
     def unload_loras(self, *, force: bool = False) -> None:
         """Close any active session and clear active LoRAs by sending ``[]`` (O(1) no-op when already empty)."""
@@ -972,8 +1138,11 @@ class LoRAManager:
 
 __all__ = [
     "LoRAEntry",
+    "LoRATrunkMismatchRule",
+    "LoRACompatibilityPolicy",
     "normalize_lora_entries",
     "resolve_lora_path",
+    "preflight_lora_compatibility",
     "detect_lora_format",
     "unsupported_lora_kind",
     "convert_lora_file",
