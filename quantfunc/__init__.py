@@ -81,6 +81,15 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "quantfunc.models.minimax_h3",
         "QuantFuncMiniMaxH3Transformer3DModel",
     ),
+    "QuantFuncMiniMaxH3VideoVAE": (
+        "quantfunc.models.minimax_h3_vae",
+        "QuantFuncMiniMaxH3VideoVAE",
+    ),
+    "detect_minimax_h3_vae_checkpoint": (
+        "quantfunc.models.minimax_h3_vae",
+        "detect_minimax_h3_vae_checkpoint",
+    ),
+    "H3VaeSpec": ("quantfunc.models.minimax_h3_vae", "H3VaeSpec"),
     "AutoQuantFuncTransformer": ("quantfunc.models.auto", "AutoQuantFuncTransformer"),
     # L3a: quantfunc.accelerate
     "attach_session_hooks": ("quantfunc.accelerate.hooks", "attach_session_hooks"),

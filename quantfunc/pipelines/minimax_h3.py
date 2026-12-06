@@ -121,6 +121,16 @@ def _coerce_channel_stat_vector(
     return torch.tensor(vals, dtype=torch.float32)
 
 
+def _uses_imagenet_pixel_norm(vae: Any) -> bool:
+    """Return True when ``vae`` (or its ``config``) declares ``pixel_norm_type == 'imagenet'``."""
+    raw = getattr(vae, "pixel_norm_type", None)
+    if raw is None:
+        vae_cfg = getattr(vae, "config", None)
+        if vae_cfg is not None:
+            raw = getattr(vae_cfg, "pixel_norm_type", None)
+    return isinstance(raw, str) and raw.strip().lower() == "imagenet"
+
+
 def encode_h3_image_latent(
     pipe_or_vae: Any,
     image: Any,
@@ -133,8 +143,11 @@ def encode_h3_image_latent(
     """Encode a ``PIL.Image`` or image path into a normalized MiniMax-H3 video VAE latent.
 
     Fails closed with ``RuntimeError`` when no loaded VAE with ``encode()`` is
-    available. Supports both 24-channel ``latents_mean``/``latents_std`` and
-    scalar ``shift_factor``/``scaling_factor`` VAE normalization conventions.
+    available. Automatically applies ImageNet pixel normalization when the VAE
+    declares ``pixel_norm_type == "imagenet"`` (e.g., ``QuantFuncMiniMaxH3VideoVAE``
+    and ``AutoencoderKLMiniMaxH3``), while preserving ``[-1, 1]`` normalization for
+    legacy VAE wrappers. Supports both 24-channel ``latents_mean``/``latents_std``
+    and scalar ``shift_factor``/``scaling_factor`` latent normalization conventions.
     """
     for axis, val in (("width", width), ("height", height)):
         if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
@@ -148,8 +161,21 @@ def encode_h3_image_latent(
 
     from quantfunc.pipelines.media import pil_to_tensor
 
-    img_4d = pil_to_tensor(image, size=(width, height), dtype=torch.float32, normalize="neg1_pos1")
-    img_5d = img_4d.unsqueeze(2)  # [1, 3, 1, H, W]
+    if _uses_imagenet_pixel_norm(vae):
+        img_4d = pil_to_tensor(image, size=(width, height), dtype=torch.float32, normalize="0_1")
+        img_5d = img_4d.unsqueeze(2)  # [1, 3, 1, H, W]
+        norm_fn = getattr(vae, "normalize_pixels", None)
+        if callable(norm_fn):
+            img_5d = norm_fn(img_5d)
+        else:
+            from quantfunc.models.minimax_h3_vae import IMAGENET_MEAN, IMAGENET_STD
+
+            im_mean = torch.tensor(IMAGENET_MEAN, dtype=torch.float32, device=img_5d.device).view(1, 3, 1, 1, 1)
+            im_std = torch.tensor(IMAGENET_STD, dtype=torch.float32, device=img_5d.device).view(1, 3, 1, 1, 1)
+            img_5d = (img_5d - im_mean) / im_std
+    else:
+        img_4d = pil_to_tensor(image, size=(width, height), dtype=torch.float32, normalize="neg1_pos1")
+        img_5d = img_4d.unsqueeze(2)  # [1, 3, 1, H, W]
 
     eff_device: torch.device | None = torch.device(device) if device is not None else None
     eff_dtype: torch.dtype | None = dtype
@@ -554,10 +580,21 @@ def make_minimax_h3_two_stage_stages(
     return [stage1, stage2]
 
 
+def _validate_h3_vae_args(explicit_vae: Any, vae_path: str | os.PathLike[str] | None) -> None:
+    if explicit_vae is not None and vae_path is not None:
+        raise ValueError(
+            "Cannot pass both 'vae' and 'vae_path' to load_minimax_h3_pipeline(); "
+            "provide either an instantiated VAE via 'vae' or a checkpoint path via 'vae_path'."
+        )
+
+
 def load_minimax_h3_pipeline(
     model_id_or_path: str,
     *,
     transformer_path: str | None = None,
+    vae_path: str | os.PathLike[str] | None = None,
+    vae_dtype: torch.dtype | str | None = None,
+    vae_attention_mode: str = "auto",
     torch_dtype: torch.dtype | None = None,
     attention_backend: str = "auto",
     offload_mode: str | None = None,
@@ -566,14 +603,35 @@ def load_minimax_h3_pipeline(
     pipeline_cls: Any | None = None,
     **kwargs: Any,
 ) -> Any:
-    """Load a MiniMax-H3 AV modular pipeline with a QuantFunc transformer."""
+    """Load a MiniMax-H3 AV modular pipeline with a QuantFunc transformer and optional QuantFunc VAE.
+
+    Pass ``vae_path`` to auto-detect and load a MiniMax-H3 video/image VAE
+    (24L Sol INT8 ConvRot, 36L INT8 ConvRot, or FP16/BF16) via
+    ``QuantFuncMiniMaxH3VideoVAE.from_pretrained()``, or pass an already
+    constructed VAE via ``vae=...``. Providing both raises ``ValueError``.
+    """
+    _validate_h3_vae_args(kwargs.get("vae"), vae_path)
+
     cls = pipeline_cls or import_diffusers_class(
         "diffusers",
         "MiniMaxH3ModularPipeline",
         repo_hint="https://github.com/MiniMax-AI/MiniMax-H3",
     )
 
-    transformer = kwargs.pop("transformer", None)
+    pipe_kwargs: dict[str, Any] = dict(kwargs)
+    transformer = pipe_kwargs.pop("transformer", None)
+
+    if vae_path is not None:
+        from quantfunc.models.minimax_h3_vae import QuantFuncMiniMaxH3VideoVAE
+
+        pipe_kwargs.pop("vae", None)
+        eff_vae_dtype = vae_dtype if vae_dtype is not None else torch_dtype
+        pipe_kwargs["vae"] = QuantFuncMiniMaxH3VideoVAE.from_pretrained(
+            vae_path,
+            torch_dtype=eff_vae_dtype,
+            attention_mode=vae_attention_mode,
+        )
+
     if transformer is None:
         transformer = QuantFuncMiniMaxH3Transformer3DModel.from_pretrained(
             transformer_path or model_id_or_path,
@@ -581,7 +639,6 @@ def load_minimax_h3_pipeline(
             attention_backend=attention_backend,
         )
 
-    pipe_kwargs: dict[str, Any] = dict(kwargs)
     if torch_dtype is not None:
         pipe_kwargs["torch_dtype"] = torch_dtype
     pipe = cls.from_pretrained(model_id_or_path, transformer=transformer, **pipe_kwargs)

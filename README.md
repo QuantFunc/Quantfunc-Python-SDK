@@ -155,6 +155,7 @@ Same `640×640`, 73-frame, 4-step DiT benchmark (`diffusers 0.44.0.dev0` 33.12B 
 </table>
 
 - **Cross-generation official-format wins (SM89 · L40S, 4/4):** **LTX-2.5 22B AV** `INT8` **1.44 s vs 2.56 s (`1.78×`)** · **Qwen-Image-2.1** `INT8` **0.80 s vs 1.13 s (`1.42×`)**, `A8W4` **0.85 s vs 0.88 s (`1.03×`)** · **Krea-2 Turbo** `INT8` **1.31 s vs 1.75 s (`1.33×`)**.
+- **MiniMax-H3 Accelerated Video/Image VAE (`QuantFuncMiniMaxH3VideoVAE`, SM89 · L40S):** Drop-in offline loader auto-detecting **24L Sol `INT8 ConvRot`** (**`277.64 ms`**, **`3.07 GB` VRAM**, **`35.57 dB` PSNR** — **`2.18×` faster** than 36L `INT8`), **36L `INT8 ConvRot`** (**`604.9 ms`**, **`55.72 dB` PSNR**), and FP16/BF16 checkpoints with zero API key; wire directly via `load_minimax_h3_pipeline(..., vae_path=...)`.
 - **6 GB+ low-VRAM streaming (`enable_offload(mode="low_vram")`, SM75 T4 & SM86 A10):** **Qwen-Image-2.1 `A8W4`** in **`2.19–2.29 GiB`** · **Krea-2 `INT8`** in **`2.97–3.03 GiB`** · **LTX-2.5 22B AV (+ 96 Connectors) `INT8`** in **`3.49–3.61 GiB`**; `AutoQuantFuncTransformer.from_pretrained()` auto-detects and runs all 12/12 official checkpoints offline with zero API key.
 
 ### 3. 4-Platform Quantized GEMM (`17 / 17` Wins) & Attention (`48 / 48` Wins)
@@ -326,7 +327,7 @@ out = server.generate("ocean waves at sunset", overrides={"loras": [{"name": "st
 
 ```bash
 pip install "quantfunc[all] @ git+https://github.com/QuantFunc/Quantfunc-Python-SDK.git"
-# Targeted optional extras: [diffusers], [transformers], [hf], [modelscope], [video], [serve]
+# Targeted optional extras: [diffusers], [transformers], [hf], [modelscope], [video], [serve], [vae-fast]
 quantfunc install-engine   # pre-download SHA-256-verified engine into ~/.cache/quantfunc/engine
 quantfunc doctor           # optional: `quantfunc auth set-key` (only for first-load QuantFunc INT4 metadata)
 ```
@@ -338,7 +339,7 @@ quantfunc doctor           # optional: `quantfunc auth set-key` (only for first-
 ## Recipes & Serving
 
 - **Hot-swap LoRAs (`1.8 ms`):** `transformer.set_loras([("style.safetensors", 0.7)])` · `transformer.unload_loras()` (auto-converts Kohya / PEFT / BFL).
-- **MiniMax-H3 HD Two-Stage AV (`LBH 2D v1` + Flex + CAS + `export_av_mp4`):** Pure-latent 2D neural upscaling via `MiniMaxH3NeuralLatentUpscaler` (`LBH-123-AI/Minimax_h3_latent_Upscaler` Apache-2.0 weights, `sharpness=1..6`, fallback `nearest-exact` / `bislerp`), 6–10 step Flex curves (`build_h3_flex_sigmas`, `two_stage_sharp` with `FlowMatchLCMScheduler` / `sampler="lcm"`), `resolve_video_resolution`, `encode_h3_image_latent`, post-decode `apply_image_cas`, and native `H.264 + AAC` MP4 export via `export_av_mp4` (32 kHz H3 / 24 kHz LTX-2.5 audio preserved).
+- **MiniMax-H3 HD Two-Stage AV & Accelerated INT8/Sol VAE (`QuantFuncMiniMaxH3VideoVAE` + `LBH 2D v1` + Flex + CAS + `export_av_mp4`):** Pass `vae_path="/path/to/minimax_h3_sol_vae_int8_convrot.safetensors"` to `load_minimax_h3_pipeline(...)` (or load standalone via `QuantFuncMiniMaxH3VideoVAE.from_pretrained(...)` + `detect_minimax_h3_vae_checkpoint(...)`) for 100% offline 24L Sol `INT8 ConvRot` / 36L `INT8 ConvRot` / FP16/BF16 VAE decoding (`277.64 ms` / `3.07 GB` / `35.57 dB` PSNR for 24L Sol and `604.9 ms` / `55.72 dB` PSNR for 36L `INT8` on SM89 L40S); combines seamlessly with `MiniMaxH3NeuralLatentUpscaler` (`LBH-123-AI/Minimax_h3_latent_Upscaler` Apache-2.0 weights, `sharpness=1..6`, fallback `nearest-exact` / `bislerp`), 6–10 step Flex curves (`build_h3_flex_sigmas`, `two_stage_sharp` with `FlowMatchLCMScheduler` / `sampler="lcm"`), `resolve_video_resolution`, `encode_h3_image_latent` (auto ImageNet pixel norm), post-decode `apply_image_cas`, and native `H.264 + AAC` MP4 export via `export_av_mp4` (32 kHz H3 / 24 kHz LTX-2.5 audio preserved).
 - **LTX-2.5, Krea-2 & Qwen-Image-2.1 Recipes:** LTX-2.5 deterministic scheduler guard (`LTX25_STAGE1_DISTILLED_SIGMAS` / `LTX25_STAGE2_SIGMAS` `(0.85, 0.725, 0.4219, 0.0)`), `SolConfig.from_profile` (`off`/`balanced`/`quality`/`fast`), attention backend compatibility aliases normalized to `int8`, Krea-2 8+3 two-stage (`denoise=0.3`, `nearest-exact`), and Qwen-Image-2.1 step guidance (**6 steps** with 4-step Lightning LoRA for `t2i`/`edit`; **25 steps without LoRA** for clean `transparent` RGBA alpha).
 - **HTTP Serving & Agent Skill:** `quantfunc serve` / `quantfunc render` / `quantfunc auth clear-key`, shared `quantfunc.pipelines.http_server` (`GET /health`, `GET /v1/status`, `POST /v1/generate`, automatic stdlib fallback; [`examples/12_http_fastapi_server.py`](examples/12_http_fastapi_server.py)), and Agent developer guide at [`skills/quantfunc/SKILL.md`](skills/quantfunc/SKILL.md).
 - <details><summary><strong>Architecture (`L0 -> L4`), CLI Commands &amp; Runnable Examples</strong></summary>
@@ -365,7 +366,7 @@ quantfunc doctor           # optional: `quantfunc auth set-key` (only for first-
       <tr>
         <td align="left"><b>L2</b></td>
         <td align="left"><code>quantfunc.models</code></td>
-        <td align="left"><code>QuantFuncBaseTransformer</code> + MiniMax-H3, LTX-2.5, Krea-2, Qwen-Image-2.1</td>
+        <td align="left"><code>QuantFuncBaseTransformer</code> + MiniMax-H3 (DiT &amp; <code>QuantFuncMiniMaxH3VideoVAE</code>), LTX-2.5, Krea-2, Qwen-Image-2.1</td>
       </tr>
       <tr>
         <td align="left"><b>L3</b></td>

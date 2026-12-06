@@ -155,6 +155,7 @@
 </table>
 
 - **跨代官方权重全胜（SM89 · L40S，4/4 模型）：** **LTX-2.5 22B AV** `INT8` **1.44 s vs 2.56 s（`1.78×`）** · **Qwen-Image-2.1** `INT8` **0.80 s vs 1.13 s（`1.42×`）**、`A8W4` **0.85 s vs 0.88 s（`1.03×`）** · **Krea-2 Turbo** `INT8` **1.31 s vs 1.75 s（`1.33×`）**。
+- **MiniMax-H3 加速视频/图像 VAE（`QuantFuncMiniMaxH3VideoVAE`，SM89 · L40S）：** 零 API Key 全离线无缝加载并自动识别 **24L Sol `INT8 ConvRot`**（**`277.64 ms`**、**`3.07 GB` 显存**、**`35.57 dB` PSNR** —— 较 36L `INT8` 解码快 **`2.18×`**）、**36L `INT8 ConvRot`**（**`604.9 ms`**、**`55.72 dB` PSNR**）及 FP16/BF16 权重，可通过 `load_minimax_h3_pipeline(..., vae_path=...)` 一行接入。
 - **6 GB 以上低显存流式实测（`enable_offload(mode="low_vram")`，SM75 T4 / SM86 A10）：** **Qwen-Image-2.1 `A8W4`** 仅 **`2.19–2.29 GiB`** · **Krea-2 `INT8`** 仅 **`2.97–3.03 GiB`** · **LTX-2.5 22B AV（含 96 层 Connectors）`INT8`** 仅 **`3.49–3.61 GiB`**；`AutoQuantFuncTransformer.from_pretrained()` 已实测 12/12 全自动识别并零 API Key 全离线前向通过。
 
 ### 3. 四平台量化 GEMM（`17 / 17` 全胜）与量化注意力（`48 / 48` 全胜）
@@ -326,7 +327,7 @@ out = server.generate("ocean waves at sunset", overrides={"loras": [{"name": "st
 
 ```bash
 pip install "quantfunc[all] @ git+https://github.com/QuantFunc/Quantfunc-Python-SDK.git"
-# 按需安装可选分组：[diffusers]、[transformers]、[hf]、[modelscope]、[video]、[serve]
+# 按需安装可选分组：[diffusers]、[transformers]、[hf]、[modelscope]、[video]、[serve]、[vae-fast]
 quantfunc install-engine   # 预下载经 SHA-256 校验的原生引擎至 ~/.cache/quantfunc/engine
 quantfunc doctor           # 可选：`quantfunc auth set-key`（仅首次加载 QuantFunc INT4 拉取 metadata 需要）
 ```
@@ -338,7 +339,7 @@ quantfunc doctor           # 可选：`quantfunc auth set-key`（仅首次加载
 ## 进阶用法与线上服务
 
 - **毫秒级 LoRA 热切换（`1.8 ms`）：** `transformer.set_loras([("style.safetensors", 0.7)])` · `transformer.unload_loras()`（自动转换 Kohya / PEFT / BFL）。
-- **MiniMax-H3 两阶段高清音视频（`LBH 2D v1` + Flex + CAS + `export_av_mp4`）：** 内置纯潜空间 2D 神经超分 `MiniMaxH3NeuralLatentUpscaler`（`LBH-123-AI/Minimax_h3_latent_Upscaler` Apache-2.0 权重，`sharpness=1..6`，回退 `nearest-exact` / `bislerp`）、6–10 步 Flex 调度（`build_h3_flex_sigmas`、`two_stage_sharp` 搭配 `FlowMatchLCMScheduler` / `sampler="lcm"`）、`resolve_video_resolution`、`encode_h3_image_latent`、解码后 `apply_image_cas`，并通过 `export_av_mp4` 原生封装保留 32 kHz / 24 kHz 原生音频的 `H.264 + AAC` MP4。
+- **MiniMax-H3 两阶段高清音视频与加速 INT8/Sol VAE（`QuantFuncMiniMaxH3VideoVAE` + `LBH 2D v1` + Flex + CAS + `export_av_mp4`）：** 在 `load_minimax_h3_pipeline(..., vae_path="/path/to/minimax_h3_sol_vae_int8_convrot.safetensors")` 一行接入（或独立调用 `QuantFuncMiniMaxH3VideoVAE.from_pretrained(...)` / `detect_minimax_h3_vae_checkpoint(...)`），全离线自动识别 24L Sol `INT8 ConvRot` / 36L `INT8 ConvRot` / FP16/BF16 VAE（SM89 L40S 实测 24L Sol `277.64 ms` / `3.07 GB` / `35.57 dB` PSNR，36L `INT8` `604.9 ms` / `55.72 dB` PSNR）；无缝配合纯潜空间 2D 神经超分 `MiniMaxH3NeuralLatentUpscaler`（`LBH-123-AI/Minimax_h3_latent_Upscaler` Apache-2.0 权重，`sharpness=1..6`，回退 `nearest-exact` / `bislerp`）、6–10 步 Flex 调度（`build_h3_flex_sigmas`、`two_stage_sharp` 搭配 `FlowMatchLCMScheduler` / `sampler="lcm"`）、`resolve_video_resolution`、`encode_h3_image_latent`（自动适配 ImageNet 像素归一化）、解码后 `apply_image_cas`，并通过 `export_av_mp4` 原生封装保留 32 kHz / 24 kHz 原生音频的 `H.264 + AAC` MP4。
 - **LTX-2.5、Krea-2 与 Qwen-Image-2.1 配方：** LTX-2.5 确定性调度器守卫（`LTX25_STAGE1_DISTILLED_SIGMAS` / `LTX25_STAGE2_SIGMAS` `(0.85, 0.725, 0.4219, 0.0)`）、`SolConfig.from_profile`（`off`/`balanced`/`quality`/`fast`）、扩展 `int8` 注意力后端兼容别名归一化、Krea-2 8+3 两阶段（`denoise=0.3`、`nearest-exact`），以及 Qwen-Image-2.1 步数说明（`t2i`/`edit` 配 4 步 Lightning LoRA 默认 **6 步**；`transparent` 透明图 **25 步且不挂接 Lightning LoRA** 以保证 Alpha 边缘纯净）。
 - **HTTP 服务与 Agent Skill：** `quantfunc serve` / `quantfunc render` / `quantfunc auth clear-key`、共享 `quantfunc.pipelines.http_server`（`GET /health`、`GET /v1/status`、`POST /v1/generate`，缺失 FastAPI/Uvicorn 时自动回退 stdlib 服务；[`examples/12_http_fastapi_server.py`](examples/12_http_fastapi_server.py)）以及开发者/Agent 指南 [`skills/quantfunc/SKILL.md`](skills/quantfunc/SKILL.md)。
 - <details><summary><strong>分层架构（`L0 -> L4`）、CLI 命令与全部可运行示例</strong></summary>
@@ -365,7 +366,7 @@ quantfunc doctor           # 可选：`quantfunc auth set-key`（仅首次加载
       <tr>
         <td align="left"><b>L2</b></td>
         <td align="left"><code>quantfunc.models</code></td>
-        <td align="left"><code>QuantFuncBaseTransformer</code> 及 MiniMax-H3、LTX-2.5、Krea-2、Qwen-Image-2.1</td>
+        <td align="left"><code>QuantFuncBaseTransformer</code> 及 MiniMax-H3（DiT 与 <code>QuantFuncMiniMaxH3VideoVAE</code>）、LTX-2.5、Krea-2、Qwen-Image-2.1</td>
       </tr>
       <tr>
         <td align="left"><b>L3</b></td>

@@ -8,16 +8,35 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import math
 import os
 import re
+import stat
 import struct
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
 _MAX_ST_HEADER_BYTES = 512 * 1024 * 1024
 _ST_HEADER_LEN_BYTES = struct.calcsize("<Q")
+_SAFETENSORS_DTYPE_BYTES: dict[str, int] = {
+    "BOOL": 1,
+    "U8": 1,
+    "I8": 1,
+    "F8_E5M2": 1,
+    "F8_E4M3": 1,
+    "U16": 2,
+    "I16": 2,
+    "F16": 2,
+    "BF16": 2,
+    "U32": 4,
+    "I32": 4,
+    "F32": 4,
+    "U64": 8,
+    "I64": 8,
+    "F64": 8,
+}
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 _JSON_WS_BYTES = frozenset((0x20, 0x09, 0x0A, 0x0D))
 _JSON_PRIM_STOP_BYTES = frozenset((0x2C, 0x7D, 0x5D, 0x20, 0x09, 0x0A, 0x0D))
@@ -148,23 +167,78 @@ def name_matches_hints(path: str | os.PathLike[str], patterns: Sequence[str]) ->
     return any(fnmatch.fnmatch(base, str(p).lower()) for p in patterns)
 
 
+def _reject_json_constant(token: str) -> Any:
+    """Reject non-standard RFC-8259 JSON constants such as NaN and Infinity."""
+    raise ValueError(f"Non-standard JSON constant {token!r} in safetensors header")
+
+
+def _open_regular_safetensors(p: str) -> tuple[Any, int]:
+    """Safely open a regular ``.safetensors`` file without blocking on FIFOs and return ``(fh, size)``."""
+    st = os.stat(p)
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Safetensors path is not a regular file: {p!r}")
+
+    open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(p, open_flags)
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise ValueError(f"Safetensors path is not a regular file: {p!r}")
+    except BaseException:
+        os.close(fd)
+        raise
+    return os.fdopen(fd, "rb"), fst.st_size
+
+
+def _read_header_from_fh(
+    fh: Any,
+    file_size: int,
+    p: str,
+    *,
+    max_header_bytes: int,
+) -> tuple[bytes, int, int]:
+    """Read and length-validate raw JSON header from an already-open file handle."""
+    raw_len = fh.read(_ST_HEADER_LEN_BYTES)
+    if len(raw_len) < _ST_HEADER_LEN_BYTES:
+        raise ValueError(f"Truncated safetensors file (missing header length): {p!r}")
+    header_len = struct.unpack("<Q", raw_len)[0]
+    if header_len == 0 or header_len > max_header_bytes:
+        raise ValueError(f"Implausible safetensors header length {header_len} in {p!r}")
+    data_base = _ST_HEADER_LEN_BYTES + header_len
+    if data_base > file_size:
+        raise ValueError(
+            f"Truncated safetensors header payload in {p!r} "
+            f"(declared {header_len} bytes, file size {file_size})"
+        )
+    raw_hdr = fh.read(header_len)
+    if len(raw_hdr) < header_len:
+        raise ValueError(f"Truncated safetensors header payload in {p!r}")
+    data_size = file_size - data_base
+    return raw_hdr, data_base, data_size
+
+
+def _read_raw_safetensors_header_with_size(
+    path: str | os.PathLike[str],
+    *,
+    max_header_bytes: int = _MAX_ST_HEADER_BYTES,
+) -> tuple[bytes, int]:
+    """Read and length-validate the raw JSON header bytes and payload byte size of a ``.safetensors`` file."""
+    p = os.fspath(path)
+    fh, file_size = _open_regular_safetensors(p)
+    with fh:
+        raw_hdr, _, data_size = _read_header_from_fh(
+            fh, file_size, p, max_header_bytes=max_header_bytes
+        )
+    return raw_hdr, data_size
+
+
 def _read_raw_safetensors_header(
     path: str | os.PathLike[str],
     *,
     max_header_bytes: int = _MAX_ST_HEADER_BYTES,
 ) -> bytes:
     """Read and length-validate the raw JSON header bytes of a ``.safetensors`` file."""
-    p = os.fspath(path)
-    with open(p, "rb") as fh:
-        raw_len = fh.read(_ST_HEADER_LEN_BYTES)
-        if len(raw_len) < _ST_HEADER_LEN_BYTES:
-            raise ValueError(f"Truncated safetensors file (missing header length): {p!r}")
-        header_len = struct.unpack("<Q", raw_len)[0]
-        if header_len == 0 or header_len > max_header_bytes:
-            raise ValueError(f"Implausible safetensors header length {header_len} in {p!r}")
-        raw_hdr = fh.read(header_len)
-        if len(raw_hdr) < header_len:
-            raise ValueError(f"Truncated safetensors header payload in {p!r}")
+    raw_hdr, _ = _read_raw_safetensors_header_with_size(path, max_header_bytes=max_header_bytes)
     return raw_hdr
 
 
@@ -351,20 +425,131 @@ def safetensors_header_has_key_markers(
     raise ValueError(f"Truncated safetensors header JSON in {p!r}")
 
 
+def _validate_safetensors_offsets(parsed: Mapping[str, Any], data_size: int, path: str) -> None:
+    """Validate tensor metadata, byte spans, and monotonic non-overlapping ``data_offsets``."""
+    spans: list[tuple[int, int, str]] = []
+    for key, entry in parsed.items():
+        if key == "__metadata__":
+            if not isinstance(entry, dict):
+                raise ValueError(f"Invalid __metadata__ entry in safetensors header {path!r}: expected object")
+            continue
+        if not isinstance(entry, dict):
+            raise ValueError(f"Invalid tensor entry {key!r} in safetensors header {path!r}: expected object")
+        dtype = entry.get("dtype")
+        if not isinstance(dtype, str) or dtype not in _SAFETENSORS_DTYPE_BYTES:
+            raise ValueError(f"Unsupported or invalid dtype {dtype!r} for tensor {key!r} in {path!r}")
+        shape = entry.get("shape")
+        if not isinstance(shape, list) or any(type(d) is not int or d < 0 for d in shape):
+            raise ValueError(f"Invalid shape for tensor {key!r} in safetensors header {path!r}")
+        offsets = entry.get("data_offsets")
+        if not isinstance(offsets, list) or len(offsets) != 2:
+            raise ValueError(f"Invalid data_offsets for tensor {key!r} in safetensors header {path!r}")
+        start, end = offsets
+        if type(start) is not int or type(end) is not int:
+            raise ValueError(f"Non-integer data_offsets for tensor {key!r} in safetensors header {path!r}")
+        if start < 0 or end < start or end > data_size:
+            raise ValueError(
+                f"Out-of-bounds data_offsets [{start}, {end}] for tensor {key!r} in {path!r} "
+                f"(payload size {data_size})"
+            )
+        expected_bytes = math.prod(shape) * _SAFETENSORS_DTYPE_BYTES[dtype]
+        if (end - start) != expected_bytes:
+            raise ValueError(
+                f"Byte span mismatch for tensor {key!r} in {path!r}: "
+                f"offsets span {end - start} bytes, expected {expected_bytes} for {dtype} {shape}"
+            )
+        spans.append((start, end, key))
+
+    spans.sort(key=lambda item: (item[0], item[1]))
+    prev_end = 0
+    for start, end, key in spans:
+        if start < prev_end:
+            raise ValueError(
+                f"Overlapping data_offsets for tensor {key!r} in {path!r}: "
+                f"start {start} precedes previous end {prev_end}"
+            )
+        prev_end = end
+
+
+def sniff_safetensors_header_with_slices(
+    path: str | os.PathLike[str],
+    slice_predicate: Callable[[str], bool] | None = None,
+    *,
+    max_header_bytes: int = _MAX_ST_HEADER_BYTES,
+    max_slice_bytes: int = 64 * 1024,
+    validate_offsets: bool = True,
+) -> tuple[dict[str, Any], dict[str, bytes]]:
+    """Read a ``.safetensors`` JSON header and selected small ``U8`` slices from one open FD."""
+    p = os.fspath(path)
+    fh, file_size = _open_regular_safetensors(p)
+    with fh:
+        raw_hdr, data_base, data_size = _read_header_from_fh(
+            fh, file_size, p, max_header_bytes=max_header_bytes
+        )
+        try:
+            parsed = json.loads(raw_hdr.decode("utf-8"), parse_constant=_reject_json_constant)
+        except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+            raise ValueError(f"Malformed safetensors header JSON in {p!r}: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError(f"Safetensors header in {p!r} is not a JSON object")
+        if validate_offsets:
+            _validate_safetensors_offsets(parsed, data_size, p)
+
+        slices: dict[str, bytes] = {}
+        if slice_predicate is not None:
+            for key, entry in parsed.items():
+                if key == "__metadata__" or not slice_predicate(key):
+                    continue
+                if not isinstance(entry, dict):
+                    raise ValueError(f"Invalid slice entry {key!r} in {p!r}")
+                dtype = entry.get("dtype")
+                shape = entry.get("shape")
+                if dtype != "U8" or not isinstance(shape, list) or len(shape) != 1 or type(shape[0]) is not int:
+                    raise ValueError(
+                        f"Invalid U8 slice tensor {key!r} in {p!r}: expected 1D U8, "
+                        f"got dtype={dtype!r}, shape={shape!r}"
+                    )
+                offsets = entry.get("data_offsets")
+                if (
+                    not isinstance(offsets, list)
+                    or len(offsets) != 2
+                    or type(offsets[0]) is not int
+                    or type(offsets[1]) is not int
+                ):
+                    raise ValueError(f"Invalid data_offsets for slice {key!r} in {p!r}")
+                start, end = offsets
+                length = end - start
+                if start < 0 or end < start or end > data_size:
+                    raise ValueError(f"Out-of-bounds slice {key!r} offsets [{start}, {end}] in {p!r}")
+                if shape[0] != length:
+                    raise ValueError(
+                        f"Slice {key!r} shape {shape!r} does not match byte span {length} in {p!r}"
+                    )
+                if length <= 0 or length > max_slice_bytes:
+                    raise ValueError(
+                        f"Invalid slice {key!r} byte size {length} in {p!r} (max {max_slice_bytes})"
+                    )
+                fh.seek(data_base + start)
+                buf = fh.read(length)
+                if len(buf) != length:
+                    raise ValueError(f"Truncated slice payload for {key!r} in {p!r}")
+                slices[key] = buf
+    return parsed, slices
+
+
 def sniff_safetensors_header(
     path: str | os.PathLike[str],
     *,
     max_header_bytes: int = _MAX_ST_HEADER_BYTES,
+    validate_offsets: bool = False,
 ) -> dict[str, Any]:
     """Read only the JSON header of a ``.safetensors`` file without touching tensor bytes."""
-    p = os.fspath(path)
-    raw_hdr = _read_raw_safetensors_header(p, max_header_bytes=max_header_bytes)
-    try:
-        parsed = json.loads(raw_hdr.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as exc:
-        raise ValueError(f"Malformed safetensors header JSON in {p!r}: {exc}") from exc
-    if not isinstance(parsed, dict):
-        raise ValueError(f"Safetensors header in {p!r} is not a JSON object")
+    parsed, _ = sniff_safetensors_header_with_slices(
+        path,
+        None,
+        max_header_bytes=max_header_bytes,
+        validate_offsets=validate_offsets,
+    )
     return parsed
 
 
@@ -612,6 +797,7 @@ __all__ = [
     "name_matches_hints",
     "safetensors_header_has_key_markers",
     "sniff_safetensors_header",
+    "sniff_safetensors_header_with_slices",
     "bundled_presets_root",
     "list_bundled_presets",
     "bundled_preset_dir",

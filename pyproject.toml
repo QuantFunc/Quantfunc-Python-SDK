@@ -57,6 +57,10 @@ video = [
     "imageio-ffmpeg>=0.5.1",
     "pillow>=10.0.0",
 ]
+vae-fast = [
+    "comfy-kitchen>=0.2.40",
+    "safetensors>=0.4.0",
+]
 all = [
     "diffusers>=0.36.0",
     "accelerate>=1.12.0",
