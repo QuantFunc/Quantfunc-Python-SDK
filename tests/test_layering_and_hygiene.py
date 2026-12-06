@@ -344,7 +344,7 @@ for mod in BLOCKED:
 
 import quantfunc
 
-assert quantfunc.__version__ == "0.1.2"
+assert quantfunc.__version__ == "0.1.3"
 assert quantfunc.SPARSE_PROFILES == ("off", "balanced", "quality", "fast")
 for mod in BLOCKED:
     assert sys.modules.get(mod) is None, f"Optional dependency eagerly imported: {mod}"

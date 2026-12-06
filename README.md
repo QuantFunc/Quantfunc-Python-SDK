@@ -3,6 +3,14 @@
 </div>
 
 <p align="center">
+  <strong>The Fastest 1–3 Line Drop-In CUDA Acceleration SDK for PyTorch &amp; Diffusers — Up to 2.86× Faster, 4.5× Less VRAM &amp; Runs on 6 GB+ GPUs</strong>
+</p>
+
+<p align="center">
+  <strong>English</strong> &nbsp;|&nbsp; <a href="README_zh.md">简体中文</a>
+</p>
+
+<p align="center">
   🌐 <a href="https://www.quantfunc.com/">Website</a> &nbsp;|&nbsp;
   🤗 <a href="https://huggingface.co/QuantFunc">Hugging Face</a> &nbsp;|&nbsp;
   🤖 <a href="https://www.modelscope.cn/profile/QuantFunc">ModelScope</a> &nbsp;|&nbsp;
@@ -10,339 +18,414 @@
   🎮 <a href="https://discord.gg/jCp9TpFWcn">Discord</a>
 </p>
 
+<p align="center">
+  <a href="#highlights">Highlights</a> &nbsp;·&nbsp;
+  <a href="#benchmarks-vs-diffusers--comfyui">Benchmarks</a> &nbsp;·&nbsp;
+  <a href="#visual-quality">Visual Quality</a> &nbsp;·&nbsp;
+  <a href="#quickstart">Quickstart</a> &nbsp;·&nbsp;
+  <a href="#installation">Installation</a> &nbsp;·&nbsp;
+  <a href="#recipes--serving">Recipes</a> &nbsp;·&nbsp;
+  <a href="#network-offline-policy--terms">Offline &amp; Terms</a>
+</p>
+
+---
+
 # QuantFunc Python SDK
 
-Drop-in, layered Python acceleration runtime for image, video, and audio-video diffusion pipelines built on `torch` and `diffusers`, powered by **QuantFunc PC Engine `0.0.22`** (`5.3–6.5 MiB` native engine download on Linux; `22.4–28.2 MiB` on Windows across SM75 / SM86 / SM89 / SM120, CUDA 12 & CUDA 13).
+## Highlights
 
-- **Pure-Python wheel (`py3-none-any`)**: lightweight `torch>=2.4` core with [`requirements.txt`](requirements.txt) and optional extras for `diffusers`, `transformers`, HuggingFace Hub, and ModelScope.
-- **1–3 line drop-in**: replace a pipeline's `transformer` with a `QuantFunc*Transformer` and keep the rest of your `diffusers` workflow intact.
-- **Fast startup & native kernel speed**: `~0.19 s` cold init, `0.54–1.49 s` NVMe model loads (`1.8 ms` LoRA hot-swap), **1.15×–1.56×** median linear speedup over `ComfyUI-Kitchen` (`int8_convrot`), and **1.61×–5.31×** median attention speedup over PyTorch SDPA (`int8` cosine similarity `0.9989–0.9999`, 4K normal `0.9990–0.9999`).
-- **Zero-boilerplate session management**: automatic Tier-1 scheduler hooks (`attach_session_hooks`) and Tier-2 fallback tracking, without mutating `pipe.__class__`.
-- **ComfyUI-aligned `res_multistep` default**: drop-in `FlowMatchResMultistepScheduler` (2nd-order exponential multistep, `eta=0.0`) enabled automatically by all pipeline loaders (`scheduler="res_multistep"` by default, with `scheduler="euler"` / `"keep"` and zero-cost online per-request switching via `sampler="euler" | "res_multistep"`).
-- **Automatic native engine lifecycle**: zero-config install on first load, non-blocking background update checks with offline fallback, SHA-256 verification, Windows locked-DLL rename-aside, and fail-closed rollback.
-- **Model-agnostic multi-stage sampling & LTX-2.5 AV conditioning**: generic `MultiStageRunner` for 2-stage and N-stage workflows, plus full LTX-2.5 `ref_audio` & per-frame video/audio mask support and thin presets for Krea-2, Qwen-Image-2.1, LTX-2.5 AV, and MiniMax-H3 AV.
+Drop-in, layered (`L0 -> L4`) Python acceleration runtime for `torch` & `diffusers` (**MiniMax-H3**, **LTX-2.5**, **Krea-2**, **Qwen-Image-2.1**) powered by **QuantFunc PC Engine** across **SM75, SM86, SM89, and SM120** (Linux & Windows, CUDA 12/13).
+
+- **Flagship `QuantFunc INT4` + 6 GB+ VRAM support:** Pure-Python wheel (`py3-none-any`), 1–3 line swap via `AutoQuantFuncTransformer` (`enable_offload(pipe, mode="low_vram")` runs on **6 GB+ GPUs**). Cuts MiniMax-H3 DiT latency **`2.10×–2.86×`** vs Diffusers and VRAM **`4.5×`** to `14.6 GiB`, **matches native `NVFP4` performance on RTX 50-series / Blackwell** (`1,008` vs `1,003 TFLOPS` Stock `NVFP4` GEMM; faster E2E on MiniMax-H3 `3.13 s` vs `4.06 s`), and sweeps **17/17 GEMM** & **48/48 attention** wins (up to **`1.75×`** vs ComfyUI `INT8` / **`5.33×`** vs SDPA, **`1,065 TFLOPS`**).
+- **Faster end-to-end even on official checkpoints (`INT8 ConvRot` / `A8W4` / `NVFP4`):** Drop in official ComfyUI quantized weights directly — beats HuggingFace Diffusers by **`1.50×–1.91×`** and Stock ComfyUI across **all 4 models** (**`1.09×–1.78×`** on `INT8`/`A8W4`, **`1.32×–4.26×`** on SM120 `NVFP4`, up to **`−11.0 GiB`** VRAM).
+- **Production-ready serving & sampling:** Zero-boilerplate `attach_session_hooks`, ComfyUI-aligned `FlowMatchResMultistepScheduler`, `1.8 ms` LoRA hot-swap, `MultiStageRunner`, and thread-safe `ServingPipeline` (`~0.19 s` cold init, `0.54–1.49 s` NVMe load).
+- **Offline-first & zero telemetry:** Official `INT8 ConvRot` / `A8W4` / `SM120 NVFP4` checkpoints run **100% offline with no API key**; `QuantFunc INT4` downloads and caches metadata once on first load and runs offline thereafter (zero heartbeats).
+
+---
+
+## Benchmarks vs Diffusers & ComfyUI
+
+### 1. MiniMax-H3 FL2VA 4-Platform End-to-End Latency & Peak VRAM
+
+> **Takeaway — Up to `2.86×` Faster & `4.5×` Lower VRAM Than HuggingFace Diffusers:**
+> **QuantFunc INT4** fits 33B MiniMax-H3 resident in **`13.8–14.6 GiB`** on every GPU (`2.10×–2.86×` vs Diffusers); official `INT8`, `A8W4`, and `NVFP4` checkpoints also beat both Diffusers (`1.50×–1.91×`) and Stock ComfyUI across all 4 GPUs.
+
+<p align="center">
+  <img src="assets/fig_4sm_h3_sdk_vs_diffusers.png" width="100%" alt="QuantFunc Python SDK vs HuggingFace Diffusers and Stock ComfyUI across 4 GPU Platforms">
+</p>
+
+Same `640×640`, 73-frame, 4-step DiT benchmark (`diffusers 0.44.0.dev0` 33.12B BF16/FP16: `group_offload` on 16–48 GB GPUs, 65.2 GiB resident on SM120; `cudaMemGetInfo` peak VRAM):
+
+<table width="100%">
+  <thead>
+    <tr>
+      <th align="left" width="180">Platform</th>
+      <th align="right" width="145">Diffusers (33.12B)</th>
+      <th align="right" width="175"><b>QF SDK <code>INT4</code></b></th>
+      <th align="right" width="130">ComfyUI <code>INT8</code></th>
+      <th align="right" width="225">QF <code>INT8</code> / <code>A8W4</code></th>
+      <th align="right" width="145">QF <code>NVFP4</code></th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td align="left"><b>SM75 · Tesla T4</b> (16 GB)</td>
+      <td align="right">125.8 s<br><i>(6.9 G offload)</i></td>
+      <td align="right">$\color{#D92D20}{\mathbf{44.0\textsf{ s} \cdot 2.86\times}}$<br><i>(13.9 G resident)</i></td>
+      <td align="right">637.6 s<br><i>(14.4 G)</i></td>
+      <td align="right"><b>67.0 s · 1.88×</b> / <b>67.0 s · 1.88×</b><br><i>(14.6 G)</i></td>
+      <td align="right">—</td>
+    </tr>
+    <tr>
+      <td align="left"><b>SM86 · NVIDIA A10</b> (24 GB)</td>
+      <td align="right">35.01 s<br><i>(7.0 G offload)</i></td>
+      <td align="right">$\color{#D92D20}{\mathbf{15.47\textsf{ s} \cdot 2.26\times}}$<br><i>(13.8 G resident)</i></td>
+      <td align="right">24.13 s<br><i>(21.5 G)</i></td>
+      <td align="right"><b>22.90 s · 1.53×</b> / <b>22.83 s · 1.53×</b><br><i>(22.1 / 21.9 G)</i></td>
+      <td align="right">—</td>
+    </tr>
+    <tr>
+      <td align="left"><b>SM89 · NVIDIA L40S</b> (48 GB)</td>
+      <td align="right">14.63 s<br><i>(7.2 G offload)</i></td>
+      <td align="right">$\color{#D92D20}{\mathbf{5.38\textsf{ s} \cdot 2.72\times}}$<br><i>(14.1 G resident)</i></td>
+      <td align="right">7.74 s<br><i>(21.7 G)</i></td>
+      <td align="right"><b>7.76 s · 1.89×</b> / <b>7.80 s · 1.88×</b><br><i>(26.3 / 21.7 G)</i></td>
+      <td align="right">—</td>
+    </tr>
+    <tr>
+      <td align="left"><b>SM120 · RTX PRO 6000</b> (96 GB)</td>
+      <td align="right">6.58 s<br><i>(65.2 G resident)</i></td>
+      <td align="right">$\color{#D92D20}{\mathbf{3.13\textsf{ s} \cdot 2.10\times}}$<br><i>(14.6 G · <b>4.5×</b> less)</i></td>
+      <td align="right">4.50 s<br><i>(21.9 G)</i></td>
+      <td align="right"><b>4.33 s · 1.52×</b> / <b>4.39 s · 1.50×</b><br><i>(25.2 / 20.8 G)</i></td>
+      <td align="right"><b>3.45 s · 1.91×</b><br><i>(17.1 G · <b>3.8×</b> less)</i></td>
+    </tr>
+  </tbody>
+</table>
+
+*Speedups relative to Diffusers. On SM75 (T4), Stock ComfyUI falls back to FP32 + 128 CPU-offloaded layers (`637.6 s`); QuantFunc executes native SM75 FP16 + INT4/INT8 Tensor Cores directly.*
+
+### 2. All 4 Models · `QuantFunc INT4` & Official Checkpoints (`INT8` / `A8W4` / `NVFP4`) vs Stock ComfyUI
+
+> **Takeaway — Faster End-to-End & Massive VRAM Savings Across Every Model & Format:**
+> **QuantFunc INT4** beats Stock ComfyUI `INT8 ConvRot` **`1.09×–1.74×`** while cutting up to **`13.5 GiB` VRAM** (`LTX-2.5` `16.6` vs `30.1 GiB`, `Krea-2` `10.4` vs `19.4 GiB`, `MiniMax-H3` `15.8` vs `23.0 GiB`). Official `INT8 ConvRot`, `A8W4`, and `NVFP4` checkpoints also beat Stock ComfyUI 4/4 (**`1.09×–1.66×`** on `INT8`/`A8W4`, **`1.32×–4.26×`** on `NVFP4`, up to **`−11.0 GiB`** VRAM) — 100% offline with zero API key.
+
+4-step warm DiT steady-state latency & peak VRAM on **RTX PRO 6000 Blackwell (SM120)** (same seed, prompt, latents, and LoRA):
+
+<table width="100%">
+  <thead>
+    <tr>
+      <th align="left" width="180">Model <i>(Workload)</i></th>
+      <th align="right" width="185"><b>QF <code>INT4</code></b><br><i>(vs ComfyUI <code>INT8</code>)</i></th>
+      <th align="right" width="210">Official <code>INT8</code><br><i>(QF vs ComfyUI)</i></th>
+      <th align="right" width="210">Official <code>A8W4</code><br><i>(QF vs ComfyUI)</i></th>
+      <th align="right" width="215">Official <code>NVFP4</code> · SM120<br><i>(QF vs ComfyUI)</i></th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td align="left"><b>LTX-2.5 22B AV</b><br><i>(768×512, 49f)</i></td>
+      <td align="right">$\color{#D92D20}{\mathbf{0.83\textsf{ s} \cdot 1.43\times}}$<br><i>(16.6 G · <b>−13.5 G</b>)</i></td>
+      <td align="right"><b>0.75 s</b> vs 1.18 s (<b>1.59×</b>)<br><i>(22.2 vs 30.1 G · <b>−7.9 G</b>)</i></td>
+      <td align="right"><b>0.79 s</b> vs 1.30 s (<b>1.66×</b>)<br><i>(22.2 vs 33.1 G · 30.8 dB)</i></td>
+      <td align="right">$\color{#D92D20}{\mathbf{0.57\textsf{ s} \cdot 4.26\times}}$ <i>(vs 2.44 s)</i><br><i>(13.4 vs 24.4 G · <b>−11.0 G</b>)</i></td>
+    </tr>
+    <tr>
+      <td align="left"><b>Krea-2 Turbo</b><br><i>(1024×1024)</i></td>
+      <td align="right">$\color{#D92D20}{\mathbf{0.64\textsf{ s} \cdot 1.58\times}}$<br><i>(10.4 G · <b>−9.0 G</b>)</i></td>
+      <td align="right"><b>0.72 s</b> vs 1.01 s (<b>1.40×</b>)<br><i>(14.9 vs 19.4 G · <b>−4.5 G</b>)</i></td>
+      <td align="right"><b>0.77 s</b> vs 1.06 s (<b>1.38×</b>)<br><i>(14.9 vs 22.7 G · <b>−7.8 G</b>)</i></td>
+      <td align="right">$\color{#D92D20}{\mathbf{0.52\textsf{ s} \cdot 1.63\times}}$ <i>(vs 0.84 s)</i><br><i>(9.7 vs 17.7 G · <b>+1.8 dB</b>)</i></td>
+    </tr>
+    <tr>
+      <td align="left"><b>Qwen-Image-2.1</b><br><i>(1024² + LoRA)</i></td>
+      <td align="right">$\color{#D92D20}{\mathbf{0.49\textsf{ s} \cdot 1.09\times}}$<br><i>(6.4 G · <b>−1.7 G</b>)</i></td>
+      <td align="right"><b>0.49 s</b> vs 0.53 s (<b>1.09×</b>)<br><i>(8.9 vs 8.1 G)</i></td>
+      <td align="right"><b>0.52 s</b> vs 0.59 s (<b>1.12×</b>)<br><i>(8.8 vs 13.3 G · <b>−4.5 G</b>)</i></td>
+      <td align="right">$\color{#D92D20}{\mathbf{0.35\textsf{ s} \cdot 1.39\times}}$ <i>(vs 0.48 s)</i><br><i>(6.1 vs 10.4 G · <b>+1.3 dB</b>)</i></td>
+    </tr>
+    <tr>
+      <td align="left"><b>MiniMax-H3 FL2VA</b><br><i>(640², 124f)</i></td>
+      <td align="right">$\color{#D92D20}{\mathbf{5.21\textsf{ s} \cdot 1.74\times}}$<br><i>(15.8 G · <b>−7.2 G</b>)</i></td>
+      <td align="right"><b>7.75 s</b> vs 9.06 s (<b>1.17×</b>)<br><i>(27.8 dB / 0.839 SSIM)</i></td>
+      <td align="right"><b>7.78 s</b> vs 9.40 s (<b>1.21×</b>)<br><i>(21.8 vs 21.9 dB)</i></td>
+      <td align="right">$\color{#D92D20}{\mathbf{6.34\textsf{ s} \cdot 1.32\times}}$ <i>(vs 8.36 s)</i><br><i>(<b>+1.64 dB</b> · clean audio)</i></td>
+    </tr>
+  </tbody>
+</table>
+
+- **Cross-generation official-format wins (SM89 · L40S, 4/4):** **LTX-2.5 22B AV** `INT8` **1.44 s vs 2.56 s (`1.78×`)** · **Qwen-Image-2.1** `INT8` **0.80 s vs 1.13 s (`1.42×`)**, `A8W4` **0.85 s vs 0.88 s (`1.03×`)** · **Krea-2 Turbo** `INT8` **1.31 s vs 1.75 s (`1.33×`)**.
+- **6 GB+ low-VRAM streaming (`enable_offload(mode="low_vram")`, SM75 T4 & SM86 A10):** **Qwen-Image-2.1 `A8W4`** in **`2.19–2.29 GiB`** · **Krea-2 `INT8`** in **`2.97–3.03 GiB`** · **LTX-2.5 22B AV (+ 96 Connectors) `INT8`** in **`3.49–3.61 GiB`**; `AutoQuantFuncTransformer.from_pretrained()` auto-detects and runs all 12/12 official checkpoints offline with zero API key.
+
+### 3. 4-Platform Quantized GEMM (`17 / 17` Wins) & Attention (`48 / 48` Wins)
+
+> **Takeaway — Native Kernel Dominance Across Every Precision & Architecture:**
+> **17/17 GEMM wins** (`QuantFunc INT4 r128` **`1.30×–1.43×` / `1,008 TFLOPS`**, native SM120 `NVFP4` **`1.36×` / `1,421 TFLOPS`**) and **48/48 attention wins** (`i4` **`1,065 TFLOPS`**, `i4xi8` **`1.35×–1.55×` at `<= 0.98%` Rel-L2**, `i8` **`1.05×–1.24×` at `0.25%–0.71%` Rel-L2**).
+
+<p align="center">
+  <img src="assets/fig_4sm_gemm_vs_comfyui.png" width="100%" alt="4-Platform Quantized GEMM Benchmark vs Stock ComfyUI">
+</p>
+
+<table width="100%">
+  <thead>
+    <tr>
+      <th align="left" width="185">GPU Platform</th>
+      <th align="right" width="185">ComfyUI <code>INT8</code></th>
+      <th align="right" width="170"><b>QF <code>INT4 (r128)</code></b></th>
+      <th align="right" width="145">QF <code>INT8</code></th>
+      <th align="right" width="170">QF <code>A8W4</code> <i>(Mix / Asym)</i></th>
+      <th align="right" width="145">QF <code>NVFP4</code></th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td align="left"><b>SM75 · Tesla T4</b></td>
+      <td align="right">50.3 T</td>
+      <td align="right">$\color{#D92D20}{\mathbf{1.36\times \cdot 58.5\textsf{ T}}}$</td>
+      <td align="right"><b>1.20×</b> (48.8 T)</td>
+      <td align="right"><b>1.13×</b> / <b>7.28×</b></td>
+      <td align="right">—</td>
+    </tr>
+    <tr>
+      <td align="left"><b>SM86 · NVIDIA A10</b></td>
+      <td align="right">174.3 T</td>
+      <td align="right">$\color{#D92D20}{\mathbf{1.30\times \cdot 195.9\textsf{ T}}}$</td>
+      <td align="right"><b>1.15×</b> (175.3 T)</td>
+      <td align="right"><b>1.17×</b> / <b>1.15×</b></td>
+      <td align="right">—</td>
+    </tr>
+    <tr>
+      <td align="left"><b>SM89 · NVIDIA L40S</b></td>
+      <td align="right">423.9 T</td>
+      <td align="right">$\color{#D92D20}{\mathbf{1.43\times \cdot 586.7\textsf{ T}}}$</td>
+      <td align="right"><b>1.31×</b> (493.0 T)</td>
+      <td align="right"><b>1.19×</b> / <b>1.27×</b></td>
+      <td align="right">—</td>
+    </tr>
+    <tr>
+      <td align="left"><b>SM120 · RTX PRO 6000</b></td>
+      <td align="right">656.3 T <i>(NVFP4 1,003 T)</i></td>
+      <td align="right">$\color{#D92D20}{\mathbf{1.37\times \cdot 1,007.5\textsf{ T}}}$</td>
+      <td align="right"><b>1.16×</b> (766.9 T)</td>
+      <td align="right"><b>1.19×</b> / <b>1.21×</b></td>
+      <td align="right"><b>1.36×</b> (1,421 T)</td>
+    </tr>
+  </tbody>
+</table>
+
+<p align="center">
+  <img src="assets/fig_4sm_attn_vs_comfyui.png" width="100%" alt="4-Platform QuantFunc Attention i8, i4xi8, i4 vs ComfyUI INT8 Attention and PyTorch SDPA">
+</p>
+
+<table width="100%">
+  <thead>
+    <tr>
+      <th align="left" width="180">Platform</th>
+      <th align="right" width="210">ComfyUI <code>INT8</code> <i>(SDPA)</i></th>
+      <th align="right" width="205"><b>QF <code>i4</code></b> <i>(4-bit)</i></th>
+      <th align="right" width="205"><b>QF <code>i4xi8</code></b> <i>(4b×8b)</i></th>
+      <th align="right" width="200"><b>QF <code>i8</code></b> <i>(8-bit)</i></th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td align="left"><b>SM75 · T4</b></td>
+      <td align="right">44.4 T <i>(13.2 T)</i><br><i>(cos 1.0000 · L2 0.07%)</i></td>
+      <td align="right">$\color{#D92D20}{\mathbf{1.75\times \cdot 81.7\textsf{ T}}}$<br><i>(cos 0.99946 · L2 3.29%)</i></td>
+      <td align="right">$\color{#D92D20}{\mathbf{1.55\times \cdot 68.4\textsf{ T}}}$<br><i>(cos 0.99995 · L2 0.98%)</i></td>
+      <td align="right"><b>1.24× · 52.8 T</b><br><i>(cos 0.99998 · L2 0.71%)</i></td>
+    </tr>
+    <tr>
+      <td align="left"><b>SM86 · A10G</b></td>
+      <td align="right">115.4 T <i>(64.2 T)</i><br><i>(cos 1.0000 · L2 0.18%)</i></td>
+      <td align="right">$\color{#D92D20}{\mathbf{1.34\times \cdot 159.9\textsf{ T}}}$<br><i>(cos 0.99989 · L2 1.46%)</i></td>
+      <td align="right">$\color{#D92D20}{\mathbf{1.35\times \cdot 159.7\textsf{ T}}}$<br><i>(cos 0.99996 · L2 0.95%)</i></td>
+      <td align="right"><b>1.05× · 121.1 T</b><br><i>(cos 0.99999 · L2 0.45%)</i></td>
+    </tr>
+    <tr>
+      <td align="left"><b>SM89 · L40S</b></td>
+      <td align="right">407.5 T <i>(218.8 T)</i><br><i>(cos 1.0000 · L2 0.18%)</i></td>
+      <td align="right">$\color{#D92D20}{\mathbf{1.22\times \cdot 495.1\textsf{ T}}}$<br><i>(cos 0.99993 · L2 1.16%)</i></td>
+      <td align="right">$\color{#D92D20}{\mathbf{1.45\times \cdot 584.6\textsf{ T}}}$<br><i>(cos 0.99996 · L2 0.90%)</i></td>
+      <td align="right"><b>1.11× · 430.5 T</b><br><i>(cos 0.999997 · L2 0.25%)</i></td>
+    </tr>
+    <tr>
+      <td align="left"><b>SM120 · RTX PRO 6000</b></td>
+      <td align="right">621.8 T <i>(346.6 T)</i><br><i>(cos 1.0000 · L2 0.18%)</i></td>
+      <td align="right">$\color{#D92D20}{\mathbf{1.65\times \cdot 1,065\textsf{ T}}}$<br><i>(cos 0.99994 · L2 1.10%)</i></td>
+      <td align="right">$\color{#D92D20}{\mathbf{1.38\times \cdot 888.5\textsf{ T}}}$<br><i>(cos 0.99995 · L2 0.98%)</i></td>
+      <td align="right"><b>1.18× · 717.2 T</b><br><i>(cos 0.999997 · L2 0.25%)</i></td>
+    </tr>
+  </tbody>
+</table>
+
+---
+
+## Visual Quality
+
+> **Takeaway — Real 124-Frame 360° Dynamic Audio-Video Fidelity:**
+> **QuantFunc INT4** runs **`1.74×` faster (`5.21 s`)** in **`15.8 GiB`** with fluid 360° orbit motion & clean 105 BPM music (`20.9 dB`; Dense `21.8 dB`). Official checkpoints hit **`27.8 dB`** (`INT8`), match `A8W4`, and beat Stock ComfyUI `NVFP4` by **`+1.64 dB`** with clean audio.
+
+<p align="center">
+  <img src="assets/fig_h3_visual_comparison.png" width="100%" alt="MiniMax-H3 FL2VA Real 360-Degree Orbit Visual Fidelity Comparison across Quantization Formats">
+</p>
+
+Real 360°-orbit MiniMax-H3 FL2VA (`640×640`, 124 frames / 5.2 s, 4 steps on RTX PRO 6000; top = Frame #62 180° back, bottom = Frame #93 270° turn).
 
 ---
 
 ## Quickstart
 
-### 1. Image T2I (Krea-2)
-
 ```python
 import torch
 from diffusers import Krea2Pipeline
-from quantfunc import QuantFuncKrea2Transformer2DModel, attach_session_hooks, enable_offload
+from quantfunc import AutoQuantFuncTransformer, attach_session_hooks, enable_offload
 
-transformer = QuantFuncKrea2Transformer2DModel.from_pretrained(
-    "/path/to/krea2-quantfunc.safetensors",
+# Auto-detects model arch (MiniMax-H3 / LTX-2.5 / Krea-2 / Qwen-Image-2.1)
+# and format (QuantFunc INT4, official INT8 ConvRot, A8W4, or SM120 NVFP4)
+transformer = AutoQuantFuncTransformer.from_pretrained(
+    "/path/to/krea2_turbo_int8_convrot.safetensors",  # 100% offline, no API key
     torch_dtype=torch.bfloat16,
 )
-pipe = Krea2Pipeline.from_pretrained(
-    "krea/krea-2",
-    transformer=transformer,
-    torch_dtype=torch.bfloat16,
-)
+pipe = Krea2Pipeline.from_pretrained("krea/krea-2", transformer=transformer, torch_dtype=torch.bfloat16)
 attach_session_hooks(pipe)
-enable_offload(pipe, mode="model")
+enable_offload(pipe, mode="low_vram")  # runs smoothly on 6 GB+ GPUs
 
-image = pipe("a cinematic mountain sunrise", num_inference_steps=8).images[0]
-image.save("krea2.png")
+pipe("a cinematic mountain sunrise", num_inference_steps=8).images[0].save("krea2.png")
 ```
 
-### 2. Audio-Video Generation (LTX-2.5 AV)
+<details>
+<summary><strong>LTX-2.5 AV &amp; Online Serving (`ServingPipeline`) Examples</strong></summary>
 
 ```python
-import torch
 from diffusers import LTX2Pipeline
 from quantfunc import (
-    QuantFuncLTX25Transformer3DModel,
-    SolConfig,
-    apply_cache_on_pipe,
-    apply_sol_on_pipe,
-    ensure_deterministic_scheduler,
+    QuantFuncLTX25Transformer3DModel, ServingPipeline,
+    apply_cache_on_pipe, apply_sol_on_pipe, ensure_deterministic_scheduler,
 )
 
 transformer = QuantFuncLTX25Transformer3DModel.from_pretrained(
-    "/path/to/ltx25-quantfunc.safetensors",
+    "/path/to/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors",
     torch_dtype=torch.bfloat16,
 )
-pipe = LTX2Pipeline.from_pretrained(
-    "Lightricks/LTX-2.5",
-    transformer=transformer,
-    torch_dtype=torch.bfloat16,
-)
+pipe = LTX2Pipeline.from_pretrained("Lightricks/LTX-2.5", transformer=transformer, torch_dtype=torch.bfloat16)
 ensure_deterministic_scheduler(pipe)
 apply_cache_on_pipe(pipe, block_cache=0.05, step_cache=0.12)
-apply_sol_on_pipe(pipe, "balanced")  # unified Engine 0.0.22 profiles: "off" | "quality" | "balanced" | "fast"
+apply_sol_on_pipe(pipe, "balanced")  # "off" | "quality" | "balanced" | "fast"
 
-out = pipe("ocean waves crashing at dusk", num_frames=121, num_inference_steps=20)
+# Thread-safe serving with 1.8 ms hot-swappable LoRAs
+server = ServingPipeline(pipe, lora_registry={"style": "/srv/loras/style.safetensors"}, allowed_lora_roots=["/srv/loras"], sticky_loras=True)
+out = server.generate("ocean waves at sunset", overrides={"loras": [{"name": "style", "scale": 0.8}], "sol": "balanced"}, num_frames=121, num_inference_steps=20)
 ```
 
-### 3. Automatic Architecture Discovery
-
-```python
-from quantfunc import AutoQuantFuncTransformer
-
-transformer = AutoQuantFuncTransformer.from_pretrained("/path/to/checkpoint.safetensors")
-```
+</details>
 
 ---
 
-## Installation & Authentication
+## Installation
 
 ```bash
-# Option A: Clone and initialize the full bound dependency environment
-git clone https://github.com/QuantFunc/Quantfunc-Python-SDK.git
-cd Quantfunc-Python-SDK
-pip install -r requirements.txt
-pip install --no-deps -e .
-
-# Option B: Direct install from GitHub (PEP 508 syntax, pip >= 25 compatible)
-pip install "quantfunc[all] @ git+https://github.com/QuantFunc/Quantfunc-Python-SDK.git@v0.1.02-engine-0.0.22"
-
-# Optional: pre-download native engine binaries (5.3–28.2 MiB per GPU) into ~/.cache/quantfunc/engine
-quantfunc install-engine
-
-# Store your QuantFunc API key safely (interactive prompt or --stdin; never passed in argv)
-quantfunc auth set-key
-# Or via stdin:
-# printf '%s\n' "$QUANTFUNC_API_KEY" | quantfunc auth set-key --stdin
-
-# Verify environment and configuration
-quantfunc doctor
+pip install "quantfunc[all] @ git+https://github.com/QuantFunc/Quantfunc-Python-SDK.git"
+quantfunc install-engine   # pre-download SHA-256-verified engine into ~/.cache/quantfunc/engine
+quantfunc doctor           # optional: `quantfunc auth set-key` (only for first-load QuantFunc INT4 metadata)
 ```
 
-> **Note on PyTorch & CUDA:** Install a CUDA 12 or CUDA 13 build of `torch>=2.4` matching your NVIDIA driver before running `pip install -r requirements.txt` (or let your existing CUDA PyTorch environment satisfy `torch>=2.4`). For LTX-2.5 `diffusers` pipelines, `diffusers>=0.37` (or `diffusers@main`) is recommended; optional HTTP serving (`examples/12_http_fastapi_server.py`) uses `fastapi` and `uvicorn`.
-
-API keys are resolved in strict precedence order: explicit `api_key=` argument > `QUANTFUNC_API_KEY` environment variable > `~/.config/quantfunc/config.json` (written atomically with POSIX `0o600` permissions).
+**Requirements:** CUDA 12/13, `torch>=2.4`, NVIDIA SM75 / SM86 / SM89 / SM120 with **6 GB+ VRAM** (Linux or Windows). Disable update checks with `auto_install=False`, `QF_AUTO_UPDATE=0`, or `.dev_lib_lock`.
 
 ---
 
-## Native Engine Install & Update Lifecycle
+## Recipes & Serving
 
-The SDK aligns its native engine installation and update lifecycle with `ComfyUI-QuantFunc`:
+- **Hot-swap LoRAs (`1.8 ms`):** `transformer.set_loras([("style.safetensors", 0.7)])` · `transformer.unload_loras()` (auto-converts Kohya / PEFT / BFL).
+- **Schedulers & Multi-Stage:** ComfyUI-aligned `FlowMatchResMultistepScheduler` (`scheduler="res_multistep" | "euler" | "keep"`), `MultiStageRunner` ([`examples/custom_multi_stage.py`](examples/custom_multi_stage.py)), and FastAPI server ([`examples/12_http_fastapi_server.py`](examples/12_http_fastapi_server.py)).
+- <details><summary><strong>Architecture (`L0 -> L4`), CLI Commands &amp; Runnable Examples</strong></summary>
 
-- **User-writable cache**: engine binaries are stored in `~/.cache/quantfunc/engine` (or `$QF_ENGINE_DIR`), never inside `site-packages`.
-- **Zero-config auto-install**: bare `import quantfunc` performs zero network I/O. On first native engine load (`load_lib(..., auto_install=True)`), missing engine binaries are downloaded and verified automatically.
-- **Non-blocking background updates & offline fallback**: when binaries are already installed, `load_lib(..., check_updates=True)` checks remote release metadata asynchronously without blocking inference and falls back cleanly when offline.
-- **Integrity & rollback**: every download validates HTTPS URLs, SHA-256 digests, ELF/PE host isolation, and toolchain compatibility, staging via atomic temporary files with rollback on failure and `.reinstalled` self-healing on recovery.
-- **Manual checks & opt-out**:
-  - Check or apply updates explicitly with `quantfunc update-engine --check`, `quantfunc update-engine`, or `quantfunc doctor --check-update`.
-  - Disable automatic update checks with `QF_AUTO_UPDATE=0` or by placing a `.dev_lib_lock` marker inside the engine cache directory.
+  <table width="100%">
+    <thead>
+      <tr>
+        <th align="left" width="100">Layer</th>
+        <th align="left" width="260">Package</th>
+        <th align="left" width="640">Responsibility</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td align="left"><b>L0</b></td>
+        <td align="left"><code>quantfunc.native</code></td>
+        <td align="left">Frozen C-API bindings, HTTPS/SHA-256 installer, RAII handle</td>
+      </tr>
+      <tr>
+        <td align="left"><b>L1</b></td>
+        <td align="left"><code>quantfunc.core</code></td>
+        <td align="left"><code>SolConfig</code>, <code>EngineConfig</code>, <code>RuntimeOverrides</code>, LoRA converter, <code>@register_model</code></td>
+      </tr>
+      <tr>
+        <td align="left"><b>L2</b></td>
+        <td align="left"><code>quantfunc.models</code></td>
+        <td align="left"><code>QuantFuncBaseTransformer</code> + MiniMax-H3, LTX-2.5, Krea-2, Qwen-Image-2.1</td>
+      </tr>
+      <tr>
+        <td align="left"><b>L3</b></td>
+        <td align="left"><code>quantfunc.accelerate</code>, <code>quantfunc.sampling</code></td>
+        <td align="left">Instance hooks, <code>request_scope</code>, <code>FlowMatchResMultistepScheduler</code>, <code>MultiStageRunner</code></td>
+      </tr>
+      <tr>
+        <td align="left"><b>L4</b></td>
+        <td align="left"><code>quantfunc.pipelines</code>, <code>quantfunc.cli</code></td>
+        <td align="left">Pipeline loaders, two-stage factories, <code>ServingPipeline</code>, <code>quantfunc</code> CLI</td>
+      </tr>
+    </tbody>
+  </table>
 
----
+  **CLI:** `quantfunc doctor` · `install-engine` · `update-engine` · `convert-lora` · `estimate-vram` · `auth set-key / status`
 
-## Layered Architecture (`L0 -> L4`)
+  **Examples ([`examples/`](examples/)):** [`krea2_t2i.py`](examples/krea2_t2i.py) · [`krea2_t2i_two_stage.py`](examples/krea2_t2i_two_stage.py) · [`qwen_image21_t2i.py`](examples/qwen_image21_t2i.py) · [`qwen_image21_transparent.py`](examples/qwen_image21_transparent.py) · [`qwen_image21_edit.py`](examples/qwen_image21_edit.py) · [`ltx25_t2v_two_stage.py`](examples/ltx25_t2v_two_stage.py) · [`minimax_h3_fl2va.py`](examples/minimax_h3_fl2va.py) · [`minimax_h3_fl2va_two_stage.py`](examples/minimax_h3_fl2va_two_stage.py) · [`minimax_h3_ref2va.py`](examples/minimax_h3_ref2va.py) · [`minimax_h3_ref2va_two_stage.py`](examples/minimax_h3_ref2va_two_stage.py) · [`custom_multi_stage.py`](examples/custom_multi_stage.py) · [`12_http_fastapi_server.py`](examples/12_http_fastapi_server.py)
 
-The SDK enforces a strict unidirectional 5-layer dependency DAG verified by AST tests:
-
-```text
-L4: quantfunc.pipelines / quantfunc.cli        Model loaders, two-stage presets, TE hooks, CLI
-           |
-           v
-L3: quantfunc.accelerate / quantfunc.sampling  Instance-level pipe hooks, model-agnostic N-stage runner
-           |
-           v
-L2: quantfunc.models                           Drop-in nn.Module transformers, AutoQuantFuncTransformer
-           |
-           v
-L1: quantfunc.core                             SolConfig, EngineConfig, Sessions, LoRA, Presets, Registry
-           |
-           v
-L0: quantfunc.native                           Frozen C-API bindings, secure installer/updater, RAII handle
-```
-
-| Layer | Package | Responsibility |
-|---|---|---|
-| **L0** | `quantfunc.native` | 25-symbol C-API, typed error hierarchy, HTTPS/SHA-256 installer & updater, RAII engine handle |
-| **L1** | `quantfunc.core` | Model-agnostic `SolConfig`, `EngineConfig`, `RuntimeOverrides`, `AutoSessionTracker`, pure-stdlib LoRA converter & O(1) cache, preset metadata, `@register_model` |
-| **L2** | `quantfunc.models` | `QuantFuncBaseTransformer` (meta/offload safe, per-request state reset) and Krea-2, Qwen-Image-2.1, LTX-2.5, MiniMax-H3 adapters |
-| **L3** | `quantfunc.accelerate`, `quantfunc.sampling` | Instance-level scheduler hooks (`pipe.__class__` untouched), `request_scope` serving lock & override engine, `FlowMatchResMultistepScheduler` / `use_res_multistep_scheduler`, generic `MultiStageRunner` |
-| **L4** | `quantfunc.pipelines`, `quantfunc.cli` | Model-specific pipeline loaders, two-stage factories, model-agnostic `ServingPipeline`, Qwen3-VL pre-norm helper, `quantfunc` CLI |
-
----
-
-## Recipes
-
-### Instant Hot-Swappable LoRA
-
-```python
-# Automatic Kohya / ai-toolkit / PEFT / BFL conversion with caching (LyCORIS/DoRA/OFT fail closed)
-transformer.load_lora("/path/to/lightning.safetensors", scale=1.0)
-
-# Compose multiple LoRAs without rebuilding the model
-transformer.set_loras([
-    ("/path/to/style.safetensors", 0.7),
-    ("/path/to/detail.safetensors", 0.4),
-])
-
-# Clear active LoRAs instantaneously
-transformer.unload_loras()
-```
-
-### Sol Sparse Attention, Block Cache (FBCache), Step Cache & Offload
-
-```python
-from quantfunc import SolConfig, apply_cache_on_pipe, apply_sol_on_pipe, enable_offload
-
-apply_cache_on_pipe(pipe, block_cache=0.05, step_cache=0.12)
-# Unified Engine 0.0.22 sparse profile ("off" | "quality" | "balanced" | "fast")
-apply_sol_on_pipe(pipe, SolConfig.from_profile("balanced", min_sequence_length=4096))
-# Shorthand string profile is also accepted: apply_sol_on_pipe(pipe, "balanced")
-enable_offload(pipe, mode="low_vram")  # "model" or "low_vram" (unloads VRAM at end of loop)
-```
-
-### Generic Multi-Stage Sampling
-
-```python
-from quantfunc.sampling import (
-    FlowMatchRenoise,
-    InterpolateLatentUpscaler,
-    MultiStageRunner,
-    StageSpec,
-)
-
-runner = MultiStageRunner([
-    StageSpec(name="base", width=1024, height=1024, num_inference_steps=8, output_type="latent"),
-    StageSpec(
-        name="refine",
-        width=1536,
-        height=1536,
-        num_inference_steps=8,
-        denoise=0.55,
-        upscaler=InterpolateLatentUpscaler(scale_by=1.5, mode="bilinear", canvas_multiple=16),
-        renoise=FlowMatchRenoise(),
-        transformer_overrides={"quality_enhance": True},
-        output_type="pil",
-    ),
-])
-result = runner.run(pipe, prompt="a botanical greenhouse at golden hour")
-```
-
-### Default `res_multistep` Sampler (ComfyUI Parity)
-
-All SDK pipeline loaders (`load_krea2_pipeline`, `load_qwenimage21_pipeline`, `load_ltx25_pipeline`, `load_minimax_h3_pipeline`) automatically upgrade `FlowMatchEulerDiscreteScheduler` to `FlowMatchResMultistepScheduler` (`scheduler="res_multistep"` by default), matching ComfyUI's deterministic `sample_res_multistep` (`eta=0.0`) while remaining a drop-in `FlowMatchEulerDiscreteScheduler` subclass:
-
-```python
-from quantfunc import load_krea2_pipeline, use_res_multistep_scheduler
-
-# Default: automatic FlowMatchResMultistepScheduler (preserves shift / dynamic shifting)
-pipe = load_krea2_pipeline("krea/krea-2", transformer_path="/path/to/krea2-quantfunc.safetensors")
-
-# Opt out or pick Euler at load time (never hardcoded)
-pipe_euler = load_krea2_pipeline("krea/krea-2", transformer_path="...", scheduler="euler")
-pipe_orig = load_krea2_pipeline("krea/krea-2", transformer_path="...", scheduler="keep")
-
-# Or upgrade any existing diffusers FlowMatch pipeline manually (idempotent)
-use_res_multistep_scheduler(existing_pipe)
-```
-
-### Online HTTP Serving & Per-Request Parameter Switching
-
-Keep a single warm pipeline resident in GPU memory and switch prompts, multimodal conditions (`image`, `video`, `audio`, `mask`, `ref_audio`, `av_conditions`, `ref_latents`, `image_slots`), acceleration dials (`sol`, `loras`, `quality_enhance`, `fbcache`/`block_cache`, `stepcache`/`step_cache`, `attention_backend`, `default_steps`, `sampler`), and single-stage vs multi-stage workflows per request with zero base-weight reloads:
-
-```python
-from quantfunc import ServingPipeline
-
-server = ServingPipeline(
-    pipe,
-    lora_registry={"style": "/srv/loras/style.safetensors"},
-    allowed_lora_roots=["/srv/loras"],
-    sticky_loras=True,   # O(1) zero-overhead LoRA reuse across consecutive identical requests
-    busy_timeout=30.0,   # raises EngineBusyError when overloaded instead of corrupting state
-)
-
-# Request 1: single-stage with LoRA alias, block cache, Sol, and quality_enhance
-out1 = server.generate(
-    "alpine sunrise over misty peaks",
-    overrides={
-        "loras": [{"name": "style", "scale": 0.8}],
-        "fbcache": 0.05,
-        "sol": "balanced",  # or {"profile": "balanced", "min_tokens": 4096}
-        "quality_enhance": True,
-        "attention_backend": "auto",  # Engine 0.0.22 auto-selects i4xi8 across SM75/SM86/SM89/SM120
-    },
-    width=1024,
-    height=1024,
-    num_inference_steps=8,
-)
-
-# Request 2: same LoRA stack hits O(1) cache (zero header reads / zero native rebind) + switches to two-stage
-out2 = server.generate(
-    "ocean waves at dusk",
-    overrides={"loras": [{"name": "style", "scale": 0.8}]},
-    stages=two_stage_specs,
-)
-
-# Request 3: omitting loras resets to default_loras; switch sampler per-request without reloading
-out3 = server.generate("minimal desert dunes", sampler="euler", overrides={"sol": None})
-
-# Async serving & non-blocking health/status inspection (never exposes host root directories)
-out4 = await server.agenerate("starry observatory")
-snapshot = server.status()
-server.close()
-```
-
-For lower-level control around an existing `diffusers` call, use `with request_scope(pipe, overrides, ...):`.
-
-**Deployment model**: run one worker process per GPU with a single warm `ServingPipeline` instance (concurrent threads and `asyncio` tasks are safely serialized by the built-in per-pipeline reentrant lock). Scale across multiple GPUs horizontally by launching one worker process per `CUDA_VISIBLE_DEVICES` device.
-
-Run the pure-CPU HTTP serving self-test (works with or without optional `fastapi`/`uvicorn`):
-
-```bash
-python3 examples/12_http_fastapi_server.py --self-test
-```
-
-### CLI Reference
-
-| Command | Purpose |
-|---|---|
-| `quantfunc doctor [--check-update] [--json]` | Inspect SDK, PyTorch, engine cache, auth status, and optional remote update status |
-| `quantfunc install-engine [--force] [--device-idx N]` | Download and verify native engine binaries into the user cache |
-| `quantfunc update-engine [--check] [--force] [--device N]` | Check for or apply native engine updates |
-| `quantfunc convert-lora --in SRC --out DST [--model BASE]` | Convert Kohya/PEFT/BFL LoRA checkpoints to QuantFunc runtime format |
-| `quantfunc estimate-vram WEIGHTS [--vram-budget-mb N]` | Estimate model and working-set VRAM requirements |
-| `quantfunc auth set-key [--stdin]` / `quantfunc auth status` | Securely store or inspect API key configuration (never accepts raw key in argv) |
+</details>
 
 ---
 
-## Examples
+## Network, Offline Policy & Terms
 
-All 12 runnable example scripts live under [`examples/`](examples/) and read credentials from `QUANTFUNC_API_KEY` or `~/.config/quantfunc/config.json`:
+> **Takeaway — 100% Offline for Official Formats, One-Time Metadata Cache for QuantFunc INT4:**
+> Zero telemetry, zero heartbeats, zero prompt/media uploads.
 
-| Example | Workflow & Features |
-|---|---|
-| [`examples/krea2_t2i.py`](examples/krea2_t2i.py) | Krea-2 single-stage T2I drop-in with `attach_session_hooks`, offload, attention backend, and optional Sol |
-| [`examples/krea2_t2i_two_stage.py`](examples/krea2_t2i_two_stage.py) | Krea-2 1.5x two-stage sampling via `make_krea2_two_stage_stages` + `MultiStageRunner` |
-| [`examples/qwen_image21_t2i.py`](examples/qwen_image21_t2i.py) | Qwen-Image-2.1 6-step T2I with Lightning LoRA hot-load, `quality_enhance`, and `encode_qwen3_vl_pre_norm` |
-| [`examples/qwen_image21_transparent.py`](examples/qwen_image21_transparent.py) | Qwen-Image-2.1 RGBA generation preserving the alpha channel to PNG |
-| [`examples/qwen_image21_edit.py`](examples/qwen_image21_edit.py) | Qwen-Image-2.1 single- and multi-reference image editing with `image_slots` |
-| [`examples/ltx25_t2v_two_stage.py`](examples/ltx25_t2v_two_stage.py) | LTX-2.5 AV two-stage generation with `LTX2NeuralLatentUpscaler`, cache, Sol, and frozen audio restore |
-| [`examples/minimax_h3_fl2va.py`](examples/minimax_h3_fl2va.py) | MiniMax-H3 first/last keyframe audio-video generation (FL2VA) |
-| [`examples/minimax_h3_fl2va_two_stage.py`](examples/minimax_h3_fl2va_two_stage.py) | MiniMax-H3 FL2VA two-stage sampling with `split_sigmas`, `video_only_upscaler`, and conditioning reuse |
-| [`examples/minimax_h3_ref2va.py`](examples/minimax_h3_ref2va.py) | MiniMax-H3 multimodal reference audio-video generation (Ref2VA) |
-| [`examples/minimax_h3_ref2va_two_stage.py`](examples/minimax_h3_ref2va_two_stage.py) | MiniMax-H3 Ref2VA two-stage high-resolution refinement |
-| [`examples/custom_multi_stage.py`](examples/custom_multi_stage.py) | Custom 3-stage workflow (`draft -> mid -> high-res refine`) with a custom `LatentUpscaler` and per-stage overrides |
-| [`examples/12_http_fastapi_server.py`](examples/12_http_fastapi_server.py) | Online HTTP / FastAPI server (with stdlib fallback & pure-CPU `--self-test`) demonstrating per-request dial/LoRA/stage switching and LFI/SSRF protection |
+<table width="100%">
+  <thead>
+    <tr>
+      <th align="left" width="270">Scenario</th>
+      <th align="left" width="200">Network Access</th>
+      <th align="left" width="530">Details</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td align="left"><b>Official <code>INT8 ConvRot</code> / <code>A8W4</code> / <code>NVFP4</code> models</b></td>
+      <td align="left"><b>100% Offline</b></td>
+      <td align="left">Zero runtime requests, no API key, no metadata download.</td>
+    </tr>
+    <tr>
+      <td align="left"><b>QuantFunc <code>INT4</code> models</b></td>
+      <td align="left"><b>First load only</b></td>
+      <td align="left">One-time HTTPS metadata cache on first load; 100% offline thereafter, zero heartbeats.</td>
+    </tr>
+    <tr>
+      <td align="left"><b>Engine auto-install / update</b></td>
+      <td align="left">Optional (HTTPS + SHA-256)</td>
+      <td align="left">Zero I/O on <code>import quantfunc</code>; disable via <code>auto_install=False</code>, <code>QF_AUTO_UPDATE=0</code>, or <code>.dev_lib_lock</code>.</td>
+    </tr>
+  </tbody>
+</table>
+
+SDK source: **Apache-2.0** ([`LICENSE`](LICENSE)) · Native engine: QuantFunc engine terms · Security: [`SECURITY.md`](SECURITY.md)
 
 ---
 
 ## Recent Updates
 
-### Engine 0.0.22 · SDK 0.1.02
+### SDK 0.1.03 · Engine 0.0.24
 
-- **Unified sparse attention profiles & Engine `0.0.22` C-API parity:** synced `SPARSE_SUBKEY_ALLOWLIST` with all 36 Engine `0.0.22` `parseSparseObject` keys (`profile`, `last_layers_dense`, `last_steps_dense`, `cdf_temp`, `keep_min`, `keep_max`, etc.), added `SPARSE_PROFILES` (`"off" | "balanced" | "quality" | "fast"`), `SolConfig.from_profile(...)`, and profile-string shorthand across `apply_sol_on_pipe`, `set_sol`, and `RuntimeOverrides` / `ServingPipeline` (100% backward compatible with legacy `SolConfig`).
-- **Smarter default attention (`auto` → `i4xi8`) & 4-SM end-to-end speedup:** `attention_backend="auto"` now selects `i4xi8` across all supported consumer NVIDIA GPUs (Turing SM75 through Blackwell SM120), backed by unified ABI v6 CompactSparse kernels, vectorized Norm/AdaLN/RoPE/Activation ops, and lossless exact-FP32 tiled FP16 reference attention (`~27×` faster LTX-2.5 text connectors). End-to-end measured speedups over Engine `0.0.21`: **SM120 `1.07×–1.18×`**, **SM89 `1.03×–1.11×`**, **SM86 `1.03×–1.05×`**, **SM75 `1.01×–1.09×`**.
-- **Audio, visual & sparse accuracy hardening:** fixed SM75 MiniMax-H3 audio distortion (full BF16 path matching SM86/SM89/SM120), preserved exact INT8 `[0, Pg)` audio/text/reference prefix protection across SM89/SM86/SM75, fixed SM86 `IS_COMPACT` `o_i32` overflow rescale cadence, and unified SVDQ outlier guards (`kOutlierErrorTau = 4e-4`).
-
-### Engine 0.0.19 · SDK 0.1.1
-
-- **Automatic `atexit` native handle cleanup & cyclic-GC hardening:** tracks live `EngineHandle` instances in a weak registry (`WeakSet`) to drain native resources cleanly before CUDA teardown, and uses `threading.RLock` + `_destroying` guard to prevent cyclic-GC finalizer deadlocks.
-- **Chunked Linux pinned-host allocations:** bounds large Linux `cudaHostRegister` calls to `<= 512 MiB` chunks with automatic cross-seam `memcpyAsync` splitting, eliminating multi-GiB pinned-host retention across repeated LTX-2.5 and MiniMax-H3 runs.
-
-### Engine 0.0.18 · SDK 0.1.0
-
-- **Initial layered `L0 -> L4` Python SDK release:** pure-Python `py3-none-any` wheel with 1–3 line `diffusers` drop-in adapters for Krea-2, Qwen-Image-2.1, LTX-2.5 AV, and MiniMax-H3 AV, ComfyUI-aligned `res_multistep` default, generic `MultiStageRunner`, online `ServingPipeline`, and automatic SHA-256-verified engine install with Windows locked-DLL rename-aside.
+- Auto-detection & native 4-SM support for official ComfyUI `INT8 ConvRot`, `A8W4` (Mixed & Asymmetric), and SM120 `NVFP4` across all 4 model families (**`1.09×–4.26×`** vs Stock ComfyUI, **`1.50×–2.86×`** vs Diffusers, up to **`−11.0 GiB`** VRAM), **100% offline with zero API key**; verified **6 GB+ low-VRAM streaming** (`2.19–3.61 GiB`).
 
 ---
 
@@ -353,9 +436,3 @@ All 12 runnable example scripts live under [`examples/`](examples/) and read cre
 <div align="center" id="wechat">
   <img src="https://raw.githubusercontent.com/QuantFunc/ComfyUI-QuantFunc/main/assets/WeChat.jpg" width="220" alt="WeChat Group">
 </div>
-
----
-
-## License
-
-Apache License 2.0 — see [LICENSE](LICENSE).

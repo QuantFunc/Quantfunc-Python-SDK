@@ -1880,3 +1880,38 @@ def test_sol_engine_0022_profiles_and_overrides(monkeypatch: pytest.MonkeyPatch)
     with pytest.raises((AssertionError, pytest.fail.Exception)):
         with pytest.raises(ValueError):
             sol.SolConfig(enabled=True, keep_min=0.7, keep_max=0.3)
+
+
+def test_official_comfy_quant_file_hints_and_negatives() -> None:
+    presets = {arch: checkpoint.PresetMetadata.from_arch(arch) for arch in checkpoint.list_bundled_presets()}
+    positives = [
+        ("minimax_h3_fl2va_pruned_int8_convrot.safetensors", "minimax_h3"),
+        ("minimax_h3_ref2va_pruned_int8_convrot.safetensors", "minimax_h3"),
+        ("MiniMax_H3_FL2VA_pruned_mixed_int4_int8_convrot.safetensors", "minimax_h3"),
+        ("minimax_h3_fl2va_nvfp4.safetensors", "minimax_h3"),
+        ("ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors", "ltx25"),
+        ("ltx-2.5-22b-distilled-transformer-nvfp4.safetensors", "ltx25"),
+        ("krea2_turbo_int8_convrot.safetensors", "krea2"),
+        ("krea2_turbo_a8w4.safetensors", "krea2"),
+        ("krea-2-nvfp4.safetensors", "krea2"),
+        ("qwen_image_2.1_int8_convrot.safetensors", "qwenimage21"),
+        ("qwenImage21INT8INT4_int4W4A8.safetensors", "qwenimage21"),
+        ("qwen_image_2.1_nvfp4.safetensors", "qwenimage21"),
+    ]
+    for fname, expected in positives:
+        hits = [a for a, p in presets.items() if checkpoint.name_matches_hints(fname, p.file_hints)]
+        assert hits == [expected], f"{fname} matched {hits}, expected {[expected]}"
+
+    negatives = [
+        "minimax_h3_video_vae_int8_convrot.safetensors",
+        "minimax_h3_sol_vae_int8_convrot.safetensors",
+        "minimax_h3_audio_vae_fp32.safetensors",
+        "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+        "gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors",
+        "ltx-2.5-connectors-comfy-int8-convrot.safetensors",
+        "minimax_h3_fl2v_turbo_4step_v1.1_768p_comfyui_bf16.safetensors",
+        "flux-2-klein-base-4b-nvfp4.safetensors",
+    ]
+    for fname in negatives:
+        hits = [a for a, p in presets.items() if checkpoint.name_matches_hints(fname, p.file_hints)]
+        assert hits == [], f"non-DiT {fname} falsely matched {hits}"

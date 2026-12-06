@@ -23,6 +23,13 @@ Please include:
 
 ## Security Guarantees in This SDK
 
+### Network & Offline Guarantees
+
+- **Official / standard quantized checkpoints (`INT8 ConvRot`, `A8W4 ConvRot`, `SM120 NVFP4`, dense `BF16/FP16`):** Execute **100% offline** with zero network requests and no API key required.
+- **QuantFunc INT4 checkpoints:** Perform only a **one-time HTTPS metadata download on first load** and cache it locally; all subsequent loads and inference runs execute **100% offline** with zero background heartbeats and zero telemetry.
+- **Air-gapped / offline opt-out:** Bare `import quantfunc` performs zero network I/O; background engine update checks can be disabled completely with `QF_AUTO_UPDATE=0` or a `.dev_lib_lock` marker in `~/.cache/quantfunc/engine`.
+- **Zero content collection:** Prompts, images, videos, audio, LoRA weights, and workflows are never transmitted remotely.
+
 ### API Key Handling
 
 - Never commit API keys to source control, notebooks, or example scripts.
