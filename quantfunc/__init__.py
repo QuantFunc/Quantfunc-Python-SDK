@@ -24,6 +24,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "EngineBusyError": ("quantfunc.native.errors", "EngineBusyError"),
     "AuthError": ("quantfunc.native.errors", "AuthError"),
     "UnsupportedError": ("quantfunc.native.errors", "UnsupportedError"),
+    "CancelledError": ("quantfunc.native.errors", "CancelledError"),
     "EngineNotInstallable": ("quantfunc.native.errors", "EngineNotInstallable"),
     "default_engine_dir": ("quantfunc.native.installer", "default_engine_dir"),
     "UpdateInfo": ("quantfunc.native.installer", "UpdateInfo"),

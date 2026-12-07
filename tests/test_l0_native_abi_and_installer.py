@@ -9,6 +9,7 @@ import inspect
 import io
 import json
 import os
+import shutil
 import stat
 import struct
 import subprocess
@@ -224,6 +225,7 @@ def test_abi_25_symbols_and_structs(fake_qf_lib: FakeQFLib) -> None:
     assert len(capi._CAPI_SIGNATURES) == 25
     names = [n for n, _, _ in capi._CAPI_SIGNATURES]
     assert len(set(names)) == 25
+    assert "qf_set_cancel_cb" not in names
 
     bound = loader._bind(fake_qf_lib)
     assert bound is fake_qf_lib
@@ -235,6 +237,8 @@ def test_abi_25_symbols_and_structs(fake_qf_lib: FakeQFLib) -> None:
     # Constants parity
     assert capi.QF_OK == 0
     assert capi.QF_ERR_UNSUPPORTED == 8
+    assert capi.QF_ERR_CANCELLED == 9
+    assert issubclass(capi.QF_CANCEL_CB_TYPE, ctypes._CFuncPtr)
     assert capi.QF_DTYPE_FP32 == 0
     assert capi.QF_DTYPE_E2M1_PACKED == 7
     assert capi.QF_ATTN_CAP_FP16 == 1
@@ -354,6 +358,7 @@ def test_status_exception_mapping_and_console_safe(monkeypatch: pytest.MonkeyPat
         capi.QF_ERR_BUSY: errors.EngineBusyError,
         capi.QF_ERR_AUTH: errors.AuthError,
         capi.QF_ERR_UNSUPPORTED: errors.UnsupportedError,
+        capi.QF_ERR_CANCELLED: errors.CancelledError,
     }
     for code, cls in expected.items():
         exc = errors.status_to_exception(code, context="op", detail="boom")
@@ -3179,3 +3184,682 @@ def test_mutation_track2_allowlist_and_legacy(monkeypatch: pytest.MonkeyPatch) -
     finally:
         eng24.destroy()
 
+
+# ── Track 9: Backward-Compatible Cancel Support & Mutation Arms (#33) ────────
+
+
+def test_track9_cancel_error_optional_callback_and_mutations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import atexit as _atexit
+    import sys as _sys
+
+    import quantfunc
+    from quantfunc import native
+
+    # 1. Core 25-symbol ABI frozen; QF_ERR_CANCELLED=9 & CancelledError(QuantFuncError) exported cleanly
+    assert len(capi._CAPI_SIGNATURES) == 25
+    assert capi.QF_ERR_CANCELLED == 9
+    assert issubclass(errors.CancelledError, errors.QuantFuncError)
+    err_obj = errors.CancelledError("cancelled by user")
+    assert isinstance(err_obj, errors.QuantFuncError)
+    assert err_obj.status_code == 9
+    assert errors.STATUS_EXCEPTION_MAP[capi.QF_ERR_CANCELLED] is errors.CancelledError
+    with pytest.raises(errors.CancelledError) as exc_info:
+        errors.raise_for_status(capi.QF_ERR_CANCELLED, context="qf_xfm_step", detail="user abort")
+    assert exc_info.value.status_code == 9
+    assert "user abort" in exc_info.value.detail
+    assert quantfunc.CancelledError is errors.CancelledError
+    assert native.CancelledError is errors.CancelledError
+    assert native.QF_ERR_CANCELLED == 9
+    assert native.set_cancel_callback is loader.set_cancel_callback
+    assert native.has_cancel_callback_api is loader.has_cancel_callback_api
+
+    # Verify ctypes.c_void_p.from_param accepts both QF_CANCEL_CB_TYPE and None for real CDLLs
+    sample_c_cb = capi.QF_CANCEL_CB_TYPE(lambda _ud: 1)
+    assert ctypes.c_void_p.from_param(sample_c_cb) is not None
+    assert ctypes.c_void_p.from_param(None) is None
+    assert sample_c_cb(None) == 1
+
+    # Isolate module-level cancel & host-OOM callback globals
+    monkeypatch.setattr(loader, "_CANCEL_CB_REF", None)
+    monkeypatch.setattr(loader, "_CANCEL_CB_FN", None)
+    monkeypatch.setattr(loader, "_CANCEL_CB_LIB", None)
+    monkeypatch.setattr(loader, "_CANCEL_CB_USER_DATA", None)
+    monkeypatch.setattr(loader, "_CANCEL_CB_ATEXIT_REGISTERED", False)
+    monkeypatch.setattr(loader, "_CANCEL_CB_ACTIVE_DEPTH", 0)
+    monkeypatch.setattr(loader, "_CANCEL_CB_RETIRED", [])
+    monkeypatch.setattr(loader, "_HOST_OOM_CB_REF", None)
+    monkeypatch.setattr(loader, "_HOST_OOM_CB_FN", None)
+    monkeypatch.setattr(loader, "_HOST_OOM_CB_ATEXIT_REGISTERED", False)
+    monkeypatch.setattr(loader, "_LIB", None)
+
+    # 2. Legacy 25-symbol & 37-symbol engines bind cleanly without qf_set_cancel_cb and return False
+    lib25 = FakeQFLib()
+    assert loader._bind(lib25) is lib25
+    assert lib25._qf_has_cancel_cb_api is False
+    assert loader.has_cancel_callback_api(lib25) is False
+    assert loader.set_cancel_callback(lib25, lambda: True) is False
+    assert loader.set_cancel_callback(lib25, None) is False
+
+    lib37 = FakeQFLib()
+    lib37.qf_set_host_oom_reclaim_cb = lambda _cb, _ud: capi.QF_OK
+    for sym_name, _, _ in capi._OPTIONAL_VAE_CAPI_SIGNATURES:
+        setattr(lib37, sym_name, lambda *a, **kw: capi.QF_OK)
+    assert loader._bind(lib37) is lib37
+    assert lib37._qf_has_cancel_cb_api is False
+    assert loader.has_cancel_callback_api(lib37) is False
+    assert loader.set_cancel_callback(lib37, lambda: True) is False
+    assert loader.set_cancel_callback(lib37, None) is False
+    assert loader.has_cancel_callback_api(None) is False
+    assert loader.set_cancel_callback(None, lambda: True) is False
+
+    with pytest.raises(TypeError, match="callable or None"):
+        loader.set_cancel_callback(lib37, 123)  # type: ignore[arg-type]
+
+    # 3. 38-symbol engine binds qf_set_cancel_cb, retains ref, forwards 0/1-arg & raw CFUNCTYPE, drains before drop
+    atexit_calls: list[Any] = []
+    monkeypatch.setattr(_atexit, "register", lambda fn: atexit_calls.append(fn))
+
+    lib38 = FakeQFLib()
+    lib38.qf_set_host_oom_reclaim_cb = lambda _cb, _ud: capi.QF_OK
+    for sym_name, _, _ in capi._OPTIONAL_VAE_CAPI_SIGNATURES:
+        setattr(lib38, sym_name, lambda *a, **kw: capi.QF_OK)
+
+    cancel_events: list[tuple[Any, Any, bool, bool]] = []
+    active_c_cb: list[Any] = [None, None]
+    prev_weak_alive_during_swap: list[bool] = []
+    watched_prev_weak: list[weakref.ref[Any]] = []
+
+    def _mock_set_cancel_cb(cb: Any, user_data: Any) -> int:
+        if watched_prev_weak:
+            prev_weak_alive_during_swap.append(watched_prev_weak[0]() is not None)
+        active_c_cb[0] = cb
+        active_c_cb[1] = user_data
+        cancel_events.append((cb, user_data, loader._CANCEL_CB_REF is not None, cb is None))
+        return capi.QF_OK
+
+    lib38.qf_set_cancel_cb = _mock_set_cancel_cb
+    assert loader._bind(lib38) is lib38
+    assert lib38._qf_has_cancel_cb_api is True
+    assert loader.has_cancel_callback_api(lib38) is True
+    assert lib38.qf_set_cancel_cb.restype == ctypes.c_int
+    assert lib38.qf_set_cancel_cb.argtypes == [ctypes.c_void_p, ctypes.c_void_p]
+    # Binding alone does not register a cancel callback
+    assert cancel_events == []
+
+    # 3a. 0-arg callback (e.g., processing_interrupted-style)
+    flag = [False]
+    assert loader.set_cancel_callback(lib38, lambda: flag[0]) is True
+    assert len(cancel_events) == 1
+    assert cancel_events[-1][2] is True and cancel_events[-1][3] is False
+    assert loader._CANCEL_CB_REF is cancel_events[-1][0]
+    assert loader._CANCEL_CB_FN is _mock_set_cancel_cb
+    assert atexit_calls == [loader._unregister_cancel_cb]
+    assert active_c_cb[0](active_c_cb[1]) == 0
+    flag[0] = True
+    assert active_c_cb[0](active_c_cb[1]) == 1
+
+    # 3b. Replacing callback keeps previous callback alive during C++ swap & drain, dedupes atexit
+    watched_prev_weak.append(weakref.ref(loader._CANCEL_CB_REF))
+    assert loader.set_cancel_callback(lib38, lambda ud: 2 if ud == 77 else 0, user_data=77) is True
+    assert prev_weak_alive_during_swap == [True]
+    assert len(atexit_calls) == 1
+    assert active_c_cb[0](active_c_cb[1]) == 2
+    watched_prev_weak.clear()
+    prev_weak_alive_during_swap.clear()
+    gc.collect()
+
+    # 3c. Explicit unregister via set_cancel_callback(lib38, None) calls fn(None, None) BEFORE dropping ref
+    assert loader.set_cancel_callback(lib38, None) is True
+    assert cancel_events[-1][0] is None and cancel_events[-1][1] is None
+    assert cancel_events[-1][2] is True  # _CANCEL_CB_REF STILL alive during fn(None, None) drain!
+    assert loader._CANCEL_CB_REF is None
+    assert loader._CANCEL_CB_FN is None
+    assert loader._CANCEL_CB_USER_DATA is None
+
+    # 3d. Raw QF_CANCEL_CB_TYPE callback is also trampoline-wrapped; _unregister_cancel_cb drains before drop
+    raw_c_cb = capi.QF_CANCEL_CB_TYPE(lambda ud: 9 if ud == 99 else 0)
+    assert loader.set_cancel_callback(lib38, raw_c_cb, user_data=99) is True
+    assert isinstance(loader._CANCEL_CB_REF, capi.QF_CANCEL_CB_TYPE)
+    assert active_c_cb[0](active_c_cb[1]) == 9
+    loader._unregister_cancel_cb()
+    assert cancel_events[-1][0] is None and cancel_events[-1][1] is None
+    assert cancel_events[-1][2] is True
+    assert loader._CANCEL_CB_REF is None and loader._CANCEL_CB_FN is None
+    loader._unregister_cancel_cb()  # idempotent double unregister
+
+    # _drain_cancel_cb_locked tolerates BaseException from fn(None, None) and clears refs
+    monkeypatch.setattr(loader, "_CANCEL_CB_REF", capi.QF_CANCEL_CB_TYPE(lambda _ud: 0))
+    monkeypatch.setattr(loader, "_CANCEL_CB_USER_DATA", 123)
+    monkeypatch.setattr(loader, "_CANCEL_CB_LIB", lib38)
+    monkeypatch.setattr(
+        loader,
+        "_CANCEL_CB_FN",
+        lambda _cb, _ud: (_ for _ in ()).throw(KeyboardInterrupt("drain interrupted")),
+    )
+    loader._unregister_cancel_cb()
+    assert loader._CANCEL_CB_REF is None
+    assert loader._CANCEL_CB_FN is None
+    assert loader._CANCEL_CB_LIB is None
+    assert loader._CANCEL_CB_USER_DATA is None
+
+    # 3e. Trampoline swallows BaseException, handles non-bool/int returns, and guards sys.is_finalizing()
+    def _boom_cancel() -> bool:
+        raise KeyboardInterrupt("simulated interrupt inside cancel callback")
+
+    assert loader.set_cancel_callback(lib38, _boom_cancel) is True
+    assert active_c_cb[0](None) == 0  # must not unwind across extern "C"
+
+    for ret_val, expected_c_int in (("yes", 1), ("", 0), (None, 0), (True, 1), (False, 0), (3, 3)):
+        assert loader.set_cancel_callback(lib38, (lambda v: (lambda: v))(ret_val)) is True
+        assert active_c_cb[0](None) == expected_c_int
+
+    called_during_shutdown = [0]
+    assert loader.set_cancel_callback(lib38, lambda: (called_during_shutdown.__setitem__(0, 1) or True)) is True
+    monkeypatch.setattr(_sys, "is_finalizing", lambda: True)
+    try:
+        assert active_c_cb[0](None) == 0
+        assert called_during_shutdown == [0]
+    finally:
+        monkeypatch.setattr(_sys, "is_finalizing", lambda: False)
+        loader.set_cancel_callback(lib38, None)
+
+    # 3f. Failed or raising registration AND unregistration roll back state cleanly (preserve refs!)
+    prev_sentinel = object()
+    prev_ud_sentinel = 456
+    prev_fn_ok = _mock_set_cancel_cb
+    monkeypatch.setattr(loader, "_CANCEL_CB_REF", prev_sentinel)
+    monkeypatch.setattr(loader, "_CANCEL_CB_USER_DATA", prev_ud_sentinel)
+    monkeypatch.setattr(loader, "_CANCEL_CB_FN", prev_fn_ok)
+    monkeypatch.setattr(loader, "_CANCEL_CB_LIB", lib38)
+
+    lib38.qf_set_cancel_cb = lambda _cb, _ud: capi.QF_ERR_INTERNAL
+    assert loader.set_cancel_callback(lib38, lambda: True) is False
+    assert loader._CANCEL_CB_REF is prev_sentinel and loader._CANCEL_CB_FN is prev_fn_ok
+    assert loader._CANCEL_CB_USER_DATA == prev_ud_sentinel and loader._CANCEL_CB_LIB is lib38
+
+    lib38.qf_set_cancel_cb = lambda _cb, _ud: capi.QF_ERR_BUSY
+    assert loader.set_cancel_callback(lib38, None) is False
+    assert loader._CANCEL_CB_REF is prev_sentinel and loader._CANCEL_CB_FN is prev_fn_ok
+    assert loader._CANCEL_CB_USER_DATA == prev_ud_sentinel and loader._CANCEL_CB_LIB is lib38
+
+    lib38.qf_set_cancel_cb = lambda _cb, _ud: (_ for _ in ()).throw(OSError("cancel register/unreg fail"))
+    assert loader.set_cancel_callback(lib38, lambda: True) is False
+    assert loader._CANCEL_CB_REF is prev_sentinel and loader._CANCEL_CB_FN is prev_fn_ok
+    assert loader.set_cancel_callback(lib38, None) is False
+    assert loader._CANCEL_CB_REF is prev_sentinel and loader._CANCEL_CB_FN is prev_fn_ok
+    assert loader._CANCEL_CB_USER_DATA == prev_ud_sentinel and loader._CANCEL_CB_LIB is lib38
+
+    # Once library recovers, unregister succeeds and clears refs cleanly
+    lib38.qf_set_cancel_cb = _mock_set_cancel_cb
+    assert loader.set_cancel_callback(lib38, None) is True
+    assert loader._CANCEL_CB_REF is None
+    assert loader._CANCEL_CB_FN is None
+    assert loader._CANCEL_CB_LIB is None
+    assert loader._CANCEL_CB_USER_DATA is None
+
+    # 3g. _callable_accepts_arg signature edge cases (ValueError/TypeError builtins, CFUNCTYPE 0/1-arg)
+    class _UninspectableCallable:
+        @property
+        def __signature__(self) -> Any:
+            raise TypeError("broken signature")
+
+        def __call__(self) -> bool:
+            return True
+
+    assert loader._callable_accepts_arg(vars) is False  # inspect.signature raises ValueError
+    assert loader._callable_accepts_arg(_UninspectableCallable()) is False
+    assert loader._callable_accepts_arg(ctypes.CFUNCTYPE(ctypes.c_int)(lambda: 1)) is False
+    assert loader._callable_accepts_arg(capi.QF_CANCEL_CB_TYPE(lambda _ud: 1)) is True
+    assert loader.set_cancel_callback(lib38, _UninspectableCallable()) is True
+    assert active_c_cb[0](None) == 1
+    assert loader.set_cancel_callback(lib38, None) is True
+
+    # 3h. bind_optional_cancel_cb handles non-callable symbol & read-only __slots__ objects
+    class _ReadOnlySlottedFn:
+        __slots__ = ()
+
+        def __call__(self, _cb: Any, _ud: Any) -> int:
+            return capi.QF_OK
+
+    class _ReadOnlySlottedLib:
+        __slots__ = ("qf_set_cancel_cb",)
+
+        def __init__(self, fn_val: Any) -> None:
+            object.__setattr__(self, "qf_set_cancel_cb", fn_val)
+
+    ro_noncallable = _ReadOnlySlottedLib(123)
+    assert loader.bind_optional_cancel_cb(ro_noncallable) is False
+    assert loader.has_cancel_callback_api(ro_noncallable) is False
+    ro_callable = _ReadOnlySlottedLib(_ReadOnlySlottedFn())
+    assert loader.bind_optional_cancel_cb(ro_callable) is True
+    assert loader.has_cancel_callback_api(ro_callable) is True
+
+    # 3i. Global _LIB resolution (lib=None) when _LIB is non-None
+    monkeypatch.setattr(loader, "_LIB", lib38)
+    assert loader.has_cancel_callback_api(None) is True
+    assert loader.set_cancel_callback(None, lambda: True) is True
+    assert active_c_cb[0](None) == 1
+    assert loader.set_cancel_callback(None, None) is True
+    assert loader._CANCEL_CB_REF is None
+    monkeypatch.setattr(loader, "_LIB", None)
+
+    # 3j. Pre-validated user_data (must reject invalid types BEFORE draining lib1) & cross-lib switch/unreg
+    lib1_events: list[tuple[Any, Any]] = []
+    lib2_events: list[tuple[Any, Any]] = []
+    lib1 = FakeQFLib()
+    lib1.qf_set_cancel_cb = lambda cb, ud: (lib1_events.append((cb, ud)) or capi.QF_OK)
+    lib2 = FakeQFLib()
+    lib2.qf_set_cancel_cb = lambda cb, ud: (lib2_events.append((cb, ud)) or capi.QF_OK)
+
+    assert loader.set_cancel_callback(lib1, lambda: True) is True
+    lib1_ref = loader._CANCEL_CB_REF
+    assert len(lib1_events) == 1 and lib1_events[-1][0] is lib1_ref
+
+    for bad_ud in ({"bad": 1}, object()):
+        with pytest.raises(TypeError):
+            loader.set_cancel_callback(lib2, lambda _ud: 1, user_data=bad_ud)
+    # lib1 was NOT drained and its ref remained intact!
+    assert len(lib1_events) == 1
+    assert loader._CANCEL_CB_REF is lib1_ref
+    assert loader._CANCEL_CB_LIB is lib1
+
+    # Unregistering on unrelated lib2 calls lib2.qf_set_cancel_cb(None, None) WITHOUT touching lib1 state
+    assert loader.set_cancel_callback(lib2, None) is True
+    assert lib2_events == [(None, None)]
+    assert loader._CANCEL_CB_REF is lib1_ref
+    assert loader._CANCEL_CB_LIB is lib1
+
+    # Switching lib1 -> lib2 drains lib1 automatically before registering lib2
+    assert loader.set_cancel_callback(lib2, lambda: False) is True
+    assert lib1_events[-1] == (None, None)
+    assert len(lib2_events) == 2 and lib2_events[-1][0] is loader._CANCEL_CB_REF
+    assert loader._CANCEL_CB_LIB is lib2
+    assert loader.set_cancel_callback(lib2, None) is True
+
+    # 3k. Same-thread reentrant unregister/replace keeps retired refs alive until outermost frame exits
+    # Use a slot that drops strong ref on unregister so ONLY _CANCEL_CB_RETIRED holds retired thunks alive.
+    reent_slot: list[Any] = [None]
+    reent_lib = FakeQFLib()
+    reent_lib.qf_set_cancel_cb = lambda cb, _ud: (reent_slot.__setitem__(0, cb) or capi.QF_OK)
+
+    reent_weak: list[weakref.ref[Any]] = []
+    reent_alive_inside_cb: list[bool] = []
+    reent_retired_len_inside_cb: list[int] = []
+
+    def _reent_unregister_cb() -> int:
+        assert loader._CANCEL_CB_ACTIVE_DEPTH == 1
+        assert loader.set_cancel_callback(reent_lib, None) is True
+        assert reent_slot[0] is None and loader._CANCEL_CB_REF is None
+        gc.collect()
+        reent_alive_inside_cb.append(reent_weak[0]() is not None)
+        reent_retired_len_inside_cb.append(len(loader._CANCEL_CB_RETIRED))
+        return 7
+
+    assert loader.set_cancel_callback(reent_lib, _reent_unregister_cb) is True
+    reent_weak.append(weakref.ref(loader._CANCEL_CB_REF))
+    assert reent_slot[0](None) == 7
+    assert reent_alive_inside_cb == [True]
+    assert reent_retired_len_inside_cb == [1]
+    assert loader._CANCEL_CB_ACTIVE_DEPTH == 0
+    assert loader._CANCEL_CB_RETIRED == []
+    gc.collect()
+    assert reent_weak[0]() is None
+
+    # Nested replacement cb1 -> cb2 -> None keeps both retired thunks alive until outermost exits
+    nested_weak: list[weakref.ref[Any]] = []
+    nested_observations: list[tuple[int, int, bool]] = []
+
+    def _nested_inner() -> int:
+        nested_weak.append(weakref.ref(loader._CANCEL_CB_REF))
+        assert loader.set_cancel_callback(reent_lib, None) is True
+        assert reent_slot[0] is None and loader._CANCEL_CB_REF is None
+        gc.collect()
+        nested_observations.append(
+            (loader._CANCEL_CB_ACTIVE_DEPTH, len(loader._CANCEL_CB_RETIRED), all(w() is not None for w in nested_weak))
+        )
+        return 5
+
+    def _nested_outer() -> int:
+        nested_weak.append(weakref.ref(loader._CANCEL_CB_REF))
+        assert loader.set_cancel_callback(reent_lib, _nested_inner) is True
+        assert reent_slot[0](None) == 5
+        gc.collect()
+        nested_observations.append(
+            (loader._CANCEL_CB_ACTIVE_DEPTH, len(loader._CANCEL_CB_RETIRED), all(w() is not None for w in nested_weak))
+        )
+        return 8
+
+    assert loader.set_cancel_callback(reent_lib, _nested_outer) is True
+    assert reent_slot[0](None) == 8
+    assert nested_observations == [(2, 2, True), (1, 2, True)]
+    assert loader._CANCEL_CB_ACTIVE_DEPTH == 0
+    assert loader._CANCEL_CB_RETIRED == []
+    gc.collect()
+    assert all(w() is None for w in nested_weak)
+
+    # 3l. Multi-threaded concurrent replace / unregister / invoke stress test (with simulated in_flight drain)
+    mt_lock = threading.Lock()
+    mt_cond = threading.Condition(mt_lock)
+    mt_slot: dict[str, Any] = {"cb": None, "ud": None, "in_flight": 0}
+    mt_lib = FakeQFLib()
+
+    def _mt_set_cancel(cb: Any, ud: Any) -> int:
+        with mt_cond:
+            mt_slot["cb"] = cb
+            mt_slot["ud"] = ud
+            if loader._CANCEL_CB_ACTIVE_DEPTH == 0:
+                while mt_slot["in_flight"] > 0:
+                    mt_cond.wait(timeout=1.0)
+        return capi.QF_OK
+
+    mt_lib.qf_set_cancel_cb = _mt_set_cancel
+    mt_errors: list[BaseException] = []
+
+    def _mt_caller() -> None:
+        try:
+            for _ in range(40):
+                with mt_cond:
+                    fn_ptr = mt_slot["cb"]
+                    ud_ptr = mt_slot["ud"]
+                    if fn_ptr is not None:
+                        mt_slot["in_flight"] += 1
+                if fn_ptr is not None:
+                    try:
+                        res = fn_ptr(ud_ptr)
+                        assert res in (0, 1)
+                    finally:
+                        with mt_cond:
+                            mt_slot["in_flight"] -= 1
+                            mt_cond.notify_all()
+        except BaseException as exc:  # noqa: BLE001
+            mt_errors.append(exc)
+
+    def _mt_mutator(idx: int) -> None:
+        try:
+            for j in range(30):
+                if j % 3 == 0:
+                    loader.set_cancel_callback(mt_lib, None)
+                elif j % 2 == 0:
+                    loader.set_cancel_callback(mt_lib, lambda u: int(bool(u)), user_data=(idx + 1))
+                else:
+                    loader.set_cancel_callback(mt_lib, lambda: 1)
+        except BaseException as exc:  # noqa: BLE001
+            mt_errors.append(exc)
+
+    workers = [threading.Thread(target=_mt_caller) for _ in range(3)] + [
+        threading.Thread(target=_mt_mutator, args=(k,)) for k in range(2)
+    ]
+    for t in workers:
+        t.start()
+    for t in workers:
+        t.join(timeout=10.0)
+        assert not t.is_alive()
+    assert mt_errors == []
+    assert loader.set_cancel_callback(mt_lib, None) is True or loader._CANCEL_CB_REF is None
+    loader._unregister_cancel_cb()
+    assert loader._CANCEL_CB_ACTIVE_DEPTH == 0
+    assert loader._CANCEL_CB_RETIRED == []
+
+    # 4. Mutation arms (per Rev 5 §4 #33):
+    # M_T9_1: Breaking QF_ERR_CANCELLED -> CancelledError mapping in STATUS_EXCEPTION_MAP turns RED
+    def _assert_cancelled_mapping() -> None:
+        with pytest.raises(errors.CancelledError):
+            errors.raise_for_status(capi.QF_ERR_CANCELLED, context="step", detail="abort")
+
+    _assert_cancelled_mapping()
+    with monkeypatch.context() as mp:
+        mp.delitem(errors.STATUS_EXCEPTION_MAP, capi.QF_ERR_CANCELLED)
+        with pytest.raises(errors.QuantFuncError) as mut_exc:
+            _assert_cancelled_mapping()
+        assert mut_exc.type is errors.QuantFuncError
+
+    # M_T9_2: Adding a 26th entry to _CAPI_SIGNATURES turns both len==25 and 25-sym _bind RED
+    mutated_sigs = capi._CAPI_SIGNATURES + (
+        ("qf_set_cancel_cb", ctypes.c_int, [ctypes.c_void_p, ctypes.c_void_p]),
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(capi, "_CAPI_SIGNATURES", mutated_sigs)
+        mp.setattr(loader, "_CAPI_SIGNATURES", mutated_sigs)
+        with pytest.raises(AssertionError):
+            assert len(capi._CAPI_SIGNATURES) == 25
+        with pytest.raises(RuntimeError, match="qf_set_cancel_cb"):
+            loader._bind(FakeQFLib())
+
+    # M_T9_3: Mutating _drain_cancel_cb_locked to drop _CANCEL_CB_REF before fn(None, None) turns RED
+    drain_src = textwrap.dedent(inspect.getsource(loader._drain_cancel_cb_locked))
+    assert "    _CANCEL_CB_REF = None\n" in drain_src
+    assert "    if fn is not None:\n" in drain_src
+    mut_drain_src = (
+        drain_src.replace(
+            "def _drain_cancel_cb_locked",
+            "def _mut_drain_early_drop",
+            1,
+        )
+        .replace("    _CANCEL_CB_REF = None\n", "", 1)
+        .replace("    if fn is not None:\n", "    _CANCEL_CB_REF = None\n    if fn is not None:\n", 1)
+    )
+    assert mut_drain_src != drain_src
+    mut_ns: dict[str, Any] = {}
+    exec(mut_drain_src, loader.__dict__, mut_ns)
+    drain_observed_ref: list[bool] = []
+    monkeypatch.setattr(loader, "_CANCEL_CB_REF", capi.QF_CANCEL_CB_TYPE(lambda _ud: 0))
+    monkeypatch.setattr(
+        loader,
+        "_CANCEL_CB_FN",
+        lambda cb, _ud: drain_observed_ref.append(loader._CANCEL_CB_REF is not None) if cb is None else 0,
+    )
+    mut_ns["_mut_drain_early_drop"]()
+    assert drain_observed_ref == [False]
+    with pytest.raises(AssertionError):
+        assert drain_observed_ref == [True]
+
+    # M_T9_4: Mutating _make_cancel_trampoline to drop BaseException or is_finalizing guard turns RED
+    make_tramp_src = textwrap.dedent(inspect.getsource(loader._make_cancel_trampoline))
+    mut_make_tramp_src = make_tramp_src.replace(
+        "def _make_cancel_trampoline",
+        "def _mut_make_cancel_trampoline",
+        1,
+    ).replace("except BaseException:", "except Exception:", 1)
+    assert mut_make_tramp_src != make_tramp_src
+    exec(mut_make_tramp_src, loader.__dict__, mut_ns)
+    mut_tramp = mut_ns["_mut_make_cancel_trampoline"](_boom_cancel)
+    with pytest.raises(KeyboardInterrupt, match="simulated interrupt"):
+        mut_tramp(None)
+
+    mut_no_fin_src = make_tramp_src.replace(
+        "def _make_cancel_trampoline",
+        "def _mut_make_cancel_trampoline_no_fin",
+        1,
+    ).replace("if _sys is None or _sys.is_finalizing():", "if False:", 1)
+    assert mut_no_fin_src != make_tramp_src
+    exec(mut_no_fin_src, loader.__dict__, mut_ns)
+    fin_calls = [0]
+    mut_tramp_no_fin = mut_ns["_mut_make_cancel_trampoline_no_fin"](lambda: (fin_calls.__setitem__(0, 1) or True))
+    monkeypatch.setattr(_sys, "is_finalizing", lambda: True)
+    try:
+        mut_tramp_no_fin(None)
+        with pytest.raises(AssertionError):
+            assert fin_calls == [0]
+    finally:
+        monkeypatch.setattr(_sys, "is_finalizing", lambda: False)
+
+    # 5. Subprocess zero-torch check for capi + errors + loader + top-level lazy CancelledError
+    repo_root = Path(__file__).resolve().parent.parent
+    probe = (
+        "import sys; sys.modules['torch'] = None; "
+        "import quantfunc; "
+        "from quantfunc.native import capi, errors, loader; "
+        "assert capi.QF_ERR_CANCELLED == 9; "
+        "assert quantfunc.CancelledError is errors.CancelledError; "
+        "assert callable(loader.set_cancel_callback); "
+        "assert sys.modules.get('torch') is None"
+    )
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(repo_root) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    proc = subprocess.run([sys.executable, "-c", probe], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"STDERR:\n{proc.stderr}"
+
+
+def test_track9_real_cdll_reentrant_pythonmalloc_debug_and_mt_stress(tmp_path: Path) -> None:
+    """Real compiled CDLL + PYTHONMALLOC=debug verification for reentrant FFI safety & MT drain."""
+    gcc = shutil.which("gcc")
+    if gcc is None:
+        pytest.skip("gcc not available on host for real CDLL test")
+
+    c_src = textwrap.dedent(
+        """
+        #include <pthread.h>
+        #include <stddef.h>
+
+        typedef int (*qf_cancel_cb_t)(void* user_data);
+
+        static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+        static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
+        static qf_cancel_cb_t g_cb = NULL;
+        static void* g_ud = NULL;
+        static int g_in_flight = 0;
+        static __thread int tl_depth = 0;
+
+        int qf_set_cancel_cb(qf_cancel_cb_t cb, void* ud) {
+            pthread_mutex_lock(&g_mu);
+            g_cb = cb;
+            g_ud = ud;
+            if (tl_depth == 0) {
+                while (g_in_flight > 0) {
+                    pthread_cond_wait(&g_cv, &g_mu);
+                }
+            }
+            pthread_mutex_unlock(&g_mu);
+            return 0;
+        }
+
+        int invoke_cancel_step(void) {
+            pthread_mutex_lock(&g_mu);
+            qf_cancel_cb_t cb = g_cb;
+            void* ud = g_ud;
+            if (!cb) {
+                pthread_mutex_unlock(&g_mu);
+                return 0;
+            }
+            g_in_flight++;
+            pthread_mutex_unlock(&g_mu);
+
+            tl_depth++;
+            int rc = cb(ud);
+            tl_depth--;
+
+            pthread_mutex_lock(&g_mu);
+            g_in_flight--;
+            if (g_in_flight == 0) {
+                pthread_cond_broadcast(&g_cv);
+            }
+            pthread_mutex_unlock(&g_mu);
+            return rc != 0 ? 9 : 0;
+        }
+        """
+    )
+    c_file = tmp_path / "cdll_cancel_reent.c"
+    so_file = tmp_path / "libcdll_cancel_reent.so"
+    c_file.write_text(c_src, encoding="utf-8")
+    subprocess.check_call([gcc, "-shared", "-fPIC", "-pthread", str(c_file), "-o", str(so_file)])
+
+    repo_root = Path(__file__).resolve().parent.parent
+    probe = textwrap.dedent(
+        f"""
+        import ctypes, gc, threading
+        from quantfunc.native import capi, errors, loader
+
+        lib = ctypes.CDLL({str(so_file)!r})
+        lib.invoke_cancel_step.restype = ctypes.c_int
+        assert loader.bind_optional_cancel_cb(lib) is True
+
+        # 1. Reentrant unregister + replace with normal callables & raw QF_CANCEL_CB_TYPE
+        def _py_reent_unreg():
+            assert loader.set_cancel_callback(lib, None) is True
+            gc.collect()
+            return 1
+
+        assert loader.set_cancel_callback(lib, _py_reent_unreg) is True
+        assert lib.invoke_cancel_step() == capi.QF_ERR_CANCELLED
+        assert loader._CANCEL_CB_ACTIVE_DEPTH == 0 and loader._CANCEL_CB_RETIRED == []
+
+        def _py_reent_replace():
+            assert loader.set_cancel_callback(lib, lambda: 0) is True
+            gc.collect()
+            return 1
+
+        assert loader.set_cancel_callback(lib, _py_reent_replace) is True
+        assert lib.invoke_cancel_step() == capi.QF_ERR_CANCELLED
+        assert lib.invoke_cancel_step() == 0
+        assert loader._CANCEL_CB_ACTIVE_DEPTH == 0 and loader._CANCEL_CB_RETIRED == []
+
+        # Raw QF_CANCEL_CB_TYPE reentrancy (valid int, None return, raising RuntimeError)
+        def _raw_reent_body(_ud):
+            loader.set_cancel_callback(lib, None)
+            gc.collect()
+            return 1
+
+        assert loader.set_cancel_callback(lib, capi.QF_CANCEL_CB_TYPE(_raw_reent_body)) is True
+        assert lib.invoke_cancel_step() == capi.QF_ERR_CANCELLED
+        assert loader._CANCEL_CB_ACTIVE_DEPTH == 0 and loader._CANCEL_CB_RETIRED == []
+
+        assert loader.set_cancel_callback(
+            lib,
+            capi.QF_CANCEL_CB_TYPE(lambda _ud: (loader.set_cancel_callback(lib, None), None)[1]),
+        ) is True
+        lib.invoke_cancel_step()
+
+        def _raw_raise(_ud):
+            loader.set_cancel_callback(lib, None)
+            raise RuntimeError("boom inside raw CFUNCTYPE")
+
+        assert loader.set_cancel_callback(lib, capi.QF_CANCEL_CB_TYPE(_raw_raise)) is True
+        lib.invoke_cancel_step()
+
+        # Python callable returning None or raising inside CDLL callback cleanly returns 0 (no cancel)
+        assert loader.set_cancel_callback(lib, lambda: None) is True
+        assert lib.invoke_cancel_step() == 0
+        assert loader.set_cancel_callback(lib, lambda: (_ for _ in ()).throw(RuntimeError("boom"))) is True
+        assert lib.invoke_cancel_step() == 0
+
+        # 2. Multi-threaded CDLL stress with C-level in_flight drain
+        errs = []
+
+        def _caller():
+            try:
+                for _ in range(40):
+                    rc = lib.invoke_cancel_step()
+                    assert rc in (0, capi.QF_ERR_CANCELLED)
+            except BaseException as exc:
+                errs.append(exc)
+
+        def _mutator(i):
+            try:
+                for j in range(30):
+                    if j % 3 == 0:
+                        loader.set_cancel_callback(lib, None)
+                    else:
+                        loader.set_cancel_callback(lib, lambda ud, x=j: (x + int(ud or 0)) % 2, user_data=i)
+            except BaseException as exc:
+                errs.append(exc)
+
+        threads = [threading.Thread(target=_caller) for _ in range(3)] + [
+            threading.Thread(target=_mutator, args=(k,)) for k in range(2)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=15.0)
+            assert not t.is_alive()
+        assert errs == [], f"MT errors: {{errs}}"
+        loader.set_cancel_callback(lib, None)
+        assert loader._CANCEL_CB_ACTIVE_DEPTH == 0 and loader._CANCEL_CB_RETIRED == []
+        """
+    )
+    env = dict(os.environ)
+    env["PYTHONMALLOC"] = "debug"
+    env["PYTHONPATH"] = str(repo_root) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    proc = subprocess.run([sys.executable, "-c", probe], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"rc={proc.returncode}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"

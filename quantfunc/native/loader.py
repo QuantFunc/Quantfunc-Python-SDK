@@ -5,14 +5,16 @@ from __future__ import annotations
 import atexit
 import ctypes
 import glob
+import inspect
 import os
 import re
 import sys
 import threading
+from collections.abc import Callable
 from typing import Any
 
 from . import installer
-from .capi import _CAPI_SIGNATURES, _OPTIONAL_VAE_CAPI_SIGNATURES, QF_OK, QFDeviceCaps
+from .capi import _CAPI_SIGNATURES, _OPTIONAL_VAE_CAPI_SIGNATURES, QF_CANCEL_CB_TYPE, QF_OK, QFDeviceCaps
 from .errors import console_safe, raise_for_status
 from .installer import (
     _BIN_SUBDIR,
@@ -206,6 +208,210 @@ def has_native_vae_api(lib: Any = None) -> bool:
     return all(callable(getattr(target, name, None)) for name, _, _ in _OPTIONAL_VAE_CAPI_SIGNATURES)
 
 
+_CANCEL_CB_LOCK = threading.RLock()
+_CANCEL_RETIRE_LOCK = threading.Lock()
+_CANCEL_CB_REF: Any = None
+_CANCEL_CB_FN: Any = None
+_CANCEL_CB_LIB: Any = None
+_CANCEL_CB_USER_DATA: Any = None
+_CANCEL_CB_ATEXIT_REGISTERED: bool = False
+_CANCEL_CB_ACTIVE_DEPTH: int = 0
+_CANCEL_CB_RETIRED: list[Any] = []
+
+
+def _callable_accepts_arg(cb: Any) -> bool:
+    if isinstance(cb, ctypes._CFuncPtr):
+        return bool(getattr(cb, "argtypes", None))
+    try:
+        sig = inspect.signature(cb)
+    except (ValueError, TypeError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.VAR_POSITIONAL,
+        ):
+            return True
+    return False
+
+
+def _retire_cancel_refs_locked(ref: Any, user_data: Any) -> None:
+    """Keep replaced/unregistered refs alive until all active callback frames unwind."""
+    with _CANCEL_RETIRE_LOCK:
+        if _CANCEL_CB_ACTIVE_DEPTH > 0:
+            if ref is not None:
+                _CANCEL_CB_RETIRED.append(ref)
+            if user_data is not None:
+                _CANCEL_CB_RETIRED.append(user_data)
+
+
+def _make_cancel_trampoline(cb: Callable[..., Any]) -> Callable[[Any], int]:
+    accepts_arg = _callable_accepts_arg(cb)
+
+    def _cancel_trampoline(user_data: Any) -> int:
+        global _CANCEL_CB_ACTIVE_DEPTH
+        with _CANCEL_RETIRE_LOCK:
+            _CANCEL_CB_ACTIVE_DEPTH += 1
+        try:
+            _sys = sys
+            if _sys is None or _sys.is_finalizing():
+                return 0
+            res = cb(user_data) if accepts_arg else cb()
+            if isinstance(res, bool):
+                return 1 if res else 0
+            if isinstance(res, int):
+                return int(res)
+            return 1 if res else 0
+        except BaseException:  # noqa: BLE001
+            return 0
+        finally:
+            to_drop: list[Any] | None = None
+            with _CANCEL_RETIRE_LOCK:
+                if _CANCEL_CB_ACTIVE_DEPTH > 0:
+                    _CANCEL_CB_ACTIVE_DEPTH -= 1
+                if _CANCEL_CB_ACTIVE_DEPTH == 0 and _CANCEL_CB_RETIRED:
+                    to_drop = list(_CANCEL_CB_RETIRED)
+                    _CANCEL_CB_RETIRED.clear()
+            if to_drop:
+                to_drop.clear()
+
+    return _cancel_trampoline
+
+
+def _drain_cancel_cb_locked() -> None:
+    """Drain C++ in-flight cancel callbacks via fn(None, None) before dropping strong refs."""
+    global _CANCEL_CB_REF, _CANCEL_CB_FN, _CANCEL_CB_LIB, _CANCEL_CB_USER_DATA
+    fn = _CANCEL_CB_FN
+    _CANCEL_CB_FN = None
+    _CANCEL_CB_LIB = None
+    if fn is not None:
+        try:
+            fn(None, None)
+        except BaseException:  # noqa: BLE001
+            pass
+    prev_ref = _CANCEL_CB_REF
+    prev_ud = _CANCEL_CB_USER_DATA
+    _CANCEL_CB_REF = None
+    _CANCEL_CB_USER_DATA = None
+    _retire_cancel_refs_locked(prev_ref, prev_ud)
+
+
+def _unregister_cancel_cb() -> None:
+    """Unregister process cancel callback so C++ drains in-flight calls before dropping the trampoline ref."""
+    with _CANCEL_CB_LOCK:
+        _drain_cancel_cb_locked()
+
+
+def bind_optional_cancel_cb(lib: Any) -> bool:
+    """Non-intrusively probe and bind optional 38th symbol ``qf_set_cancel_cb`` (25/37-sym engines stay valid)."""
+    if lib is None:
+        return False
+    fn = getattr(lib, "qf_set_cancel_cb", None)
+    if fn is None or not callable(fn):
+        try:
+            lib._qf_has_cancel_cb_api = False
+        except (AttributeError, TypeError):
+            pass
+        return False
+    try:
+        fn.restype = ctypes.c_int
+        # c_void_p accepts both QF_CANCEL_CB_TYPE callbacks and None (NULL) on real CDLLs;
+        # CFUNCTYPE.from_param rejects None during unregister drain.
+        fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    except (AttributeError, TypeError):
+        pass
+    try:
+        lib._qf_has_cancel_cb_api = True
+    except (AttributeError, TypeError):
+        pass
+    return True
+
+
+def has_cancel_callback_api(lib: Any = None) -> bool:
+    """Return True iff ``lib`` (or the process-wide loaded ``_LIB``) exposes ``qf_set_cancel_cb``."""
+    target = _LIB if lib is None else lib
+    if target is None:
+        return False
+    return callable(getattr(target, "qf_set_cancel_cb", None))
+
+
+def set_cancel_callback(
+    lib: Any,
+    cb: Callable[..., Any] | None,
+    user_data: Any = None,
+) -> bool:
+    """Register or unregister (``cb=None``) an optional cancel callback on ``lib``.
+
+    Returns ``False`` gracefully on 25/37-symbol legacy engines lacking ``qf_set_cancel_cb``.
+    """
+    global _CANCEL_CB_REF, _CANCEL_CB_FN, _CANCEL_CB_LIB, _CANCEL_CB_USER_DATA, _CANCEL_CB_ATEXIT_REGISTERED
+    if cb is not None and not callable(cb):
+        raise TypeError(f"cancel callback must be callable or None, got {type(cb).__name__}")
+    if cb is not None and user_data is not None:
+        ctypes.c_void_p.from_param(user_data)
+    target = _LIB if lib is None else lib
+    if not bind_optional_cancel_cb(target):
+        return False
+    fn = target.qf_set_cancel_cb
+
+    if cb is None:
+        with _CANCEL_CB_LOCK:
+            prev_fn = _CANCEL_CB_FN
+            prev_lib = _CANCEL_CB_LIB
+            prev_ref = _CANCEL_CB_REF
+            prev_ud = _CANCEL_CB_USER_DATA
+            try:
+                st = fn(None, None)
+            except Exception:  # noqa: BLE001
+                return False
+            if st is not None and st != QF_OK:
+                return False
+            if prev_fn is fn or prev_lib is target:
+                _CANCEL_CB_FN = None
+                _CANCEL_CB_LIB = None
+                _CANCEL_CB_REF = None
+                _CANCEL_CB_USER_DATA = None
+                _retire_cancel_refs_locked(prev_ref, prev_ud)
+            return True
+
+    cb_ref = QF_CANCEL_CB_TYPE(_make_cancel_trampoline(cb))
+    with _CANCEL_CB_LOCK:
+        prev_ref = _CANCEL_CB_REF
+        prev_ud = _CANCEL_CB_USER_DATA
+        prev_fn = _CANCEL_CB_FN
+        prev_lib = _CANCEL_CB_LIB
+        if prev_fn is not None and prev_fn is not fn and prev_lib is not target:
+            _drain_cancel_cb_locked()
+            prev_ref = None
+            prev_ud = None
+            prev_fn = None
+            prev_lib = None
+        _CANCEL_CB_REF = cb_ref
+        _CANCEL_CB_USER_DATA = user_data
+        try:
+            st = fn(cb_ref, user_data)
+        except Exception:  # noqa: BLE001
+            _CANCEL_CB_REF = prev_ref
+            _CANCEL_CB_USER_DATA = prev_ud
+            _CANCEL_CB_FN = prev_fn
+            _CANCEL_CB_LIB = prev_lib
+            return False
+        if st is not None and st != QF_OK:
+            _CANCEL_CB_REF = prev_ref
+            _CANCEL_CB_USER_DATA = prev_ud
+            _CANCEL_CB_FN = prev_fn
+            _CANCEL_CB_LIB = prev_lib
+            return False
+        _CANCEL_CB_FN = fn
+        _CANCEL_CB_LIB = target
+        _retire_cancel_refs_locked(prev_ref, prev_ud)
+        if not _CANCEL_CB_ATEXIT_REGISTERED:
+            atexit.register(_unregister_cancel_cb)
+            _CANCEL_CB_ATEXIT_REGISTERED = True
+        return True
+
+
 def _parse_engine_version_tuple(raw: Any) -> tuple[int, int, int] | None:
     if not isinstance(raw, str):
         return None
@@ -243,7 +449,7 @@ def _resolve_engine_version(resolved: str, *, explicit_or_local: bool) -> tuple[
 
 
 def _bind(lib: Any) -> Any:
-    """Bind exact 25 frozen C-API symbols (plus optional Track-6 OOM cb and Track-7 VAE API); fail-closed if required symbol is absent."""
+    """Bind exact 25 frozen C-API symbols (plus optional Track-6 OOM cb, Track-7 VAE API, and cancel cb); fail-closed if required symbol is absent."""
     missing = [name for name, _, _ in _CAPI_SIGNATURES if not hasattr(lib, name)]
     if missing:
         raise RuntimeError(
@@ -256,6 +462,7 @@ def _bind(lib: Any) -> Any:
         fn.argtypes = argtypes
     _register_host_oom_reclaim_cb(lib)
     _bind_optional_vae(lib)
+    bind_optional_cancel_cb(lib)
     return lib
 
 
@@ -499,6 +706,9 @@ __all__ = [
     "last_err",
     "query_device_caps",
     "has_native_vae_api",
+    "has_cancel_callback_api",
+    "set_cancel_callback",
+    "bind_optional_cancel_cb",
     "_bind",
     "_bind_optional_vae",
     "_linker_path",

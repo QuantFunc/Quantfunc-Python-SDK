@@ -8,6 +8,7 @@ from .capi import (
     QF_ERR_AUTH,
     QF_ERR_BACKEND,
     QF_ERR_BUSY,
+    QF_ERR_CANCELLED,
     QF_ERR_INTERNAL,
     QF_ERR_INVALID_ARG,
     QF_ERR_IO,
@@ -95,6 +96,12 @@ class UnsupportedError(QuantFuncError):
     default_status_code = QF_ERR_UNSUPPORTED
 
 
+class CancelledError(QuantFuncError):
+    """Status 9 (QF_ERR_CANCELLED): operation cancelled by host callback."""
+
+    default_status_code = QF_ERR_CANCELLED
+
+
 class EngineNotInstallable(RuntimeError):
     """Raised when the current machine/platform cannot install a published engine build."""
 
@@ -108,6 +115,7 @@ STATUS_EXCEPTION_MAP: dict[int, type[QuantFuncError]] = {
     QF_ERR_BUSY: EngineBusyError,
     QF_ERR_AUTH: AuthError,
     QF_ERR_UNSUPPORTED: UnsupportedError,
+    QF_ERR_CANCELLED: CancelledError,
 }
 
 
@@ -144,6 +152,7 @@ __all__ = [
     "EngineBusyError",
     "AuthError",
     "UnsupportedError",
+    "CancelledError",
     "EngineNotInstallable",
     "STATUS_EXCEPTION_MAP",
     "status_to_exception",

@@ -19,6 +19,7 @@ QF_ERR_INTERNAL = 5
 QF_ERR_BUSY = 6
 QF_ERR_AUTH = 7
 QF_ERR_UNSUPPORTED = 8
+QF_ERR_CANCELLED = 9
 
 # qf_dtype_t
 QF_DTYPE_FP32 = 0
@@ -208,6 +209,7 @@ class ColdNeed(NamedTuple):
 # ── Frozen 25-symbol C-API signatures ────────────────────────────────────────
 
 _V = ctypes.c_void_p
+QF_CANCEL_CB_TYPE = ctypes.CFUNCTYPE(ctypes.c_int, _V)
 _CAPI_SIGNATURES = (
     ("qf_version", ctypes.c_char_p, []),
     ("qf_last_error", ctypes.c_char_p, []),
@@ -315,6 +317,7 @@ __all__ = [
     "QF_ERR_BUSY",
     "QF_ERR_AUTH",
     "QF_ERR_UNSUPPORTED",
+    "QF_ERR_CANCELLED",
     "QF_DTYPE_FP32",
     "QF_DTYPE_FP16",
     "QF_DTYPE_BF16",
@@ -359,6 +362,7 @@ __all__ = [
     "QFVaeDecodeParams",
     "QFVaeDecodeBatchParams",
     "ColdNeed",
+    "QF_CANCEL_CB_TYPE",
     "_CAPI_SIGNATURES",
     "_OPTIONAL_VAE_CAPI_SIGNATURES",
 ]
