@@ -643,59 +643,75 @@ def load_minimax_h3_image_pipeline(
         if key in pipe_kwargs:
             xfm_extra[key] = pipe_kwargs.pop(key)
 
-    if vae_path is not None:
-        from quantfunc.models.minimax_h3_vae import QuantFuncMiniMaxH3VideoVAE
-
-        eff_vae_dtype = vae_dtype if vae_dtype is not None else torch_dtype
-        vae = QuantFuncMiniMaxH3VideoVAE.from_pretrained(
-            vae_path,
-            torch_dtype=eff_vae_dtype,
-            attention_mode=vae_attention_mode,
-        )
-
-    if transformer is None:
-        transformer = QuantFuncMiniMaxH3ImageTransformer2DModel.from_pretrained(
-            transformer_path or model_id_or_path,
-            torch_dtype=torch_dtype,
-            attention_backend=attention_backend,
-            **xfm_extra,
-        )
-
-    if pipeline_cls is not None:
-        if vae is not None:
-            pipe_kwargs["vae"] = vae
-        if torch_dtype is not None:
-            pipe_kwargs["torch_dtype"] = torch_dtype
-        if text_encoder is not None:
-            pipe_kwargs["text_encoder"] = text_encoder
-        if tokenizer is not None:
-            pipe_kwargs["tokenizer"] = tokenizer
-        if image_processor is not None:
-            pipe_kwargs["image_processor"] = image_processor
-        pipe = pipeline_cls.from_pretrained(model_id_or_path, transformer=transformer, **pipe_kwargs)
-    else:
-        if pipe_kwargs:
-            raise ValueError(
-                f"MiniMax-H3-Image load_minimax_h3_image_pipeline unsupported kwargs: {sorted(pipe_kwargs)}"
+    created_transformer: Any = None
+    created_vae: Any = None
+    try:
+        if transformer is None:
+            transformer = QuantFuncMiniMaxH3ImageTransformer2DModel.from_pretrained(
+                transformer_path or model_id_or_path,
+                torch_dtype=torch_dtype,
+                attention_backend=attention_backend,
+                **xfm_extra,
             )
-        pipe = QuantFuncMiniMaxH3ImagePipeline(
-            transformer=transformer,
-            vae=vae,
-            scheduler=FlowMatchResMultistepScheduler(
-                sampler_mode=("res_multistep" if eff_scheduler == "res_multistep" else "euler"),
-                shift=1.0,
-            ),
-            text_encoder=text_encoder,
-            tokenizer=tokenizer,
-            image_processor=image_processor,
-        )
+            created_transformer = transformer
 
-    return finalize_pipeline_load(
-        pipe,
-        attach_hooks=attach_hooks,
-        offload=offload_mode,
-        scheduler=eff_scheduler,
-    )
+        if vae_path is not None:
+            from quantfunc.models.minimax_h3_vae import QuantFuncMiniMaxH3VideoVAE
+
+            eff_vae_dtype = vae_dtype if vae_dtype is not None else torch_dtype
+            exec_dev = resolve_pipeline_execution_device(transformer)
+            vae_dev = exec_dev if exec_dev.type == "cuda" else None
+            vae = QuantFuncMiniMaxH3VideoVAE.from_pretrained(
+                vae_path,
+                torch_dtype=eff_vae_dtype,
+                device=vae_dev,
+                attention_mode=vae_attention_mode,
+            )
+            created_vae = vae
+
+        if pipeline_cls is not None:
+            if vae is not None:
+                pipe_kwargs["vae"] = vae
+            if torch_dtype is not None:
+                pipe_kwargs["torch_dtype"] = torch_dtype
+            if text_encoder is not None:
+                pipe_kwargs["text_encoder"] = text_encoder
+            if tokenizer is not None:
+                pipe_kwargs["tokenizer"] = tokenizer
+            if image_processor is not None:
+                pipe_kwargs["image_processor"] = image_processor
+            pipe = pipeline_cls.from_pretrained(model_id_or_path, transformer=transformer, **pipe_kwargs)
+        else:
+            if pipe_kwargs:
+                raise ValueError(
+                    f"MiniMax-H3-Image load_minimax_h3_image_pipeline unsupported kwargs: {sorted(pipe_kwargs)}"
+                )
+            pipe = QuantFuncMiniMaxH3ImagePipeline(
+                transformer=transformer,
+                vae=vae,
+                scheduler=FlowMatchResMultistepScheduler(
+                    sampler_mode=("res_multistep" if eff_scheduler == "res_multistep" else "euler"),
+                    shift=1.0,
+                ),
+                text_encoder=text_encoder,
+                tokenizer=tokenizer,
+                image_processor=image_processor,
+            )
+
+        return finalize_pipeline_load(
+            pipe,
+            attach_hooks=attach_hooks,
+            offload=offload_mode,
+            scheduler=eff_scheduler,
+        )
+    except BaseException:
+        for obj in (created_vae, created_transformer):
+            if obj is not None and callable(getattr(obj, "close", None)):
+                try:
+                    obj.close()
+                except Exception:
+                    pass
+        raise
 
 
 __all__ = [
