@@ -33,6 +33,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="MiniMax-H3 Ref2VA multimodal reference example.")
     parser.add_argument("--model-id", default="MiniMaxAI/MiniMax-H3")
     parser.add_argument("--transformer", required=True, help="Path to QuantFunc MiniMax-H3 .safetensors.")
+    parser.add_argument("--vae", default=None, help="Optional path to QuantFunc MiniMax-H3 Video VAE .safetensors.")
     parser.add_argument("--ref-image", action="append", default=[], help="Reference image path(s).")
     parser.add_argument("--ref-audio", default=None, help="Optional reference audio latent .pt path.")
     parser.add_argument("--ref-video", default=None, help="Optional reference video latent .pt path.")
@@ -152,13 +153,15 @@ def main() -> None:
     if lora_specs:
         transformer.set_loras(lora_specs)
 
-    pipe = load_minimax_h3_pipeline(
-        args.model_id,
-        transformer=transformer,
-        torch_dtype=torch.bfloat16,
-        scheduler=sampler,
-        attach_hooks=True,
-    )
+    h3_pipe_kw: dict[str, object] = {
+        "transformer": transformer,
+        "torch_dtype": torch.bfloat16,
+        "scheduler": sampler,
+        "attach_hooks": True,
+    }
+    if getattr(args, "vae", None):
+        h3_pipe_kw["vae_path"] = args.vae
+    pipe = load_minimax_h3_pipeline(args.model_id, **h3_pipe_kw)
     sol_profile = getattr(args, "sol_profile", "off")
     if sol_profile and sol_profile != "off":
         apply_sol_on_pipe(pipe, sol_profile)

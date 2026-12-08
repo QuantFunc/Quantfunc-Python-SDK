@@ -1355,7 +1355,7 @@ def test_all_five_video_examples_preserve_audio(
         def set_loras(self, specs: Any) -> None:
             del specs
 
-    # (1) 4 MiniMax-H3 video examples -> non-None audio & 32000 Hz
+    # (1) 4 MiniMax-H3 video examples -> non-None audio & 32000 Hz + optional --vae forwarding
     h3_cases = [
         ("minimax_h3_fl2va.py", ["--transformer", "t.safetensors", "--first-frame", str(dummy_img)], False),
         ("minimax_h3_fl2va_two_stage.py", ["--transformer", "t.safetensors", "--first-frame", str(dummy_img)], True),
@@ -1364,54 +1364,69 @@ def test_all_five_video_examples_preserve_audio(
     ]
     for ex_name, argv, is_two_stage in h3_cases:
         mod = _load_example(ex_name)
-        exported: list[dict[str, Any]] = []
-        out_mp4 = tmp_path / f"{Path(ex_name).stem}.mp4"
-        parsed = mod.parse_args([*argv, "--offload", "none", "--output", str(out_mp4)])
+        orig_parse_args = mod.parse_args
+        for extra_args, expected_vae in [
+            ([], None),
+            (["--vae", "/path/to/vae.safetensors"], "/path/to/vae.safetensors"),
+        ]:
+            exported: list[dict[str, Any]] = []
+            pipe_kwargs: list[dict[str, Any]] = []
+            out_mp4 = tmp_path / f"{Path(ex_name).stem}_{'vae' if expected_vae else 'novae'}.mp4"
+            parsed = orig_parse_args([*argv, *extra_args, "--offload", "none", "--output", str(out_mp4)])
 
-        class _FakeH3Pipe:
-            def __init__(self) -> None:
-                self.transformer = _FakeXfm()
-                self.audio_vae = SimpleNamespace(sample_rate=32000)
+            class _FakeH3Pipe:
+                def __init__(self) -> None:
+                    self.transformer = _FakeXfm()
+                    self.audio_vae = SimpleNamespace(sample_rate=32000)
 
-            def __call__(self, **kw: Any) -> Any:
-                del kw
-                return SimpleNamespace(frames=fake_frames, audio=fake_audio_32k)
+                def __call__(self, **kw: Any) -> Any:
+                    del kw
+                    return SimpleNamespace(frames=fake_frames, audio=fake_audio_32k)
 
-        monkeypatch.setattr(mod, "parse_args", lambda _p=parsed: _p)
-        monkeypatch.setattr(
-            mod.QuantFuncMiniMaxH3Transformer3DModel,
-            "from_pretrained",
-            classmethod(lambda cls, *a, **kw: _FakeXfm()),
-        )
-        monkeypatch.setattr(mod, "load_minimax_h3_pipeline", lambda *a, **kw: _FakeH3Pipe())
-        monkeypatch.setattr(
-            mod,
-            "encode_h3_image_latent",
-            lambda pipe, img, w, h: torch.zeros((1, 24, 1, 2, 2)),
-        )
-        if is_two_stage:
+            monkeypatch.setattr(mod, "parse_args", lambda _p=parsed: _p)
+            monkeypatch.setattr(
+                mod.QuantFuncMiniMaxH3Transformer3DModel,
+                "from_pretrained",
+                classmethod(lambda cls, *a, **kw: _FakeXfm()),
+            )
             monkeypatch.setattr(
                 mod,
-                "make_minimax_h3_two_stage_stages",
-                lambda **kw: [StageSpec(name="s1", width=32, height=32, num_inference_steps=1, output_type="pil")],
+                "load_minimax_h3_pipeline",
+                lambda *a, _pk=pipe_kwargs, **kw: (_pk.append(dict(kw)), _FakeH3Pipe())[1],
             )
             monkeypatch.setattr(
-                mod.MultiStageRunner,
-                "run",
-                lambda self, pipe, **kw: SimpleNamespace(frames=fake_frames, audio=fake_audio_32k),
+                mod,
+                "encode_h3_image_latent",
+                lambda pipe, img, w, h: torch.zeros((1, 24, 1, 2, 2)),
             )
-        monkeypatch.setattr(
-            mod,
-            "export_av_mp4",
-            lambda frames, audio=None, output_path="", _exp=exported, **kw: (
-                _exp.append({"frames": frames, "audio": audio, "output_path": output_path, **kw}),
-                Path(output_path),
-            )[1],
-        )
-        mod.main()
-        assert len(exported) == 1, f"{ex_name} did not invoke export_av_mp4"
-        assert exported[0]["audio"] is fake_audio_32k
-        assert exported[0]["audio_sample_rate"] == 32000
+            if is_two_stage:
+                monkeypatch.setattr(
+                    mod,
+                    "make_minimax_h3_two_stage_stages",
+                    lambda **kw: [StageSpec(name="s1", width=32, height=32, num_inference_steps=1, output_type="pil")],
+                )
+                monkeypatch.setattr(
+                    mod.MultiStageRunner,
+                    "run",
+                    lambda self, pipe, **kw: SimpleNamespace(frames=fake_frames, audio=fake_audio_32k),
+                )
+            monkeypatch.setattr(
+                mod,
+                "export_av_mp4",
+                lambda frames, audio=None, output_path="", _exp=exported, **kw: (
+                    _exp.append({"frames": frames, "audio": audio, "output_path": output_path, **kw}),
+                    Path(output_path),
+                )[1],
+            )
+            mod.main()
+            assert len(pipe_kwargs) == 1, f"{ex_name} did not invoke load_minimax_h3_pipeline"
+            if expected_vae is None:
+                assert "vae_path" not in pipe_kwargs[0], f"{ex_name} unexpectedly passed vae_path without --vae"
+            else:
+                assert pipe_kwargs[0].get("vae_path") == expected_vae, f"{ex_name} did not forward --vae"
+            assert len(exported) == 1, f"{ex_name} did not invoke export_av_mp4"
+            assert exported[0]["audio"] is fake_audio_32k
+            assert exported[0]["audio_sample_rate"] == 32000
 
     # (2) LTX-2.5 two-stage video example -> non-None audio & 24000 Hz
     ltx_mod = _load_example("ltx25_t2v_two_stage.py")

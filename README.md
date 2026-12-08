@@ -25,7 +25,8 @@
   <a href="#quickstart">Quickstart</a> &nbsp;·&nbsp;
   <a href="#installation">Installation</a> &nbsp;·&nbsp;
   <a href="#recipes--serving">Recipes</a> &nbsp;·&nbsp;
-  <a href="#network-offline-policy--terms">Offline &amp; Terms</a>
+  <a href="#network-offline-policy--terms">Offline &amp; Terms</a> &nbsp;·&nbsp;
+  <a href="CHANGELOG.md">Changelog</a>
 </p>
 
 ---
@@ -34,12 +35,12 @@
 
 ## Highlights
 
-Drop-in, layered (`L0 -> L4`) Python acceleration runtime for `torch` & `diffusers` (**MiniMax-H3**, **LTX-2.5**, **Krea-2**, **Qwen-Image-2.1**) powered by **QuantFunc PC Engine** across **SM75, SM86, SM89, and SM120** (Linux & Windows, CUDA 12/13).
+Drop-in, layered (`L0 -> L4`) Python acceleration runtime for `torch` & `diffusers` covering **6 model families** (**MiniMax-H3**, **LTX-2.5**, **Krea-2**, **Qwen-Image-2.1**, **MOSS-Image**, **MiniMax-H3-Image**) powered by **QuantFunc PC Engine `0.0.25`** across **SM75, SM86, SM89, and SM120** (Linux & Windows, CUDA 12/13).
 
-- **Flagship `QuantFunc INT4` + 6 GB+ VRAM support:** Pure-Python wheel (`py3-none-any`), 1–3 line swap via `AutoQuantFuncTransformer` (`enable_offload(pipe, mode="low_vram")` runs on **6 GB+ GPUs**). Cuts MiniMax-H3 DiT latency **`2.10×–2.86×`** vs Diffusers and VRAM **`4.5×`** to `14.6 GiB`, **matches native `NVFP4` performance on RTX 50-series / Blackwell** (`1,008` vs `1,003 TFLOPS` Stock `NVFP4` GEMM; faster E2E on MiniMax-H3 `3.13 s` vs `4.06 s`), and sweeps **17/17 GEMM** & **48/48 attention** wins (up to **`1.75×`** vs ComfyUI `INT8` / **`5.33×`** vs SDPA, **`1,065 TFLOPS`**).
-- **Faster end-to-end even on official checkpoints (`INT8 ConvRot` / `A8W4` / `NVFP4`):** Drop in official ComfyUI quantized weights directly — beats HuggingFace Diffusers by **`1.50×–1.91×`** and Stock ComfyUI across **all 4 models** (**`1.09×–1.78×`** on `INT8`/`A8W4`, **`1.32×–4.26×`** on SM120 `NVFP4`, up to **`−11.0 GiB`** VRAM).
-- **Production-ready serving & sampling:** Zero-boilerplate `attach_session_hooks`, ComfyUI-aligned `FlowMatchResMultistepScheduler` & `FlowMatchLCMScheduler`, `1.8 ms` LoRA hot-swap, `MultiStageRunner` (with `MiniMaxH3NeuralLatentUpscaler` LBH 2D v1 + `apply_image_cas` + `export_av_mp4`), and thread-safe `ServingPipeline` / `quantfunc serve` (`~0.19 s` cold init, `0.54–1.49 s` NVMe load).
-- **Offline-first & zero telemetry:** Official `INT8 ConvRot` / `A8W4` / `SM120 NVFP4` checkpoints run **100% offline with no API key**; `QuantFunc INT4` downloads and caches metadata once on first load and runs offline thereafter (zero heartbeats).
+- **Flagship `QuantFunc INT4` + Universal `>=6 GB` Zero-OOM & LoRA Block-Streaming Offload:** Pure-Python wheel (`py3-none-any`), 1–3 line swap via `AutoQuantFuncTransformer` (`enable_offload(pipe, mode="low_vram")` + synchronous host OOM reclaim + `UserLoRABank` block-streaming offload with `max_abs=0.0`; verified zero-OOM at **`5.5 GiB` free VRAM** across `MiniMax-H3 INT8 + LoRA + 24L Sol Native VAE` and **`11/11`** workflows on RTX 5060 Ti 8 GiB). Cuts MiniMax-H3 DiT latency **`2.10×–2.86×`** vs Diffusers and VRAM **`4.5×`** to `14.6 GiB`, **matches native `NVFP4` performance on RTX 50-series / Blackwell** (`1,008` vs `1,003 TFLOPS` Stock `NVFP4` GEMM; faster E2E on MiniMax-H3 `3.13 s` vs `4.06 s`), and sweeps **17/17 GEMM** & **48/48 attention** wins (up to **`1.75×`** vs ComfyUI `INT8` / **`5.33×`** vs SDPA, **`1,065 TFLOPS`**).
+- **6 Model Families + Lossless `Engine 0.0.25` & R7 LTX-2.5 Audio Protection:** Drop in official ComfyUI `INT8 ConvRot` / `A8W4` / `NVFP4` weights directly — beats Diffusers by **`1.50×–1.91×`** and Stock ComfyUI (**`1.09×–1.78×`** on `INT8`/`A8W4`, **`1.32×–4.26×`** on SM120 `NVFP4`, up to **`−11.0 GiB`** VRAM), adds **`MOSS-Image`** (`load_moss_image_pipeline`, `1x–4x` channel detection, `1.20×`/`1.29×` vs Stock ComfyUI on SM89) & **`MiniMax-H3-Image`** (`load_minimax_h3_image_pipeline`, PDD anchor curves, `1.11×`/`1.24×` vs Stock ComfyUI on SM89), and protects LTX-2.5 `INT8` audio cross-attention under default `attention_backend="auto"` (`97f` speech `xa rel_l2` vs FP16 ref **`−65.6%`** SM89, **`−30.1%`** SM120, **`−28.7%`** SM75 vs pre-R7 `auto`, **`−1.13%..+0.47%`** 121f latency parity).
+- **Native C++ 4-SM H3 Video & Image VAE (`QuantFuncMiniMaxH3VideoVAE`):** Optional 11-symbol native C-API routing (`QF_VAE_BACKEND=auto|native|python` + automatic PyTorch fallback) delivering **`1.31×–6.24×`** faster decode on 24L Sol (`52.47–54.83 dB` PSNR vs untiled same-arch Python, `124f 768×768`), **`1.07×–1.33×`** faster decode on Native 36L (`52.72–55.75 dB` PSNR & **`1.95×–2.15×` less VRAM** via default `16×16` tiling vs untiled same-arch Python), **`54.77–71.5 dB`** & **`−14.4%` to `−19.0%` VRAM** on MiniMax-H3-Image 24L `ViT2D` (`minimax_h3_image_vae_fp16.safetensors`, `SM120 −14.39%`..`SM75 −18.96%` vs Python), plus separate **`PH3-Image` (`36L PH3-ViT`)** support and exact **`unload -> 0 -> reload`** (`max_abs=0.0`).
+- **Production-Ready Serving, Cooperative Cancellation & Offline First:** Zero-boilerplate `attach_session_hooks`, ComfyUI-aligned `FlowMatchResMultistepScheduler` & `FlowMatchLCMScheduler`, `1.8 ms` LoRA hot-swap with `preflight_lora`, `CancelledError` / `qf_set_cancel_cb` cooperative cancellation (**`0.271 s`** in Plan B A10G `768p` smoke; `0.269 s` earlier RC), `MultiStageRunner` (`MiniMaxH3NeuralLatentUpscaler` + Luma-Coring `apply_image_cas` + `export_av_mp4`), and thread-safe `ServingPipeline` / `quantfunc serve` (`~0.19 s` cold init, `0.54–1.49 s` NVMe load). Official checkpoints run **100% offline with zero API key**.
 
 ---
 
@@ -155,7 +156,7 @@ Same `640×640`, 73-frame, 4-step DiT benchmark (`diffusers 0.44.0.dev0` 33.12B 
 </table>
 
 - **Cross-generation official-format wins (SM89 · L40S, 4/4):** **LTX-2.5 22B AV** `INT8` **1.44 s vs 2.56 s (`1.78×`)** · **Qwen-Image-2.1** `INT8` **0.80 s vs 1.13 s (`1.42×`)**, `A8W4` **0.85 s vs 0.88 s (`1.03×`)** · **Krea-2 Turbo** `INT8` **1.31 s vs 1.75 s (`1.33×`)**.
-- **MiniMax-H3 Accelerated Video/Image VAE (`QuantFuncMiniMaxH3VideoVAE`, SM89 · L40S):** Drop-in offline loader auto-detecting **24L Sol `INT8 ConvRot`** (**`277.64 ms`**, **`3.07 GB` VRAM**, **`35.57 dB` PSNR** — **`2.18×` faster** than 36L `INT8`), **36L `INT8 ConvRot`** (**`604.9 ms`**, **`55.72 dB` PSNR**), and FP16/BF16 checkpoints with zero API key; wire directly via `load_minimax_h3_pipeline(..., vae_path=...)`.
+- **MiniMax-H3 Native C++ 4-SM Video & Image VAE (`QuantFuncMiniMaxH3VideoVAE`):** Drop-in offline loader + native C-API routing (`QF_VAE_BACKEND=auto|native|python` + PyTorch fallback) verified across all 4 consumer SMs (`acceptance_merged_4sm`): **24L Sol `INT8 ConvRot`** (**`1.31×–6.24×`** faster decode, **`52.47–54.83 dB`** PSNR vs untiled same-arch Python, `124f 768×768`), **Native 36L `ViT3D` `INT8 ConvRot`** (**`1.07×–1.33×`** faster, **`52.72–55.75 dB`** PSNR, **`1.95×–2.15×` less VRAM** via default `16×16` tiling vs untiled same-arch Python), **MiniMax-H3-Image 24L `ViT2D`** (`minimax_h3_image_vae_fp16.safetensors`, `1024×1024`: **`54.77–71.5 dB`** PSNR, **`−14.4%` to `−19.0%` peak VRAM** vs Python across `SM120 −14.39%`..`SM75 −18.96%`), separate **`PH3-Image` (`36L PH3-ViT`)** support, and exact `unload -> 0 -> reload` (`max_abs=0.0`); wire directly via `load_minimax_h3_pipeline(..., vae_path=...)` or `load_minimax_h3_image_pipeline(..., vae_path=...)`.
 - **6 GB+ low-VRAM streaming (`enable_offload(mode="low_vram")`, SM75 T4 & SM86 A10):** **Qwen-Image-2.1 `A8W4`** in **`2.19–2.29 GiB`** · **Krea-2 `INT8`** in **`2.97–3.03 GiB`** · **LTX-2.5 22B AV (+ 96 Connectors) `INT8`** in **`3.49–3.61 GiB`**; `AutoQuantFuncTransformer.from_pretrained()` auto-detects and runs all 12/12 official checkpoints offline with zero API key.
 
 ### 3. 4-Platform Quantized GEMM (`17 / 17` Wins) & Attention (`48 / 48` Wins)
@@ -282,7 +283,7 @@ import torch
 from diffusers import Krea2Pipeline
 from quantfunc import AutoQuantFuncTransformer, attach_session_hooks, enable_offload
 
-# Auto-detects model arch (MiniMax-H3 / LTX-2.5 / Krea-2 / Qwen-Image-2.1)
+# Auto-detects model arch (MiniMax-H3 / MiniMax-H3-Image / MOSS-Image / LTX-2.5 / Krea-2 / Qwen-Image-2.1)
 # and format (QuantFunc INT4, official INT8 ConvRot, A8W4, or SM120 NVFP4)
 transformer = AutoQuantFuncTransformer.from_pretrained(
     "/path/to/krea2_turbo_int8_convrot.safetensors",  # 100% offline, no API key
@@ -328,19 +329,26 @@ out = server.generate("ocean waves at sunset", overrides={"loras": [{"name": "st
 ```bash
 pip install "quantfunc[all] @ git+https://github.com/QuantFunc/Quantfunc-Python-SDK.git"
 # Targeted optional extras: [diffusers], [transformers], [hf], [modelscope], [video], [serve], [vae-fast]
-quantfunc install-engine   # pre-download SHA-256-verified engine into ~/.cache/quantfunc/engine
+quantfunc install-engine   # pre-download SHA-256-verified Engine 0.0.25 into ~/.cache/quantfunc/engine/
 quantfunc doctor           # optional: `quantfunc auth set-key` (only for first-load QuantFunc INT4 metadata)
 ```
 
-**Requirements:** CUDA 12/13, `torch>=2.4`, NVIDIA SM75 / SM86 / SM89 / SM120 with **6 GB+ VRAM** (Linux or Windows). Disable update checks with `auto_install=False`, `QF_AUTO_UPDATE=0`, or `.dev_lib_lock`.
+**Engine Auto-Installer & Cache Path:** `load_lib()` / `quantfunc install-engine` / `quantfunc update-engine` automatically download and SHA-256-verify the matching CUDA 12/13 engine release (`0.0.25` via `version.json` `sdk`/`sdk-12` keys) exclusively into a user-writable cache (never `site-packages`):
+- **Linux:** `~/.cache/quantfunc/engine/` (or `$XDG_CACHE_HOME/quantfunc/engine/`)
+- **Windows:** `%LOCALAPPDATA%\quantfunc\engine\`
+- **Overrides & Air-Gapped:** Set `QF_ENGINE_DIR=<dir>`, `QF_NATIVE_SO_PATH=<path>`, `auto_install=False`, `QF_AUTO_UPDATE=0`, or place `.dev_lib_lock`.
+
+**Requirements:** CUDA 12/13, `torch>=2.4`, NVIDIA SM75 / SM86 / SM89 / SM120 with **6 GB+ VRAM** (Linux or Windows).
 
 ---
 
 ## Recipes & Serving
 
-- **Hot-swap LoRAs (`1.8 ms`):** `transformer.set_loras([("style.safetensors", 0.7)])` · `transformer.unload_loras()` (auto-converts Kohya / PEFT / BFL).
-- **MiniMax-H3 HD Two-Stage AV & Accelerated INT8/Sol VAE (`QuantFuncMiniMaxH3VideoVAE` + `LBH 2D v1` + Flex + CAS + `export_av_mp4`):** Pass `vae_path="/path/to/minimax_h3_sol_vae_int8_convrot.safetensors"` to `load_minimax_h3_pipeline(...)` (or load standalone via `QuantFuncMiniMaxH3VideoVAE.from_pretrained(...)` + `detect_minimax_h3_vae_checkpoint(...)`) for 100% offline 24L Sol `INT8 ConvRot` / 36L `INT8 ConvRot` / FP16/BF16 VAE decoding (`277.64 ms` / `3.07 GB` / `35.57 dB` PSNR for 24L Sol and `604.9 ms` / `55.72 dB` PSNR for 36L `INT8` on SM89 L40S); combines seamlessly with `MiniMaxH3NeuralLatentUpscaler` (`LBH-123-AI/Minimax_h3_latent_Upscaler` Apache-2.0 weights, `sharpness=1..6`, fallback `nearest-exact` / `bislerp`), 6–10 step Flex curves (`build_h3_flex_sigmas`, `two_stage_sharp` with `FlowMatchLCMScheduler` / `sampler="lcm"`), `resolve_video_resolution`, `encode_h3_image_latent` (auto ImageNet pixel norm), post-decode `apply_image_cas`, and native `H.264 + AAC` MP4 export via `export_av_mp4` (32 kHz H3 / 24 kHz LTX-2.5 audio preserved).
-- **LTX-2.5, Krea-2 & Qwen-Image-2.1 Recipes:** LTX-2.5 deterministic scheduler guard (`LTX25_STAGE1_DISTILLED_SIGMAS` / `LTX25_STAGE2_SIGMAS` `(0.85, 0.725, 0.4219, 0.0)`), `SolConfig.from_profile` (`off`/`balanced`/`quality`/`fast`), attention backend compatibility aliases normalized to `int8`, Krea-2 8+3 two-stage (`denoise=0.3`, `nearest-exact`), and Qwen-Image-2.1 step guidance (**6 steps** with 4-step Lightning LoRA for `t2i`/`edit`; **25 steps without LoRA** for clean `transparent` RGBA alpha).
+- **Hot-swap LoRAs (`1.8 ms`), Preflight & Block-Streaming Offload:** `transformer.preflight_lora("style.safetensors")` validates family/trunk compatibility without crashing; `transformer.set_loras([("style.safetensors", 0.7)])` · `transformer.unload_loras()` (auto-converts Kohya / PEFT / BFL) pair with automatic `UserLoRABank` block-streaming LoRA offload on low-VRAM GPUs (`max_abs=0.0` vs fused weights; `MiniMax-H3 INT8 + LoRA + 24L Sol Native VAE` zero-OOM at `5.5 GiB` free VRAM on T4/A10G & `11/11` E2E on RTX 5060 Ti 8 GiB) and synchronous host OOM reclaim (`qf_set_host_oom_reclaim_cb`).
+- **MOSS-Image & MiniMax-H3-Image (`Engine >= 0.0.25`):** Use `load_moss_image_pipeline(..., vae_path=...)` (`QuantFuncMOSSImageTransformer2DModel`, `1x–4x` channel detection, `ref_latents_method` allowlist, `rope_options`, `context_attention_bias`) and `load_minimax_h3_image_pipeline(..., vae_path=...)` (`QuantFuncMiniMaxH3ImageTransformer2DModel`, PDD `build_h3_image_sigmas`, odd-size latent handling, multi-reference editing, Native/Fallback 24L `ViT2D` / separate `36L PH3-ViT` VAE).
+- **MiniMax-H3 HD Two-Stage AV & Native C++ 4-SM VAE (`QuantFuncMiniMaxH3VideoVAE` + `LBH 2D v1` + Flex + Luma-Coring CAS + `export_av_mp4`):** Pass `vae_path="/path/to/minimax_h3_sol_vae_int8_convrot.safetensors"` to `load_minimax_h3_pipeline(...)` (or load standalone via `QuantFuncMiniMaxH3VideoVAE.from_pretrained(..., backend="auto"|"native"|"python")` + `detect_minimax_h3_vae_checkpoint(...)`) for 100% offline 24L Sol `INT8 ConvRot` (**`1.31×–6.24×`**, **`52.47–54.83 dB`** vs untiled same-arch Python) / Native 36L `ViT3D` (**`1.07×–1.33×`**, **`52.72–55.75 dB`**, **`1.95×–2.15×` less VRAM** vs untiled same-arch Python) / MiniMax-H3-Image 24L `ViT2D` (**`54.77–71.5 dB`**, **`−14.4%` to `−19.0%` VRAM** vs Python) / separate `36L PH3-ViT` / FP16/BF16 VAE decoding with exact `unload -> 0 -> reload` (`max_abs=0.0`); combines seamlessly with `MiniMaxH3NeuralLatentUpscaler` (`LBH-123-AI/Minimax_h3_latent_Upscaler` Apache-2.0 weights, `sharpness=1..6`, fallback `nearest-exact` / `bislerp`), 6–10 step Flex curves (`build_h3_flex_sigmas`, `two_stage_sharp` with `FlowMatchLCMScheduler` / `sampler="lcm"`), `resolve_video_resolution`, `encode_h3_image_latent`, `audio_ref_step_gating` / `--audio-cond-noise-aug`, post-decode Luma-Coring `apply_image_cas`, and native `H.264 + AAC` MP4 export via `export_av_mp4` (32 kHz H3 / 24 kHz LTX-2.5 audio preserved).
+- **Cooperative Cancellation (`CancelledError` / `qf_set_cancel_cb`):** Register a stop predicate via `quantfunc.native.set_cancel_callback(lib, fn)` (`has_cancel_callback_api(lib)`) to abort active native C++ execution cleanly (**`0.271 s`** in Plan B A10G `768p` mid-step cancel smoke; `0.269 s` in earlier RC smoke) with `quantfunc.CancelledError` (`QF_ERR_CANCELLED`), while remaining 100% compatible with legacy 25/37-symbol engines.
+- **LTX-2.5, Krea-2 & Qwen-Image-2.1 Recipes:** LTX-2.5 R7 `INT8` audio cross-attention protection under `auto` (`−65.6%` SM89 / `−30.1%` SM120 / `−28.7%` SM75 `97f` `xa rel_l2`), deterministic scheduler guard (`LTX25_STAGE1_DISTILLED_SIGMAS` / `LTX25_STAGE2_SIGMAS` `(0.85, 0.725, 0.4219, 0.0)`), `SolConfig.from_profile` (`off`/`balanced`/`quality`/`fast`, short-step `plan_interval=1`), attention backend compatibility aliases normalized to `int8`, Krea-2 8+3 two-stage (`denoise=0.3`, `nearest-exact`), and Qwen-Image-2.1 step guidance (**6 steps** with 4-step Lightning LoRA for `t2i`/`edit`; **25 steps without LoRA** for clean `transparent` RGBA alpha).
 - **HTTP Serving & Agent Skill:** `quantfunc serve` / `quantfunc render` / `quantfunc auth clear-key`, shared `quantfunc.pipelines.http_server` (`GET /health`, `GET /v1/status`, `POST /v1/generate`, automatic stdlib fallback; [`examples/12_http_fastapi_server.py`](examples/12_http_fastapi_server.py)), and Agent developer guide at [`skills/quantfunc/SKILL.md`](skills/quantfunc/SKILL.md).
 - <details><summary><strong>Architecture (`L0 -> L4`), CLI Commands &amp; Runnable Examples</strong></summary>
 
@@ -356,7 +364,7 @@ quantfunc doctor           # optional: `quantfunc auth set-key` (only for first-
       <tr>
         <td align="left"><b>L0</b></td>
         <td align="left"><code>quantfunc.native</code></td>
-        <td align="left">Frozen C-API bindings, HTTPS/SHA-256 installer, RAII handle</td>
+        <td align="left">Frozen 25-sym C-API + optional <code>qf_vae_*</code> &amp; <code>qf_set_cancel_cb</code> (<code>CancelledError</code>), HTTPS/SHA-256 installer, RAII handle</td>
       </tr>
       <tr>
         <td align="left"><b>L1</b></td>
@@ -366,7 +374,7 @@ quantfunc doctor           # optional: `quantfunc auth set-key` (only for first-
       <tr>
         <td align="left"><b>L2</b></td>
         <td align="left"><code>quantfunc.models</code></td>
-        <td align="left"><code>QuantFuncBaseTransformer</code> + MiniMax-H3 (DiT &amp; <code>QuantFuncMiniMaxH3VideoVAE</code>), LTX-2.5, Krea-2, Qwen-Image-2.1</td>
+        <td align="left"><code>QuantFuncBaseTransformer</code> + MiniMax-H3 (DiT &amp; <code>QuantFuncMiniMaxH3VideoVAE</code>), MiniMax-H3-Image, MOSS-Image, LTX-2.5, Krea-2, Qwen-Image-2.1</td>
       </tr>
       <tr>
         <td align="left"><b>L3</b></td>
@@ -383,7 +391,7 @@ quantfunc doctor           # optional: `quantfunc auth set-key` (only for first-
 
   **CLI:** `quantfunc doctor` · `install-engine` · `update-engine` · `convert-lora` · `estimate-vram` · `render` · `serve` · `auth set-key / status / clear-key`
 
-  **Examples ([`examples/`](examples/)):** [`krea2_t2i.py`](examples/krea2_t2i.py) · [`krea2_t2i_two_stage.py`](examples/krea2_t2i_two_stage.py) · [`qwen_image21_t2i.py`](examples/qwen_image21_t2i.py) · [`qwen_image21_transparent.py`](examples/qwen_image21_transparent.py) · [`qwen_image21_edit.py`](examples/qwen_image21_edit.py) · [`ltx25_t2v_two_stage.py`](examples/ltx25_t2v_two_stage.py) · [`minimax_h3_fl2va.py`](examples/minimax_h3_fl2va.py) · [`minimax_h3_fl2va_two_stage.py`](examples/minimax_h3_fl2va_two_stage.py) · [`minimax_h3_ref2va.py`](examples/minimax_h3_ref2va.py) · [`minimax_h3_ref2va_two_stage.py`](examples/minimax_h3_ref2va_two_stage.py) · [`custom_multi_stage.py`](examples/custom_multi_stage.py) · [`12_http_fastapi_server.py`](examples/12_http_fastapi_server.py)
+  **Examples ([`examples/`](examples/)):** [`krea2_t2i.py`](examples/krea2_t2i.py) · [`krea2_t2i_two_stage.py`](examples/krea2_t2i_two_stage.py) · [`qwen_image21_t2i.py`](examples/qwen_image21_t2i.py) · [`qwen_image21_transparent.py`](examples/qwen_image21_transparent.py) · [`qwen_image21_edit.py`](examples/qwen_image21_edit.py) · [`ltx25_t2v_two_stage.py`](examples/ltx25_t2v_two_stage.py) · [`minimax_h3_fl2va.py`](examples/minimax_h3_fl2va.py) · [`minimax_h3_fl2va_two_stage.py`](examples/minimax_h3_fl2va_two_stage.py) · [`minimax_h3_ref2va.py`](examples/minimax_h3_ref2va.py) · [`minimax_h3_ref2va_two_stage.py`](examples/minimax_h3_ref2va_two_stage.py) · [`minimax_h3_image_t2i.py`](examples/minimax_h3_image_t2i.py) · [`moss_image_t2i.py`](examples/moss_image_t2i.py) · [`custom_multi_stage.py`](examples/custom_multi_stage.py) · [`12_http_fastapi_server.py`](examples/12_http_fastapi_server.py)
 
 </details>
 
@@ -427,11 +435,19 @@ Full network policy: [`docs/NETWORK.md`](docs/NETWORK.md) · SDK source: **Apach
 
 ## Recent Updates
 
-### SDK 0.1.4 · Engine 0.0.24
+Full bilingual release history: [`CHANGELOG.md`](CHANGELOG.md).
 
-- **MiniMax-H3 Two-Stage HD AV Parity:** Added `MiniMaxH3NeuralLatentUpscaler` (LBH 2D v1 pure-latent 2D neural upscaler), `build_h3_flex_sigmas` (6–10 steps, `standard` & `two_stage_sharp`), `FlowMatchLCMScheduler` (`sampler="lcm"`), `bislerp` & `canvas_multiple=32` latent interpolation, post-decode `apply_image_cas`, `resolve_video_resolution`, `encode_h3_image_latent`, H3 preset parity keys, and native `H.264 + AAC` MP4 export via `export_av_mp4` across all 5 video examples.
-- **LTX-2.5, Krea-2, Sol & CLI/Serving Parity:** Hardened `ensure_deterministic_scheduler` + LTX-2.5 distilled/Stage-2 sigmas (`(0.85, 0.725, 0.4219, 0.0)`), updated `SolConfig.from_profile` (`first_steps_dense=1`, `"fast"` `last_steps_dense=0`, short-schedule `plan_interval=1`) and Krea-2 8+3 (`denoise=0.3`, `nearest-exact`), expanded `normalize_attention_backend` compatibility aliases, added `quantfunc serve` / `quantfunc render` / `quantfunc auth clear-key`, `[serve]` & `[video]` extras, [`docs/NETWORK.md`](docs/NETWORK.md), and [`skills/quantfunc/SKILL.md`](skills/quantfunc/SKILL.md).
-- Auto-detection & native 4-SM support for official ComfyUI `INT8 ConvRot`, `A8W4` (Mixed & Asymmetric), and SM120 `NVFP4` across all 4 model families (**`1.09×–4.26×`** vs Stock ComfyUI, **`1.50×–2.86×`** vs Diffusers, up to **`−11.0 GiB`** VRAM), **100% offline with zero API key**; verified **6 GB+ low-VRAM streaming** (`2.19–3.61 GiB`).
+### SDK 0.1.4 · Engine 0.0.25
+
+- **New Models — `MOSS-Image` & `MiniMax-H3-Image` (`min_engine_version: "0.0.25"`):** Added `QuantFuncMOSSImageTransformer2DModel` / `load_moss_image_pipeline` (`1x–4x` channel detection, `ref_latents_method`, `rope_options`, `context_attention_bias`; `1.20×`/`1.29×` vs Stock ComfyUI on SM89) and `QuantFuncMiniMaxH3ImageTransformer2DModel` / `load_minimax_h3_image_pipeline` (PDD anchor sigmas, odd latent sizes, ref editing; `1.11×`/`1.24×` vs Stock ComfyUI on SM89), presets, CLI `render`/`serve` parity, and examples ([`moss_image_t2i.py`](examples/moss_image_t2i.py), [`minimax_h3_image_t2i.py`](examples/minimax_h3_image_t2i.py)).
+- **Native C++ 4-SM H3 Video & Image VAE (`QuantFuncMiniMaxH3VideoVAE`):** Added optional 11-symbol native C-API routing (`QF_VAE_BACKEND=auto|native|python` + PyTorch fallback) with `acceptance_merged_4sm` 4-SM parity: **`1.31×–6.24×`** on 24L Sol INT8 (`52.47–54.83 dB` PSNR vs untiled same-arch Python, `124f 768×768`), **`1.07×–1.33×`** on Native 36L (`52.72–55.75 dB` PSNR, **`1.95×–2.15×` less VRAM** via default `16×16` tiling vs untiled same-arch Python), **`54.77–71.5 dB`** & **`−14.4%` to `−19.0%` VRAM** (`SM120 −14.39%`, `SM89 −15.28%`, `SM86 −17.29%`, `SM75 −18.96%` vs Python) on MiniMax-H3-Image 24L `ViT2D` (`minimax_h3_image_vae_fp16.safetensors`), plus separate **`PH3-Image` (`36L PH3-ViT`)** support and exact `unload -> 0 -> reload` (`max_abs=0.0`).
+- **Universal `>=6 GB` Zero-OOM, LoRA Block-Streaming & Cooperative Cancellation:** Added synchronous host OOM reclaim (`qf_set_host_oom_reclaim_cb`), `UserLoRABank` block-streaming LoRA offload (`max_abs=0.0`; zero-OOM at `5.5 GiB` free VRAM on T4/A10G & `11/11` E2E on RTX 5060 Ti 8 GiB), `preflight_lora` checks, H3 `audio_ref_step_gating` / `audio_cond_noise_aug`, short-step Sol `plan_interval=1`, Luma-Coring CAS, and `CancelledError` / `qf_set_cancel_cb` (**`0.271 s`** Plan B A10G `768p` abort; `0.269 s` earlier RC).
+- **Lossless `Engine 0.0.25` & R7 LTX-2.5 Audio Protection:** Protected LTX-2.5 `INT8` audio cross-attention under `attention_backend="auto"` (`97f` speech `xa rel_l2` **`−65.6%`** SM89, **`−30.1%`** SM120, **`−28.7%`** SM75, **`−1.13%..+0.47%`** 121f latency parity); verified `sdk`/`sdk-12` `0.0.25` manifest & `libcublasLt` sidecar family resolution.
+- **ComfyUI Parity (`0.1.4` Baseline):** Added `MiniMaxH3NeuralLatentUpscaler` (LBH 2D v1), `build_h3_flex_sigmas` (6–10 steps), `FlowMatchLCMScheduler` (`sampler="lcm"`), `bislerp` interpolation, `apply_image_cas`, `resolve_video_resolution`, `encode_h3_image_latent`, native `H.264 + AAC` `export_av_mp4`, hardened `ensure_deterministic_scheduler`, Krea-2 8+3 (`denoise=0.3`), `SolConfig.from_profile` (`first_steps_dense=1`), expanded attention backend aliases, `quantfunc serve`/`render`/`auth clear-key`, [`docs/NETWORK.md`](docs/NETWORK.md), and [`skills/quantfunc/SKILL.md`](skills/quantfunc/SKILL.md).
+
+### SDK 0.1.3 · Engine 0.0.24
+
+- Auto-detection & native 4-SM support for official ComfyUI `INT8 ConvRot`, `A8W4` (Mixed & Asymmetric), and SM120 `NVFP4` across 4 model families (**`1.09×–4.26×`** vs Stock ComfyUI, **`1.50×–2.86×`** vs Diffusers, up to **`−11.0 GiB`** VRAM), **100% offline with zero API key**; verified **6 GB+ low-VRAM streaming** (`2.19–3.61 GiB`), bilingual [`README_zh.md`](README_zh.md), and [`SECURITY.md`](SECURITY.md).
 
 ---
 

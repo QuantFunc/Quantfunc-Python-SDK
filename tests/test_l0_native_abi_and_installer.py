@@ -3863,3 +3863,259 @@ def test_track9_real_cdll_reentrant_pythonmalloc_debug_and_mt_stress(tmp_path: P
     env["PYTHONPATH"] = str(repo_root) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     proc = subprocess.run([sys.executable, "-c", probe], env=env, capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"rc={proc.returncode}\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+
+# ── Engine 0.0.25 version.json (sdk/sdk-12) & cublasLt sidecar resolution ────
+
+
+def test_engine_0025_manifest_and_cublaslt_sidecar_resolution(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base_url = "https://releases.quantfunc.example/engine"
+    entry_024 = {
+        "comfy": "0.0.08",
+        "sdk": "0.0.08",
+        "lib": "0.0.24",
+        "comfy-12": "0.0.08",
+        "sdk-12": "0.0.08",
+        "lib-12": "0.0.24",
+        "kernel_so": True,
+    }
+    entry_025 = {
+        "comfy": "0.0.08",
+        "sdk": "0.0.08",
+        "lib": "0.0.25",
+        "comfy-12": "0.0.08",
+        "sdk-12": "0.0.08",
+        "lib-12": "0.0.25",
+        "kernel_so": True,
+    }
+    versions_doc = {"0.0.24": dict(entry_024), "0.0.25": dict(entry_025)}
+    monkeypatch.delenv("QF_ENGINE_COMPAT_VERSION", raising=False)
+    monkeypatch.delenv("QF_NATIVE_SO_PATH", raising=False)
+    monkeypatch.delenv("QF_NATIVE_ALLOW_UNVERIFIED_TOOLCHAIN", raising=False)
+    monkeypatch.delenv("QF_KERNEL_PLUGIN_DIR", raising=False)
+
+    # 1. Version selection prefers 0.0.25 over 0.0.24 for CUDA 12/13; sdk/sdk-12 > 0.0.08 falls back to 0.0.24
+    for cu_major in (13, 12):
+        assert installer._engine_pick_version(versions_doc, "0.0.08", cu_major) == "0.0.25"
+    incompatible_025 = {
+        "0.0.24": dict(entry_024),
+        "0.0.25": {**entry_025, "sdk": "0.0.09", "sdk-12": "0.0.09"},
+    }
+    for cu_major in (13, 12):
+        assert installer._engine_pick_version(incompatible_025, "0.0.08", cu_major) == "0.0.24"
+
+    # 2. Full Linux & Windows 0.0.25 manifest/URL/sets/pair_id resolution across sm75/sm86/sm89/sm120a & CUDA 12/13
+    sm_sets = {"sm75": [75], "sm86": [86], "sm89": [89], "sm120a": [120]}
+    sets_bytes = json.dumps({"schema": 2, "sets": sm_sets}).encode("utf-8")
+
+    def _s256(b: bytes) -> str:
+        return hashlib.sha256(b).hexdigest()
+
+    real_install_lock = installer._install_lock
+    for plat_subdir, plat_key, arch, is_win in (
+        ("linux", "linux", "x86_64", False),
+        ("windows", "win32", "AMD64", True),
+    ):
+        monkeypatch.setattr(
+            installer,
+            "_install_lock",
+            (lambda path: installer.contextlib.nullcontext()) if is_win else real_install_lock,
+        )
+        for cu_major in (13, 12):
+            host_name = (
+                ("quantfunc-12.dll" if cu_major == 12 else "quantfunc.dll")
+                if is_win
+                else ("libquantfunc-12.so" if cu_major == 12 else "libquantfunc.so")
+            )
+            kern_name = (
+                ("libquantfunc_kernels-12.dll" if cu_major == 12 else "libquantfunc_kernels.dll")
+                if is_win
+                else ("libquantfunc_kernels-12.so" if cu_major == 12 else "libquantfunc_kernels.so")
+            )
+            pair_id = "fedcba9876543210fedcba9876543210"
+            if is_win:
+                host_b = _build_synthetic_pe(["kernel32.dll"])
+                kern_b = _build_synthetic_pe(["kernel32.dll", f"cudart64_{cu_major}.dll", f"cublasLt64_{cu_major}.dll"])
+            else:
+                host_b = _build_synthetic_elf(["libc.so.6"], pair_id=pair_id)
+                kern_b = _build_synthetic_elf([f"libcudart.so.{cu_major}", f"libcublasLt.so.{cu_major}"], pair_id=pair_id)
+
+            hashes = {"sets.json": _s256(sets_bytes), host_name: _s256(host_b)}
+            routes: dict[str, bytes] = {
+                f"{base_url}/version.json": json.dumps({plat_key: versions_doc}).encode("utf-8"),
+                f"{base_url}/0.0.25/{plat_subdir}/sets.json": sets_bytes,
+                f"{base_url}/0.0.25/{plat_subdir}/{host_name}": host_b,
+            }
+            for gset in sm_sets:
+                hashes[f"{gset}/{kern_name}"] = _s256(kern_b)
+                routes[f"{base_url}/0.0.25/{plat_subdir}/{gset}/{kern_name}"] = kern_b
+            routes[f"{base_url}/0.0.25/verify.json"] = json.dumps({"schema": 1, plat_key: hashes}).encode("utf-8")
+
+            monkeypatch.setattr(installer, "_BIN_SUBDIR", plat_subdir)
+            monkeypatch.setattr(installer, "_torch_cuda_major", lambda c=cu_major: c)
+            monkeypatch.setattr(installer, "_driver_cuda_major", lambda c=cu_major: c)
+            monkeypatch.setattr(installer.platform, "machine", lambda a=arch: a)
+            monkeypatch.setattr(installer, "_engine_http_open", lambda url, r=routes: _FakeHttpResponse(url, r[url]))
+
+            for gset, sms in sm_sets.items():
+                monkeypatch.setattr(installer, "_gpu_sm", lambda idx=0, s=sms[0]: s)
+                eng_dir = tmp_path / f"eng_{plat_subdir}_cu{cu_major}_{gset}"
+                res = installer.install_engine(engine_dir=eng_dir, base_url=base_url)
+                assert res is not None
+                assert res["version"] == "0.0.25"
+                assert res["set"] == gset
+                assert res["cuda"] == cu_major
+                assert res["kernel"] == kern_name
+                resolved = installer.resolve_so_path(engine_dir=eng_dir)
+                assert Path(resolved).name == host_name
+                assert (Path(resolved).parent / kern_name).is_file()
+                installer.assert_toolchain_compatible(resolved)
+                upd = installer.check_engine_update(engine_dir=eng_dir, base_url=base_url)
+                assert upd.update_available is False and upd.latest_version == "0.0.25"
+
+    # 3. cublasLt sidecar ELF & PE guard matrix (positive cudart_static, host-leak refusal, mixed-major refusal)
+    monkeypatch.setattr(installer, "_BIN_SUBDIR", "linux")
+    monkeypatch.setattr(installer, "_torch_cuda_major", lambda: 13)
+
+    elf_static_dir = tmp_path / "elf_cublaslt_only"
+    elf_static_dir.mkdir()
+    (elf_static_dir / "libquantfunc.so").write_bytes(_build_synthetic_elf(["libc.so.6"]))
+    (elf_static_dir / "libquantfunc_kernels.so").write_bytes(_build_synthetic_elf(["libcublasLt.so.13"]))
+    assert installer._so_cuda_major(str(elf_static_dir / "libquantfunc_kernels.so")) == 13
+    installer.assert_toolchain_compatible(elf_static_dir / "libquantfunc.so")
+
+    elf_mixed_dir = tmp_path / "elf_mixed_cuda"
+    elf_mixed_dir.mkdir()
+    (elf_mixed_dir / "libquantfunc.so").write_bytes(_build_synthetic_elf(["libc.so.6"]))
+    (elf_mixed_dir / "libquantfunc_kernels.so").write_bytes(
+        _build_synthetic_elf(["libcudart.so.13", "libcublasLt.so.12"])
+    )
+    assert installer._so_cuda_major(str(elf_mixed_dir / "libquantfunc_kernels.so")) is None
+    with pytest.raises(RuntimeError, match="cannot verify CUDA toolchain match"):
+        installer.assert_toolchain_compatible(elf_mixed_dir / "libquantfunc.so")
+
+    elf_host_leak = tmp_path / "elf_host_cublaslt"
+    elf_host_leak.mkdir()
+    (elf_host_leak / "libquantfunc.so").write_bytes(_build_synthetic_elf(["libc.so.6", "libcublasLt.so.13"]))
+    (elf_host_leak / "libquantfunc_kernels.so").write_bytes(_build_synthetic_elf(["libcudart.so.13"]))
+    with pytest.raises(RuntimeError, match="forbidden CUDA DT_NEEDED"):
+        installer.assert_toolchain_compatible(elf_host_leak / "libquantfunc.so")
+
+    monkeypatch.setattr(installer, "_torch_cuda_major", lambda: 12)
+    pe_static_dir = tmp_path / "pe_cublaslt_only"
+    pe_static_dir.mkdir()
+    (pe_static_dir / "quantfunc-12.dll").write_bytes(_build_synthetic_pe(["kernel32.dll"]))
+    (pe_static_dir / "libquantfunc_kernels-12.dll").write_bytes(
+        _build_synthetic_pe(["kernel32.dll", "cublasLt64_12.dll"])
+    )
+    assert installer._so_cuda_major(str(pe_static_dir / "libquantfunc_kernels-12.dll")) == 12
+    installer.assert_toolchain_compatible(pe_static_dir / "quantfunc-12.dll")
+
+    pe_mixed_dir = tmp_path / "pe_mixed_cuda"
+    pe_mixed_dir.mkdir()
+    (pe_mixed_dir / "quantfunc.dll").write_bytes(_build_synthetic_pe(["kernel32.dll"]))
+    (pe_mixed_dir / "libquantfunc_kernels.dll").write_bytes(
+        _build_synthetic_pe(["kernel32.dll", "cudart64_13.dll", "cublasLt64_12.dll"])
+    )
+    assert installer._so_cuda_major(str(pe_mixed_dir / "libquantfunc_kernels.dll")) is None
+    with pytest.raises(RuntimeError, match="cannot verify CUDA toolchain match"):
+        installer.assert_toolchain_compatible(pe_mixed_dir / "quantfunc.dll")
+
+    pe_host_leak = tmp_path / "pe_host_cublaslt"
+    pe_host_leak.mkdir()
+    (pe_host_leak / "quantfunc-12.dll").write_bytes(_build_synthetic_pe(["kernel32.dll", "cublasLt64_12.dll"]))
+    (pe_host_leak / "libquantfunc_kernels-12.dll").write_bytes(_build_synthetic_pe(["kernel32.dll", "cudart64_12.dll"]))
+    with pytest.raises(RuntimeError, match="forbidden CUDA PE imports"):
+        installer.assert_toolchain_compatible(pe_host_leak / "quantfunc-12.dll")
+
+    # 4. Linux _engine_cuda_needs + _torch_cuda_plan canonicalizes /../../ paths, anchors/preloads libcublasLt,
+    #    and _assert_torch_cuda_family rejects external libcublasLt.so.12/.13
+    needs_dir = tmp_path / "linux_needs_cublaslt"
+    needs_dir.mkdir()
+    host_so = needs_dir / "libquantfunc-12.so"
+    kern_so = needs_dir / "libquantfunc_kernels-12.so"
+    host_so.write_bytes(_build_synthetic_elf(["libc.so.6"]))
+    kern_so.write_bytes(_build_synthetic_elf(["libcudart.so.12", "libcublasLt.so.12"]))
+    cuda_needs = loader._engine_cuda_needs(str(host_so))
+    assert cuda_needs == {"libcudart.so.12", "libcublasLt.so.12"}
+
+    # PyTorch tree with unnormalized /torch/lib/../../nvidia/... path and unbound libcublasLt.so.12 on disk
+    site_root = tmp_path / "site"
+    torch_lib = site_root / "torch" / "lib"
+    torch_lib.mkdir(parents=True)
+    nv_rt = site_root / "nvidia" / "cuda_runtime" / "lib"
+    nv_cublas = site_root / "nvidia" / "cublas" / "lib"
+    nv_rt.mkdir(parents=True)
+    nv_cublas.mkdir(parents=True)
+    (nv_rt / "libcudart.so.12").write_bytes(b"rt")
+    (nv_cublas / "libcublas.so.12").write_bytes(b"cublas")
+    (nv_cublas / "libcublasLt.so.12").write_bytes(b"cublaslt")
+
+    unnorm_rt = str(torch_lib / ".." / ".." / "nvidia" / "cuda_runtime" / "lib" / "libcudart.so.12")
+    unnorm_cublas = str(torch_lib / ".." / ".." / "nvidia" / "cublas" / "lib" / "libcublas.so.12")
+
+    def _fake_linker_unbound(soname: str) -> str | None:
+        return {"libcudart.so.12": unnorm_rt, "libcublas.so.12": unnorm_cublas}.get(soname)
+
+    dirs, provided, preloads = loader._torch_cuda_plan(cuda_needs, _fake_linker_unbound, 12)
+    assert str(nv_rt.resolve()) in dirs
+    assert str(nv_cublas.resolve()) in dirs
+    assert provided == {"libcudart.so.12", "libcublasLt.so.12"}
+    assert any(Path(p).resolve() == (nv_cublas / "libcublasLt.so.12").resolve() for p in preloads)
+
+    # Also verify libcublasLt anchor works even when libcublas is not yet loaded by torch
+    dirs_lt, provided_lt, _ = loader._torch_cuda_plan(
+        {"libcublasLt.so.12"},
+        lambda name: str(nv_cublas / "libcublasLt.so.12") if name == "libcublasLt.so.12" else None,
+        12,
+    )
+    assert str(nv_cublas.resolve()) in dirs_lt
+    assert provided_lt == {"libcublasLt.so.12"}
+
+    # External /usr/local/cuda/lib64/libcublasLt.so.12 refused by _assert_torch_cuda_family
+    with pytest.raises(RuntimeError, match="libcublasLt.so.12"):
+        loader._assert_torch_cuda_family(
+            provided={"libcudart.so.12", "libcublasLt.so.12"},
+            dirs={str(nv_rt.resolve()), str(nv_cublas.resolve())},
+            linker=lambda name: "/usr/local/cuda-12/lib64/libcublasLt.so.12"
+            if name == "libcublasLt.so.12"
+            else str(nv_rt / "libcudart.so.12"),
+        )
+
+    # Symlink mutation arm: _torch_cuda_plan MUST resolve symlinks with os.path.realpath (normpath/abspath fails)
+    real_sym_target = tmp_path / "real_cuda_sym_target"
+    real_sym_target.mkdir()
+    real_rt_so = real_sym_target / "libcudart.so.12"
+    real_lt_so = real_sym_target / "libcublasLt.so.12"
+    real_rt_so.write_bytes(b"rt")
+    real_lt_so.write_bytes(b"lt")
+    sym_dir = tmp_path / "sym_cuda_dir"
+    os.symlink(real_sym_target, sym_dir)
+    sym_lt_link = tmp_path / "sym_libcublasLt.so.12"
+    os.symlink(real_lt_so, sym_lt_link)
+
+    dirs_sym, provided_sym, _ = loader._torch_cuda_plan(
+        {"libcudart.so.12", "libcublasLt.so.12"},
+        lambda name: {
+            "libcudart.so.12": str(sym_dir / "libcudart.so.12"),
+            "libcublasLt.so.12": str(sym_lt_link),
+        }.get(name),
+        12,
+    )
+    assert str(real_sym_target.resolve()) in dirs_sym
+    assert str(sym_dir) not in dirs_sym
+    assert str(tmp_path) not in dirs_sym
+    assert provided_sym == {"libcudart.so.12", "libcublasLt.so.12"}
+    loader._assert_torch_cuda_family(
+        provided=provided_sym,
+        dirs=dirs_sym,
+        linker=lambda name: str(real_sym_target.resolve() / name),
+    )
+
+    # Direct validate_plugin_dir rejection of mixed-major Windows PE kernel DLL
+    monkeypatch.setattr(installer.os, "name", "nt")
+    with pytest.raises(RuntimeError, match="missing or conflicting CUDA PE imports"):
+        installer.validate_plugin_dir(pe_mixed_dir)

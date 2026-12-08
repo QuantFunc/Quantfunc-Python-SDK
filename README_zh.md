@@ -25,7 +25,8 @@
   <a href="#快速上手">快速上手</a> &nbsp;·&nbsp;
   <a href="#安装指南">安装指南</a> &nbsp;·&nbsp;
   <a href="#进阶用法与线上服务">进阶用法</a> &nbsp;·&nbsp;
-  <a href="#网络离线策略与用户条款">离线与条款</a>
+  <a href="#网络离线策略与用户条款">离线与条款</a> &nbsp;·&nbsp;
+  <a href="CHANGELOG.md">更新日志</a>
 </p>
 
 ---
@@ -34,12 +35,12 @@
 
 ## 核心亮点
 
-面向 `torch` 与 `diffusers`（**MiniMax-H3**、**LTX-2.5**、**Krea-2**、**Qwen-Image-2.1**）的分层式（`L0 -> L4`）无缝 Python 加速运行时，由 **QuantFunc PC Engine** 原生驱动，覆盖 **SM75 / SM86 / SM89 / SM120**（Linux & Windows，CUDA 12/13）。
+面向 `torch` 与 `diffusers`（覆盖 **6 大模型家族**：**MiniMax-H3**、**LTX-2.5**、**Krea-2**、**Qwen-Image-2.1**、**MOSS-Image**、**MiniMax-H3-Image**）的分层式（`L0 -> L4`）无缝 Python 加速运行时，由 **QuantFunc PC Engine `0.0.25`** 原生驱动，覆盖 **SM75 / SM86 / SM89 / SM120**（Linux & Windows，CUDA 12/13）。
 
-- **旗舰 `QuantFunc INT4` + 最低 6 GB 显存可跑：** 纯 Python Wheel（`py3-none-any`），1–3 行代码接入 `AutoQuantFuncTransformer`（`enable_offload(pipe, mode="low_vram")` **6 GB 以上显存即可运行**）。MiniMax-H3 较 Diffusers 快 **`2.10×–2.86×`**、显存压降 **`4.5×`** 至 `14.6 GiB`，**在 RTX 50 系（Blackwell / SM120）显卡上 `INT4` 性能与原生 `NVFP4` 持平甚至更快**（GEMM `1,008` vs ComfyUI `NVFP4` `1,003 TFLOPS`，MiniMax-H3 端到端 `3.13 s` vs `4.06 s`），横扫 **17/17 GEMM** 与 **48/48 注意力**（较 ComfyUI `INT8` 快至 **`1.75×`**、较 SDPA **`5.33×`**，Blackwell 达 **`1,065 TFLOPS`**）。
-- **直接加载官方量化权重（`INT8 ConvRot` / `A8W4` / `NVFP4`）同样端到端更快：** 零转换直接加载官方 ComfyUI 权重，较 Diffusers 提速 **`1.50×–1.91×`**，在全部 4 个模型上均端到端快于 Stock ComfyUI（`INT8`/`A8W4` **`1.09×–1.78×`**，SM120 `NVFP4` **`1.32×–4.26×`**，最高省 **`11.0 GiB`** 显存）。
-- **面向生产的在线服务与采样对齐：** 无侵入 `attach_session_hooks`、对齐 ComfyUI 的 `FlowMatchResMultistepScheduler` 与 `FlowMatchLCMScheduler`、`1.8 ms` LoRA 热切换、`MultiStageRunner`（集成 `MiniMaxH3NeuralLatentUpscaler` LBH 2D v1 + `apply_image_cas` + `export_av_mp4`）与线程安全 `ServingPipeline` / `quantfunc serve`（`~0.19 s` 冷启动、`0.54–1.49 s` NVMe 加载）。
-- **离线优先与零遥测：** 官方 `INT8 ConvRot` / `A8W4` / `SM120 NVFP4` **全程 100% 离线、无需 API Key**；`QuantFunc INT4` 仅首次加载缓存一次 metadata，后续全程离线、零心跳。
+- **旗舰 `QuantFunc INT4` + 全系 `>=6 GB` 零 OOM 与 LoRA 分块流式卸载：** 纯 Python Wheel（`py3-none-any`），1–3 行代码接入 `AutoQuantFuncTransformer`（`enable_offload(pipe, mode="low_vram")` + 同步宿主 OOM 回收 + `UserLoRABank` 分块流式卸载且 **`max_abs=0.0`**；实测 `5.5 GiB` 可用显存下 `MiniMax-H3 INT8 + LoRA + 24L Sol 原生 VAE` 零 OOM，RTX 5060 Ti 8 GiB **`11/11`** 端到端通过）。MiniMax-H3 较 Diffusers 快 **`2.10×–2.86×`**、显存压降 **`4.5×`** 至 `14.6 GiB`，**在 RTX 50 系（Blackwell / SM120）显卡上 `INT4` 性能与原生 `NVFP4` 持平甚至更快**（GEMM `1,008` vs ComfyUI `NVFP4` `1,003 TFLOPS`，MiniMax-H3 端到端 `3.13 s` vs `4.06 s`），横扫 **17/17 GEMM** 与 **48/48 注意力**（较 ComfyUI `INT8` 快至 **`1.75×`**、较 SDPA **`5.33×`**，Blackwell 达 **`1,065 TFLOPS`**）。
+- **6 大模型家族 + `Engine 0.0.25` 无损加速与 R7 LTX-2.5 音频 `INT8` 保护：** 零转换直接加载官方 `INT8 ConvRot` / `A8W4` / `NVFP4` 权重，较 Diffusers 提速 **`1.50×–1.91×`** 且全面快于 Stock ComfyUI（`INT8`/`A8W4` **`1.09×–1.78×`**，SM120 `NVFP4` **`1.32×–4.26×`**，最高省 **`11.0 GiB`** 显存）；新增 **`MOSS-Image`**（`load_moss_image_pipeline`，`1x–4x` 动态通道识别，SM89 对比 Stock ComfyUI `1.20×`/`1.29×`）与 **`MiniMax-H3-Image`**（`load_minimax_h3_image_pipeline`，PDD 锚点曲线，SM89 对比 Stock ComfyUI `1.11×`/`1.24×`），并在默认 `attention_backend="auto"` 下保护 LTX-2.5 音频交叉注意力（`97f` 人声 `xa rel_l2` 误差 vs FP16 参考较 R7 前 `auto` 在 SM89/SM120/SM75 分别下降 **`−65.6%`**、**`−30.1%`**、**`−28.7%`**，121 帧延迟维持 **`−1.13%..+0.47%`** 对等）。
+- **原生 C++ 四平台 H3 视频与图像 VAE（`QuantFuncMiniMaxH3VideoVAE`）：** 支持可选 11 符号原生 C-API 路由（`QF_VAE_BACKEND=auto|native|python` + 自动回退 PyTorch），`acceptance_merged_4sm` 四平台实测：对比同架构未分块 Python 基线（124 帧 `768×768`），**24L Sol INT8** 提速 **`1.31×–6.24×`**（**`52.47–54.83 dB`** PSNR）、**原生 36L `ViT3D`** 提速 **`1.07×–1.33×`**（**`52.72–55.75 dB`** PSNR、默认 `16×16` 分块**峰值显存降低 `1.95×–2.15×`**）；**MiniMax-H3-Image 24L `ViT2D`**（`minimax_h3_image_vae_fp16.safetensors`，`1024×1024`）达 **`54.77–71.5 dB`** PSNR 且峰值显存较 Python 降低 **`14.4%–19.0%`**（SM120 `−14.39%`..SM75 `−18.96%`），另有独立的 **`PH3-Image`（`36L PH3-ViT`）** 架构支持，并实现精确 **`unload -> 0 -> reload`**（**`max_abs=0.0`**）。
+- **生产级在线服务、协作式取消与离线优先：** 无侵入 `attach_session_hooks`、对齐 ComfyUI 的 `FlowMatchResMultistepScheduler` 与 `FlowMatchLCMScheduler`、`1.8 ms` LoRA 热切换与 `preflight_lora`、协作式取消（`CancelledError` / `qf_set_cancel_cb`，Plan B A10G `768p` **`0.271 s`**；早先 RC **`0.269 s`**）、`MultiStageRunner`（`MiniMaxH3NeuralLatentUpscaler` + Luma-Coring `apply_image_cas` + `export_av_mp4`）与线程安全 `ServingPipeline` / `quantfunc serve`（`~0.19 s` 冷启动、`0.54–1.49 s` NVMe 加载）。官方格式权重**全程 100% 离线、无需 API Key**。
 
 ---
 
@@ -155,7 +156,7 @@
 </table>
 
 - **跨代官方权重全胜（SM89 · L40S，4/4 模型）：** **LTX-2.5 22B AV** `INT8` **1.44 s vs 2.56 s（`1.78×`）** · **Qwen-Image-2.1** `INT8` **0.80 s vs 1.13 s（`1.42×`）**、`A8W4` **0.85 s vs 0.88 s（`1.03×`）** · **Krea-2 Turbo** `INT8` **1.31 s vs 1.75 s（`1.33×`）**。
-- **MiniMax-H3 加速视频/图像 VAE（`QuantFuncMiniMaxH3VideoVAE`，SM89 · L40S）：** 零 API Key 全离线无缝加载并自动识别 **24L Sol `INT8 ConvRot`**（**`277.64 ms`**、**`3.07 GB` 显存**、**`35.57 dB` PSNR** —— 较 36L `INT8` 解码快 **`2.18×`**）、**36L `INT8 ConvRot`**（**`604.9 ms`**、**`55.72 dB` PSNR**）及 FP16/BF16 权重，可通过 `load_minimax_h3_pipeline(..., vae_path=...)` 一行接入。
+- **MiniMax-H3 原生 C++ 四平台视频与图像 VAE（`QuantFuncMiniMaxH3VideoVAE`）：** 零 API Key 全离线加载并支持原生 C-API 路由（`QF_VAE_BACKEND=auto|native|python` + 自动回退 PyTorch），`acceptance_merged_4sm` 四平台实测：对比同架构未分块 Python 基线（124 帧 `768×768`），**24L Sol `INT8 ConvRot`** 提速 **`1.31×–6.24×`**（**`52.47–54.83 dB`** PSNR）、**原生 36L `ViT3D`** 提速 **`1.07×–1.33×`**（**`52.72–55.75 dB`** PSNR、默认 `16×16` 分块**峰值显存少 `1.95×–2.15×`**）；**MiniMax-H3-Image 24L `ViT2D`**（`minimax_h3_image_vae_fp16.safetensors`，`1024×1024`）达 **`54.77–71.5 dB`** PSNR 且峰值显存较 Python 降低 **`14.4%–19.0%`**（SM120 `−14.39%`..SM75 `−18.96%`），另有独立的 **`PH3-Image`（`36L PH3-ViT`）** 架构支持，并实现精确 **`unload -> 0 -> reload`**（**`max_abs=0.0`**）；可通过 `load_minimax_h3_pipeline(..., vae_path=...)` 或 `load_minimax_h3_image_pipeline(..., vae_path=...)` 一行接入。
 - **6 GB 以上低显存流式实测（`enable_offload(mode="low_vram")`，SM75 T4 / SM86 A10）：** **Qwen-Image-2.1 `A8W4`** 仅 **`2.19–2.29 GiB`** · **Krea-2 `INT8`** 仅 **`2.97–3.03 GiB`** · **LTX-2.5 22B AV（含 96 层 Connectors）`INT8`** 仅 **`3.49–3.61 GiB`**；`AutoQuantFuncTransformer.from_pretrained()` 已实测 12/12 全自动识别并零 API Key 全离线前向通过。
 
 ### 3. 四平台量化 GEMM（`17 / 17` 全胜）与量化注意力（`48 / 48` 全胜）
@@ -282,7 +283,7 @@ import torch
 from diffusers import Krea2Pipeline
 from quantfunc import AutoQuantFuncTransformer, attach_session_hooks, enable_offload
 
-# 自动识别架构（MiniMax-H3 / LTX-2.5 / Krea-2 / Qwen-Image-2.1）
+# 自动识别架构（MiniMax-H3 / MiniMax-H3-Image / MOSS-Image / LTX-2.5 / Krea-2 / Qwen-Image-2.1）
 # 与格式（QuantFunc INT4、官方 INT8 ConvRot、A8W4 或 SM120 NVFP4）
 transformer = AutoQuantFuncTransformer.from_pretrained(
     "/path/to/krea2_turbo_int8_convrot.safetensors",  # 100% 全离线，无需 API Key
@@ -328,19 +329,26 @@ out = server.generate("ocean waves at sunset", overrides={"loras": [{"name": "st
 ```bash
 pip install "quantfunc[all] @ git+https://github.com/QuantFunc/Quantfunc-Python-SDK.git"
 # 按需安装可选分组：[diffusers]、[transformers]、[hf]、[modelscope]、[video]、[serve]、[vae-fast]
-quantfunc install-engine   # 预下载经 SHA-256 校验的原生引擎至 ~/.cache/quantfunc/engine
+quantfunc install-engine   # 预下载经 SHA-256 校验的 Engine 0.0.25 至 ~/.cache/quantfunc/engine/
 quantfunc doctor           # 可选：`quantfunc auth set-key`（仅首次加载 QuantFunc INT4 拉取 metadata 需要）
 ```
 
-**环境要求：** CUDA 12/13、`torch>=2.4`、**6 GB 以上显存** NVIDIA SM75 / SM86 / SM89 / SM120（Linux 或 Windows）。传入 `auto_install=False`、设 `QF_AUTO_UPDATE=0` 或放 `.dev_lib_lock` 即可彻底禁用更新检查。
+**引擎自动安装器与缓存路径：** `load_lib()` / `quantfunc install-engine` / `quantfunc update-engine` 按 `version.json` 的 `sdk`/`sdk-12` 键自动拉取 CUDA 12/13 原生引擎（`0.0.25`）并校验 SHA-256，仅写入用户可写缓存目录（绝不写入 `site-packages`）：
+- **Linux：** `~/.cache/quantfunc/engine/`（若设置 `XDG_CACHE_HOME` 则为 `$XDG_CACHE_HOME/quantfunc/engine/`）
+- **Windows：** `%LOCALAPPDATA%\quantfunc\engine\`
+- **路径覆写与离线隔离：** 可通过 `QF_ENGINE_DIR`、`QF_NATIVE_SO_PATH`、`auto_install=False`、`QF_AUTO_UPDATE=0` 或 `.dev_lib_lock` 覆写路径或彻底关闭自动更新。
+
+**环境要求：** CUDA 12/13、`torch>=2.4`、**6 GB 以上显存** NVIDIA SM75 / SM86 / SM89 / SM120（Linux 或 Windows）。
 
 ---
 
 ## 进阶用法与线上服务
 
-- **毫秒级 LoRA 热切换（`1.8 ms`）：** `transformer.set_loras([("style.safetensors", 0.7)])` · `transformer.unload_loras()`（自动转换 Kohya / PEFT / BFL）。
-- **MiniMax-H3 两阶段高清音视频与加速 INT8/Sol VAE（`QuantFuncMiniMaxH3VideoVAE` + `LBH 2D v1` + Flex + CAS + `export_av_mp4`）：** 在 `load_minimax_h3_pipeline(..., vae_path="/path/to/minimax_h3_sol_vae_int8_convrot.safetensors")` 一行接入（或独立调用 `QuantFuncMiniMaxH3VideoVAE.from_pretrained(...)` / `detect_minimax_h3_vae_checkpoint(...)`），全离线自动识别 24L Sol `INT8 ConvRot` / 36L `INT8 ConvRot` / FP16/BF16 VAE（SM89 L40S 实测 24L Sol `277.64 ms` / `3.07 GB` / `35.57 dB` PSNR，36L `INT8` `604.9 ms` / `55.72 dB` PSNR）；无缝配合纯潜空间 2D 神经超分 `MiniMaxH3NeuralLatentUpscaler`（`LBH-123-AI/Minimax_h3_latent_Upscaler` Apache-2.0 权重，`sharpness=1..6`，回退 `nearest-exact` / `bislerp`）、6–10 步 Flex 调度（`build_h3_flex_sigmas`、`two_stage_sharp` 搭配 `FlowMatchLCMScheduler` / `sampler="lcm"`）、`resolve_video_resolution`、`encode_h3_image_latent`（自动适配 ImageNet 像素归一化）、解码后 `apply_image_cas`，并通过 `export_av_mp4` 原生封装保留 32 kHz / 24 kHz 原生音频的 `H.264 + AAC` MP4。
-- **LTX-2.5、Krea-2 与 Qwen-Image-2.1 配方：** LTX-2.5 确定性调度器守卫（`LTX25_STAGE1_DISTILLED_SIGMAS` / `LTX25_STAGE2_SIGMAS` `(0.85, 0.725, 0.4219, 0.0)`）、`SolConfig.from_profile`（`off`/`balanced`/`quality`/`fast`）、扩展 `int8` 注意力后端兼容别名归一化、Krea-2 8+3 两阶段（`denoise=0.3`、`nearest-exact`），以及 Qwen-Image-2.1 步数说明（`t2i`/`edit` 配 4 步 Lightning LoRA 默认 **6 步**；`transparent` 透明图 **25 步且不挂接 Lightning LoRA** 以保证 Alpha 边缘纯净）。
+- **毫秒级 LoRA 热切换（`1.8 ms`）、预检与分块流式卸载：** `transformer.preflight_lora("style.safetensors")` 可无崩溃预检家族/主干兼容性；`transformer.set_loras([("style.safetensors", 0.7)])` · `transformer.unload_loras()`（自动转换 Kohya / PEFT / BFL）配合低显存场景下的 `UserLoRABank` 分块流式卸载（对比融合权重 **`max_abs=0.0`**；`5.5 GiB` 可用显存零 OOM 及 RTX 5060 Ti 8 GiB `11/11` 通过）与同步宿主 OOM 回收（`qf_set_host_oom_reclaim_cb`）。
+- **MOSS-Image 与 MiniMax-H3-Image（要求 `Engine >= 0.0.25`）：** 使用 `load_moss_image_pipeline(..., vae_path=...)`（`QuantFuncMOSSImageTransformer2DModel`，支持 `1x–4x` 动态通道识别、`ref_latents_method` 白名单、`rope_options` 与 `context_attention_bias`）与 `load_minimax_h3_image_pipeline(..., vae_path=...)`（`QuantFuncMiniMaxH3ImageTransformer2DModel`，支持 PDD `build_h3_image_sigmas`、奇数尺寸潜空间对齐、多图编辑及原生/回退 24L `ViT2D` 与独立 `36L PH3-ViT` VAE）。
+- **MiniMax-H3 两阶段高清音视频与原生 C++ 四平台 VAE（`QuantFuncMiniMaxH3VideoVAE` + `LBH 2D v1` + Flex + Luma-Coring CAS + `export_av_mp4`）：** 在 `load_minimax_h3_pipeline(..., vae_path="/path/to/minimax_h3_sol_vae_int8_convrot.safetensors")` 一行接入（或独立调用 `QuantFuncMiniMaxH3VideoVAE.from_pretrained(..., backend="auto"|"native"|"python")` / `detect_minimax_h3_vae_checkpoint(...)`），全离线支持 24L Sol `INT8 ConvRot`（对比同架构 Python **`1.31×–6.24×`**、**`52.47–54.83 dB`**）/ 原生 36L `ViT3D`（对比同架构未分块 Python **`1.07×–1.33×`**、**`52.72–55.75 dB`**、**峰值显存少 `1.95×–2.15×`**）/ MiniMax-H3-Image 24L `ViT2D`（**`54.77–71.5 dB`**、**峰值显存降 `14.4%–19.0%`**）/ 独立 `36L PH3-ViT` 及 FP16/BF16 解码并支持 `unload -> 0 -> reload`（`max_abs=0.0`）；无缝配合纯潜空间 2D 神经超分 `MiniMaxH3NeuralLatentUpscaler`（`LBH-123-AI/Minimax_h3_latent_Upscaler` Apache-2.0 权重，`sharpness=1..6`，回退 `nearest-exact` / `bislerp`）、6–10 步 Flex 调度（`build_h3_flex_sigmas`、`two_stage_sharp` 搭配 `FlowMatchLCMScheduler` / `sampler="lcm"`）、`resolve_video_resolution`、`encode_h3_image_latent`、`audio_ref_step_gating` / `--audio-cond-noise-aug`、解码后 Luma-Coring `apply_image_cas`，并通过 `export_av_mp4` 原生封装保留 32 kHz / 24 kHz 原生音频的 `H.264 + AAC` MP4。
+- **协作式推理取消（`CancelledError` / `qf_set_cancel_cb`）：** 通过 `quantfunc.native.set_cancel_callback(lib, fn)` 注册取消回调（`has_cancel_callback_api(lib)`），可在原生 C++ 推理步间毫秒级中断（Plan B A10G `768p` 步中取消冒烟 **`0.271 s`**；早先 RC **`0.269 s`**）并抛出 `quantfunc.CancelledError`（`QF_ERR_CANCELLED`），同时 100% 兼容旧版 25/37 符号引擎。
+- **LTX-2.5、Krea-2 与 Qwen-Image-2.1 配方：** LTX-2.5 在 `attention_backend="auto"` 下启用 R7 音频 `INT8` 保护（`97f` 人声 `xa rel_l2` 误差在 SM89/SM120/SM75 降 **`−65.6%`** / **`−30.1%`** / **`−28.7%`**），配合确定性调度器守卫（`LTX25_STAGE1_DISTILLED_SIGMAS` / `LTX25_STAGE2_SIGMAS` `(0.85, 0.725, 0.4219, 0.0)`）、`SolConfig.from_profile`（`off`/`balanced`/`quality`/`fast`、短步数 `plan_interval=1`）、扩展 `int8` 注意力后端兼容别名归一化、Krea-2 8+3 两阶段（`denoise=0.3`、`nearest-exact`），以及 Qwen-Image-2.1 步数说明（`t2i`/`edit` 配 4 步 Lightning LoRA 默认 **6 步**；`transparent` 透明图 **25 步且不挂接 Lightning LoRA** 以保证 Alpha 边缘纯净）。
 - **HTTP 服务与 Agent Skill：** `quantfunc serve` / `quantfunc render` / `quantfunc auth clear-key`、共享 `quantfunc.pipelines.http_server`（`GET /health`、`GET /v1/status`、`POST /v1/generate`，缺失 FastAPI/Uvicorn 时自动回退 stdlib 服务；[`examples/12_http_fastapi_server.py`](examples/12_http_fastapi_server.py)）以及开发者/Agent 指南 [`skills/quantfunc/SKILL.md`](skills/quantfunc/SKILL.md)。
 - <details><summary><strong>分层架构（`L0 -> L4`）、CLI 命令与全部可运行示例</strong></summary>
 
@@ -356,7 +364,7 @@ quantfunc doctor           # 可选：`quantfunc auth set-key`（仅首次加载
       <tr>
         <td align="left"><b>L0</b></td>
         <td align="left"><code>quantfunc.native</code></td>
-        <td align="left">冻结 C-API 绑定、HTTPS/SHA-256 安装器、RAII 句柄</td>
+        <td align="left">冻结 25 符号 C-API + 可选 <code>qf_vae_*</code> 与 <code>qf_set_cancel_cb</code>（<code>CancelledError</code>）、HTTPS/SHA-256 安装器、RAII 句柄</td>
       </tr>
       <tr>
         <td align="left"><b>L1</b></td>
@@ -366,7 +374,7 @@ quantfunc doctor           # 可选：`quantfunc auth set-key`（仅首次加载
       <tr>
         <td align="left"><b>L2</b></td>
         <td align="left"><code>quantfunc.models</code></td>
-        <td align="left"><code>QuantFuncBaseTransformer</code> 及 MiniMax-H3（DiT 与 <code>QuantFuncMiniMaxH3VideoVAE</code>）、LTX-2.5、Krea-2、Qwen-Image-2.1</td>
+        <td align="left"><code>QuantFuncBaseTransformer</code> 及 MiniMax-H3（DiT 与 <code>QuantFuncMiniMaxH3VideoVAE</code>）、MiniMax-H3-Image、MOSS-Image、LTX-2.5、Krea-2、Qwen-Image-2.1</td>
       </tr>
       <tr>
         <td align="left"><b>L3</b></td>
@@ -383,7 +391,7 @@ quantfunc doctor           # 可选：`quantfunc auth set-key`（仅首次加载
 
   **CLI：** `quantfunc doctor` · `install-engine` · `update-engine` · `convert-lora` · `estimate-vram` · `render` · `serve` · `auth set-key / status / clear-key`
 
-  **示例（[`examples/`](examples/)）：** [`krea2_t2i.py`](examples/krea2_t2i.py) · [`krea2_t2i_two_stage.py`](examples/krea2_t2i_two_stage.py) · [`qwen_image21_t2i.py`](examples/qwen_image21_t2i.py) · [`qwen_image21_transparent.py`](examples/qwen_image21_transparent.py) · [`qwen_image21_edit.py`](examples/qwen_image21_edit.py) · [`ltx25_t2v_two_stage.py`](examples/ltx25_t2v_two_stage.py) · [`minimax_h3_fl2va.py`](examples/minimax_h3_fl2va.py) · [`minimax_h3_fl2va_two_stage.py`](examples/minimax_h3_fl2va_two_stage.py) · [`minimax_h3_ref2va.py`](examples/minimax_h3_ref2va.py) · [`minimax_h3_ref2va_two_stage.py`](examples/minimax_h3_ref2va_two_stage.py) · [`custom_multi_stage.py`](examples/custom_multi_stage.py) · [`12_http_fastapi_server.py`](examples/12_http_fastapi_server.py)
+  **示例（[`examples/`](examples/)）：** [`krea2_t2i.py`](examples/krea2_t2i.py) · [`krea2_t2i_two_stage.py`](examples/krea2_t2i_two_stage.py) · [`qwen_image21_t2i.py`](examples/qwen_image21_t2i.py) · [`qwen_image21_transparent.py`](examples/qwen_image21_transparent.py) · [`qwen_image21_edit.py`](examples/qwen_image21_edit.py) · [`ltx25_t2v_two_stage.py`](examples/ltx25_t2v_two_stage.py) · [`minimax_h3_fl2va.py`](examples/minimax_h3_fl2va.py) · [`minimax_h3_fl2va_two_stage.py`](examples/minimax_h3_fl2va_two_stage.py) · [`minimax_h3_ref2va.py`](examples/minimax_h3_ref2va.py) · [`minimax_h3_ref2va_two_stage.py`](examples/minimax_h3_ref2va_two_stage.py) · [`minimax_h3_image_t2i.py`](examples/minimax_h3_image_t2i.py) · [`moss_image_t2i.py`](examples/moss_image_t2i.py) · [`custom_multi_stage.py`](examples/custom_multi_stage.py) · [`12_http_fastapi_server.py`](examples/12_http_fastapi_server.py)
 
 </details>
 
@@ -425,13 +433,21 @@ quantfunc doctor           # 可选：`quantfunc auth set-key`（仅首次加载
 
 ---
 
-## 近期更新
+## 最近更新
 
-### SDK 0.1.4 · Engine 0.0.24
+完整双语更新历史见 [`CHANGELOG.md`](CHANGELOG.md)。
 
-- **MiniMax-H3 两阶段高清音视频全量对齐：** 新增 `MiniMaxH3NeuralLatentUpscaler`（LBH 2D v1 纯潜空间 2D 神经超分）、`build_h3_flex_sigmas`（6–10 步，`standard` 与 `two_stage_sharp`）、`FlowMatchLCMScheduler`（`sampler="lcm"`）、`bislerp` 与 `canvas_multiple=32` 潜空间插值、解码后 `apply_image_cas`、`resolve_video_resolution`、`encode_h3_image_latent`、H3 预设补齐键，并在全部 5 个视频示例中接入保留原生音轨的 `export_av_mp4`。
-- **LTX-2.5、Krea-2、Sol 与 CLI/服务对齐：** 强化 `ensure_deterministic_scheduler` 及 LTX-2.5 蒸馏/Stage-2 sigmas（`(0.85, 0.725, 0.4219, 0.0)`），更新 `SolConfig.from_profile`（`first_steps_dense=1`、`"fast"` 模式 `last_steps_dense=0`、短步数 `plan_interval=1`）与 Krea-2 8+3（`denoise=0.3`、`nearest-exact`），扩展 `normalize_attention_backend` 兼容别名，新增 `quantfunc serve` / `quantfunc render` / `quantfunc auth clear-key`、`[serve]` / `[video]` 依赖组、[`docs/NETWORK.md`](docs/NETWORK.md) 与 [`skills/quantfunc/SKILL.md`](skills/quantfunc/SKILL.md)。
-- 全自动识别并原生四代 GPU 支持 ComfyUI 官方 `INT8 ConvRot`、`A8W4`（混合与非对称）与 SM120 `NVFP4`，覆盖全部 4 大模型系列（对比 Stock ComfyUI **`1.09×–4.26×`**、对比 Diffusers **`1.50×–2.86×`**、最高省 **`11.0 GiB`** 显存），**全程 100% 离线、无需 API Key**；通过 **6 GB+ 低显存流式实测**（`2.19–3.61 GiB`）。
+### SDK 0.1.4 · Engine 0.0.25
+
+- **新增模型 —— `MOSS-Image` 与 `MiniMax-H3-Image`（要求 `Engine >= 0.0.25`）：** 新增 `QuantFuncMOSSImageTransformer2DModel` / `load_moss_image_pipeline`（`1x–4x` 动态通道识别、`ref_latents_method`、`rope_options`、`context_attention_bias`，SM89 对比 Stock ComfyUI `1.20×`/`1.29×`）与 `QuantFuncMiniMaxH3ImageTransformer2DModel` / `load_minimax_h3_image_pipeline`（PDD 锚点插值、奇数潜空间尺寸、多参考图编辑，SM89 对比 Stock ComfyUI `1.11×`/`1.24×`），同步补齐预设、CLI `render`/`serve` 支持及示例（[`moss_image_t2i.py`](examples/moss_image_t2i.py)、[`minimax_h3_image_t2i.py`](examples/minimax_h3_image_t2i.py)）。
+- **原生 C++ 四平台 H3 视频与图像 VAE（`QuantFuncMiniMaxH3VideoVAE`）：** 新增可选 11 符号原生 C-API 路由（`QF_VAE_BACKEND=auto|native|python` + PyTorch 回退），`acceptance_merged_4sm` 四平台实测：对比同架构未分块 Python 基线（124 帧 `768×768`），**24L Sol INT8** 提速 **`1.31×–6.24×`**（`52.47–54.83 dB` PSNR）、**原生 36L `ViT3D`** 提速 **`1.07×–1.33×`**（`52.72–55.75 dB` PSNR、默认 `16×16` 分块**峰值显存降低 `1.95×–2.15×`**）；**MiniMax-H3-Image 24L `ViT2D`**（`minimax_h3_image_vae_fp16.safetensors`，`1024×1024`）达 **`54.77–71.5 dB`** PSNR 且峰值显存较 Python 降低 **`14.4%–19.0%`**（SM120 `−14.39%`、SM89 `−15.28%`、SM86 `−17.29%`、SM75 `−18.96%`）；另独立支持 **`PH3-Image`（`36L PH3-ViT`）**，并实现精确 `unload -> 0 -> reload`（`max_abs=0.0`）。
+- **全系 `>=6 GB` 零 OOM、LoRA 分块流式卸载与协作式取消：** 新增同步宿主 OOM 回收（`qf_set_host_oom_reclaim_cb`）、`UserLoRABank` LoRA 分块流式卸载（`max_abs=0.0`；`5.5 GiB` 可用显存零 OOM 及 RTX 5060 Ti 8 GiB `11/11` 通过）、`preflight_lora` 预检、H3 `audio_ref_step_gating` / `audio_cond_noise_aug`、短步数 Sol `plan_interval=1`、Luma-Coring CAS 及 `CancelledError` / `qf_set_cancel_cb`（Plan B A10G `768p` **`0.271 s`**；早先 RC **`0.269 s`**）。
+- **Engine `0.0.25` 无损加速与 R7 LTX-2.5 音频保护：** 默认 `attention_backend="auto"` 下保护 LTX-2.5 `INT8` 音频交叉注意力（`97f` 人声 `xa rel_l2` 分别下降 **`−65.6%`** SM89、**`−30.1%`** SM120、**`−28.7%`** SM75，121 帧延迟维持 **`−1.13%..+0.47%`** 对等）；完成 `sdk`/`sdk-12` `0.0.25` 清单与 `libcublasLt` sidecar 全链路校验。
+- **ComfyUI 工作流对齐（`0.1.4` 基础）：** 新增 `MiniMaxH3NeuralLatentUpscaler`（LBH 2D v1）、6–10 步 Flex 调度、`FlowMatchLCMScheduler`（`sampler="lcm"`）、`bislerp` 插值、`apply_image_cas`、`resolve_video_resolution`、`encode_h3_image_latent`、`export_av_mp4`（H.264 + AAC）、`ensure_deterministic_scheduler` 加固、Krea-2 8+3（`denoise=0.3`）、`SolConfig.from_profile`（`first_steps_dense=1`）、扩展注意力别名归一化、`quantfunc serve`/`render`/`auth clear-key`、[`docs/NETWORK.md`](docs/NETWORK.md) 与 [`skills/quantfunc/SKILL.md`](skills/quantfunc/SKILL.md)。
+
+### SDK 0.1.3 · Engine 0.0.24
+
+- 全自动识别并原生四代 GPU 支持 ComfyUI 官方 `INT8 ConvRot`、`A8W4`（混合与非对称）与 SM120 `NVFP4`，覆盖 4 大模型系列（对比 Stock ComfyUI **`1.09×–4.26×`**、对比 Diffusers **`1.50×–2.86×`**、最高省 **`11.0 GiB`** 显存），**全程 100% 离线、无需 API Key**；通过 **6 GB+ 低显存流式实测**（`2.19–3.61 GiB`），新增中文文档 [`README_zh.md`](README_zh.md) 与 [`SECURITY.md`](SECURITY.md)。
 
 ---
 

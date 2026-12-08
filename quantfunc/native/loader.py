@@ -526,8 +526,12 @@ def _torch_cuda_plan(needs: set[str], linker, major: int | None):
     if major is None:
         return set(), set(), []
     anchors = {
-        os.path.dirname(p)
-        for p in (linker(f"libcudart.so.{major}"), linker(f"libcublas.so.{major}"))
+        os.path.dirname(os.path.realpath(p))
+        for p in (
+            linker(f"libcudart.so.{major}"),
+            linker(f"libcublas.so.{major}"),
+            linker(f"libcublasLt.so.{major}"),
+        )
         if p
     }
     dirs = set(anchors)

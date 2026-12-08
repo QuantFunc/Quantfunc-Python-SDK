@@ -219,6 +219,7 @@ def check_no_real_api_keys(repo_root: Path) -> list[str]:
     single_files = [
         repo_root / "README.md",
         repo_root / "README_zh.md",
+        repo_root / "CHANGELOG.md",
         repo_root / "SECURITY.md",
         repo_root / "pyproject.toml",
     ]
@@ -320,7 +321,7 @@ def check_docs_and_skill_hygiene(repo_root: Path) -> list[str]:
     )
 
     doc_roots = [repo_root / "docs", repo_root / "skills"]
-    doc_singles = [repo_root / "README.md", repo_root / "README_zh.md"]
+    doc_singles = [repo_root / "README.md", repo_root / "README_zh.md", repo_root / "CHANGELOG.md"]
     code_roots = [repo_root / "quantfunc", repo_root / "examples"]
 
     doc_files: list[Path] = [sf for sf in doc_singles if sf.is_file()]
@@ -721,7 +722,7 @@ def test_docs_and_skill_hygiene_and_scope(tmp_path: Path) -> None:
     copy_root = tmp_path / "m12_copy"
     for sub in ("quantfunc", "examples", "docs", "skills"):
         shutil.copytree(REPO_ROOT / sub, copy_root / sub)
-    for sf in ("README.md", "README_zh.md"):
+    for sf in ("README.md", "README_zh.md", "CHANGELOG.md"):
         shutil.copy2(REPO_ROOT / sf, copy_root / sf)
 
     assert check_docs_and_skill_hygiene(copy_root) == []

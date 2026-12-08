@@ -567,13 +567,16 @@ def _host_cuda_major(so_path: str, is_pe: bool | None = None) -> int:
 
 def _so_cuda_major(bin_path: str) -> int | None:
     """Return CUDA major dynamically linked by an ELF kernel plugin or Windows PE DLL, or None."""
-    for lib in elf_needed(bin_path):
-        m = re.match(r"libcudart\.so\.(\d+)", lib)
-        if m:
-            return int(m.group(1))
+    elf_libs = elf_needed(bin_path)
+    if elf_libs:
+        pat = re.compile(r"lib(?:cudart|cublas|cublasLt)\.so\.(\d+)")
+        majors = {int(m.group(1)) for m in (pat.fullmatch(n) for n in elf_libs) if m}
+        if majors:
+            return majors.pop() if len(majors) == 1 else None
     imports = pe_imports(bin_path)
-    for pat in (r"cudart64_(\d+)\.dll", r"cublas(?:lt)?64_(\d+)\.dll"):
-        majors = {int(m.group(1)) for m in (re.fullmatch(pat, n) for n in imports) if m}
+    if imports:
+        pat = re.compile(r"(?:cudart|cublas(?:lt)?)64_(\d+)\.dll")
+        majors = {int(m.group(1)) for m in (pat.fullmatch(n) for n in imports) if m}
         if majors:
             return majors.pop() if len(majors) == 1 else None
     return None
