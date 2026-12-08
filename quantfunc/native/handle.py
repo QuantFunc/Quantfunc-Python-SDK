@@ -217,10 +217,10 @@ SPARSE_SUBKEY_ALLOWLIST: frozenset[str] = frozenset(
 # Strict acyclic lock invariant: no path holding _destroy_lock ever acquires _LIVE_HANDLES_LOCK;
 # both are RLock, and registry discards while any _destroy_lock is held defer via _THREAD_DESTROY_STATE.
 _LIVE_HANDLES_LOCK = threading.RLock()
-_LIVE_HANDLES: weakref.WeakSet[QFEngineHandle] = weakref.WeakSet()
+_LIVE_HANDLES: weakref.WeakSet[Any] = weakref.WeakSet()
 _REFERENCE_AUDIO_PENDING_OWNERS: set[QFEngineHandle] = set()
 _REGISTRY_SNAPSHOT_DEPTH = 0
-_DEFERRED_REG_DISCARDS: list[tuple[QFEngineHandle, bool, bool]] = []
+_DEFERRED_REG_DISCARDS: list[tuple[Any, bool, bool]] = []
 _THREAD_DESTROY_STATE = threading.local()
 
 
@@ -232,13 +232,13 @@ def _enter_destroy_scope() -> None:
     _THREAD_DESTROY_STATE.depth = _thread_destroy_depth() + 1
 
 
-def _exit_destroy_scope() -> list[tuple[QFEngineHandle, bool, bool]]:
+def _exit_destroy_scope() -> list[tuple[Any, bool, bool]]:
     cur = _thread_destroy_depth()
     new_depth = cur - 1 if cur > 1 else 0
     _THREAD_DESTROY_STATE.depth = new_depth
     if new_depth > 0:
         return []
-    pending: list[tuple[QFEngineHandle, bool, bool]] | None = getattr(
+    pending: list[tuple[Any, bool, bool]] | None = getattr(
         _THREAD_DESTROY_STATE, "pending_discards", None
     )
     if not pending:
@@ -247,7 +247,7 @@ def _exit_destroy_scope() -> list[tuple[QFEngineHandle, bool, bool]]:
     return pending
 
 
-def _apply_registry_discards_locked(items: Sequence[tuple[QFEngineHandle, bool, bool]]) -> None:
+def _apply_registry_discards_locked(items: Sequence[tuple[Any, bool, bool]]) -> None:
     for item, discard_live, discard_pending in items:
         if discard_live:
             _LIVE_HANDLES.discard(item)
@@ -255,7 +255,7 @@ def _apply_registry_discards_locked(items: Sequence[tuple[QFEngineHandle, bool, 
             _REFERENCE_AUDIO_PENDING_OWNERS.discard(item)
 
 
-def _flush_registry_discards(items: Sequence[tuple[QFEngineHandle, bool, bool]]) -> None:
+def _flush_registry_discards(items: Sequence[tuple[Any, bool, bool]]) -> None:
     with _LIVE_HANDLES_LOCK:
         if _REGISTRY_SNAPSHOT_DEPTH > 0:
             _DEFERRED_REG_DISCARDS.extend(items)
@@ -263,9 +263,9 @@ def _flush_registry_discards(items: Sequence[tuple[QFEngineHandle, bool, bool]])
         _apply_registry_discards_locked(items)
 
 
-def _queue_or_flush_discards(items: Sequence[tuple[QFEngineHandle, bool, bool]]) -> None:
+def _queue_or_flush_discards(items: Sequence[tuple[Any, bool, bool]]) -> None:
     if _thread_destroy_depth() > 0:
-        pending: list[tuple[QFEngineHandle, bool, bool]] | None = getattr(
+        pending: list[tuple[Any, bool, bool]] | None = getattr(
             _THREAD_DESTROY_STATE, "pending_discards", None
         )
         if pending is None:
@@ -274,6 +274,17 @@ def _queue_or_flush_discards(items: Sequence[tuple[QFEngineHandle, bool, bool]])
         pending.extend(items)
         return
     _flush_registry_discards(items)
+
+
+def register_live_handle(handle: Any) -> None:
+    """Register a live native handle in the shared process-exit WeakSet."""
+    with _LIVE_HANDLES_LOCK:
+        _LIVE_HANDLES.add(handle)
+
+
+def discard_live_handle(handle: Any) -> None:
+    """Discard a live native handle without violating destroy/snapshot lock order."""
+    _queue_or_flush_discards(((handle, True, False),))
 
 
 def _enc(value: str | bytes | os.PathLike[str]) -> bytes:
@@ -743,8 +754,7 @@ class QFEngineHandle:
         self._destroying: bool = False
         self._sys = sys
         if self.xfm is not None:
-            with _LIVE_HANDLES_LOCK:
-                _LIVE_HANDLES.add(self)
+            register_live_handle(self)
 
     def __enter__(self) -> QFEngineHandle:
         return self
@@ -1071,7 +1081,7 @@ def _shutdown_all_handles() -> None:
         _REGISTRY_SNAPSHOT_DEPTH += 1
         try:
             seen: set[int] = set()
-            handles: list[QFEngineHandle] = []
+            handles: list[Any] = []
             for h in _LIVE_HANDLES:
                 hid = id(h)
                 if hid not in seen:

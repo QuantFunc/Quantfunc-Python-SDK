@@ -996,6 +996,8 @@ def test_f32_dense_mixed_checkpoint_alignment(tmp_path: Path) -> None:
     assert vae_bf16.decoder.norm_out.weight.dtype == torch.bfloat16
     assert vae_bf16.decoder.proj_out.weight.dtype == torch.bfloat16
     assert vae_bf16.post_quant_conv is not None and vae_bf16.post_quant_conv.weight.dtype == torch.bfloat16
+    assert vae_bf16.encoder is None and vae_bf16.quant_conv is None
+    vae_bf16._ensure_encoder()
     assert vae_bf16.encoder is not None and vae_bf16.encoder.conv_in.weight.dtype == torch.bfloat16
     for blk in vae_bf16.decoder.blocks:
         assert blk.norm1.weight.dtype == torch.bfloat16
@@ -1345,10 +1347,11 @@ def test_encoder_parity_t1_t5_and_non_mult16_reject(
         has_encoder=True,
     )
     vae = QuantFuncMiniMaxH3VideoVAE.from_pretrained(ckpt, device="cpu", tiling=False)
-    assert vae.encoder is not None
+    assert vae.encoder is None and vae.quant_conv is None
 
     x_4d = torch.randn(1, 3, 32, 32)
     post_4d = vae.encode(x_4d).latent_dist
+    assert vae.encoder is not None and vae.quant_conv is not None
     post_5d = vae.encode(x_4d.unsqueeze(2)).latent_dist
     assert post_4d.mode().shape == (1, 24, 1, 2, 2)
     assert torch.allclose(post_4d.mode(), post_5d.mode(), atol=1e-6)

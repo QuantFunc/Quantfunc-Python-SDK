@@ -638,6 +638,10 @@ def load_minimax_h3_pipeline(
     vae_path: str | os.PathLike[str] | None = None,
     vae_dtype: torch.dtype | str | None = None,
     vae_attention_mode: str = "auto",
+    vae_pinned_memory: bool = False,
+    vae_offload_mode: str = "auto",
+    vae_vram_budget_mb: int = 0,
+    vae_lazy: bool = True,
     torch_dtype: torch.dtype | None = None,
     attention_backend: str = "auto",
     offload_mode: str | None = None,
@@ -664,31 +668,48 @@ def load_minimax_h3_pipeline(
     pipe_kwargs: dict[str, Any] = dict(kwargs)
     transformer = pipe_kwargs.pop("transformer", None)
 
-    if vae_path is not None:
-        from quantfunc.models.minimax_h3_vae import QuantFuncMiniMaxH3VideoVAE
+    created_vae: Any = None
+    created_transformer: Any = None
+    try:
+        if vae_path is not None:
+            from quantfunc.models.minimax_h3_vae import QuantFuncMiniMaxH3VideoVAE
 
-        pipe_kwargs.pop("vae", None)
-        eff_vae_dtype = vae_dtype if vae_dtype is not None else torch_dtype
-        pipe_kwargs["vae"] = QuantFuncMiniMaxH3VideoVAE.from_pretrained(
-            vae_path,
-            torch_dtype=eff_vae_dtype,
-            attention_mode=vae_attention_mode,
+            pipe_kwargs.pop("vae", None)
+            eff_vae_dtype = vae_dtype if vae_dtype is not None else torch_dtype
+            created_vae = QuantFuncMiniMaxH3VideoVAE.from_pretrained(
+                vae_path,
+                torch_dtype=eff_vae_dtype,
+                attention_mode=vae_attention_mode,
+                pinned_memory=vae_pinned_memory,
+                offload_mode=vae_offload_mode,
+                vram_budget_mb=vae_vram_budget_mb,
+                lazy=vae_lazy,
+            )
+            pipe_kwargs["vae"] = created_vae
+
+        if transformer is None:
+            transformer = QuantFuncMiniMaxH3Transformer3DModel.from_pretrained(
+                transformer_path or model_id_or_path,
+                torch_dtype=torch_dtype,
+                attention_backend=attention_backend,
+            )
+            created_transformer = transformer
+
+        if torch_dtype is not None:
+            pipe_kwargs["torch_dtype"] = torch_dtype
+        pipe = cls.from_pretrained(model_id_or_path, transformer=transformer, **pipe_kwargs)
+
+        return finalize_pipeline_load(
+            pipe,
+            attach_hooks=attach_hooks,
+            offload=offload_mode,
+            scheduler=scheduler,
         )
-
-    if transformer is None:
-        transformer = QuantFuncMiniMaxH3Transformer3DModel.from_pretrained(
-            transformer_path or model_id_or_path,
-            torch_dtype=torch_dtype,
-            attention_backend=attention_backend,
-        )
-
-    if torch_dtype is not None:
-        pipe_kwargs["torch_dtype"] = torch_dtype
-    pipe = cls.from_pretrained(model_id_or_path, transformer=transformer, **pipe_kwargs)
-
-    return finalize_pipeline_load(
-        pipe,
-        attach_hooks=attach_hooks,
-        offload=offload_mode,
-        scheduler=scheduler,
-    )
+    except BaseException:
+        for obj in (created_vae, created_transformer):
+            if obj is not None and callable(getattr(obj, "close", None)):
+                try:
+                    obj.close()
+                except Exception:
+                    pass
+        raise

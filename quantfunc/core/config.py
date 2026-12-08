@@ -92,6 +92,27 @@ def _validate_finite_range(value: Any, name: str, lo: float, hi: float, *, stric
     return out
 
 
+def validate_runtime_memory_options(
+    *,
+    pinned_memory: bool = False,
+    offload_mode: str = "auto",
+    vram_budget_mb: int = 0,
+) -> tuple[bool, str, int]:
+    """Validate strict runtime memory/offload options shared across engine and model configs."""
+    if not isinstance(offload_mode, str) or offload_mode not in OFFLOAD_MODES:
+        raise ValueError(f"offload_mode must be one of {OFFLOAD_MODES}, got {offload_mode!r}")
+
+    if not isinstance(pinned_memory, bool):
+        raise ValueError(f"pinned_memory must be bool, got {pinned_memory!r}")
+
+    if isinstance(vram_budget_mb, bool) or not isinstance(vram_budget_mb, int):
+        raise ValueError(f"vram_budget_mb must be an integer, got {vram_budget_mb!r}")
+    if not 0 <= vram_budget_mb <= MAX_VRAM_BUDGET_MB:
+        raise ValueError(f"vram_budget_mb must be in [0, {MAX_VRAM_BUDGET_MB}], got {vram_budget_mb!r}")
+
+    return pinned_memory, offload_mode, vram_budget_mb
+
+
 @dataclass(frozen=True)
 class CacheConfig:
     """Model-agnostic step-cache and block-cache threshold dials."""
@@ -156,16 +177,11 @@ class EngineConfig:
         self.model_arch = self.model_arch.strip()
         self.attention_backend = normalize_attention_backend(self.attention_backend)
 
-        if not isinstance(self.offload_mode, str) or self.offload_mode not in OFFLOAD_MODES:
-            raise ValueError(f"offload_mode must be one of {OFFLOAD_MODES}, got {self.offload_mode!r}")
-
-        if not isinstance(self.pinned_memory, bool):
-            raise ValueError(f"pinned_memory must be bool, got {self.pinned_memory!r}")
-
-        if isinstance(self.vram_budget_mb, bool) or not isinstance(self.vram_budget_mb, int):
-            raise ValueError(f"vram_budget_mb must be an integer, got {self.vram_budget_mb!r}")
-        if not 0 <= self.vram_budget_mb <= MAX_VRAM_BUDGET_MB:
-            raise ValueError(f"vram_budget_mb must be in [0, {MAX_VRAM_BUDGET_MB}], got {self.vram_budget_mb!r}")
+        validate_runtime_memory_options(
+            pinned_memory=self.pinned_memory,
+            offload_mode=self.offload_mode,
+            vram_budget_mb=self.vram_budget_mb,
+        )
 
         if self.act_scale_g32 is not None and not isinstance(self.act_scale_g32, bool):
             raise ValueError(f"act_scale_g32 must be bool or None, got {self.act_scale_g32!r}")
@@ -439,6 +455,7 @@ __all__ = [
     "default_config_path",
     "default_cache_dir",
     "normalize_attention_backend",
+    "validate_runtime_memory_options",
     "CacheConfig",
     "QualityConfig",
     "EngineConfig",

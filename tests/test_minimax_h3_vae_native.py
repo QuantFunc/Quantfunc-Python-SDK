@@ -678,9 +678,18 @@ def test_routing_and_fallbacks_auto_vs_native_and_groupsize_u18(
     vae_fp32_dt = QuantFuncMiniMaxH3VideoVAE.from_pretrained(sol_256, device="cuda", dtype="fp32", backend="auto")
     vae_none_dt = QuantFuncMiniMaxH3VideoVAE.from_pretrained(sol_256, device="cuda", dtype=None, backend="auto")
     try:
-        assert vae_sol.backend == "native" and vae_sol._qf_is_native_vae is True
-        assert vae_vit.backend == "native" and vae_vit._qf_is_native_vae is True
-        assert vae_sol.decoder is None and vae_vit.decoder is None
+        # S01: default lazy=True defers qf_vae_create until ensure()/decode()
+        assert len(lib37.vae_created) == 0
+        for v_lazy in (vae_sol, vae_vit, vae_auto_dt, vae_fp32_dt, vae_none_dt):
+            assert v_lazy.backend == "native" and v_lazy._qf_is_native_vae is True
+            assert v_lazy.materialized is False
+            assert v_lazy.resident_vram_bytes() == 0
+            assert v_lazy.unload_vram() == 0
+            assert v_lazy.decoder is None
+            assert v_lazy.ensure() is True
+            assert v_lazy.materialized is True
+
+        assert len(lib37.vae_created) == 5
         assert vae_sol.config.arch == "sol" and vae_vit.config.arch == "vit3d"
 
         cfg0 = lib37.vae_created[0]["config"]
@@ -695,7 +704,12 @@ def test_routing_and_fallbacks_auto_vs_native_and_groupsize_u18(
         assert lib37.vae_created[4]["config"]["compute_dtype"] == "auto"
         assert vae_none_dt.dtype == torch.float16
         assert cfg0["temporal_mode"] == "sol_aligned"
+        assert cfg0["pinned_memory"] is False
+        assert cfg0["offload_mode"] == "auto"
         assert cfg0["vram_budget_mb"] == 4096
+        assert cfg1["pinned_memory"] is False
+        assert cfg1["offload_mode"] == "auto"
+        assert cfg1["vram_budget_mb"] == 0
         assert cfg0["latents_mean"] == list(DEFAULT_LATENTS_MEAN)
         assert cfg0["latents_std"] == list(DEFAULT_LATENTS_STD)
         assert cfg0["pixel_mean"] == list(IMAGENET_MEAN)
@@ -772,9 +786,16 @@ def test_routing_and_fallbacks_auto_vs_native_and_groupsize_u18(
         _patch_cuda_to_for_cpu_fallback(mp)
         mp.setattr(minimax_h3_vae, "load_lib", lambda **_kw: lib_u18)
         vae_u18_fb = QuantFuncMiniMaxH3VideoVAE.from_pretrained(sol_gs64, device="cuda", backend="auto")
+        assert vae_u18_fb.backend == "native" and vae_u18_fb.materialized is False
+        assert len(lib_u18.vae_created) == 0
+        assert vae_u18_fb.ensure() is False
         assert vae_u18_fb.backend == "python"
+        assert len(lib_u18.vae_created) == 1
         with pytest.raises(RuntimeError, match="unsupported convrot_groupsize=64"):
-            QuantFuncMiniMaxH3VideoVAE.from_pretrained(sol_gs64, device="cuda", backend="native")
+            QuantFuncMiniMaxH3VideoVAE.from_pretrained(sol_gs64, device="cuda", backend="native", lazy=False)
+        vae_u18_nat = QuantFuncMiniMaxH3VideoVAE.from_pretrained(sol_gs64, device="cuda", backend="native")
+        with pytest.raises(RuntimeError, match="unsupported convrot_groupsize=64"):
+            vae_u18_nat.ensure()
 
     # (h) Non-UNSUPPORTED create error fails closed even in "auto"
     lib_bad_arg = MockVaeEngineLib(include_oom_cb=True, include_vae=True, vae_create_rc=capi.QF_ERR_INVALID_ARG)
@@ -782,7 +803,10 @@ def test_routing_and_fallbacks_auto_vs_native_and_groupsize_u18(
     with monkeypatch.context() as mp:
         mp.setattr(minimax_h3_vae, "load_lib", lambda **_kw: lib_bad_arg)
         with pytest.raises(errors.InvalidArgError):
-            QuantFuncMiniMaxH3VideoVAE.from_pretrained(sol_256, device="cuda", backend="auto")
+            QuantFuncMiniMaxH3VideoVAE.from_pretrained(sol_256, device="cuda", backend="auto", lazy=False)
+        vae_bad_lazy = QuantFuncMiniMaxH3VideoVAE.from_pretrained(sol_256, device="cuda", backend="auto")
+        with pytest.raises(errors.InvalidArgError):
+            vae_bad_lazy.ensure()
 
 
 # ── 4. decode(), decode_normalized_latents_to_pixels(), decode_tiled() ──────
@@ -1025,6 +1049,14 @@ def test_native_lifecycle_vram_to_cpu_del_errors_and_lazy_encode(
     monkeypatch.setattr(minimax_h3_vae, "load_lib", lambda **_kw: lib)
 
     vae = QuantFuncMiniMaxH3VideoVAE.from_pretrained(ckpt, device="cuda", dtype="fp16")
+    assert vae.materialized is False
+    assert vae.resident_vram_bytes() == 0
+    assert vae.unload_vram() == 0
+    assert len(lib.vae_created) == 0
+    assert vae.estimate_vram().resident_weight_bytes == 400 * (1 << 20)
+    assert len(lib.vae_created) == 0
+    assert vae.ensure() is True
+    assert vae.materialized is True
     hid0 = lib._next_vae_id
 
     # estimate_vram + resident + partial/full unload_vram
@@ -1101,7 +1133,10 @@ def test_native_lifecycle_vram_to_cpu_del_errors_and_lazy_encode(
     with monkeypatch.context() as mp:
         mp.setattr(minimax_h3_vae, "load_lib", lambda **_kw: lib_null)
         with pytest.raises(errors.InternalEngineError):
-            QuantFuncMiniMaxH3VideoVAE.from_pretrained(ckpt, device="cuda", backend="native")
+            QuantFuncMiniMaxH3VideoVAE.from_pretrained(ckpt, device="cuda", backend="native", lazy=False)
+        vae_null_lazy = QuantFuncMiniMaxH3VideoVAE.from_pretrained(ckpt, device="cuda", backend="native")
+        with pytest.raises(errors.InternalEngineError):
+            vae_null_lazy.ensure()
 
     # to(torch.float64) / double() fail closed on ALL paths (CPU/CUDA, gpu count independent) + _decode_native ValueError guard
     for bad_cast in (
@@ -1182,12 +1217,14 @@ def test_native_lifecycle_vram_to_cpu_del_errors_and_lazy_encode(
 
     # __del__ destroys handle on GC, and safely short-circuits when sys is None or sys.is_finalizing() is True
     vae_gc = QuantFuncMiniMaxH3VideoVAE.from_pretrained(ckpt, device="cuda", dtype="fp16")
+    assert vae_gc.ensure() is True
     gc_hid = lib._next_vae_id
     del vae_gc
     gc.collect()
     assert gc_hid in lib.vae_destroyed
 
     vae_fin = QuantFuncMiniMaxH3VideoVAE.from_pretrained(ckpt, device="cuda", dtype="fp16")
+    assert vae_fin.ensure() is True
     fin_hid = lib._next_vae_id
     with monkeypatch.context() as mp:
         mp.setattr(sys, "is_finalizing", lambda: True)
@@ -1244,16 +1281,22 @@ def test_native_vae_clean_cpython_exit_without_close(tmp_path: Path) -> None:
 
 def test_zero_forbidden_terms_in_modified_sdk_files() -> None:
     forbidden = (
-        ("non-4SM token", re.compile(r"\bSM(?:" + "80|90|100" + r")\b", re.IGNORECASE)),
-        ("cloud GPU brand", re.compile(r"\b(?:" + "|".join(("A" + "100", "H" + "100", "B" + "200")) + r")\b", re.IGNORECASE)),
+        ("competitor token", re.compile(r"\bt" + "ela" + r"\b", re.IGNORECASE)),
+        ("non-4SM token", re.compile(r"\bSM(?:" + "80|90|100|103" + r")\b", re.IGNORECASE)),
+        ("cloud GPU brand", re.compile(r"\b(?:" + "|".join(("A" + "100", "H" + "100", "H" + "200", "B" + "100", "B" + "200", "GB" + "300")) + r")\b", re.IGNORECASE)),
         ("legacy quant token", re.compile("sv" + "dq", re.IGNORECASE)),
         ("cloud client token", re.compile("QuantFunc" + "CloudClient")),
         ("comfy token", re.compile("comfy" + "ui", re.IGNORECASE)),
     )
     targets = (
         REPO_ROOT / "quantfunc" / "native" / "capi.py",
+        REPO_ROOT / "quantfunc" / "native" / "handle.py",
         REPO_ROOT / "quantfunc" / "native" / "loader.py",
+        REPO_ROOT / "quantfunc" / "core" / "config.py",
         REPO_ROOT / "quantfunc" / "models" / "minimax_h3_vae.py",
+        REPO_ROOT / "quantfunc" / "pipelines" / "minimax_h3.py",
+        REPO_ROOT / "quantfunc" / "pipelines" / "minimax_h3_image.py",
+        REPO_ROOT / "tests" / "test_minimax_h3_vae_agile_loading.py",
         Path(__file__).resolve(),
     )
     for path in targets:
@@ -1387,7 +1430,7 @@ def test_real_mutations_turn_red(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
         mp.setattr(minimax_h3_vae, "_try_load_native_vae_handle", ns_try["_try_load_native_vae_handle"])
         with pytest.raises(pytest.fail.Exception):
             with pytest.raises(RuntimeError, match="unsupported convrot_groupsize=64"):
-                QuantFuncMiniMaxH3VideoVAE.from_pretrained(ckpt_64, device="cuda", backend="native")
+                QuantFuncMiniMaxH3VideoVAE.from_pretrained(ckpt_64, device="cuda", backend="native", lazy=False)
 
     # M6: Mutating QuantFuncMiniMaxH3VideoVAE.__del__ to bypass sys.is_finalizing() guard -> turns RED
     del_src = textwrap.dedent(inspect.getsource(QuantFuncMiniMaxH3VideoVAE.__del__))
@@ -1402,7 +1445,7 @@ def test_real_mutations_turn_red(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 
     with monkeypatch.context() as mp:
         mp.setattr(minimax_h3_vae, "load_lib", lambda **_kw: lib)
-        vae_m6 = QuantFuncMiniMaxH3VideoVAE.from_pretrained(ckpt_256, device="cuda", dtype="fp16")
+        vae_m6 = QuantFuncMiniMaxH3VideoVAE.from_pretrained(ckpt_256, device="cuda", dtype="fp16", lazy=False)
     m6_hid = lib._next_vae_id
     with monkeypatch.context() as mp:
         mp.setattr(QuantFuncMiniMaxH3VideoVAE, "__del__", ns_del["__del__"])

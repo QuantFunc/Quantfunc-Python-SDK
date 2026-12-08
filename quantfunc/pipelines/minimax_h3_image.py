@@ -614,6 +614,10 @@ def load_minimax_h3_image_pipeline(
     vae_path: str | os.PathLike[str] | None = None,
     vae_dtype: torch.dtype | str | None = None,
     vae_attention_mode: str = "auto",
+    vae_pinned_memory: bool = False,
+    vae_offload_mode: str = "auto",
+    vae_vram_budget_mb: int = 0,
+    vae_lazy: bool = True,
     torch_dtype: torch.dtype | None = None,
     attention_backend: str = "auto",
     offload_mode: str | None = None,
@@ -666,6 +670,10 @@ def load_minimax_h3_image_pipeline(
                 torch_dtype=eff_vae_dtype,
                 device=vae_dev,
                 attention_mode=vae_attention_mode,
+                pinned_memory=vae_pinned_memory,
+                offload_mode=vae_offload_mode,
+                vram_budget_mb=vae_vram_budget_mb,
+                lazy=vae_lazy,
             )
             created_vae = vae
 

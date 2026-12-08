@@ -655,8 +655,8 @@ def test_python_fallback_4d_roundtrip_pqc_qc_rope_and_no_17x_repeat(
 
     assert vae_img.post_quant_conv is not None
     assert tuple(vae_img.post_quant_conv.weight.shape) == (24, 24, 1, 1, 1)
-    assert vae_img.quant_conv is not None
-    assert tuple(vae_img.quant_conv.weight.shape) == (48, 48, 1, 1, 1)
+    assert vae_img.encoder is None and vae_img.quant_conv is None
+    assert vae_ph3.encoder is None and vae_ph3.quant_conv is None
 
     # Spy on forward_vit3d and build_nd_rope_table
     seen_t_img: list[int] = []
@@ -727,9 +727,11 @@ def test_python_fallback_4d_roundtrip_pqc_qc_rope_and_no_17x_repeat(
     assert no_rep_out.shape == (1, 3, 32, 32)
     assert seen_t_img == [1]
 
-    # Encode -> decode round-trip
+    # Encode -> decode round-trip (triggers lazy encoder load)
     px_in = torch.rand(1, 3, 32, 32, generator=torch.Generator().manual_seed(31))
     z_enc_norm = vae_img.encode_pixels_to_normalized_latents(px_in)
+    assert vae_img.encoder is not None and vae_img.quant_conv is not None
+    assert tuple(vae_img.quant_conv.weight.shape) == (48, 48, 1, 1, 1)
     assert z_enc_norm.shape == (1, 24, 1, 2, 2) and torch.isfinite(z_enc_norm).all()
     px_rt = vae_img.decode_normalized_latents_to_pixels(z_enc_norm.squeeze(2), clamp=True)
     assert px_rt.shape == (1, 3, 32, 32) and torch.isfinite(px_rt).all()
@@ -891,9 +893,17 @@ def test_native_routing_4d_no_still_flag_and_unsupported_fallback(
         vae_sol = QuantFuncMiniMaxH3VideoVAE.from_pretrained(sol_ckpt, device="cuda", dtype="fp16")
 
     try:
+        assert len(lib.vae_created) == 0
+        assert vae_img.ensure() is True
+        assert vae_ph3.ensure() is True
+        assert vae_sol.ensure() is True
         assert lib.vae_created[0]["config"]["vae_arch"] == "minimax_h3_image"
         assert lib.vae_created[1]["config"]["vae_arch"] == "minimax_ph3_image"
         assert lib.vae_created[2]["config"]["vae_arch"] == "minimax_h3_sol"
+        for rec_created in lib.vae_created:
+            assert rec_created["config"]["pinned_memory"] is False
+            assert rec_created["config"]["offload_mode"] == "auto"
+            assert rec_created["config"]["vram_budget_mb"] == 0
 
         # 4D decode(), decode_tiled(), decode_normalized_latents_to_pixels() for image_2d & ph3_image
         z_4d = torch.zeros((1, 24, 4, 4), dtype=torch.float16)
@@ -959,25 +969,29 @@ def test_native_routing_4d_no_still_flag_and_unsupported_fallback(
         fb_img = QuantFuncMiniMaxH3VideoVAE.from_pretrained(img_ckpt, device="cuda", dtype="fp32", backend="auto")
         fb_ph3 = QuantFuncMiniMaxH3VideoVAE.from_pretrained(ph3_ckpt, device="cuda", dtype="fp32", backend="auto")
 
-        assert fb_img.backend == "python" and fb_img._native_handle is None
-        assert fb_ph3.backend == "python" and fb_ph3._native_handle is None
+        assert len(lib_old.vae_created) == 0
+        assert fb_img.materialized is False and fb_ph3.materialized is False
         assert fb_img.tokens_chunk_size == 1 and fb_ph3.tokens_chunk_size == 1
 
-        fb_img._native_device = None
-        fb_ph3._native_device = None
         z_4d_f32 = torch.randn((1, 24, 4, 4), dtype=torch.float32)
         assert fb_img.decode(z_4d_f32).sample.shape == (1, 3, 64, 64)
+        assert fb_img.backend == "python" and fb_img._native_handle is None and fb_img._native_device is None
         assert fb_img.decode_tiled(z_4d_f32, tile_x=2, tile_y=2, overlap=0).sample.shape == (1, 3, 64, 64)
         assert fb_img.decode_normalized_latents_to_pixels(z_4d_f32).shape == (1, 3, 64, 64)
         assert fb_ph3.decode(z_4d_f32).sample.shape == (1, 3, 64, 64)
+        assert fb_ph3.backend == "python" and fb_ph3._native_handle is None and fb_ph3._native_device is None
         assert fb_ph3.decode_normalized_latents_to_pixels(z_4d_f32).shape == (1, 3, 64, 64)
 
         with pytest.raises(RuntimeError, match="minimax_h3_image"):
-            QuantFuncMiniMaxH3VideoVAE.from_pretrained(img_ckpt, device="cuda", dtype="fp32", backend="native")
+            QuantFuncMiniMaxH3VideoVAE.from_pretrained(img_ckpt, device="cuda", dtype="fp32", backend="native", lazy=False)
         with pytest.raises(RuntimeError, match="minimax_ph3_image"):
-            QuantFuncMiniMaxH3VideoVAE.from_pretrained(ph3_ckpt, device="cuda", dtype="fp32", backend="native")
+            QuantFuncMiniMaxH3VideoVAE.from_pretrained(ph3_ckpt, device="cuda", dtype="fp32", backend="native", lazy=False)
+        fb_img_nat_lazy = QuantFuncMiniMaxH3VideoVAE.from_pretrained(img_ckpt, device="cuda", dtype="fp32", backend="native")
+        with pytest.raises(RuntimeError, match="minimax_h3_image"):
+            fb_img_nat_lazy.ensure()
 
-    # Malicious float64 finite latents_mean=[1e40]*24 (FP32 overflow) & latents_std=[1e-46]*24 (FP32 underflow to 0.0) must destroy native handle!
+    # Malicious float64 finite latents_mean=[1e40]*24 (FP32 overflow) & latents_std=[1e-46]*24 (FP32 underflow to 0.0)
+    # must fail preflight BEFORE qf_vae_create for BOTH lazy=True and lazy=False!
     for idx_stat, bad_meta in enumerate(
         (
             {"latents_mean": [1e40] * 24},
@@ -991,20 +1005,18 @@ def test_native_routing_4d_no_still_flag_and_unsupported_fallback(
             metadata_override=bad_meta,
             include_latents_stats_tensors=False,
         )
-        lib_leak = _ImageAwareMockVaeEngineLib()
-        loader._bind(lib_leak)
-        caught_exc: ValueError | None = None
-        with monkeypatch.context() as mp:
-            mp.setattr(minimax_h3_vae, "load_lib", lambda _lib=lib_leak, **_kw: _lib)
-            try:
-                QuantFuncMiniMaxH3VideoVAE.from_pretrained(bad_stats_ckpt, device="cuda", dtype="fp16")
-            except ValueError as exc:
-                caught_exc = exc
-        assert caught_exc is not None
-        # Verify deterministic destroy() ran BEFORE caught_exc traceback releases local refs!
-        assert len(lib_leak.vae_handles) == 0
-        assert len(lib_leak.vae_destroyed) == 1
-        del caught_exc
+        for lazy_opt in (True, False):
+            lib_leak = _ImageAwareMockVaeEngineLib()
+            loader._bind(lib_leak)
+            with monkeypatch.context() as mp:
+                mp.setattr(minimax_h3_vae, "load_lib", lambda _lib=lib_leak, **_kw: _lib)
+                with pytest.raises(ValueError):
+                    QuantFuncMiniMaxH3VideoVAE.from_pretrained(
+                        bad_stats_ckpt, device="cuda", dtype="fp16", lazy=lazy_opt
+                    )
+            assert len(lib_leak.vae_created) == 0
+            assert len(lib_leak.vae_handles) == 0
+            assert len(lib_leak.vae_destroyed) == 0
 
 
 # ── Pipeline wiring with image_2d & ph3_image VAEs ──────────────────────────
@@ -1096,29 +1108,47 @@ def test_h3_image_pipeline_with_image_2d_and_ph3_vae(
         assert pipe_cu.vae is stub_vae
     assert seen_vae_kwargs and seen_vae_kwargs[0]["device"] == torch.device("cuda:1")
 
-    # Failure paths after created_transformer & created_vae must clean up newly created native handles without closing caller-owned ones
-    for extra_fail_kw in (
-        {"unknown_kw": 1},
-        {"offload_mode": "invalid_mode"},
-    ):
-        lib_pipe_fail = _ImageAwareMockVaeEngineLib()
-        loader._bind(lib_pipe_fail)
-        with monkeypatch.context() as mp:
-            mp.setattr(torch.cuda, "is_available", lambda: True)
-            mp.setattr(h3_img_pipe_mod, "resolve_pipeline_execution_device", lambda _xfm: torch.device("cuda:0"))
-            mp.setattr(minimax_h3_vae, "load_lib", lambda _lib=lib_pipe_fail, **_kw: _lib)
-            with pytest.raises(ValueError):
-                load_minimax_h3_image_pipeline(
-                    xfm_ckpt,
-                    vae_path=img_vae_ckpt,
-                    torch_dtype=torch.float16,
-                    lib=lib_pipe_fail,
-                    **extra_fail_kw,
-                )
-        assert len(lib_pipe_fail.created_configs) == 1
-        assert len(lib_pipe_fail.destroyed) == 1
-        assert len(lib_pipe_fail.vae_handles) == 0
-        assert len(lib_pipe_fail.vae_destroyed) == 1
+    # Failure paths after created_transformer & created_vae must clean up newly created handles
+    # for both vae_lazy=True (closed with 0 native creates/destroys) and vae_lazy=False (1 native destroy).
+    orig_vae_close = QuantFuncMiniMaxH3VideoVAE.close
+    for vae_lazy_opt in (True, False):
+        for extra_fail_kw in (
+            {"unknown_kw": 1},
+            {"offload_mode": "invalid_mode"},
+        ):
+            lib_pipe_fail = _ImageAwareMockVaeEngineLib()
+            loader._bind(lib_pipe_fail)
+            closed_vaes: list[QuantFuncMiniMaxH3VideoVAE] = []
+
+            def _spy_close(self_vae: QuantFuncMiniMaxH3VideoVAE) -> None:
+                closed_vaes.append(self_vae)
+                orig_vae_close(self_vae)
+
+            with monkeypatch.context() as mp:
+                mp.setattr(torch.cuda, "is_available", lambda: True)
+                mp.setattr(h3_img_pipe_mod, "resolve_pipeline_execution_device", lambda _xfm: torch.device("cuda:0"))
+                mp.setattr(minimax_h3_vae, "load_lib", lambda _lib=lib_pipe_fail, **_kw: _lib)
+                mp.setattr(QuantFuncMiniMaxH3VideoVAE, "close", _spy_close)
+                with pytest.raises(ValueError):
+                    load_minimax_h3_image_pipeline(
+                        xfm_ckpt,
+                        vae_path=img_vae_ckpt,
+                        vae_lazy=vae_lazy_opt,
+                        torch_dtype=torch.float16,
+                        lib=lib_pipe_fail,
+                        **extra_fail_kw,
+                    )
+            assert len(lib_pipe_fail.created_configs) == 1
+            assert len(lib_pipe_fail.destroyed) == 1
+            assert len(lib_pipe_fail.vae_handles) == 0
+            assert len(closed_vaes) == 1
+            assert closed_vaes[0]._native_handle is not None and closed_vaes[0]._native_handle._is_closed()
+            if vae_lazy_opt:
+                assert len(lib_pipe_fail.vae_created) == 0
+                assert len(lib_pipe_fail.vae_destroyed) == 0
+            else:
+                assert len(lib_pipe_fail.vae_created) == 1
+                assert len(lib_pipe_fail.vae_destroyed) == 1
 
     # resolve_pipeline_execution_device throwing must also destroy newly created transformer
     lib_dev_fail = _ImageAwareMockVaeEngineLib()
@@ -1148,21 +1178,36 @@ def test_h3_image_pipeline_with_image_2d_and_ph3_vae(
             nonlocal ext_close_calls
             ext_close_calls += 1
 
-    lib_ext_xfm = _ImageAwareMockVaeEngineLib()
-    loader._bind(lib_ext_xfm)
-    with monkeypatch.context() as mp:
-        mp.setattr(torch.cuda, "is_available", lambda: True)
-        mp.setattr(minimax_h3_vae, "load_lib", lambda **_kw: lib_ext_xfm)
-        with pytest.raises(ValueError, match="unsupported kwargs"):
-            load_minimax_h3_image_pipeline(
-                xfm_ckpt,
-                transformer=_ExternalTransformer(),
-                vae_path=img_vae_ckpt,
-                torch_dtype=torch.float16,
-                unknown_kw=1,
-            )
-    assert ext_close_calls == 0
-    assert len(lib_ext_xfm.vae_handles) == 0 and len(lib_ext_xfm.vae_destroyed) == 1
+    for vae_lazy_opt in (True, False):
+        lib_ext_xfm = _ImageAwareMockVaeEngineLib()
+        loader._bind(lib_ext_xfm)
+        closed_ext_vaes: list[QuantFuncMiniMaxH3VideoVAE] = []
+
+        def _spy_ext_close(self_vae: QuantFuncMiniMaxH3VideoVAE) -> None:
+            closed_ext_vaes.append(self_vae)
+            orig_vae_close(self_vae)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(torch.cuda, "is_available", lambda: True)
+            mp.setattr(minimax_h3_vae, "load_lib", lambda **_kw: lib_ext_xfm)
+            mp.setattr(QuantFuncMiniMaxH3VideoVAE, "close", _spy_ext_close)
+            with pytest.raises(ValueError, match="unsupported kwargs"):
+                load_minimax_h3_image_pipeline(
+                    xfm_ckpt,
+                    transformer=_ExternalTransformer(),
+                    vae_path=img_vae_ckpt,
+                    vae_lazy=vae_lazy_opt,
+                    torch_dtype=torch.float16,
+                    unknown_kw=1,
+                )
+        assert ext_close_calls == 0
+        assert len(lib_ext_xfm.vae_handles) == 0
+        assert len(closed_ext_vaes) == 1
+        assert closed_ext_vaes[0]._native_handle is not None and closed_ext_vaes[0]._native_handle._is_closed()
+        if vae_lazy_opt:
+            assert len(lib_ext_xfm.vae_created) == 0 and len(lib_ext_xfm.vae_destroyed) == 0
+        else:
+            assert len(lib_ext_xfm.vae_created) == 1 and len(lib_ext_xfm.vae_destroyed) == 1
 
     # Caller-provided vae must NEVER be closed when post-init fails, while newly created transformer IS closed
     ext_vae_close_calls = 0
