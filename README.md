@@ -437,6 +437,10 @@ Full network policy: [`docs/NETWORK.md`](docs/NETWORK.md) · SDK source: **Apach
 
 Full bilingual release history: [`CHANGELOG.md`](CHANGELOG.md).
 
+### SDK 0.1.5 · Engine 0.0.25
+
+- **Instant On-Demand VAE Loading (`0.1.5`):** `QuantFuncMiniMaxH3VideoVAE` and MiniMax-H3 pipelines now load on demand (**`9.75–163.66 ms`** cold return on 1.85–4.85 GiB checkpoints, **`0 B`** VRAM until first `decode()`), read only needed weights for reference-image encoding, release VRAM cleanly to `0 B` with exact reload fidelity, handle concurrent GPU switching cleanly, and default `pinned_memory` to `False` — reusing Engine `0.0.25`.
+
 ### SDK 0.1.4 · Engine 0.0.25
 
 - **New Models (`100% offline, no API key`):** Added **MOSS-Image** (`load_moss_image_pipeline`, `1.20×`/`1.29×` vs Stock ComfyUI on SM89) and **MiniMax-H3-Image** (`load_minimax_h3_image_pipeline`, `1.11×`/`1.24×` vs Stock ComfyUI on SM89), with CLI `render`/`serve` parity and examples ([`moss_image_t2i.py`](examples/moss_image_t2i.py), [`minimax_h3_image_t2i.py`](examples/minimax_h3_image_t2i.py)).

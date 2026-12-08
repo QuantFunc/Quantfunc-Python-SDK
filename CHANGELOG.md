@@ -5,6 +5,26 @@ All notable changes to **QuantFunc Python SDK** are documented in this file.
 
 ---
 
+## [0.1.5] - 2026-12-08 (Engine 0.0.25)
+
+> Release tag: `v0.1.05-engine-0.0.25` · Package version: `0.1.5` · Engine: `0.0.25`
+
+### English
+
+- **Instant On-Demand VAE Loading (`QuantFuncMiniMaxH3VideoVAE`):** `from_pretrained(...)` and MiniMax-H3 pipelines now return in milliseconds without reserving GPU memory up front (`0 B` VRAM until first `decode()`; measured **`9.75 ms`** on 1.85 GiB, **`63.21 ms`** on 2.95 GiB, and **`163.66 ms`** on 4.85 GiB real checkpoints on RTX 4090, vs full-file startup waits).
+- **Lower CPU Memory & Cleaner Lifecycle:** Reference-image encoding reads only the required encoder weights instead of loading the entire checkpoint into CPU RAM; unloading releases VRAM cleanly to `0 B` with exact bit-identical reload output; exiting a process or switching GPUs cleans up resources safely and reliably.
+- **Safer Default (`pinned_memory` Off):** `pinned_memory` defaults to `False` across VAE and pipeline loaders (avoiding unnecessary host-memory pinning), alongside clean `vae_lazy` / `vae_pinned_memory` / `vae_offload_mode` options and strict input validation before loading weights.
+- **Compatibility:** Reuses Engine `0.0.25` (no re-download needed if already installed); backward compatible with `0.0.24` engines for existing models.
+
+### 简体中文
+
+- **VAE 极速按需加载（`QuantFuncMiniMaxH3VideoVAE`）：** `from_pretrained(...)` 与 MiniMax-H3 管线加载改为毫秒级返回、解码前 **`0 B`** 显存占用（RTX 4090 实测真实权重冷加载：`1.85 GiB` 仅 **`9.75 ms`**、`2.95 GiB` 仅 **`63.21 ms`**、`4.85 GiB` 仅 **`163.66 ms`**）。
+- **更省内存与更稳健的资源回收：** 参考图编码按需读取所需权重，不再整包读入 CPU 内存；卸载后显存彻底归零、重载结果完全一致；多卡切换与进程退出时的资源回收更安全可靠。
+- **更稳妥的默认设置：** VAE 与管线加载默认关闭 `pinned_memory`（`False`），避免不必要的锁页内存占用；提供统一的 `vae_lazy` / `vae_pinned_memory` / `vae_offload_mode` 参数与前置参数校验。
+- **兼容性：** 直接复用 Engine `0.0.25`（已安装无需重复下载）；既有模型持续兼容 `0.0.24` 引擎。
+
+---
+
 ## [0.1.4] - 2026-12-08 (Engine 0.0.25)
 
 > Release tag: `v0.1.04-engine-0.0.25` · Package version: `0.1.4` · Engine: `0.0.25`

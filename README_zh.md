@@ -437,6 +437,10 @@ quantfunc doctor           # 可选：`quantfunc auth set-key`（仅首次加载
 
 完整双语更新历史见 [`CHANGELOG.md`](CHANGELOG.md)。
 
+### SDK 0.1.5 · Engine 0.0.25
+
+- **VAE 极速按需加载（`0.1.5`）：** `QuantFuncMiniMaxH3VideoVAE` 与 MiniMax-H3 管线默认按需加载（`1.85–4.85 GiB` 真实权重冷加载 **`9.75–163.66 ms`**，解码前 **`0 B`** 显存），参考图编码按需读权重更省 CPU 内存，卸载后显存彻底归零且重载完全一致，并加固多卡并发切换与默认关闭 `pinned_memory`（`False`）；直接复用 Engine `0.0.25`。
+
 ### SDK 0.1.4 · Engine 0.0.25
 
 - **新增两大图像模型（`100% 离线、无需 API Key`）：** 新增 **MOSS-Image**（`load_moss_image_pipeline`，SM89 对比 Stock ComfyUI `1.20×`/`1.29×`）与 **MiniMax-H3-Image**（`load_minimax_h3_image_pipeline`，SM89 `1.11×`/`1.24×`），同步提供 CLI `render`/`serve` 支持与示例（[`moss_image_t2i.py`](examples/moss_image_t2i.py)、[`minimax_h3_image_t2i.py`](examples/minimax_h3_image_t2i.py)）。

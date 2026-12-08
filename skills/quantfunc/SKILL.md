@@ -1,9 +1,9 @@
 ---
 name: quantfunc
-description: "Use QuantFunc Python SDK (v0.1.4 · Engine 0.0.25) for accelerated CUDA inference, two-stage workflows, LoRA hot-swapping & block-streaming offload, cooperative cancellation, native C++ H3 Video/Image VAE, audio-video MP4 export, and HTTP serving across MiniMax-H3, MiniMax-H3-Image, MOSS-Image, LTX-2.5, Krea-2, and Qwen-Image-2.1 on SM75/SM86/SM89/SM120 GPUs."
+description: "Use QuantFunc Python SDK (v0.1.5 · Engine 0.0.25) for accelerated CUDA inference, two-stage workflows, LoRA hot-swapping & block-streaming offload, cooperative cancellation, native C++ H3 Video/Image VAE, audio-video MP4 export, and HTTP serving across MiniMax-H3, MiniMax-H3-Image, MOSS-Image, LTX-2.5, Krea-2, and Qwen-Image-2.1 on SM75/SM86/SM89/SM120 GPUs."
 ---
 
-# QuantFunc Python SDK (`v0.1.4` · `Engine 0.0.25`)
+# QuantFunc Python SDK (`v0.1.5` · `Engine 0.0.25`)
 
 Layered (`L0 -> L4`) drop-in acceleration runtime for PyTorch and Diffusers across consumer & prosumer NVIDIA GPUs (**SM75, SM86, SM89, SM120**, 6 GB+ VRAM, Linux & Windows, CUDA 12/13).
 
