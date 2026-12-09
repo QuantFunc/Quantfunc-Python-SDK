@@ -66,7 +66,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--upscaler-path", default=None, help="Optional local LBH 2D v1 upscaler .safetensors path.")
     parser.add_argument("--upscaler-sharpness", type=int, default=3, help="Neural upscaler sharpness tier (1..6).")
-    parser.add_argument("--cas-strength", type=float, default=0.12, help="Post-decode CAS sharpening strength in [0, 1].")
+    parser.add_argument("--cas-strength", type=float, default=0.12, help="Post-decode sharpening strength in [0, 1].")
     parser.add_argument(
         "--sol-profile",
         choices=("off", "balanced", "quality", "fast"),

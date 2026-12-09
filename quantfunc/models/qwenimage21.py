@@ -1,4 +1,4 @@
-"""Drop-in Qwen-Image-2.1 2D transformer (T2I + Edit refs + split-CFG QualityLaw guard)."""
+"""Drop-in Qwen-Image-2.1 2D transformer (T2I + Edit refs + split-CFG full-quality guard)."""
 
 from __future__ import annotations
 
@@ -50,7 +50,7 @@ def _normalize_img_shapes(img_shapes: Any) -> list[tuple[int, int, int]]:
     engine_arch="qwenimage21",
 )
 class QuantFuncQwenImage21Transformer2DModel(QuantFuncBaseTransformer):
-    """Drop-in Qwen-Image-2.1 transformer supporting T2I, multi-reference Edit, and QualityLaw."""
+    """Drop-in Qwen-Image-2.1 transformer supporting T2I, multi-reference Edit, and full-quality guard."""
 
     model_arch: str = "qwenimage21"
 
@@ -92,7 +92,7 @@ class QuantFuncQwenImage21Transformer2DModel(QuantFuncBaseTransformer):
         batch: int = 1,
         single_cond_group: bool = True,
     ) -> float:
-        """Dual QualityLaw: force 1.0 on quality_enhance, edit refs, batch > 1, or CFG > 1."""
+        """Force 1.0 full-quality mode on quality_enhance, edit refs, batch > 1, or CFG > 1."""
         if self._quality_enhance or has_refs or batch > 1 or not single_cond_group:
             return 1.0
         return super()._effective_quality_ratio(

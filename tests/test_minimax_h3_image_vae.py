@@ -250,7 +250,7 @@ def _build_header_only_safetensors(
 
 
 def test_detect_image_2d_and_ph3_image_plus_fail_closed_rejections(tmp_path: Path) -> None:
-    # 1. Exact official MiniMax-H3-Image geometry (24L, dim=1024, heads=16, ffn=4096, 4D pqc, 5D qc)
+    # 1. Exact official MiniMax-H3-Image geometry (dim=1024, heads=16, ffn=4096, 4D pqc, 5D qc)
     official_img_specs: dict[str, tuple[str, list[int]]] = {
         "decoder.x_embedder.weight": ("F16", [1024, 24]),
         "decoder.x_embedder.bias": ("F16", [1024]),
@@ -380,7 +380,7 @@ def test_detect_image_2d_and_ph3_image_plus_fail_closed_rejections(tmp_path: Pat
     assert info_i8.convrot_groupsize == 256
     assert info_i8.rot_dim == 32
 
-    # 4. Exact PH3ImageVAE official geometry (36L, dim=2048, heads=32, ffn=8192, 5D pqc, no mask_token)
+    # 4. Exact PH3ImageVAE official geometry (dim=2048, heads=32, ffn=8192, 5D pqc, no mask_token)
     ph3_specs: dict[str, tuple[str, list[int]]] = {
         "decoder.x_embedder.weight": ("F16", [2048, 24]),
         "decoder.norm_out.weight": ("F16", [2048]),
@@ -487,7 +487,7 @@ def test_detect_image_2d_and_ph3_image_plus_fail_closed_rejections(tmp_path: Pat
     with pytest.raises(ValueError, match="time_down"):
         detect_minimax_h3_vae_checkpoint(bad_img_td)
 
-    # Video ViT3D & Sol with 4D post_quant_conv / quant_conv / encoder.conv_in -> rejected
+    # Standard & lightweight video VAEs with 4D post_quant_conv / quant_conv / encoder.conv_in -> rejected
     vid_ckpt, _ = _build_synthetic_vae_checkpoint(
         tmp_path / "vid_base.safetensors", arch="vit3d", num_layers=1, dim=64, heads=1, ffn_dim=128, convrot_groupsize=64, has_encoder=True
     )
@@ -535,11 +535,11 @@ def test_detect_image_2d_and_ph3_image_plus_fail_closed_rejections(tmp_path: Pat
     with pytest.raises(ValueError, match="Video VAE"):
         detect_minimax_h3_vae_checkpoint(tmp_path / "bad_sol_qc.safetensors")
 
-    # Sol with vae_ratio_t=1 in metadata -> rejected
+    # Lightweight video VAE with vae_ratio_t=1 in metadata -> rejected
     sol_ckpt, _ = _build_synthetic_vae_checkpoint(
         tmp_path / "sol_bad_rt.safetensors", arch="sol", num_layers=1, dim=64, heads=1, ffn_dim=128, convrot_groupsize=64, vae_ratio_t=1
     )
-    with pytest.raises(ValueError, match="Sol VAE"):
+    with pytest.raises(ValueError, match="Lightweight video VAE requires vae_ratio_t="):
         detect_minimax_h3_vae_checkpoint(sol_ckpt)
 
     # Non-finite NaN weight in post_quant_conv rejected at load time
@@ -658,7 +658,7 @@ def test_python_fallback_4d_roundtrip_pqc_qc_rope_and_no_17x_repeat(
     assert vae_img.encoder is None and vae_img.quant_conv is None
     assert vae_ph3.encoder is None and vae_ph3.quant_conv is None
 
-    # Spy on forward_vit3d and build_nd_rope_table
+    # Spy on decoder forward and build_nd_rope_table
     seen_t_img: list[int] = []
     rope_calls_img: list[dict[str, Any]] = []
     orig_fwd_img = vae_img.decoder.forward_vit3d
@@ -1265,7 +1265,7 @@ def test_m20_image_vae_mutations_turn_red(tmp_path: Path, monkeypatch: pytest.Mo
         with pytest.raises(AssertionError):
             assert vae_img.decode_output_shape((1, 24, 1, 64, 64))[2] == 1
 
-    # M20(b): Removing 17-frame repeat skip in _decode_vit3d repeats t_len to 17 -> RED!
+    # M20(b): Removing 17-frame repeat skip in image decode repeats t_len to 17 -> RED!
     dec_v3d_src = textwrap.dedent(inspect.getsource(QuantFuncMiniMaxH3VideoVAE._decode_vit3d))
     mut_v3d_src = dec_v3d_src.replace("if self._is_image_vae:", "if False:", 1)
     assert mut_v3d_src != dec_v3d_src
@@ -1330,7 +1330,7 @@ def test_m20_image_vae_mutations_turn_red(tmp_path: Path, monkeypatch: pytest.Mo
         assert torch.allclose(rope_t[0], torch.full_like(rope_t[0], exp_t), atol=1e-6)
 
 
-# ── Hygiene check on W4-3 touched files ──────────────────────────────────────
+# ── Hygiene check on touched image-VAE files ─────────────────────────────────
 
 
 def test_zero_forbidden_terms_in_w43_files() -> None:

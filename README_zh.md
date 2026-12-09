@@ -12,6 +12,9 @@
 
 <p align="center">
   🌐 <a href="https://www.quantfunc.com/">官网</a> &nbsp;|&nbsp;
+  📖 <a href="https://www.quantfunc.com/docs/python-sdk">文档</a> &nbsp;|&nbsp;
+  🔬 <a href="https://www.quantfunc.com/methodology">评测方法</a> &nbsp;|&nbsp;
+  🧩 <a href="https://www.quantfunc.com/docs/comfyui">ComfyUI 插件</a> &nbsp;|&nbsp;
   🤗 <a href="https://huggingface.co/QuantFunc">Hugging Face</a> &nbsp;|&nbsp;
   🤖 <a href="https://www.modelscope.cn/profile/QuantFunc">ModelScope</a> &nbsp;|&nbsp;
   💬 <a href="#wechat">微信群</a> &nbsp;|&nbsp;
@@ -162,7 +165,7 @@
 ### 3. 四平台量化 GEMM（`17 / 17` 全胜）与量化注意力（`48 / 48` 全胜）
 
 > **核心结论 —— 全平台跨格式核函数压制：**
-> **17/17 GEMM 全胜**（`QuantFunc INT4 r128` **`1.30×–1.43×` / `1,008 TFLOPS`**，原生 SM120 `NVFP4` **`1.36×` / `1,421 TFLOPS`**）与 **48/48 注意力全胜**（`i4` **`1,065 TFLOPS`**，`i4xi8` **`1.35×–1.55×` 且 L2 `<= 0.98%`**，`i8` **`1.05×–1.24×` 且 L2 `0.25%–0.71%`**）。
+> **17/17 GEMM 全胜**（`QuantFunc INT4` **`1.30×–1.43×` / `1,008 TFLOPS`**，原生 SM120 `NVFP4` **`1.36×` / `1,421 TFLOPS`**）与 **48/48 注意力全胜**（`i4` **`1,065 TFLOPS`**，`i4xi8` **`1.35×–1.55×` 且 L2 `<= 0.98%`**，`i8` **`1.05×–1.24×` 且 L2 `0.25%–0.71%`**）。
 
 <p align="center">
   <img src="assets/fig_4sm_gemm_vs_comfyui.png" width="100%" alt="4-Platform Quantized GEMM Benchmark vs Stock ComfyUI">
@@ -173,7 +176,7 @@
     <tr>
       <th align="left" width="185">GPU 平台</th>
       <th align="right" width="185">ComfyUI <code>INT8</code></th>
-      <th align="right" width="170"><b>QF <code>INT4 (r128)</code></b></th>
+      <th align="right" width="170"><b>QF <code>INT4</code></b></th>
       <th align="right" width="145">QF <code>INT8</code></th>
       <th align="right" width="170">QF <code>A8W4</code> <i>(混合 / 非对称)</i></th>
       <th align="right" width="145">QF <code>NVFP4</code></th>
@@ -336,7 +339,7 @@ quantfunc doctor           # 可选：`quantfunc auth set-key`（仅首次加载
 **引擎自动安装器与缓存路径：** `load_lib()` / `quantfunc install-engine` / `quantfunc update-engine` 按 `version.json` 的 `sdk`/`sdk-12` 键自动拉取 CUDA 12/13 原生引擎（`0.0.25`）并校验 SHA-256，仅写入用户可写缓存目录（绝不写入 `site-packages`）：
 - **Linux：** `~/.cache/quantfunc/engine/`（若设置 `XDG_CACHE_HOME` 则为 `$XDG_CACHE_HOME/quantfunc/engine/`）
 - **Windows：** `%LOCALAPPDATA%\quantfunc\engine\`
-- **路径覆写与离线隔离：** 可通过 `QF_ENGINE_DIR`、`QF_NATIVE_SO_PATH`、`auto_install=False`、`QF_AUTO_UPDATE=0` 或 `.dev_lib_lock` 覆写路径或彻底关闭自动更新。
+- **路径覆写与离线隔离：** 可通过 `QF_ENGINE_DIR`、`QF_NATIVE_SO_PATH`、`auto_install=False` 或 `QF_AUTO_UPDATE=0` 覆写路径或彻底关闭自动更新。
 
 **环境要求：** CUDA 12/13、`torch>=2.4`、**6 GB 以上显存** NVIDIA SM75 / SM86 / SM89 / SM120（Linux 或 Windows）。
 
@@ -424,12 +427,12 @@ quantfunc doctor           # 可选：`quantfunc auth set-key`（仅首次加载
     <tr>
       <td align="left"><b>引擎自动安装 / 更新</b></td>
       <td align="left">可选（HTTPS + SHA-256）</td>
-      <td align="left"><code>import quantfunc</code> 零网络 I/O；传 <code>auto_install=False</code>、设 <code>QF_AUTO_UPDATE=0</code> 或放 <code>.dev_lib_lock</code> 可彻底关闭。</td>
+      <td align="left"><code>import quantfunc</code> 零网络 I/O；传 <code>auto_install=False</code>、设 <code>QF_AUTO_UPDATE=0</code> 或 <code>QF_NATIVE_SO_PATH</code> 可彻底关闭。</td>
     </tr>
   </tbody>
 </table>
 
-完整网络与离线策略：[`docs/NETWORK.md`](docs/NETWORK.md) · SDK 源码：**Apache-2.0**（[`LICENSE`](LICENSE)） · 原生引擎：QuantFunc 引擎使用条款 · 安全说明：[`SECURITY.md`](SECURITY.md) · Agent 技能文档：[`skills/quantfunc/SKILL.md`](skills/quantfunc/SKILL.md)
+完整网络与离线策略：[`docs/NETWORK.md`](docs/NETWORK.md) · SDK 源码：**Apache-2.0**（[`LICENSE`](LICENSE)） · 原生引擎：[使用条款](https://www.quantfunc.com/terms) · [隐私政策](https://www.quantfunc.com/privacy) · 安全说明：[`SECURITY.md`](SECURITY.md) · Agent 技能文档：[`skills/quantfunc/SKILL.md`](skills/quantfunc/SKILL.md)
 
 ---
 
@@ -461,7 +464,7 @@ quantfunc doctor           # 可选：`quantfunc auth set-key`（仅首次加载
 
 ## 社区与交流
 
-[官网](https://www.quantfunc.com/) · [Hugging Face](https://huggingface.co/QuantFunc) · [ModelScope](https://www.modelscope.cn/profile/QuantFunc) · [Discord](https://discord.gg/jCp9TpFWcn) · [ComfyUI 插件](https://github.com/QuantFunc/ComfyUI-QuantFunc)
+[官网](https://www.quantfunc.com/) · [SDK 文档](https://www.quantfunc.com/docs/python-sdk) · [评测方法](https://www.quantfunc.com/methodology) · [ComfyUI 文档](https://www.quantfunc.com/docs/comfyui) · [使用条款](https://www.quantfunc.com/terms) · [隐私政策](https://www.quantfunc.com/privacy) · [Hugging Face](https://huggingface.co/QuantFunc) · [ModelScope](https://www.modelscope.cn/profile/QuantFunc) · [Discord](https://discord.gg/jCp9TpFWcn) · [ComfyUI 插件](https://github.com/QuantFunc/ComfyUI-QuantFunc)
 
 <div align="center" id="wechat">
   <img src="https://raw.githubusercontent.com/QuantFunc/ComfyUI-QuantFunc/main/assets/WeChat.jpg" width="220" alt="微信群">

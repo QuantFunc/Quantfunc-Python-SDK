@@ -449,7 +449,7 @@ def _resolve_engine_version(resolved: str, *, explicit_or_local: bool) -> tuple[
 
 
 def _bind(lib: Any) -> Any:
-    """Bind exact 25 frozen C-API symbols (plus optional Track-6 OOM cb, Track-7 VAE API, and cancel cb); fail-closed if required symbol is absent."""
+    """Bind exact 25 frozen C-API symbols (plus optional OOM reclaim cb, native VAE API, and cancel cb); fail-closed if required symbol is absent."""
     missing = [name for name, _, _ in _CAPI_SIGNATURES if not hasattr(lib, name)]
     if missing:
         raise RuntimeError(

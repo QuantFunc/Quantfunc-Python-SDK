@@ -85,7 +85,7 @@ def _ref_comfy_bislerp(samples: torch.Tensor, width: int, height: int) -> torch.
 
 
 def _ref_comfy_cas_nhwc(images: torch.Tensor, strength: float) -> torch.Tensor:
-    """Reference matching Track 6 Rec.709 Luma-only 5-tap CAS with smoothstep coring [0.02, 0.08]."""
+    """Reference matching post-decode luminance-preserving contrast-adaptive sharpening."""
     x = images.to(dtype=torch.float32, copy=True).clamp_(0.0, 1.0)
     y = (x[..., 0] * 0.2126 + x[..., 1] * 0.7152 + x[..., 2] * 0.0722).unsqueeze(1)
     p = F.pad(y, (1, 1, 1, 1), mode="replicate")
@@ -660,12 +660,12 @@ def test_apply_image_cas_exact_formula_border_and_oom_fallback(
     got_05 = apply_image_cas(img, strength=0.5, device="cpu")
     assert (got_05[:, :, 0, 2] - img[:, :, 0, 2]).abs().max().item() > 1e-4
 
-    # Track 6 F6: smooth low-contrast region (contrast <= 0.02) has zero noise amplification
+    # F6: smooth low-contrast region (contrast <= 0.02) has zero noise amplification
     smooth = torch.full((1, 8, 8, 3), 0.50, dtype=torch.float32)
     smooth[:, ::2, ::2, :] = 0.515  # max-min = 0.015 < coring lo=0.02 -> gate == 0
     assert torch.allclose(apply_image_cas(smooth, strength=1.0, device="cpu"), smooth, atol=1e-7)
 
-    # Track 6 F6: exact chroma conservation (R-G and B-G unchanged away from [0,1] bounds)
+    # F6: exact chroma conservation (R-G and B-G unchanged away from [0,1] bounds)
     mid_img = torch.rand(2, 10, 10, 3, generator=torch.Generator().manual_seed(7), dtype=torch.float32) * 0.4 + 0.3
     out_mid = apply_image_cas(mid_img, strength=0.8, device="cpu")
     assert ((out_mid[..., 0] - out_mid[..., 1]) - (mid_img[..., 0] - mid_img[..., 1])).abs().max().item() < 1e-6
@@ -735,7 +735,7 @@ def test_apply_image_cas_exact_formula_border_and_oom_fallback(
     with pytest.raises(AssertionError):
         assert (mut_no_border[:, :, 0, 2] - img[:, :, 0, 2]).abs().max().item() > 1e-4
 
-    # Mutation arm M14(c): disabling smoothstep coring (_CAS_CORING_LO=-1) breaks zero low-contrast amplification
+    # Mutation arm M14(c): disabling contrast coring (_CAS_CORING_LO=-1) breaks zero low-contrast amplification
     with monkeypatch.context() as mp:
         mp.setattr(pp_mod, "_CAS_CORING_LO", -1.0)
         mp.setattr(pp_mod, "_CAS_CORING_HI", -0.5)

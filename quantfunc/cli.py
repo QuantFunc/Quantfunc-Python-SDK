@@ -1694,7 +1694,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--cas-strength",
         type=float,
         default=None,
-        help="Post-decode CAS sharpening strength in [0, 1] (default: 0.12, or 0.0 after neural upscaling).",
+        help="Post-decode sharpening strength in [0, 1].",
     )
     p_render.add_argument(
         "--audio-cond-noise-aug",

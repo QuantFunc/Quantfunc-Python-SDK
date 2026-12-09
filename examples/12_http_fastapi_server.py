@@ -3,7 +3,7 @@
 Demonstrates how to keep a single warm pipeline resident in GPU memory via
 ``ServingPipeline`` and dynamically switch per-request conditioning inputs,
 engine runtime dials (``sol``, ``loras`` via logical registry aliases,
-``quality_enhance``, ``fbcache``/``block_cache``, ``stepcache``/``step_cache``,
+``quality_enhance``, ``block_cache``, ``step_cache``,
 ``attention_backend``, ``default_steps``, ``sampler`` switching across
 ``res_multistep``, ``euler``, and ``lcm``), and single-stage vs two-stage
 workflows without reloading base weights.
@@ -348,7 +348,7 @@ def run_self_test() -> int:
             assert st["sampler_mode"] == "res_multistep"
             assert str(root) not in json.dumps(st), "status leaked absolute host directory!"
 
-            # 2. Req 1: single-stage + default res_multistep + style:0.8 + fbcache + sol + quality_enhance + int8 + safe media
+            # 2. Req 1: single-stage + default res_multistep + style:0.8 + block cache + sol + quality_enhance + int8 + safe media
             code, r1 = _http_json(
                 base_url,
                 "POST",

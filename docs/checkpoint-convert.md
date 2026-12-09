@@ -37,15 +37,15 @@ With `--family auto` (default), the safetensors header auto-detects the architec
 | `--family` value | Architecture | Default Behavior |
 |---|---|---|
 | `krea2` | Krea-2 DiT (BFL/Comfy & Diffusers keys) | Quantizes `blocks.*.attn.{wq,wk,wv,gate,wo}` & `mlp.{gate,up,down}` (or Diffusers equivalents); keeps/dequantizes `txtfusion.*`, `mlp.*_proj`, norms |
-| `ltx2` | LTX-2.5 DiT (with embedded connectors) | Quantizes `transformer_blocks.*` & C++ connector slots; skips non-C++ `*_embeddings_connector.transformer_blocks.*` |
+| `ltx2` | LTX-2.5 DiT (with embedded connectors) | Quantizes `transformer_blocks.*` & native connector slots; skips non-native `*_embeddings_connector.transformer_blocks.*` |
 | `ltx2-connectors` | LTX-2.5 Standalone Connectors | Supports `video_connector.*` / `audio_connector.*` aliases (strips outer wrapper) and `*_embeddings_connector.transformer_1d_blocks.*` |
 | `minimax-h3` | MiniMax-H3 Audio-Video DiT | Normalizes legacy `transformer_blocks.*` to `blocks.*`; keeps `token_refiner.*` dense unless `--quantize-refiner` is set |
 | `minimax-h3-image` | MiniMax-H3-Image DiT | Same as `minimax-h3`; keeps `token_refiner.*` dense unless `--quantize-refiner` is set |
 | `qwenimage21` | Qwen-Image-2.1 DiT | Quantizes `transformer_blocks.*.{attn.{to_q,to_k,to_v,to_out.0},img_mlp.{gate_up,out}}` |
 | `moss-image` | MOSS-Image DiT | Supports both fused (`qkv`) and unfused (`q`, `k`, `v`) projections |
-| `h3-video-vae` | MiniMax-H3 Video VAE (Sol / Native / DWD) | Strips outer wrapper for Sol/Native; preserves valid DWD prefix (`""` / `model.diffusion_model.` / `diffusion_model.`) |
+| `h3-video-vae` | MiniMax-H3 Video VAE (lightweight / standard / refiner-prefixed) | Strips outer wrapper for lightweight/standard; preserves valid refiner prefix (`""` / `model.diffusion_model.` / `diffusion_model.`) |
 
-> **Fail-Closed Refusals (exit code `3`, zero output written):** packed INT4 / mixed-INT4 / encrypted or proprietary quantized checkpoints, NVFP4, `asym_w4a8`, GPTQ/AWQ, bitsandbytes, GGUF, PyTorch `.pt`/`.pth` ZIP/pickle archives, sharded `.index.json` / `-00001-of-0000N.safetensors`, LoRA/LyCORIS adapters, Audio VAE, convolutional VAEs, and unsupported legacy architectures (Flux/SDXL/Wan/SD3).
+> **Fail-Closed Refusals (exit code `3`, zero output written):** packed INT4 / mixed-INT4 / encrypted or proprietary quantized checkpoints, NVFP4, `A8W4`, GPTQ/AWQ, bitsandbytes, GGUF, PyTorch `.pt`/`.pth` ZIP/pickle archives, sharded `.index.json` / `-00001-of-0000N.safetensors`, LoRA/LyCORIS adapters, Audio VAE, convolutional VAEs, and unsupported legacy architectures (Flux/SDXL/Wan/SD3).
 
 ### 3. Common Workflows
 
@@ -173,15 +173,15 @@ python3 -m quantfunc.core.checkpoint_convert --in model.safetensors --inspect --
 | `--family` 值 | 模型家族 | 默认处理要点 |
 |---|---|---|
 | `krea2` | Krea-2 DiT（BFL/Comfy & Diffusers 命名） | 仅量化 `blocks.*.attn.{wq,wk,wv,gate,wo}` & `mlp.{gate,up,down}`（或 Diffusers 对等槽位）；反量化/保留 `txtfusion.*`、`mlp.*_proj` 等稠密层 |
-| `ltx2` | LTX-2.5 DiT（含内嵌 Connectors） | 仅量化 `transformer_blocks.*` 与合法 C++ 路径连接器；自动跳过非 C++ `*_embeddings_connector.transformer_blocks.*` |
+| `ltx2` | LTX-2.5 DiT（含内嵌 Connectors） | 仅量化 `transformer_blocks.*` 与合法原生路径连接器；自动跳过非原生 `*_embeddings_connector.transformer_blocks.*` |
 | `ltx2-connectors` | LTX-2.5 独立 Connectors | 支持短别名 `video_connector.*` / `audio_connector.*`（自动剥离外层前缀）与完整 `*_embeddings_connector.transformer_1d_blocks.*` |
 | `minimax-h3` | MiniMax-H3 音视频 DiT | 自动将旧 `transformer_blocks.*` 规范为 `blocks.*`；默认保留 `token_refiner.*` 为稠密（可用 `--quantize-refiner` 开启量化） |
 | `minimax-h3-image` | MiniMax-H3-Image DiT | 同 `minimax-h3`，默认保留 `token_refiner.*` 为稠密 |
 | `qwenimage21` | Qwen-Image-2.1 DiT | 量化 `transformer_blocks.*.{attn.{to_q,to_k,to_v,to_out.0},img_mlp.{gate_up,out}}` |
 | `moss-image` | MOSS-Image DiT | 兼容融合投影（`qkv`）与分离投影（`q` / `k` / `v`） |
-| `h3-video-vae` | MiniMax-H3 Video VAE（Sol / Native / DWD） | Sol/Native 自动剥离外层包装；DWD 保留合法前缀（`""` / `model.diffusion_model.` / `diffusion_model.`） |
+| `h3-video-vae` | MiniMax-H3 Video VAE（轻量 / 标准 / Refiner 前缀） | 轻量/标准自动剥离外层包装；Refiner 前缀保留合法前缀（`""` / `model.diffusion_model.` / `diffusion_model.`） |
 
-> **不支持且自动拒载（退出码 `3`，绝不产出坏文件）**：打包 INT4 / 混合 INT4 / 加密或专有量化模型、NVFP4、`asym_w4a8`、GPTQ/AWQ、bitsandbytes、GGUF、PyTorch `.pt`/`.pth` pickle/ZIP、分片 `.index.json` / `-00001-of-0000N.safetensors`、LoRA/LyCORIS、Audio VAE、传统卷积 VAE、旧架构（Flux/SDXL/Wan/SD3）。
+> **不支持且自动拒载（退出码 `3`，绝不产出坏文件）**：打包 INT4 / 混合 INT4 / 加密或专有量化模型、NVFP4、`A8W4`、GPTQ/AWQ、bitsandbytes、GGUF、PyTorch `.pt`/`.pth` pickle/ZIP、分片 `.index.json` / `-00001-of-0000N.safetensors`、LoRA/LyCORIS、Audio VAE、传统卷积 VAE、旧架构（Flux/SDXL/Wan/SD3）。
 
 ### 3. 常见使用场景
 

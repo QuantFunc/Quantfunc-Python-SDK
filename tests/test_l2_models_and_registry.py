@@ -488,7 +488,7 @@ def test_krea2_4d_rope_middle_pad_mask_and_dynamic_config(tmp_path: Path) -> Non
         m_dyn.close()
 
 
-# ── Test 22: Qwen-Image-2.1 T2I + step_refs + dual QualityLaw + split-CFG reopen ──
+# ── Test 22: Qwen-Image-2.1 T2I + step_refs + full-quality guard + split-CFG reopen ──
 
 
 def test_qwenimage21_refs_quality_law_and_split_cfg_reopen(tmp_path: Path) -> None:
@@ -2469,7 +2469,7 @@ def test_base_transformer_passes_total_steps_to_sol(
         assert opts_default["sparse"]["last_steps_dense"] == 1
         assert "plan_interval" not in opts_default["sparse"]
 
-        # 4. Non-default _default_steps (5) -> Track 6 F5 recovers tail 1, plan_interval=1; tiny (2) -> tail 0
+        # 4. Non-default _default_steps (5) -> recovers tail 1, plan_interval=1; tiny (2) -> tail 0
         xfm.set_default_steps(5)
         opts_ds5 = xfm._build_base_session_options()
         assert opts_ds5["sparse"]["last_steps_dense"] == 1
@@ -2572,7 +2572,7 @@ def test_base_transformer_passes_total_steps_to_sol(
         xfm.close()
 
 
-# ── Track 6 F1 + F2d + F4c (L2): Audio ref gating, noise_aug, LoRA preflight ─
+# ── F1 + F2d + F4c (L2): Audio ref gating, noise_aug, LoRA preflight ─────────
 
 
 def test_minimax_h3_f1_audio_ref_step_gating_and_f2d_noise_aug(
@@ -2604,7 +2604,7 @@ def test_minimax_h3_f1_audio_ref_step_gating_and_f2d_noise_aug(
         "refs": [{"kind": "video", "latent": img_ref.unsqueeze(2)}],
     }
 
-    # ── (1) Track 6+ engine (qf_set_host_oom_reclaim_cb present) ─────────────
+    # ── (1) Engine with qf_set_host_oom_reclaim_cb present ─────────────────────
     lib_new = FakeQFLib(echo_scale=1.0)
     lib_new.qf_set_host_oom_reclaim_cb = lambda _cb, _ud: 0  # type: ignore[attr-defined]
     m_new = QuantFuncMiniMaxH3Transformer3DModel.from_pretrained(ckpt, lib=lib_new, torch_dtype=torch.float32)
@@ -2685,7 +2685,7 @@ def test_minimax_h3_f1_audio_ref_step_gating_and_f2d_noise_aug(
             with pytest.raises(ValueError, match="audio_cond_noise_aug"):
                 m_new.set_audio_cond_noise_aug(bad_aug)  # type: ignore[arg-type]
 
-        # Mutation M_F1: breaking track6 probe causes audio_ref_step_gating omission & audio_reference_active=0 -> RED
+        # Mutation M_F1: breaking engine capability probe causes audio_ref_step_gating omission & audio_reference_active=0 -> RED
         m_new.end_session_if_open()
         m_new.clear_av_conditions()
         m_new.set_av_conditions(refs=[{"kind": "audio", "audio_latent": aud_ref}])

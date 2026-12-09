@@ -617,8 +617,8 @@ def test_h3_two_stage_defaults_neural_cas_audio_and_explicit_reject(
     with pytest.raises(ValueError, match="steps"):
         make_minimax_h3_two_stage_stages(total_steps=20, split_step=12, schedule="two_stage_sharp")
 
-    # (3) Full integration: Track 6 F6 — upscaler="neural" default cas_strength=None routes to 0.0
-    #     while preserving NaN/Inf validation & result.audio; upscaler="interp" runs Luma-Coring CAS 0.12;
+    # (3) Full integration: F6 — upscaler="neural" default cas_strength=None routes to 0.0
+    #     while preserving NaN/Inf validation & result.audio; upscaler="interp" runs default sharpening;
     #     QUANTFUNC_H3_CAS_STRENGTH env overrides & non-H3 pipelines remain unaffected.
     ckpt, _ = _build_tiny_h3_upscaler_ckpt(tmp_path / "h3_2s_neural.safetensors")
     stage2_seen_latent_shape: list[tuple[int, ...]] = []
@@ -686,7 +686,7 @@ def test_h3_two_stage_defaults_neural_cas_audio_and_explicit_reject(
     with pytest.raises(ValueError, match="NaN or Inf"):
         MultiStageRunner(neural_stages).run(_MockH3NeuralPipe(inject_nan=True), prompt="harbor")
 
-    # Classic interp two-stage defaults to Luma-Coring CAS strength=0.12
+    # Classic interp two-stage defaults to standard post-decode sharpening
     interp_stages = make_minimax_h3_two_stage_stages(
         width=64,
         height=64,

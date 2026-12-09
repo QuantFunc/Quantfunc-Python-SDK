@@ -541,7 +541,7 @@ def test_loader_optional_vae_binding_and_idempotent_oom_cb(monkeypatch: pytest.M
     assert loader.has_native_vae_api(lib25) is False
     assert loader._HOST_OOM_CB_REF is None
 
-    # 26-symbol Track-6 library (OOM cb without VAE API)
+    # 26-symbol library (OOM cb without VAE API)
     atexit_regs: list[Any] = []
     monkeypatch.setattr(atexit, "register", lambda fn: atexit_regs.append(fn))
     lib26 = MockVaeEngineLib(include_oom_cb=True, include_vae=False)
@@ -663,7 +663,7 @@ def test_routing_and_fallbacks_auto_vs_native_and_groupsize_u18(
         tmp_path / "sol_gs64.safetensors", arch="sol", num_layers=1, dim=64, heads=1, ffn_dim=128, convrot_groupsize=64
     )
 
-    # (a) 37-sym .so + CUDA -> Sol & ViT3D both route to native with strict allowlist config
+    # (a) 37-sym .so + CUDA -> lightweight & standard video VAEs both route to native with strict allowlist config
     lib37 = MockVaeEngineLib(include_oom_cb=True, include_vae=True)
     loader._bind(lib37)
     monkeypatch.setattr(minimax_h3_vae, "load_lib", lambda **_kw: lib37)

@@ -899,7 +899,7 @@ class QuantFuncMOSSImageTransformer2DModel(QuantFuncBaseTransformer):
         geom_key = (pixel_h, pixel_w, in_ch, len(refs_seq), ref_geom_key, rope_key)
         stream_ptr = self._producer_stream_ptr(hidden_states)
 
-        # 5. Per-sample B=1 dispatch to PC Engine (aligns with qf_capi.cpp:1397).
+        # 5. Per-sample B=1 dispatch to PC Engine.
         for i in range(batch):
             sig_i = float(sigmas[i])
             xi_base = hidden_states[i : i + 1].to(device=dev, dtype=act_torch_dtype)

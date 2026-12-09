@@ -433,7 +433,7 @@ def fused_int8_linear(
          dynamic per-row INT8 quantization + ``torch._int_mm`` with column-major
          transposed view ``weight.t()`` (never ``.contiguous()`` after ``.t()``) and
          row padding to 17 when ``M <= 16``.
-      B) CPU or unaligned shapes: online dequantization + ``F.linear``.
+      B) CPU or unaligned shapes: fallback dequantize + ``F.linear``.
     """
     if weight.dtype != torch.int8 or weight.ndim != 2:
         raise ValueError(

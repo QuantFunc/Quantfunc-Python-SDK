@@ -1,4 +1,4 @@
-"""Secure engine binary installer, auto-updater, cache resolver, and ELF/PE toolchain validator.
+"""Secure engine binary installer, auto-updater, cache resolver, and binary toolchain validator.
 
 Pure stdlib at import time; lazy ``torch`` import occurs strictly inside CUDA probe helpers.
 Engine binaries are installed exclusively into a user-writable cache directory
@@ -479,7 +479,7 @@ def elf_needed(path: str | os.PathLike[str]) -> list[str]:
 
 
 def elf_pair_id(path: str | os.PathLike[str]) -> str | None:
-    """Read the 32-hex ``.qf_pair_id`` build pairing tag from an ELF binary, or ``None``."""
+    """Read the build pairing tag from an ELF binary, or ``None``."""
 
     def read(data):
         sec = next(((o, s) for (n, _, o, s, _) in _elf_sections(data) if n == ".qf_pair_id"), None)
@@ -607,7 +607,7 @@ def _check_posix_safe_entry(path: str, *, expect_dir: bool, label: str) -> None:
 
 
 def validate_plugin_dir(path: str | os.PathLike[str]) -> str:
-    """Cross-platform safety check for ``QF_KERNEL_PLUGIN_DIR`` before any ``dlopen``/``LoadLibrary``.
+    """Cross-platform safety check for ``QF_KERNEL_PLUGIN_DIR`` before loading the native library.
 
     - POSIX: verifies directory and every ``.so`` file via ``os.lstat`` (no symlinks,
       no group/world write bits ``0o022``, owner is ``euid`` or ``root``).
@@ -1051,7 +1051,7 @@ def install_engine(
     engine_dir: str | os.PathLike[str] | None = None,
     base_url: str | None = None,
 ) -> dict[str, Any] | None:
-    """Download, verify (HTTPS + SHA-256 + ELF/PE + pair-id), and atomically install the engine pair."""
+    """Download, verify (HTTPS + SHA-256 + binary toolchain + pair-id), and atomically install the engine pair."""
     why = _engine_local_choice(engine_dir)
     if why:
         _engine_status("local", why)

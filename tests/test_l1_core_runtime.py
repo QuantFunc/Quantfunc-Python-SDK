@@ -1971,7 +1971,7 @@ def test_sol_total_steps_tail_clamp_and_short_schedule(monkeypatch: pytest.Monke
             else:
                 assert "plan_interval" not in wire
 
-    # Specific key boundary assertions (Track 6 F5: steps in {3, 4, 5} restore last_steps_dense == 1)
+    # Specific key boundary assertions (steps in {3, 4, 5} restore last_steps_dense == 1)
     for tiny_s in (1, 2):
         w_tiny = sol.SolConfig.from_profile("balanced").to_native(total_steps=tiny_s)
         assert w_tiny is not None and w_tiny["last_steps_dense"] == 0 and w_tiny["plan_interval"] == 1
@@ -2028,7 +2028,7 @@ def test_sol_total_steps_tail_clamp_and_short_schedule(monkeypatch: pytest.Monke
     with pytest.raises(AssertionError):
         assert mut_short is not None and mut_short.get("plan_interval") == 1
 
-    # Mutation M13 (Track 6 F5): bumping _MIN_SPARSE_STEPS_BEFORE_TAIL or breaking (3,4,5) tail formula turns assertions RED
+    # Mutation M13: bumping _MIN_SPARSE_STEPS_BEFORE_TAIL or breaking (3,4,5) tail formula turns assertions RED
     monkeypatch.setattr(sol, "_MIN_SPARSE_STEPS_BEFORE_TAIL", 6)
     with pytest.raises(AssertionError):
         # 6 steps no longer recovers tail == 1 when min sparse steps raised to 6
@@ -2201,7 +2201,7 @@ def test_attention_backend_qfa_alias(monkeypatch: pytest.MonkeyPatch) -> None:
         assert config.normalize_attention_backend("qfa") == "int8"
 
 
-# ── Track 6 U4 & F4c: Pre-session CUDA empty_cache + Safe LoRA preflight ───
+# ── U4 & F4c: Pre-session CUDA empty_cache + Safe LoRA preflight ─────────────
 
 
 def test_u4_pre_session_soft_empty_torch_cache_and_zero_torch(

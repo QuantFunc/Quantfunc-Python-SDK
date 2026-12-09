@@ -32,7 +32,7 @@ from quantfunc.native import capi, errors, handle, installer, loader
 
 
 def _build_synthetic_elf(needed: list[str], pair_id: str | None = None) -> bytes:
-    """Construct a minimal valid little-endian ELF64 image with DT_NEEDED and optional .qf_pair_id."""
+    """Construct a minimal valid little-endian ELF64 image with dynamic dependencies and optional build pair-id."""
     shstrtab = bytearray(b"\x00")
     dynstr = bytearray(b"\x00")
 
@@ -534,7 +534,7 @@ def test_installer_security_refusals(
     with pytest.raises(RuntimeError, match="zero CUDA"):
         installer.install_engine(engine_dir=tmp_path / "cuda_host", base_url=base_url)
 
-    # Mismatched .qf_pair_id refused
+    # Mismatched build pair-id refused
     routes_pair_bad, _, _ = _make_mock_release(
         pair_id="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         kernel_pair_id="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
@@ -1402,7 +1402,7 @@ def test_start_engine_install_offline_keeps_existing_and_dev_lib_lock(
     assert state == "offline"
     assert installer.has_ready_so(engine_dir=eng_dir) is True
 
-    # .dev_lib_lock skips download with status "local"
+    # Local override lock file skips download with status "local"
     dev_dir = tmp_path / "dev_lock_dir"
     (dev_dir / "linux").mkdir(parents=True)
     (dev_dir / "linux" / ".dev_lib_lock").write_text("local", encoding="utf-8")
@@ -2647,7 +2647,7 @@ def test_sparse_subkey_allowlist_engine_0022_parity(fake_qf_lib: FakeQFLib) -> N
         eng.destroy()
 
 
-# ── Track 6 U2: Optional qf_set_host_oom_reclaim_cb & v0.0.24 25-sym compat ─
+# ── U2: Optional qf_set_host_oom_reclaim_cb & v0.0.24 25-sym compat ──────────
 
 
 def test_u2_host_oom_reclaim_cb_registration_trampoline_drain_and_compat(
@@ -2670,7 +2670,7 @@ def test_u2_host_oom_reclaim_cb_registration_trampoline_drain_and_compat(
     assert loader._HOST_OOM_CB_FN is None
     assert loader._HOST_OOM_CB_ATEXIT_REGISTERED is False
 
-    # 2. New Track-6 engine WITH qf_set_host_oom_reclaim_cb registers CFUNCTYPE + strong ref + deduped atexit
+    # 2. Engine WITH qf_set_host_oom_reclaim_cb registers CFUNCTYPE + strong ref + deduped atexit
     atexit_calls: list[Any] = []
     monkeypatch.setattr(_atexit, "register", lambda fn: atexit_calls.append(fn))
 

@@ -18,10 +18,10 @@ quantfunc install-engine   # SHA-256-verified Engine 0.0.25 binary into ~/.cache
 quantfunc doctor --json    # inspect SDK version, GPU/engine status, auth, optional deps
 ```
 
-- **Engine Cache & Auto-Installer (`quantfunc/native/installer.py`):** Installs strictly into a user-writable cache (never `site-packages`): `~/.cache/quantfunc/engine/` (or `$XDG_CACHE_HOME/quantfunc/engine/`) on Linux and `%LOCALAPPDATA%\quantfunc\engine\` on Windows (overridable via `QF_ENGINE_DIR`). Selects `0.0.25` via `version.json` `sdk`/`sdk-12` compatibility keys (`0.0.08`), verifies SHA-256 + ELF `.qf_pair_id`, and validates PyTorch CUDA sidecar alignment (including `libcublasLt.so.12`/`.13` and `cublasLt64_{12,13}.dll`).
+- **Engine Cache & Auto-Installer (`quantfunc/native/installer.py`):** Installs strictly into a user-writable cache (never `site-packages`): `~/.cache/quantfunc/engine/` (or `$XDG_CACHE_HOME/quantfunc/engine/`) on Linux and `%LOCALAPPDATA%\quantfunc\engine\` on Windows (overridable via `QF_ENGINE_DIR`). Selects `0.0.25` via `version.json` `sdk`/`sdk-12` compatibility keys (`0.0.08`), verifies SHA-256 integrity, and validates PyTorch CUDA major version (12 or 13) alignment.
 - **Official Checkpoints (`INT8 ConvRot`, `A8W4 ConvRot`, `SM120 NVFP4`):** Run **100% offline with zero API key**. Auto-detected by `AutoQuantFuncTransformer.from_pretrained(...)` and model loaders.
 - **`QuantFunc INT4` Checkpoints:** Cache model metadata once on first load via `https://service.quantfunc.com`, then run **100% offline** with zero heartbeats. Configure via `QUANTFUNC_API_KEY` or `quantfunc auth set-key --stdin`; remove disk keys cleanly with `quantfunc auth clear-key [--keyfile] [--json]` (or `clear_api_key()`).
-- **Air-Gapped Machines:** Disable engine update checks with `QF_AUTO_UPDATE=0`, `QF_NATIVE_SO_PATH`, `auto_install=False`, or `.dev_lib_lock`. Full network details: [`docs/NETWORK.md`](../../docs/NETWORK.md).
+- **Air-Gapped Machines:** Disable engine update checks with `QF_AUTO_UPDATE=0`, `QF_NATIVE_SO_PATH`, or `auto_install=False`. Full network details: [`docs/NETWORK.md`](../../docs/NETWORK.md).
 
 ---
 
@@ -33,9 +33,9 @@ quantfunc doctor --json    # inspect SDK version, GPU/engine status, auth, optio
 |---|---|---|
 | **L0** | `quantfunc.native` | Frozen 25-sym C-API + optional 11-sym `qf_vae_*` (`has_native_vae_api`), cooperative cancel (`CancelledError`, `QF_ERR_CANCELLED`, `set_cancel_callback` / `qf_set_cancel_cb`), sync host OOM reclaim (`qf_set_host_oom_reclaim_cb`), HTTPS/SHA-256 installer, `QFEngineHandle` |
 | **L1** | `quantfunc.core` | Model-agnostic (`torch`-free `sol.py`/`overrides.py`, optional-torch `checkpoint_convert.py`): `SolConfig`, `EngineConfig`, `normalize_attention_backend`, `clear_api_key`, `convert_lora_file`, `preflight_lora_compatibility`, `build_conversion_plan`, `quant_ops.py` |
-| **L2** | `quantfunc.models` | `QuantFuncBaseTransformer`, `AutoQuantFuncTransformer`, all 6 model wrappers, `QuantFuncMiniMaxH3VideoVAE` (Video 24L Sol / 36L ViT3D & Image 24L ViT2D / PH3-Image native 4-SM C-API + PyTorch fallback) |
+| **L2** | `quantfunc.models` | `QuantFuncBaseTransformer`, `AutoQuantFuncTransformer`, all 6 model wrappers, `QuantFuncMiniMaxH3VideoVAE` (native 4-SM accelerated video & image VAE with automatic PyTorch fallback) |
 | **L3a** | `quantfunc.accelerate` | `attach_session_hooks`, `pipe_session`, `apply_cache_on_pipe`, `apply_sol_on_pipe`, `enable_offload`, `request_scope` |
-| **L3b** | `quantfunc.sampling` | Model-agnostic sampling: `FlowMatchResMultistepScheduler`, `FlowMatchLCMScheduler`, `use_lcm_scheduler`, `InterpolateLatentUpscaler` (incl. `bislerp`), `apply_image_cas` (Luma-Coring CAS), `interpolate_anchor_sigmas`, `MultiStageRunner`, `StageSpec` |
+| **L3b** | `quantfunc.sampling` | Model-agnostic sampling: `FlowMatchResMultistepScheduler`, `FlowMatchLCMScheduler`, `use_lcm_scheduler`, `InterpolateLatentUpscaler` (incl. `bislerp`), `apply_image_cas` (post-decode sharpening), `interpolate_anchor_sigmas`, `MultiStageRunner`, `StageSpec` |
 | **L4a** | `quantfunc.pipelines` | Model loaders & two-stage factories, `MiniMaxH3NeuralLatentUpscaler`, `LTX2NeuralLatentUpscaler`, `resolve_video_resolution`, `pil_to_tensor`, `export_av_mp4`, `ServingPipeline`, `ServingHTTPController`, `build_app`, `build_stdlib_server` |
 | **L4b** | `quantfunc.cli` | `quantfunc` CLI entrypoint |
 
@@ -49,19 +49,19 @@ quantfunc doctor --json    # inspect SDK version, GPU/engine status, auth, optio
   - Use `resolve_video_resolution(resolution, aspect_ratio, upscale_factor)` (`320p`/`480p`/`720p`/`768p`/`1080p` × 9 aspect ratios).
 - **Native C++ 4-SM H3 Video VAE (`QuantFuncMiniMaxH3VideoVAE`):**
   - Pass `vae_path=...` to `load_minimax_h3_pipeline(...)` or load directly via `QuantFuncMiniMaxH3VideoVAE.from_pretrained(..., backend="auto"|"native"|"python")` (env override: `QF_VAE_BACKEND`).
-  - Supports **24L Sol `INT8 ConvRot`** (`1.31×–6.24×` speedup, `52.47–54.83 dB` PSNR vs untiled same-architecture Python baseline, `124f 768×768`), **Native 36L `ViT3D` `INT8 ConvRot`** (`1.07×–1.33×` speedup, `52.72–55.75 dB` PSNR, `1.95×–2.15×` lower peak VRAM via default `16×16` tiling vs untiled same-architecture Python baseline), and FP16/BF16 with automatic PyTorch fallback and exact `unload_vram() -> 0 -> reload` (`max_abs=0.0`, `acceptance_merged_4sm`).
+  - Supports lightweight video VAE (`1.31×–6.24×` speedup, `52.47–54.83 dB` PSNR vs untiled same-architecture Python baseline, `124f 768×768`), standard video VAE (`1.07×–1.33×` speedup, `52.72–55.75 dB` PSNR, `1.95×–2.15×` lower peak VRAM vs untiled same-architecture Python baseline), and FP16/BF16 with automatic PyTorch fallback and exact `unload_vram() -> 0 -> reload` (`max_abs=0.0`).
 - **Keyframes, Reference Images & Audio Conditioning:** Always encode images via `encode_h3_image_latent(pipe, image_or_path, width, height)` (handles 24ch `latents_mean/std` and fails closed if VAE is missing). Never pass raw 3-channel RGB tensors to `set_av_conditions`. Supports `audio_ref_step_gating` and `--audio-cond-noise-aug` (`set_audio_cond_noise_aug`, `[0, 1]`).
 - **Flex Scheduler & LCM Sampler:**
   - `build_h3_flex_sigmas(steps, schedule="standard"|"two_stage_sharp", shift=12.0)` supports `6..10` steps (`6` steps with `--flex-6step`, `8` steps `3+5` with default two-stage).
   - Use `scheduler="lcm"` (`FlowMatchLCMScheduler`) when running Flex 6-step or `two_stage_sharp`.
-- **Two-stage Pure-Latent Neural Upscaler & Luma-Coring CAS:**
-  - `make_minimax_h3_two_stage_stages(variant="fl2va"|"ref2va", upscaler="neural"|"interp", upscaler_model_path=..., upscaler_sharpness=3, cas_strength=None, num_frames=124)` uses the LBH 2D v1 upscaler (`LBH-123-AI/Minimax_h3_latent_Upscaler`, fallback `nearest-exact` / `bislerp`, `canvas_multiple=32`) and runs post-decode Luma-Coring `apply_image_cas(strength=0.12)` for non-neural paths (`0.0` after neural upscaling; overridable via `QUANTFUNC_H3_CAS_STRENGTH`) while preserving `result.audio`.
+- **Two-stage Pure-Latent Neural Upscaler & Post-Decode Sharpening:**
+  - `make_minimax_h3_two_stage_stages(variant="fl2va"|"ref2va", upscaler="neural"|"interp", upscaler_model_path=..., upscaler_sharpness=3, cas_strength=None, num_frames=124)` uses the LBH 2D v1 upscaler (`LBH-123-AI/Minimax_h3_latent_Upscaler`, fallback `nearest-exact` / `bislerp`, `canvas_multiple=32`) and runs built-in post-decode sharpening via `apply_image_cas` for non-neural paths (disabled automatically after neural upscaling; overridable via `QUANTFUNC_H3_CAS_STRENGTH`) while preserving `result.audio`.
 - **Export:** `export_av_mp4(result.frames, audio=result.audio, output_path="out.mp4", fps=24.0, audio_sample_rate=32000)`.
 
 ### MiniMax-H3-Image (`PDD`, T2I & Image Editing, requires `Engine >= 0.0.25`)
 - **Zero API Key & Pure-Dense Default:** Uses `QuantFuncMiniMaxH3ImageTransformer2DModel` (`arch="minimax_h3_image"`, `min_engine_version="0.0.25"`) and `load_minimax_h3_image_pipeline(..., vae_path=..., scheduler="euler")` with `FlowMatchResMultistepScheduler(sampler_mode="euler", shift=1.0)`.
 - **PDD Schedule Interpolation:** `build_h3_image_sigmas(steps, pdd_sigmas=transformer.pdd_sigmas)` interpolates the checkpoint's PDD anchor grid (default `6` steps, `CFG=1.0`, `1024x1024`, also supporting `1/4/8/12/20` steps, `2048x2048`, and odd latent sizes such as `1008x1008`).
-- **Editing & Native Still-Frame Image VAE:** Pass single or multiple reference images (`image=...`) encoded via `encode_h3_image_latent`; decodes `T=1` outputs via `QuantFuncMiniMaxH3VideoVAE` supporting **MiniMax-H3-Image 24L `ViT2D` (`minimax_h3_image_vae_fp16.safetensors` / `image_2d`, `1024×1024`)** (`54.77–71.5 dB` PSNR, `−14.4%` to `−19.0%` peak VRAM vs Python across `SM120 −14.39%`, `SM89 −15.28%`, `SM86 −17.29%`, `SM75 −18.96%`, exact `unload_vram() -> 0 -> reload` `max_abs=0.0`) and separately **`PH3-Image` (`36L PH3-ViT` / `ph3_image`)** with native 4-SM C-API decode and automatic PyTorch fallback.
+- **Editing & Native Still-Frame Image VAE:** Pass single or multiple reference images (`image=...`) encoded via `encode_h3_image_latent`; decodes `T=1` outputs via `QuantFuncMiniMaxH3VideoVAE` supporting MiniMax-H3 image VAEs (`minimax_h3_image_vae_fp16.safetensors`, `1024×1024`, `54.77–71.5 dB` PSNR, `−14.4%` to `−19.0%` peak VRAM vs Python across `SM120 −14.39%`, `SM89 −15.28%`, `SM86 −17.29%`, `SM75 −18.96%`, exact `unload_vram() -> 0 -> reload` `max_abs=0.0`) with native 4-SM C-API decode and automatic PyTorch fallback.
 - **Audio/Mask Fail-Closed:** Strictly image-only — audio inputs, `keyframes`, `denoise_mask`, `control`, and `batch != 1` fail closed with `ValueError`.
 
 ### MOSS-Image (T2I & Multi-Format Editing, requires `Engine >= 0.0.25`)
@@ -71,7 +71,7 @@ quantfunc doctor --json    # inspect SDK version, GPU/engine status, auth, optio
   - Persistent construction defaults (`set_ref_latents_method(..., persistent=True)`, `set_rope_options(..., persistent=True)`) survive `reset_request_state()` across `ServingPipeline` requests.
 
 ### LTX-2.5 (`22B AV`, 24 kHz AV)
-- **R7 Clean Audio under `attention_backend="auto"`:** Engine `0.0.25` preserves `INT8` audio cross-attention under default `auto` (`i4xi8`), cutting `97f` speech cross-attention `xa rel_l2` vs FP16 reference by **`−65.6%` (SM89)**, **`−30.1%` (SM120)**, and **`−28.7%` (SM75)** compared to pre-R7 `auto` at **`−1.13%..+0.47%`** 121f latency parity across SM75–SM120.
+- **Clean Audio under `attention_backend="auto"`:** Engine `0.0.25` includes automatic speech-fidelity protection under default `auto` (`i4xi8`), reducing 97-frame speech distortion by **`65.6%` (SM89)**, **`30.1%` (SM120)**, and **`28.7%` (SM75)** at unchanged step latency across SM75–SM120.
 - **Deterministic Scheduler Guard:** `load_ltx25_pipeline(..., deterministic_scheduler=True)` invokes `ensure_deterministic_scheduler(pipe)` **after** `finalize_pipeline_load`, replacing stochastic schedulers (`LCM`/`DDPM`/`Ancestral`/`SDE`) while preserving `shift` and session hooks.
 - **Two-Stage & Frozen Audio Restoration:**
   - `make_ltx25_two_stage_stages(upscaler=LTX2NeuralLatentUpscaler(...), distilled=True|False, freeze_audio_in_stage2=True)` uses `LTX25_STAGE1_DISTILLED_SIGMAS` (8 steps when `distilled=True`, else 20 steps) and `LTX25_STAGE2_SIGMAS = (0.85, 0.725, 0.4219, 0.0)`, restoring Stage-1 audio before `audio_vae.decode` + `vocoder`.
@@ -100,9 +100,9 @@ quantfunc doctor --json    # inspect SDK version, GPU/engine status, auth, optio
   - CLI: `quantfunc convert-lora --in kohya.safetensors --out canonical.safetensors`
   - Preflight & Runtime (`1.8 ms`): `transformer.preflight_lora("style.safetensors")` checks family/trunk compatibility without crashing; `transformer.set_loras([("style.safetensors", 0.8)])` / `transformer.unload_loras()`.
 - **Universal 6 GB+ Streaming & LoRA Block-Streaming Offload (`Engine 0.0.25`):**
-  - `enable_offload(pipe, mode="low_vram")` + synchronous `qf_set_host_oom_reclaim_cb` (`torch.cuda.empty_cache()` outside allocator locks) + automatic `UserLoRABank` block-streaming offload for attached LoRAs on low-VRAM / constrained-budget GPUs (`max_abs=0.0` vs fused weights), preventing OOM across all 6 model families (`MiniMax-H3 INT8 + LoRA + 24L Sol Native VAE 124f` verified zero-OOM at `5.5 GiB` free VRAM on T4/A10G with `resident_after_unload_bytes=0`, plus `11/11` E2E on physical RTX 5060 Ti 8 GiB).
+  - `enable_offload(pipe, mode="low_vram")` + synchronous `qf_set_host_oom_reclaim_cb` (`torch.cuda.empty_cache()` outside allocator locks) + automatic block-streaming LoRA offload for attached LoRAs on low-VRAM / constrained-budget GPUs (`max_abs=0.0` vs fused weights), preventing OOM across all 6 model families (`MiniMax-H3 INT8 + LoRA + native video VAE 124f` verified zero-OOM at `5.5 GiB` free VRAM on T4/A10G with `resident_after_unload_bytes=0`, plus `11/11` E2E on physical RTX 5060 Ti 8 GiB).
 - **Cooperative Cancellation (`CancelledError` / `qf_set_cancel_cb`):**
-  - Register a callback via `quantfunc.native.set_cancel_callback(lib, lambda: should_stop)` (check availability via `has_cancel_callback_api(lib)`). Returning truthy/non-zero aborts active native C++ execution cleanly (`0.271 s` in Plan B A10G SM86 `768p` mid-step cancel smoke; `0.269 s` in earlier RC smoke) with `quantfunc.CancelledError` (`QF_ERR_CANCELLED`), while remaining 100% backward-compatible on 25/37-symbol engines (`returns False`).
+  - Register a callback via `quantfunc.native.set_cancel_callback(lib, lambda: should_stop)` (check availability via `has_cancel_callback_api(lib)`). Returning truthy/non-zero aborts active native C++ execution cleanly (`~0.27 s` abort latency at `768p`) with `quantfunc.CancelledError` (`QF_ERR_CANCELLED`), while remaining 100% backward-compatible on older engines (`returns False`).
 
 ---
 
@@ -129,7 +129,7 @@ quantfunc render --model minimax_h3 --model-id MiniMaxAI/MiniMax-H3 \
   --transformer-path h3.safetensors --vae-path h3vae.safetensors --prompt "..." --output out.mp4 \
   --resolution 768p --aspect-ratio 16:9 --two-stage \
   --upscaler neural --upscaler-sharpness 3 --two-stage-sharp \
-  --sampler lcm --cas-strength 0.12 --sol-profile fast --attention-backend int8
+  --sampler lcm --sol-profile fast --attention-backend int8
 
 quantfunc render --model minimax_h3_image --model-id MiniMaxAI/MiniMax-H3-Image \
   --transformer-path h3img.safetensors --vae-path h3vae.safetensors \

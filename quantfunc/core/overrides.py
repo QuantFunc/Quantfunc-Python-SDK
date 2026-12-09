@@ -146,7 +146,7 @@ class RuntimeOverrides:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> RuntimeOverrides:
-        """Parse a strict JSON mapping into ``RuntimeOverrides`` (supports ``fbcache`` / ``stepcache`` aliases)."""
+        """Parse a strict JSON mapping into ``RuntimeOverrides`` (supports legacy cache-key compatibility aliases)."""
         if not isinstance(data, Mapping):
             raise ValueError(f"RuntimeOverrides.from_dict requires a mapping, got {type(data).__name__}")
 

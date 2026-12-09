@@ -653,7 +653,7 @@ def load_minimax_h3_pipeline(
     """Load a MiniMax-H3 AV modular pipeline with a QuantFunc transformer and optional QuantFunc VAE.
 
     Pass ``vae_path`` to auto-detect and load a MiniMax-H3 video/image VAE
-    (24L Sol INT8 ConvRot, 36L INT8 ConvRot, or FP16/BF16) via
+    (INT8 ConvRot or FP16/BF16 video/image VAE) via
     ``QuantFuncMiniMaxH3VideoVAE.from_pretrained()``, or pass an already
     constructed VAE via ``vae=...``. Providing both raises ``ValueError``.
     """

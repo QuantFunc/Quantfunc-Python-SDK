@@ -6,7 +6,7 @@ We take the security of the QuantFunc Python SDK and its users seriously. All Py
 
 Please report security issues **privately** — do **not** open a public GitHub issue for a suspected vulnerability.
 
-- **Email:** `security@quantfunc.com`
+- **Email:** `quantfunc@myndeer.net`
 
 Please include:
 
@@ -27,7 +27,7 @@ Please include:
 
 - **Official / standard quantized checkpoints (`INT8 ConvRot`, `A8W4 ConvRot`, `SM120 NVFP4`, dense `BF16/FP16`):** Execute **100% offline** with zero network requests and no API key required.
 - **QuantFunc INT4 checkpoints:** Perform only a **one-time HTTPS metadata download on first load** and cache it locally; all subsequent loads and inference runs execute **100% offline** with zero background heartbeats and zero telemetry.
-- **Air-gapped / offline opt-out:** Bare `import quantfunc` performs zero network I/O; background engine update checks can be disabled completely with `QF_AUTO_UPDATE=0` or a `.dev_lib_lock` marker in `~/.cache/quantfunc/engine`.
+- **Air-gapped / offline opt-out:** Bare `import quantfunc` performs zero network I/O; background engine update checks can be disabled completely with `QF_AUTO_UPDATE=0`, `QF_NATIVE_SO_PATH`, or `auto_install=False`.
 - **Zero content collection:** Prompts, images, videos, audio, LoRA weights, and workflows are never transmitted remotely.
 
 ### API Key Handling
@@ -42,8 +42,15 @@ Please include:
 - Engine binaries are installed into a user-writable cache directory (`~/.cache/quantfunc/engine` or `QF_ENGINE_DIR`) and never written into `site-packages`.
 - All manifest and binary fetches require HTTPS (`https://`) with strict URL validation (rejecting non-HTTPS schemes, embedded credentials, query strings, fragments, and plaintext redirects).
 - Every downloaded artifact is verified against its published SHA-256 digest before atomic replacement.
-- On Linux and Windows, the loader verifies host library zero-CUDA-runtime imports (ELF `DT_NEEDED` / PE import tables), Linux `.qf_pair_id` pairing, PyTorch CUDA major version alignment, and `QF_KERNEL_PLUGIN_DIR` directory/file safety (rejecting symlinks and unsafe permissions on POSIX).
+- On Linux and Windows, the loader verifies host/kernel build pairing, PyTorch CUDA major version alignment (CUDA 12 or 13), and `QF_KERNEL_PLUGIN_DIR` directory/file safety (rejecting symlinks and unsafe permissions on POSIX).
 
 ## Safe Harbor
 
 Good-faith security research conducted in accordance with this policy—avoiding privacy violations, data destruction, and service disruption—is authorized.
+
+## Legal & Related Policies
+
+- **Publisher:** MYNDEER LLC (`quantfunc@myndeer.net`)
+- **Terms of Service:** https://www.quantfunc.com/terms
+- **Privacy Policy:** https://www.quantfunc.com/privacy
+- **Network & Offline Policy:** [`docs/NETWORK.md`](docs/NETWORK.md)

@@ -77,7 +77,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--cas-strength",
         type=float,
         default=None,
-        help="Post-decode CAS sharpening strength in [0, 1] (default: 0.12, or 0.0 after neural upscaling).",
+        help="Post-decode sharpening strength in [0, 1].",
     )
     parser.add_argument(
         "--sol-profile",

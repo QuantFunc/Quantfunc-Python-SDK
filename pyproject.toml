@@ -83,6 +83,7 @@ dev = [
 
 [project.urls]
 Homepage = "https://www.quantfunc.com/"
+Documentation = "https://www.quantfunc.com/docs/python-sdk"
 Repository = "https://github.com/QuantFunc/Quantfunc-Python-SDK"
 Issues = "https://github.com/QuantFunc/Quantfunc-Python-SDK/issues"
 HuggingFace = "https://huggingface.co/QuantFunc"

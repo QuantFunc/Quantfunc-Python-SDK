@@ -282,7 +282,7 @@ def test_cold_vram_queries_unload_validation_and_to_migration(
 def test_hot_migrate_device_concurrent_ensure_and_create_rollback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """R1 CR regression: hot migrate_device holds _lock across destroy+create and cleans up on failure."""
+    """Regression: hot migrate_device holds _lock across destroy+create and cleans up on failure."""
     monkeypatch.delenv("QF_VAE_BACKEND", raising=False)
     ckpt, _ = _build_synthetic_vae_checkpoint(
         tmp_path / "sol_migrate_conc.safetensors",

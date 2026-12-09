@@ -12,6 +12,9 @@
 
 <p align="center">
   🌐 <a href="https://www.quantfunc.com/">Website</a> &nbsp;|&nbsp;
+  📖 <a href="https://www.quantfunc.com/docs/python-sdk">Docs</a> &nbsp;|&nbsp;
+  🔬 <a href="https://www.quantfunc.com/methodology">Methodology</a> &nbsp;|&nbsp;
+  🧩 <a href="https://www.quantfunc.com/docs/comfyui">ComfyUI Plugin</a> &nbsp;|&nbsp;
   🤗 <a href="https://huggingface.co/QuantFunc">Hugging Face</a> &nbsp;|&nbsp;
   🤖 <a href="https://www.modelscope.cn/profile/QuantFunc">ModelScope</a> &nbsp;|&nbsp;
   💬 <a href="#wechat">WeChat (微信)</a> &nbsp;|&nbsp;
@@ -162,7 +165,7 @@ Same `640×640`, 73-frame, 4-step DiT benchmark (`diffusers 0.44.0.dev0` 33.12B 
 ### 3. 4-Platform Quantized GEMM (`17 / 17` Wins) & Attention (`48 / 48` Wins)
 
 > **Takeaway — Native Kernel Dominance Across Every Precision & Architecture:**
-> **17/17 GEMM wins** (`QuantFunc INT4 r128` **`1.30×–1.43×` / `1,008 TFLOPS`**, native SM120 `NVFP4` **`1.36×` / `1,421 TFLOPS`**) and **48/48 attention wins** (`i4` **`1,065 TFLOPS`**, `i4xi8` **`1.35×–1.55×` at `<= 0.98%` Rel-L2**, `i8` **`1.05×–1.24×` at `0.25%–0.71%` Rel-L2**).
+> **17/17 GEMM wins** (`QuantFunc INT4` **`1.30×–1.43×` / `1,008 TFLOPS`**, native SM120 `NVFP4` **`1.36×` / `1,421 TFLOPS`**) and **48/48 attention wins** (`i4` **`1,065 TFLOPS`**, `i4xi8` **`1.35×–1.55×` at `<= 0.98%` Rel-L2**, `i8` **`1.05×–1.24×` at `0.25%–0.71%` Rel-L2**).
 
 <p align="center">
   <img src="assets/fig_4sm_gemm_vs_comfyui.png" width="100%" alt="4-Platform Quantized GEMM Benchmark vs Stock ComfyUI">
@@ -173,7 +176,7 @@ Same `640×640`, 73-frame, 4-step DiT benchmark (`diffusers 0.44.0.dev0` 33.12B 
     <tr>
       <th align="left" width="185">GPU Platform</th>
       <th align="right" width="185">ComfyUI <code>INT8</code></th>
-      <th align="right" width="170"><b>QF <code>INT4 (r128)</code></b></th>
+      <th align="right" width="170"><b>QF <code>INT4</code></b></th>
       <th align="right" width="145">QF <code>INT8</code></th>
       <th align="right" width="170">QF <code>A8W4</code> <i>(Mix / Asym)</i></th>
       <th align="right" width="145">QF <code>NVFP4</code></th>
@@ -336,7 +339,7 @@ quantfunc doctor           # optional: `quantfunc auth set-key` (only for first-
 **Engine Auto-Installer & Cache Path:** `load_lib()` / `quantfunc install-engine` / `quantfunc update-engine` automatically download and SHA-256-verify the matching CUDA 12/13 engine release (`0.0.25` via `version.json` `sdk`/`sdk-12` keys) exclusively into a user-writable cache (never `site-packages`):
 - **Linux:** `~/.cache/quantfunc/engine/` (or `$XDG_CACHE_HOME/quantfunc/engine/`)
 - **Windows:** `%LOCALAPPDATA%\quantfunc\engine\`
-- **Overrides & Air-Gapped:** Set `QF_ENGINE_DIR=<dir>`, `QF_NATIVE_SO_PATH=<path>`, `auto_install=False`, `QF_AUTO_UPDATE=0`, or place `.dev_lib_lock`.
+- **Overrides & Air-Gapped:** Set `QF_ENGINE_DIR=<dir>`, `QF_NATIVE_SO_PATH=<path>`, `auto_install=False`, or `QF_AUTO_UPDATE=0`.
 
 **Requirements:** CUDA 12/13, `torch>=2.4`, NVIDIA SM75 / SM86 / SM89 / SM120 with **6 GB+ VRAM** (Linux or Windows).
 
@@ -424,12 +427,12 @@ quantfunc doctor           # optional: `quantfunc auth set-key` (only for first-
     <tr>
       <td align="left"><b>Engine auto-install / update</b></td>
       <td align="left">Optional (HTTPS + SHA-256)</td>
-      <td align="left">Zero I/O on <code>import quantfunc</code>; disable via <code>auto_install=False</code>, <code>QF_AUTO_UPDATE=0</code>, or <code>.dev_lib_lock</code>.</td>
+      <td align="left">Zero I/O on <code>import quantfunc</code>; disable via <code>auto_install=False</code>, <code>QF_AUTO_UPDATE=0</code>, or <code>QF_NATIVE_SO_PATH</code>.</td>
     </tr>
   </tbody>
 </table>
 
-Full network policy: [`docs/NETWORK.md`](docs/NETWORK.md) · SDK source: **Apache-2.0** ([`LICENSE`](LICENSE)) · Native engine: QuantFunc engine terms · Security: [`SECURITY.md`](SECURITY.md) · Agent skill: [`skills/quantfunc/SKILL.md`](skills/quantfunc/SKILL.md)
+Full network policy: [`docs/NETWORK.md`](docs/NETWORK.md) · SDK source: **Apache-2.0** ([`LICENSE`](LICENSE)) · Native engine: [QuantFunc Terms](https://www.quantfunc.com/terms) · [Privacy](https://www.quantfunc.com/privacy) · Security: [`SECURITY.md`](SECURITY.md) · Agent skill: [`skills/quantfunc/SKILL.md`](skills/quantfunc/SKILL.md)
 
 ---
 
@@ -461,7 +464,7 @@ Full bilingual release history: [`CHANGELOG.md`](CHANGELOG.md).
 
 ## Community
 
-[Website](https://www.quantfunc.com/) · [Hugging Face](https://huggingface.co/QuantFunc) · [ModelScope](https://www.modelscope.cn/profile/QuantFunc) · [Discord](https://discord.gg/jCp9TpFWcn) · [ComfyUI Plugin](https://github.com/QuantFunc/ComfyUI-QuantFunc)
+[Website](https://www.quantfunc.com/) · [Docs](https://www.quantfunc.com/docs/python-sdk) · [Methodology](https://www.quantfunc.com/methodology) · [ComfyUI Docs](https://www.quantfunc.com/docs/comfyui) · [Terms](https://www.quantfunc.com/terms) · [Privacy](https://www.quantfunc.com/privacy) · [Hugging Face](https://huggingface.co/QuantFunc) · [ModelScope](https://www.modelscope.cn/profile/QuantFunc) · [Discord](https://discord.gg/jCp9TpFWcn) · [ComfyUI Plugin](https://github.com/QuantFunc/ComfyUI-QuantFunc)
 
 <div align="center" id="wechat">
   <img src="https://raw.githubusercontent.com/QuantFunc/ComfyUI-QuantFunc/main/assets/WeChat.jpg" width="220" alt="WeChat Group">

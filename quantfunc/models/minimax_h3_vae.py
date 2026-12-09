@@ -1,4 +1,4 @@
-"""Standalone MiniMax-H3 video/image VAE (24L Sol & 36L ViT3D, INT8 ConvRot & dense).
+"""Standalone MiniMax-H3 video/image VAE (lightweight & standard architectures, INT8 ConvRot & dense).
 
 Follows the ``diffusers`` ``AutoencoderKLMiniMaxH3`` normalization contract:
 - ``encode(x)`` accepts ImageNet-normalized pixels and returns unnormalized posterior moments.
@@ -311,7 +311,7 @@ class DecoderOutput(OrderedDict):  # type: ignore[type-arg]
 class H3VAECheckpointInfo:
     """Validated structural and quantization summary probed from a MiniMax-H3 VAE checkpoint."""
 
-    arch: str  # "sol", "vit3d", "image_2d", or "ph3_image"
+    arch: str  # detected VAE architecture variant
     prefix: str  # "decoder." or ""
     block_prefix: str  # e.g. "decoder.blocks." or "decoder.transformer_blocks."
     num_layers: int
@@ -740,7 +740,7 @@ def detect_minimax_h3_vae_checkpoint(path: str | os.PathLike[str]) -> H3VAECheck
         vae_ratio_t = _DEFAULT_VAE_RATIO_T
 
     if arch == "sol" and vae_ratio_t != _DEFAULT_VAE_RATIO_T:
-        raise ValueError(f"24L Sol VAE requires vae_ratio_t={_DEFAULT_VAE_RATIO_T}, got {vae_ratio_t}")
+        raise ValueError(f"Lightweight video VAE requires vae_ratio_t={_DEFAULT_VAE_RATIO_T}, got {vae_ratio_t}")
     if vae_ratio_t not in (1, _DEFAULT_VAE_RATIO_T):
         raise ValueError(f"Unsupported vae_ratio_t={vae_ratio_t}; expected 1 or {_DEFAULT_VAE_RATIO_T}")
 
@@ -1212,7 +1212,7 @@ class EncoderFCN3D(nn.Module):
         return self.conv_out(h, pre_norm=self.norm_out)
 
 
-# ── Shared Transformer Block + 24L Sol & 36L ViT3D Decoder Cores ─────────────
+# ── Shared Transformer Block + Video/Image VAE Decoder Cores ─────────────────
 
 
 def _make_linear_layer(
@@ -1486,7 +1486,7 @@ def resolve_vae_compute_dtype(
 
 
 class _H3DecoderCore(nn.Module):
-    """Unified 24L Sol (shifted-window + global) and 36L ViT3D decoder backbone."""
+    """Unified lightweight (shifted-window + global) and standard full-attention VAE decoder backbone."""
 
     def __init__(
         self,
@@ -1706,7 +1706,7 @@ class _H3DecoderCore(nn.Module):
         ffn_chunk_rows_override: int | None = None,
         emit_t_len: int | None = None,
     ) -> torch.Tensor:
-        """Execute 24L Sol shifted-window + global transformer forward on latent subclip."""
+        """Execute lightweight shifted-window + global transformer forward on latent subclip."""
         b, _, t_len, h_len, w_len = z_sub.shape
         device = z_sub.device
         compute_dt = self.x_embedder.weight.dtype
@@ -1873,7 +1873,7 @@ class _H3DecoderCore(nn.Module):
         *,
         attention_mode: str,
     ) -> torch.Tensor:
-        """Execute 36L full-attention ViT3D forward on a single tile/clip batch."""
+        """Execute full-attention decoder forward on a single tile/clip batch."""
         b, _, t_len, h_len, w_len = z_clip.shape
         if self.arch in _IMAGE_VAE_ARCHES and t_len != 1:
             raise ValueError(f"{self.arch} decoder requires T=1, got T={t_len}")
@@ -2652,7 +2652,7 @@ def _try_load_native_vae_handle(
 
 
 class QuantFuncMiniMaxH3VideoVAE(_BaseModelMixin, _BaseConfigMixin):
-    """Unified MiniMax-H3 video/image VAE (24L Sol & 36L ViT3D, INT8 ConvRot & dense).
+    """Unified MiniMax-H3 video/image VAE (lightweight & standard architectures, INT8 ConvRot & dense).
 
     Strictly implements the ``diffusers`` ``AutoencoderKLMiniMaxH3`` contract:
     ``encode(x)`` consumes ImageNet-normalized inputs and emits unnormalized posterior moments;
@@ -3168,7 +3168,7 @@ class QuantFuncMiniMaxH3VideoVAE(_BaseModelMixin, _BaseConfigMixin):
             free_b, total_b, explicit_budget_bytes=self._vram_budget_bytes
         )
 
-    # ── 24L Sol decode with strictly monotonic OOM backoff ───────────────────
+    # ── Lightweight video VAE decode with strictly monotonic OOM backoff ──────
 
     def _decode_sol_subclip(
         self,
@@ -3324,7 +3324,7 @@ class QuantFuncMiniMaxH3VideoVAE(_BaseModelMixin, _BaseConfigMixin):
 
         return run_with_oom_backoff(initial_state, _run_state, _next_state, device=device)
 
-    # ── 36L ViT3D adaptive 2D+T batch decode + OOM backoff ───────────────────
+    # ── Standard video VAE adaptive 2D+T batch decode + OOM backoff ──────────
 
     def _decode_vit3d_direct(self, z_clip: torch.Tensor) -> torch.Tensor:
         z_pqc = self._apply_post_quant_conv(z_clip)
@@ -3348,7 +3348,7 @@ class QuantFuncMiniMaxH3VideoVAE(_BaseModelMixin, _BaseConfigMixin):
         overlap_min: int | None = None,
         force_tiling: bool | None = None,
     ) -> list[torch.Tensor]:
-        """Decode one or more uniform-shape 36L clips with adaptive 2D+T batching and OOM backoff."""
+        """Decode one or more uniform-shape clips with adaptive 2D+T batching and OOM backoff."""
         assert len(clips) > 0
         ref = clips[0]
         b, _, t_clip, h_lat, w_lat = ref.shape

@@ -407,7 +407,7 @@ def test_detect_and_forward_s2_s3_s6(tmp_path: Path) -> None:
     cos = F.cosine_similarity(out_s3.flatten(), out_s6_v2.flatten(), dim=0).item()
     assert cos > 0.995, f"Expected INT8 plain to align with dense reference, got cos={cos}"
 
-    # S4 & S5: 36L ViT3D INT8 ConvRot vs 36L FP16 dense detection + forward numerical parity
+    # S4 & S5: Standard video VAE INT8 ConvRot vs FP16 dense detection + forward numerical parity
     s4_ckpt, _ = _build_synthetic_vae_checkpoint(
         tmp_path / "s4_vit3d_int8.safetensors",
         arch="vit3d",
@@ -1199,7 +1199,7 @@ def test_frame_count_t1_and_nonfinite_reject(
             assert torch.allclose(out_sol, torch.full_like(out_sol, 0.77), atol=1e-5)
             assert torch.allclose(out_vit, torch.full_like(out_vit, 0.77), atol=1e-5)
 
-    # Verify T == 1 still-image decode repeats to full time_block=5 for BOTH 24L Sol & 36L ViT3D
+    # Verify T == 1 still-image decode repeats to full time_block=5 for BOTH lightweight & standard video VAEs
     # in BOTH decode() AND decode_tiled(), matching manual 5-latent repeat + first-valid-frame slice!
     sol_real_ckpt, _ = _build_synthetic_vae_checkpoint(
         tmp_path / "sol_t1_rep.safetensors",
@@ -1518,7 +1518,7 @@ def test_sol_oom_monotonic_and_ffn_chunk_parity(
     assert exc_info_during_release == []
 
 
-# ── U10: 36L 2D+T batch decode (t_batch > 1) parity, OOM backoff & overlap=0 ─
+# ── U10: Standard video VAE 2D+T batch decode (t_batch > 1) parity, OOM backoff & overlap=0 ─
 
 
 def test_36l_2d_t_batch_and_oom(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1567,7 +1567,7 @@ def test_36l_2d_t_batch_and_oom(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     assert (out_serial - out_oom).abs().max().item() < 1e-5
     assert 8 in seen_batches and 4 in seen_batches
 
-    # Zero-overlap decode_tiled (overlap == 0) on BOTH 36L and 24L Sol (no [:-0] empty slice!)
+    # Zero-overlap decode_tiled (overlap == 0) on BOTH standard and lightweight video VAEs (no [:-0] empty slice!)
     monkeypatch.setattr(vae, "_decode_vit3d_direct", real_direct)
     vae._t_batch_override = None
     vae._tile_batch_override = None
@@ -2178,7 +2178,7 @@ def test_phase2_load_minimax_h3_pipeline_vae_wiring(tmp_path: Path) -> None:
     dec_out = pipe_sol.vae.decode(torch.randn(1, 24, 1, 2, 2, dtype=torch.bfloat16))
     assert dec_out.sample.shape == (1, 3, 1, 32, 32) and torch.isfinite(dec_out.sample).all()
 
-    # (b) Positive: vae_path inherits torch_dtype when vae_dtype is None (36L INT8)
+    # (b) Positive: vae_path inherits torch_dtype when vae_dtype is None (standard INT8)
     pipe_36l = load_minimax_h3_pipeline(
         "MiniMaxAI/MiniMax-H3",
         transformer=xfm,

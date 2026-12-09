@@ -1,4 +1,4 @@
-"""Model-agnostic post-decode image/video filters (AMD FidelityFX 5-tap CAS)."""
+"""Model-agnostic post-decode image/video sharpening filters."""
 
 from __future__ import annotations
 
@@ -114,7 +114,7 @@ def _cas_chunk(
     orig_device: torch.device,
     orig_dtype: torch.dtype,
 ) -> torch.Tensor:
-    """Validate finiteness and run Rec.709 luma-only 5-tap cross FidelityFX CAS with smoothstep coring."""
+    """Validate finiteness and run chunked post-decode contrast-adaptive sharpening."""
     x = chunk.to(device=compute_dev, dtype=torch.float32, copy=True)
     if not bool(torch.isfinite(x).all()):
         raise ValueError("apply_image_cas: frames tensor contains NaN or Inf values.")
@@ -363,12 +363,10 @@ def apply_image_cas(
     chunk_frames: int = CAS_CHUNK_FRAMES,
     device: str | torch.device | None = None,
 ) -> Any:
-    """Apply chunked Rec.709 luma-only 5-tap cross FidelityFX CAS with smoothstep contrast coring.
+    """Apply chunked post-decode contrast-adaptive sharpening.
 
-    Computes Rec.709 luminance ``Y = 0.2126*R + 0.7152*G + 0.0722*B``, applies
-    replicate-padded cross CAS in luminance with smoothstep coring over
-    ``[0.02, 0.08]``, and adds ``gate * strength * (cas_y - Y)`` equally across RGB.
-    Preserves the input container and tensor layout across:
+    Enhances edge contrast while suppressing flat-region noise and preserving
+    color balance. Preserves the input container and tensor layout across:
     - 4D tensors ``[N, H, W, 3]`` and ``[N, 3, H, W]``
     - 5D tensors ``[B, T, H, W, 3]``, ``[B, T, 3, H, W]``, and ``[B, 3, T, H, W]``
     - ``Sequence[PIL.Image.Image]`` and nested ``Sequence[Sequence[PIL.Image.Image]]``
