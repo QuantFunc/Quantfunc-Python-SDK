@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import atexit
+import base64
+import binascii
 import ctypes
 import json
 import math
@@ -18,6 +20,7 @@ from typing import Any
 from .capi import (
     QF_ERR_INTERNAL,
     QF_ERR_INVALID_ARG,
+    QF_MAX_STEP_REFS,
     QF_OK,
     QF_UINT64_MAX,
     ColdNeed,
@@ -86,7 +89,7 @@ FORBIDDEN_CREATE_KEYS: frozenset[str] = frozenset(
     }
 )
 
-# Strict 25-key session options_json allowlist
+# Strict 28-key session options_json allowlist
 SESSION_OPTIONS_ALLOWLIST: frozenset[str] = frozenset(
     {
         "attention_backend",
@@ -114,6 +117,9 @@ SESSION_OPTIONS_ALLOWLIST: frozenset[str] = frozenset(
         "rope_options",
         "ref_latents_method",
         "context_attention_biases",
+        "text_keep_plan",
+        "step_ref_keep_masks",
+        "cond_select_schedule",
     }
 )
 
@@ -126,6 +132,24 @@ TRACK2_IMAGE_SESSION_KEYS: frozenset[str] = frozenset(
     }
 )
 MIN_ENGINE_VERSION_FOR_SESSION_KEYS: tuple[int, int, int] = (0, 0, 25)
+T16_COND_SELECT_SESSION_KEYS: frozenset[str] = frozenset(
+    {
+        "text_keep_plan",
+        "step_ref_keep_masks",
+        "cond_select_schedule",
+    }
+)
+MIN_ENGINE_VERSION_FOR_COND_SELECT: tuple[int, int, int] = (0, 0, 26)
+MAX_COND_KEEP_TOKENS: int = 262144
+MAX_TEXT_KEEP_TOKENS: int = 65536
+MAX_STEP_REF_MASK_TOKENS: int = 65536
+MAX_DENSE_TAIL_STEPS: int = 1024
+VALID_LORA_SCOPES: frozenset[str] = frozenset({"auto", "all", "ref_only", "ref_visual_only"})
+_TEXT_KEEP_PLAN_KEYS: frozenset[str] = frozenset({"orig_len", "keep_mask_b64", "already_compacted"})
+_STEP_REF_KEEP_MASK_KEYS: frozenset[str] = frozenset({"orig_tokens", "keep_mask_b64"})
+_COND_SELECT_SCHEDULE_KEYS: frozenset[str] = frozenset({"mode", "dense_tail_steps"})
+_COND_SELECT_SCHEDULE_MODES: frozenset[str] = frozenset({"static", "prefix_sparse_tail_full"})
+_MAX_COND_KEEP_B64_LEN: int = (((MAX_COND_KEEP_TOKENS + 7) // 8 + 2) // 3) * 4
 ROPE_OPTIONS_SUBKEY_ALLOWLIST: frozenset[str] = frozenset(
     {
         "scale_x",
@@ -399,6 +423,194 @@ def _preflight_track2_top_level_bounds(parsed: dict[str, Any]) -> None:
                 raise InvalidArgError(
                     f"session options_json.context_attention_biases.bias must be a list of 1..{MAX_CONTEXT_BIAS_LEN} numbers"
                 )
+    if "text_keep_plan" in parsed:
+        tkp = parsed["text_keep_plan"]
+        if not isinstance(tkp, dict) or len(tkp) > len(_TEXT_KEEP_PLAN_KEYS):
+            raise InvalidArgError(
+                f"session options_json.text_keep_plan must be an object with <= {len(_TEXT_KEEP_PLAN_KEYS)} keys"
+            )
+        b64 = tkp.get("keep_mask_b64")
+        if b64 is not None and (not isinstance(b64, str) or len(b64) > _MAX_COND_KEEP_B64_LEN):
+            raise InvalidArgError(
+                "session options_json.text_keep_plan.keep_mask_b64 must be a bounded base64 string"
+            )
+    if "step_ref_keep_masks" in parsed:
+        srkm = parsed["step_ref_keep_masks"]
+        if not isinstance(srkm, list) or not (1 <= len(srkm) <= QF_MAX_STEP_REFS):
+            raise InvalidArgError(
+                f"session options_json.step_ref_keep_masks must be a list of 1..{QF_MAX_STEP_REFS} entries"
+            )
+        for idx, item in enumerate(srkm):
+            if item is None:
+                continue
+            if not isinstance(item, dict) or set(item.keys()) != _STEP_REF_KEEP_MASK_KEYS:
+                raise InvalidArgError(
+                    f"session options_json.step_ref_keep_masks[{idx}] must be null or object with keys "
+                    "'orig_tokens' and 'keep_mask_b64'"
+                )
+            b64 = item.get("keep_mask_b64")
+            if not isinstance(b64, str) or len(b64) > _MAX_COND_KEEP_B64_LEN:
+                raise InvalidArgError(
+                    f"session options_json.step_ref_keep_masks[{idx}].keep_mask_b64 must be a bounded base64 string"
+                )
+    if "cond_select_schedule" in parsed:
+        cps = parsed["cond_select_schedule"]
+        if not isinstance(cps, dict) or len(cps) > len(_COND_SELECT_SCHEDULE_KEYS):
+            raise InvalidArgError(
+                f"session options_json.cond_select_schedule must be an object with <= {len(_COND_SELECT_SCHEDULE_KEYS)} keys"
+            )
+    if "av_conds" in parsed and isinstance(parsed["av_conds"], list):
+        for idx, item in enumerate(parsed["av_conds"]):
+            if isinstance(item, dict) and "keep_mask_b64" in item:
+                b64 = item["keep_mask_b64"]
+                if not isinstance(b64, str) or len(b64) > _MAX_COND_KEEP_B64_LEN:
+                    raise InvalidArgError(
+                        f"session options_json.av_conds[{idx}].keep_mask_b64 exceeds maximum length"
+                    )
+
+
+def _validate_b64_keep_mask_strict(
+    b64: Any,
+    orig_count: int | None,
+    *,
+    max_tokens: int,
+    field: str,
+) -> None:
+    if not isinstance(b64, str) or not b64:
+        raise InvalidArgError(f"{field} must be a non-empty base64 string")
+    max_raw = (max_tokens + 7) // 8
+    max_b64 = ((max_raw + 2) // 3) * 4
+    if orig_count is not None:
+        if isinstance(orig_count, bool) or not isinstance(orig_count, int) or not (1 <= orig_count <= max_tokens):
+            raise InvalidArgError(f"{field} token count must be an integer in [1, {max_tokens}], got {orig_count!r}")
+        raw_bytes = (orig_count + 7) // 8
+        exp_b64 = ((raw_bytes + 2) // 3) * 4
+        if len(b64) != exp_b64:
+            raise InvalidArgError(
+                f"{field} base64 length ({len(b64)}) != expected {exp_b64} for {orig_count} tokens"
+            )
+    else:
+        if len(b64) > max_b64 or (len(b64) % 4) != 0:
+            raise InvalidArgError(f"{field} has invalid base64 length ({len(b64)})")
+        raw_bytes = None
+    try:
+        raw = base64.b64decode(b64.encode("ascii"), validate=True)
+    except (UnicodeEncodeError, binascii.Error, ValueError) as exc:
+        raise InvalidArgError(f"{field} is not valid RFC 4648 base64: {exc}") from exc
+    if not raw or len(raw) > max_raw:
+        raise InvalidArgError(f"{field} decoded byte length ({len(raw)}) out of range [1, {max_raw}]")
+    if raw_bytes is not None and len(raw) != raw_bytes:
+        raise InvalidArgError(f"{field} decoded byte length ({len(raw)}) != expected {raw_bytes}")
+    if base64.b64encode(raw).decode("ascii") != b64:
+        raise InvalidArgError(f"{field} is not canonical RFC 4648 base64 (non-zero padding bits)")
+    if orig_count is not None:
+        rem = orig_count & 7
+        if rem != 0:
+            unused_mask = (~((1 << rem) - 1)) & 0xFF
+            if raw[-1] & unused_mask:
+                raise InvalidArgError(f"{field} has non-zero unused trailing bits")
+    if not any(raw):
+        raise InvalidArgError(f"{field} must retain at least 1 token (all-zero mask rejected)")
+
+
+def _validate_cond_select_session_options(parsed: Mapping[str, Any]) -> None:
+    if "av_conds" in parsed and isinstance(parsed["av_conds"], list):
+        for idx, item in enumerate(parsed["av_conds"]):
+            if not isinstance(item, dict) or "keep_mask_b64" not in item:
+                continue
+            if item.get("kind") == "audio":
+                raise InvalidArgError(
+                    f"session options_json.av_conds[{idx}] with kind='audio' cannot specify keep_mask_b64"
+                )
+            _validate_b64_keep_mask_strict(
+                item["keep_mask_b64"],
+                None,
+                max_tokens=MAX_COND_KEEP_TOKENS,
+                field=f"session options_json.av_conds[{idx}].keep_mask_b64",
+            )
+
+    if "text_keep_plan" in parsed:
+        tkp = parsed["text_keep_plan"]
+        if not isinstance(tkp, dict):
+            raise InvalidArgError("session options_json.text_keep_plan must be an object")
+        bad_keys = sorted(k for k in tkp if k not in _TEXT_KEEP_PLAN_KEYS)
+        if bad_keys:
+            raise InvalidArgError(
+                f"Unknown session options_json.text_keep_plan key(s): {', '.join(bad_keys)}"
+            )
+        if "orig_len" not in tkp or "keep_mask_b64" not in tkp:
+            raise InvalidArgError(
+                "session options_json.text_keep_plan requires 'orig_len' and 'keep_mask_b64'"
+            )
+        orig_len = tkp["orig_len"]
+        if isinstance(orig_len, bool) or not isinstance(orig_len, int) or not (1 <= orig_len <= MAX_TEXT_KEEP_TOKENS):
+            raise InvalidArgError(
+                f"session options_json.text_keep_plan.orig_len must be an integer in [1, {MAX_TEXT_KEEP_TOKENS}], got {orig_len!r}"
+            )
+        if "already_compacted" in tkp and not isinstance(tkp["already_compacted"], bool):
+            raise InvalidArgError(
+                "session options_json.text_keep_plan.already_compacted must be a boolean"
+            )
+        _validate_b64_keep_mask_strict(
+            tkp["keep_mask_b64"],
+            orig_len,
+            max_tokens=MAX_TEXT_KEEP_TOKENS,
+            field="session options_json.text_keep_plan.keep_mask_b64",
+        )
+
+    if "step_ref_keep_masks" in parsed:
+        srkm = parsed["step_ref_keep_masks"]
+        if not isinstance(srkm, list) or not (1 <= len(srkm) <= QF_MAX_STEP_REFS):
+            raise InvalidArgError(
+                f"session options_json.step_ref_keep_masks must be a list of 1..{QF_MAX_STEP_REFS} entries"
+            )
+        for idx, item in enumerate(srkm):
+            if item is None:
+                continue
+            if not isinstance(item, dict) or set(item.keys()) != _STEP_REF_KEEP_MASK_KEYS:
+                raise InvalidArgError(
+                    f"session options_json.step_ref_keep_masks[{idx}] must be null or object with exact keys "
+                    "'orig_tokens' and 'keep_mask_b64'"
+                )
+            orig_tok = item["orig_tokens"]
+            if (
+                isinstance(orig_tok, bool)
+                or not isinstance(orig_tok, int)
+                or not (1 <= orig_tok <= MAX_STEP_REF_MASK_TOKENS)
+            ):
+                raise InvalidArgError(
+                    f"session options_json.step_ref_keep_masks[{idx}].orig_tokens must be an integer in "
+                    f"[1, {MAX_STEP_REF_MASK_TOKENS}], got {orig_tok!r}"
+                )
+            _validate_b64_keep_mask_strict(
+                item["keep_mask_b64"],
+                orig_tok,
+                max_tokens=MAX_STEP_REF_MASK_TOKENS,
+                field=f"session options_json.step_ref_keep_masks[{idx}].keep_mask_b64",
+            )
+
+    if "cond_select_schedule" in parsed:
+        cps = parsed["cond_select_schedule"]
+        if not isinstance(cps, dict):
+            raise InvalidArgError("session options_json.cond_select_schedule must be an object")
+        bad_keys = sorted(k for k in cps if k not in _COND_SELECT_SCHEDULE_KEYS)
+        if bad_keys:
+            raise InvalidArgError(
+                f"Unknown session options_json.cond_select_schedule key(s): {', '.join(bad_keys)}"
+            )
+        mode = cps.get("mode")
+        if not isinstance(mode, str) or mode not in _COND_SELECT_SCHEDULE_MODES:
+            raise InvalidArgError(
+                f"session options_json.cond_select_schedule.mode must be one of "
+                f"{sorted(_COND_SELECT_SCHEDULE_MODES)}, got {mode!r}"
+            )
+        if "dense_tail_steps" in cps:
+            dts = cps["dense_tail_steps"]
+            if isinstance(dts, bool) or not isinstance(dts, int) or not (0 <= dts <= MAX_DENSE_TAIL_STEPS):
+                raise InvalidArgError(
+                    f"session options_json.cond_select_schedule.dense_tail_steps must be an integer in "
+                    f"[0, {MAX_DENSE_TAIL_STEPS}], got {dts!r}"
+                )
 
 
 def _to_finite_float32(value: Any, *, field: str) -> float:
@@ -531,7 +743,7 @@ def validate_create_config(
 def validate_session_options(
     options_json: Mapping[str, Any] | str | bytes | bytearray | None,
 ) -> bytes | None:
-    """Validate session ``options_json`` against the 25-key allowlist, 11 legacy rejections, size, and depth bounds."""
+    """Validate session ``options_json`` against the 28-key allowlist, 11 legacy rejections, size, and depth bounds."""
     if options_json is None:
         return None
     if isinstance(options_json, str | bytes | bytearray) and not options_json:
@@ -574,6 +786,7 @@ def validate_session_options(
         if bad_sparse:
             raise InvalidArgError(f"Unknown session options_json.sparse key(s): {', '.join(bad_sparse)}")
     _validate_track2_session_options(parsed)
+    _validate_cond_select_session_options(parsed)
     try:
         encoded = json.dumps(parsed, allow_nan=False, separators=(",", ":")).encode("utf-8")
     except (TypeError, ValueError) as exc:
@@ -673,20 +886,35 @@ def create_transformer(
 def _normalize_lora_payload(loras: Sequence[Any] | None) -> list[dict[str, Any]]:
     payload: list[dict[str, Any]] = []
     for item in loras or ():
+        scope: Any = "auto"
         if isinstance(item, Mapping):
             path = os.fspath(item["path"])
             scale = float(item.get("scale", 1.0))
+            if "scope" in item:
+                scope = item["scope"]
         elif hasattr(item, "path") and hasattr(item, "scale"):
             path = os.fspath(item.path)
             scale = float(item.scale)
+            scope = getattr(item, "scope", "auto")
         elif isinstance(item, tuple | list) and len(item) == 2:
             path = os.fspath(item[0])
             scale = float(item[1])
+        elif isinstance(item, tuple | list) and len(item) == 3:
+            path = os.fspath(item[0])
+            scale = float(item[1])
+            scope = item[2]
         else:
             raise TypeError(f"Unsupported LoRA entry specification: {item!r}")
         if not math.isfinite(scale):
             raise ValueError(f"LoRA scale must be finite, got {scale!r}")
-        payload.append({"path": path, "scale": scale})
+        if not isinstance(scope, str) or scope not in VALID_LORA_SCOPES:
+            raise InvalidArgError(
+                f"LoRA scope must be one of {sorted(VALID_LORA_SCOPES)}, got {scope!r}"
+            )
+        entry_dict: dict[str, Any] = {"path": path, "scale": scale}
+        if scope != "auto":
+            entry_dict["scope"] = scope
+        payload.append(entry_dict)
     return payload
 
 
@@ -803,6 +1031,16 @@ class QFEngineHandle:
         """Hot-swap the active LoRA stack via ``qf_xfm_set_loras`` (``[]`` clears)."""
         self._require_live("set_loras")
         payload = _normalize_lora_payload(loras)
+        eng_ver = getattr(self.lib, "_qf_engine_version", None)
+        if eng_ver is not None and tuple(int(x) for x in eng_ver) < MIN_ENGINE_VERSION_FOR_COND_SELECT:
+            scoped = [item["scope"] for item in payload if "scope" in item and item["scope"] != "auto"]
+            if scoped:
+                ver_str = ".".join(str(x) for x in eng_ver)
+                min_str = ".".join(str(x) for x in MIN_ENGINE_VERSION_FOR_COND_SELECT)
+                raise UnsupportedError(
+                    f"QuantFunc native engine {ver_str} does not support explicit LoRA scope "
+                    f"{scoped!r} (requires >= {min_str}); run `quantfunc update-engine`."
+                )
         serialized = json.dumps(payload, allow_nan=False, separators=(",", ":"))
         st = self.lib.qf_xfm_set_loras(self.xfm, serialized.encode("utf-8"))
         raise_for_status(st, context="qf_xfm_set_loras", detail=last_err(self.lib))
@@ -870,16 +1108,33 @@ class QFEngineHandle:
         encoded_opts = validate_session_options(options_dict)
         if encoded_opts is not None:
             eng_ver = getattr(self.lib, "_qf_engine_version", None)
-            if eng_ver is not None and tuple(int(x) for x in eng_ver) < MIN_ENGINE_VERSION_FOR_SESSION_KEYS:
-                opts_obj = json.loads(encoded_opts.decode("utf-8"))
-                used_track2 = sorted(k for k in TRACK2_IMAGE_SESSION_KEYS if k in opts_obj)
-                if used_track2:
-                    ver_str = ".".join(str(x) for x in eng_ver)
-                    min_str = ".".join(str(x) for x in MIN_ENGINE_VERSION_FOR_SESSION_KEYS)
-                    raise UnsupportedError(
-                        f"QuantFunc native engine {ver_str} does not support session option(s) "
-                        f"{', '.join(used_track2)} (requires >= {min_str}); run `quantfunc update-engine`."
-                    )
+            if eng_ver is not None:
+                parsed_ver = tuple(int(x) for x in eng_ver)
+                if parsed_ver < MIN_ENGINE_VERSION_FOR_SESSION_KEYS:
+                    opts_obj = json.loads(encoded_opts.decode("utf-8"))
+                    used_track2 = sorted(k for k in TRACK2_IMAGE_SESSION_KEYS if k in opts_obj)
+                    if used_track2:
+                        ver_str = ".".join(str(x) for x in eng_ver)
+                        min_str = ".".join(str(x) for x in MIN_ENGINE_VERSION_FOR_SESSION_KEYS)
+                        raise UnsupportedError(
+                            f"QuantFunc native engine {ver_str} does not support session option(s) "
+                            f"{', '.join(used_track2)} (requires >= {min_str}); run `quantfunc update-engine`."
+                        )
+                if parsed_ver < MIN_ENGINE_VERSION_FOR_COND_SELECT:
+                    opts_obj = json.loads(encoded_opts.decode("utf-8"))
+                    used_cp = sorted(k for k in T16_COND_SELECT_SESSION_KEYS if k in opts_obj)
+                    av_conds = opts_obj.get("av_conds")
+                    if isinstance(av_conds, list) and any(
+                        isinstance(entry, dict) and "keep_mask_b64" in entry for entry in av_conds
+                    ):
+                        used_cp.append("av_conds.keep_mask_b64")
+                    if used_cp:
+                        ver_str = ".".join(str(x) for x in eng_ver)
+                        min_str = ".".join(str(x) for x in MIN_ENGINE_VERSION_FOR_COND_SELECT)
+                        raise UnsupportedError(
+                            f"QuantFunc native engine {ver_str} does not support condition selection session option(s) "
+                            f"{', '.join(used_cp)} (requires >= {min_str}); run `quantfunc update-engine`."
+                        )
         bpx = QFSessionBeginParams()
         ctypes.memset(ctypes.byref(bpx), 0, ctypes.sizeof(bpx))
         bpx.struct_size = ctypes.sizeof(QFSessionBeginParams)
@@ -1116,6 +1371,13 @@ __all__ = [
     "SESSION_OPTIONS_ALLOWLIST",
     "TRACK2_IMAGE_SESSION_KEYS",
     "MIN_ENGINE_VERSION_FOR_SESSION_KEYS",
+    "T16_COND_SELECT_SESSION_KEYS",
+    "MIN_ENGINE_VERSION_FOR_COND_SELECT",
+    "MAX_COND_KEEP_TOKENS",
+    "MAX_TEXT_KEEP_TOKENS",
+    "MAX_STEP_REF_MASK_TOKENS",
+    "MAX_DENSE_TAIL_STEPS",
+    "VALID_LORA_SCOPES",
     "ROPE_OPTIONS_SUBKEY_ALLOWLIST",
     "REF_LATENTS_METHODS",
     "MIN_SAMPLE_SIGMAS_LEN",

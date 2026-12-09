@@ -142,7 +142,55 @@ _DIFFUSERS_TE_RE = re.compile(r"text_encoder(_\d+)?\.")
 _PEFT_ADAPTER_RE = re.compile(r"(.+)\.(lora_A|lora_B|lora_down|lora_up)\.(?!weight$)[^.]+\.weight$")
 
 
-_LORA_ITEM_ALLOWED_KEYS: frozenset[str] = frozenset({"path", "name", "scale"})
+_LORA_ITEM_ALLOWED_KEYS: frozenset[str] = frozenset({"path", "name", "scale", "scope"})
+VALID_LORA_SCOPES: tuple[str, ...] = ("auto", "all", "ref_only", "ref_visual_only")
+_EXPLICIT_METADATA_SCOPES: frozenset[str] = frozenset({"all", "ref_only", "ref_visual_only"})
+_STRICT_FLOAT_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
+
+
+def parse_metadata_lora_alpha(meta: Mapping[str, str]) -> float | None:
+    """Strictly parse optional ``__metadata__['lora_alpha']`` as a finite positive float32."""
+    raw = meta.get("lora_alpha")
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not _STRICT_FLOAT_RE.fullmatch(raw):
+        raise ValueError(f"Invalid __metadata__['lora_alpha'] value: {raw!r}")
+    try:
+        val = float(raw)
+        f32 = struct.unpack("<f", struct.pack("<f", val))[0]
+    except (ValueError, OverflowError, struct.error) as exc:
+        raise ValueError(f"Out-of-range __metadata__['lora_alpha'] value: {raw!r}") from exc
+    if not math.isfinite(val) or not math.isfinite(f32) or f32 <= 0.0:
+        raise ValueError(f"__metadata__['lora_alpha'] must be finite and > 0, got {raw!r}")
+    return float(f32)
+
+
+def detect_lora_metadata_scope(meta: Mapping[str, str]) -> str:
+    """Resolve effective token scope from safetensors ``__metadata__``."""
+    explicit = meta.get("qf_lora_token_scope")
+    if explicit is not None and explicit != "":
+        if not isinstance(explicit, str) or explicit not in _EXPLICIT_METADATA_SCOPES:
+            raise ValueError(
+                f"Unsupported __metadata__['qf_lora_token_scope']={explicit!r}; "
+                f"expected one of {sorted(_EXPLICIT_METADATA_SCOPES)}"
+            )
+        return explicit
+    if meta.get("gazer") == "codec":
+        return "ref_visual_only"
+    return "all"
+
+
+def inspect_lora_metadata(path: str | os.PathLike[str]) -> dict[str, Any]:
+    """Read only a LoRA safetensors header and return resolved scope, alpha, and codec flag."""
+    path_str = os.fspath(path)
+    hdr = _read_safetensors_header(path_str)
+    meta = _validate_header_metadata(hdr.get("__metadata__"), path_str)
+    return {
+        "scope": detect_lora_metadata_scope(meta),
+        "lora_alpha": parse_metadata_lora_alpha(meta),
+        "is_codec_ref": meta.get("gazer") == "codec",
+        "metadata": dict(meta),
+    }
 
 
 def _is_policy_unset(value: Any) -> bool:
@@ -198,6 +246,7 @@ class LoRAEntry:
 
     path: str
     scale: float = 1.0
+    scope: str = "auto"
 
     def __post_init__(self) -> None:
         if not isinstance(self.path, str) or not self.path.strip():
@@ -212,12 +261,17 @@ class LoRAEntry:
         if sc == 0.0:
             sc = 0.0
         object.__setattr__(self, "scale", sc)
+        if not isinstance(self.scope, str) or self.scope not in VALID_LORA_SCOPES:
+            raise ValueError(
+                f"LoRAEntry.scope must be one of {VALID_LORA_SCOPES}, got {self.scope!r}"
+            )
 
 
 def normalize_lora_entries(
     entries: Sequence[
         LoRAEntry
         | tuple[str | os.PathLike[str], float]
+        | tuple[str | os.PathLike[str], float, str]
         | list[Any]
         | Mapping[str, Any]
         | str
@@ -238,7 +292,7 @@ def normalize_lora_entries(
             out.append(item)
         elif isinstance(item, str | os.PathLike):
             path_str = _require_nonempty_path_str(item, "LoRA path")
-            out.append(LoRAEntry(path=path_str, scale=1.0))
+            out.append(LoRAEntry(path=path_str, scale=1.0, scope="auto"))
         elif isinstance(item, Mapping):
             unknown: list[str] = []
             for k in item:
@@ -261,17 +315,23 @@ def normalize_lora_entries(
             chosen = p_str if p_str is not None else n_str
             assert chosen is not None
             raw_scale = item["scale"] if "scale" in item else 1.0
-            out.append(LoRAEntry(path=chosen, scale=raw_scale))
+            raw_scope = item["scope"] if "scope" in item else "auto"
+            out.append(LoRAEntry(path=chosen, scale=raw_scale, scope=raw_scope))
         elif isinstance(item, tuple | list):
-            if len(item) != 2:
+            if len(item) == 2:
+                path_str = _require_nonempty_path_str(item[0], "LoRA path")
+                out.append(LoRAEntry(path=path_str, scale=item[1], scope="auto"))
+            elif len(item) == 3:
+                path_str = _require_nonempty_path_str(item[0], "LoRA path")
+                out.append(LoRAEntry(path=path_str, scale=item[1], scope=item[2]))
+            else:
                 raise ValueError(
-                    f"LoRA tuple/list entry must have length 2 (path, scale), got length {len(item)}"
+                    f"LoRA tuple/list entry must have length 2 (path, scale) or 3 (path, scale, scope), "
+                    f"got length {len(item)}"
                 )
-            path_str = _require_nonempty_path_str(item[0], "LoRA path")
-            out.append(LoRAEntry(path=path_str, scale=item[1]))
         else:
             raise ValueError(
-                f"Unsupported LoRA specification {item!r}; expected LoRAEntry, path, (path, scale), or mapping"
+                f"Unsupported LoRA specification {item!r}; expected LoRAEntry, path, (path, scale[, scope]), or mapping"
             )
     return out
 
@@ -867,10 +927,12 @@ class LoRAManager:
         self._compatibility_policy: LoRACompatibilityPolicy | None = compatibility_policy
 
         self._active_loras: list[LoRAEntry] = []
-        self._bound_stack_sig: tuple[tuple[str, int, int, int, float], ...] | None = ()
+        self._resolved_lora_scopes: tuple[str, ...] = ()
+        self._bound_stack_sig: tuple[tuple[str, int, int, int, float, str], ...] | None = ()
         self._bound_model_sig: str = ""
         self._bound_prepared_sig: str = "[]"
         self._prepared_cache: dict[tuple[str, int, int, int, str], str] = {}
+        self._prepared_meta_cache: dict[tuple[str, int, int, int, str], dict[str, Any]] = {}
 
     @property
     def cache_dir(self) -> str:
@@ -879,6 +941,10 @@ class LoRAManager:
     @property
     def active_loras(self) -> tuple[LoRAEntry, ...]:
         return tuple(self._active_loras)
+
+    @property
+    def resolved_lora_scopes(self) -> tuple[str, ...]:
+        return self._resolved_lora_scopes
 
     @property
     def lora_registry(self) -> dict[str, str] | None:
@@ -948,6 +1014,11 @@ class LoRAManager:
     ) -> str:
         hdr = _read_safetensors_header(abs_path)
         meta = _validate_header_metadata(hdr.get("__metadata__"), abs_path)
+        detected_scope = detect_lora_metadata_scope(meta)
+        parse_metadata_lora_alpha(meta)
+        meta_summary = {
+            "scope": detected_scope,
+        }
         eff_policy = compatibility_policy if compatibility_policy is not None else self._compatibility_policy
         if eff_policy is not None:
             preflight_lora_compatibility(raw_label, policy=eff_policy, metadata=meta)
@@ -962,6 +1033,10 @@ class LoRAManager:
         if fmt == "unknown":
             raise ValueError(f"Could not detect LoRA format in {raw_label!r}")
 
+        eff_model = os.path.realpath(model_path) if model_path else ""
+        file_key = (abs_path, st.st_mtime_ns, st.st_size, st.st_ino, eff_model)
+        self._prepared_meta_cache[file_key] = meta_summary
+
         if not _needs_conversion(keys, fmt):
             conv, bfl = _convert_keys(keys, fmt)
             why = _check_refusal(conv, meta if isinstance(meta, dict) else {}, bfl)
@@ -969,7 +1044,6 @@ class LoRAManager:
                 raise ValueError(f"Refusing LoRA {raw_label!r}: {why}")
             return abs_path
 
-        eff_model = os.path.realpath(model_path) if model_path else ""
         cache_key = hashlib.sha256(
             f"{abs_path}|{st.st_size}|{st.st_mtime_ns}|{st.st_ino}|{eff_model}".encode()
         ).hexdigest()[:24]
@@ -1033,7 +1107,7 @@ class LoRAManager:
         eff_model_real = os.path.realpath(os.path.expanduser(eff_model_raw)) if eff_model_raw else ""
 
         resolved_items: list[tuple[LoRAEntry, str, os.stat_result]] = []
-        sig_parts: list[tuple[str, int, int, int, float]] = []
+        sig_parts: list[tuple[str, int, int, int, float, str]] = []
         for entry in normalized:
             real_path = resolve_lora_path(
                 entry.path,
@@ -1048,7 +1122,9 @@ class LoRAManager:
             if not stat.S_ISREG(st.st_mode):
                 raise FileNotFoundError(f"LoRA path is not a regular file: {entry.path!r}")
             resolved_items.append((entry, real_path, st))
-            sig_parts.append((real_path, st.st_mtime_ns, st.st_size, st.st_ino, float(entry.scale)))
+            sig_parts.append(
+                (real_path, st.st_mtime_ns, st.st_size, st.st_ino, float(entry.scale), entry.scope)
+            )
 
         candidate_sig = tuple(sig_parts)
         handle_sig = getattr(self._handle, "applied_lora_sig", self._bound_prepared_sig)
@@ -1062,6 +1138,7 @@ class LoRAManager:
             return list(self._active_loras)
 
         prepared: list[dict[str, Any]] = []
+        resolved_scopes: list[str] = []
         for entry, real_path, st in resolved_items:
             file_key = (real_path, st.st_mtime_ns, st.st_size, st.st_ino, eff_model_real)
             cached_ready = None if force else self._prepared_cache.get(file_key)
@@ -1082,8 +1159,24 @@ class LoRAManager:
                 ]
                 for sk in stale_keys:
                     self._prepared_cache.pop(sk, None)
+                    self._prepared_meta_cache.pop(sk, None)
                 self._prepared_cache[file_key] = ready_path
-            prepared.append({"path": ready_path, "scale": float(entry.scale)})
+
+            meta_info = self._prepared_meta_cache.get(file_key)
+            if meta_info is None:
+                meta_info = {"scope": inspect_lora_metadata(real_path)["scope"]}
+                self._prepared_meta_cache[file_key] = meta_info
+            meta_scope = str(meta_info.get("scope", "all"))
+            item_payload: dict[str, Any] = {"path": ready_path, "scale": float(entry.scale)}
+            if entry.scope != "auto":
+                effective_scope = entry.scope
+                item_payload["scope"] = effective_scope
+            else:
+                effective_scope = meta_scope
+                if effective_scope != "all":
+                    item_payload["scope"] = effective_scope
+            resolved_scopes.append(effective_scope)
+            prepared.append(item_payload)
 
         self._invoke_before_rebind()
         prepared_sig = json.dumps(prepared, allow_nan=False, separators=(",", ":"))
@@ -1094,6 +1187,7 @@ class LoRAManager:
             raise
 
         self._active_loras = list(normalized)
+        self._resolved_lora_scopes = tuple(resolved_scopes)
         self._bound_stack_sig = candidate_sig
         self._bound_model_sig = eff_model_real
         self._bound_prepared_sig = getattr(self._handle, "applied_lora_sig", prepared_sig)
@@ -1104,6 +1198,7 @@ class LoRAManager:
         path: str | os.PathLike[str],
         scale: float = 1.0,
         *,
+        scope: str = "auto",
         model_path: str | os.PathLike[str] | None = None,
         lora_registry: Mapping[str, str | os.PathLike[str]] | None = None,
         allowed_lora_roots: Sequence[str | os.PathLike[str]] | None = None,
@@ -1114,7 +1209,7 @@ class LoRAManager:
         """Hot-load a single LoRA adapter."""
         path_str = _require_nonempty_path_str(path, "LoRA path")
         return self.set_loras(
-            [LoRAEntry(path=path_str, scale=scale)],
+            [LoRAEntry(path=path_str, scale=scale, scope=scope)],
             model_path=model_path,
             lora_registry=lora_registry,
             allowed_lora_roots=allowed_lora_roots,
@@ -1159,17 +1254,22 @@ class LoRAManager:
             self._bound_stack_sig = None
             raise
         self._active_loras = []
+        self._resolved_lora_scopes = ()
         self._bound_stack_sig = ()
         self._bound_model_sig = ""
         self._bound_prepared_sig = getattr(self._handle, "applied_lora_sig", "[]")
 
 
 __all__ = [
+    "VALID_LORA_SCOPES",
     "LoRAEntry",
     "LoRATrunkMismatchRule",
     "LoRACompatibilityPolicy",
     "normalize_lora_entries",
     "resolve_lora_path",
+    "parse_metadata_lora_alpha",
+    "detect_lora_metadata_scope",
+    "inspect_lora_metadata",
     "preflight_lora_compatibility",
     "detect_lora_format",
     "unsupported_lora_kind",

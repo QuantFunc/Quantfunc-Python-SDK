@@ -706,9 +706,17 @@ def test_pe_guard_windows_dll_dir_dlinfo_and_log_level(
 def test_allowlists_legacy_rejection_and_json_bounds(fake_qf_lib: FakeQFLib) -> None:
     assert len(handle.CREATE_CONFIG_ALLOWLIST) == 12
     assert len(handle.FORBIDDEN_CREATE_KEYS) == 25
-    assert len(handle.SESSION_OPTIONS_ALLOWLIST) == 25
+    assert len(handle.SESSION_OPTIONS_ALLOWLIST) == 28
     assert handle.TRACK2_IMAGE_SESSION_KEYS.issubset(handle.SESSION_OPTIONS_ALLOWLIST)
-    assert len(handle.SESSION_OPTIONS_ALLOWLIST - handle.TRACK2_IMAGE_SESSION_KEYS) == 21
+    assert handle.T16_COND_SELECT_SESSION_KEYS.issubset(handle.SESSION_OPTIONS_ALLOWLIST)
+    assert (
+        len(
+            handle.SESSION_OPTIONS_ALLOWLIST
+            - handle.TRACK2_IMAGE_SESSION_KEYS
+            - handle.T16_COND_SELECT_SESSION_KEYS
+        )
+        == 21
+    )
     assert len(handle.REJECTED_LEGACY_OPTION_KEYS) == 11
     assert WIRE_QUALITY_RATIO_KEY in handle.FORBIDDEN_CREATE_KEYS
     assert WIRE_QUALITY_RATIO_KEY in handle.SESSION_OPTIONS_ALLOWLIST

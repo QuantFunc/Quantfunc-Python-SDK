@@ -1,0 +1,975 @@
+"""Clean-room host-side condition mask providers and parallel execution helpers.
+
+L1 model-agnostic module: zero top-level NumPy/PyTorch imports (all array/tensor
+backends are lazily imported inside methods), zero model-specific names, and zero
+external media binaries.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
+from functools import lru_cache
+from typing import Any
+
+from .cond_select import (
+    MAX_COND_KEEP_TOKENS,
+    NATIVE_MB_ALGO_VERSION,
+    ConditionKeepPlan,
+    ConditionMaskProvider,
+    ConditionSelectConfig,
+    CondKeepEntry,
+    rescale_thresholds,
+    unpack_keep_mask_b64,
+)
+
+_DEFAULT_PRIORITY_DROP_RATIO: float = 0.70
+_IMAGE_RESIDUAL_SHORT_SIDE: int = 1024
+_MB_SIZE: int = 16
+_DCT_SIZE: int = 8
+_MB_PIXELS: float = float(_MB_SIZE * _MB_SIZE)
+
+# BT.601 luma coefficients (standard ITU-R BT.601-7 RGB -> Y).
+_BT601_R: float = 0.299
+_BT601_G: float = 0.587
+_BT601_B: float = 0.114
+
+# Coarse-to-fine block matching search offsets.
+_COARSE_OFFSETS_HALF: tuple[int, ...] = (-6, -4, -2, 0, 2, 4, 6)
+_HALF_REFINE_OFFSETS: tuple[tuple[int, int], ...] = (
+    (0, 0),
+    (-1, 0),
+    (1, 0),
+    (0, -1),
+    (0, 1),
+    (-1, -1),
+    (-1, 1),
+    (1, -1),
+    (1, 1),
+)
+_DIAMOND_LARGE: tuple[tuple[int, int], ...] = (
+    (0, 0),
+    (-2, 0),
+    (2, 0),
+    (0, -2),
+    (0, 2),
+    (-1, -1),
+    (-1, 1),
+    (1, -1),
+    (1, 1),
+)
+_DIAMOND_SMALL: tuple[tuple[int, int], ...] = (
+    (0, 0),
+    (-1, 0),
+    (1, 0),
+    (0, -1),
+    (0, 1),
+)
+
+
+def _import_numpy() -> Any:
+    import numpy as np
+
+    return np
+
+
+@lru_cache(maxsize=2)
+def _dct8_matrix() -> Any:
+    """Construct the orthonormal 8x8 Type-II DCT basis matrix (float32)."""
+    np = _import_numpy()
+    n = _DCT_SIZE
+    c = np.zeros((n, n), dtype=np.float32)
+    for u in range(n):
+        alpha = math.sqrt(1.0 / n) if u == 0 else math.sqrt(2.0 / n)
+        for x in range(n):
+            c[u, x] = alpha * math.cos(math.pi * (2.0 * x + 1.0) * u / (2.0 * n))
+    return c
+
+
+def _to_numpy_array(data: Any, *, name: str = "input") -> Any:
+    """Convert a PyTorch tensor, NumPy array, or nested Python sequence to an ndarray (lazy numpy import)."""
+    np = _import_numpy()
+    raw = data
+    if hasattr(raw, "detach") and callable(raw.detach):
+        raw = raw.detach()
+    if hasattr(raw, "cpu") and callable(raw.cpu):
+        raw = raw.cpu()
+    if hasattr(raw, "numpy") and callable(raw.numpy):
+        # Handle bfloat16 tensors gracefully without importing torch directly.
+        dtype_str = str(getattr(raw, "dtype", ""))
+        if "bfloat16" in dtype_str and hasattr(raw, "float") and callable(raw.float):
+            raw = raw.float()
+        arr = raw.numpy()
+    else:
+        arr = np.asarray(raw)
+    if arr.ndim == 0 or arr.size == 0:
+        raise ValueError(f"{name} must be non-empty, got shape {tuple(arr.shape)}")
+    return arr
+
+
+def _extract_luma_frames(pixels: Any, *, is_video: bool) -> tuple[Any, int, int]:
+    """Normalize image/video pixels into float32 BT.601 luma ``[T, H, W]`` in ``[0.0, 255.0]``."""
+    np = _import_numpy()
+    arr = _to_numpy_array(pixels, name="pixels")
+    if arr.dtype == np.bool_:
+        raise ValueError("pixels must be numeric (uint8 or floating-point), not bool")
+
+    # Normalize layout to [T, H, W, C] where C in {1, 3, 4} (RGBA drops alpha channel to RGB).
+    valid_ch = (1, 3, 4)
+    if not is_video:
+        if arr.ndim == 2:
+            frames = arr[None, :, :, None]
+        elif arr.ndim == 3:
+            if arr.shape[0] in valid_ch and arr.shape[-1] not in valid_ch:
+                frames = np.transpose(arr, (1, 2, 0))[None, :, :, :]
+            elif arr.shape[-1] in valid_ch:
+                frames = arr[None, :, :, :]
+            elif arr.shape[0] in valid_ch:
+                frames = np.transpose(arr, (1, 2, 0))[None, :, :, :]
+            else:
+                raise ValueError(f"Unsupported 3D image shape {tuple(arr.shape)}")
+        elif arr.ndim == 4:
+            if arr.shape[0] != 1:
+                raise ValueError(f"Single image expects batch=1, got shape {tuple(arr.shape)}")
+            inner = arr[0]
+            if inner.shape[0] in valid_ch and inner.shape[-1] not in valid_ch:
+                frames = np.transpose(inner, (1, 2, 0))[None, :, :, :]
+            elif inner.shape[-1] in valid_ch:
+                frames = inner[None, :, :, :]
+            elif inner.shape[0] in valid_ch:
+                frames = np.transpose(inner, (1, 2, 0))[None, :, :, :]
+            else:
+                raise ValueError(f"Unsupported 4D image shape {tuple(arr.shape)}")
+        elif arr.ndim == 5:
+            if arr.shape[0] != 1:
+                raise ValueError(f"Single 5D image expects batch=1, got shape {tuple(arr.shape)}")
+            # [1, C, 1, H, W] or [1, 1, H, W, C]
+            if arr.shape[1] in valid_ch and arr.shape[2] == 1:
+                frames = np.transpose(arr[0], (1, 2, 3, 0))
+            elif arr.shape[1] == 1 and arr.shape[-1] in valid_ch:
+                frames = arr[0]
+            else:
+                raise ValueError(f"Unsupported 5D image shape {tuple(arr.shape)}")
+        else:
+            raise ValueError(f"Image pixels must be 2D..5D, got {arr.ndim}D")
+    else:
+        if arr.ndim == 3:
+            # [T, H, W] grayscale video
+            frames = arr[:, :, :, None]
+        elif arr.ndim == 4:
+            # [T, H, W, C] or [T, C, H, W] or [C, T, H, W]
+            if arr.shape[-1] in valid_ch:
+                frames = arr
+            elif arr.shape[1] in valid_ch:
+                frames = np.transpose(arr, (0, 2, 3, 1))
+            elif arr.shape[0] in valid_ch:
+                frames = np.transpose(arr, (1, 2, 3, 0))
+            else:
+                raise ValueError(f"Unsupported 4D video shape {tuple(arr.shape)}")
+        elif arr.ndim == 5:
+            if arr.shape[0] != 1:
+                raise ValueError(f"Single 5D video expects batch=1, got shape {tuple(arr.shape)}")
+            inner = arr[0]
+            # [C, T, H, W] or [T, C, H, W] or [T, H, W, C]
+            if inner.shape[-1] in valid_ch:
+                frames = inner
+            elif inner.shape[0] in valid_ch and inner.shape[1] not in valid_ch:
+                frames = np.transpose(inner, (1, 2, 3, 0))
+            elif inner.shape[1] in valid_ch and inner.shape[0] not in valid_ch:
+                frames = np.transpose(inner, (0, 2, 3, 1))
+            elif inner.shape[0] in valid_ch:
+                frames = np.transpose(inner, (1, 2, 3, 0))
+            else:
+                raise ValueError(f"Unsupported 5D video shape {tuple(arr.shape)}")
+        else:
+            raise ValueError(f"Video pixels must be 3D..5D, got {arr.ndim}D")
+
+    if int(frames.shape[-1]) == 4:
+        frames = frames[..., :3]
+
+    if frames.dtype == np.uint8:
+        f32 = frames.astype(np.float32, copy=False)
+    elif np.issubdtype(frames.dtype, np.floating):
+        f32 = frames.astype(np.float32, copy=False)
+        if not bool(np.isfinite(f32).all()):
+            raise ValueError("pixels contain NaN or Inf values")
+        min_v = float(f32.min())
+        max_v = float(f32.max())
+        if min_v < -1e-4:
+            f32 = np.clip((f32 + 1.0) * 0.5, 0.0, 1.0) * 255.0
+        elif max_v <= 1.0 + 1e-4:
+            f32 = np.clip(f32, 0.0, 1.0) * 255.0
+        else:
+            f32 = np.clip(f32, 0.0, 255.0)
+    elif np.issubdtype(frames.dtype, np.integer):
+        f32 = np.clip(frames.astype(np.float32), 0.0, 255.0)
+    else:
+        raise ValueError(f"Unsupported pixels dtype {frames.dtype}")
+
+    orig_h = int(f32.shape[1])
+    orig_w = int(f32.shape[2])
+    if orig_h <= 0 or orig_w <= 0:
+        raise ValueError(f"pixels spatial dimensions must be positive, got {(orig_h, orig_w)}")
+
+    if int(f32.shape[-1]) == 3:
+        luma = (
+            _BT601_R * f32[..., 0]
+            + _BT601_G * f32[..., 1]
+            + _BT601_B * f32[..., 2]
+        ).astype(np.float32, copy=False)
+    else:
+        luma = f32[..., 0].astype(np.float32, copy=False)
+    return np.ascontiguousarray(luma), orig_h, orig_w
+
+
+def _pad_luma_for_grid(luma: Any, h_tok: int, w_tok: int) -> Any:
+    """Reflect-pad luma frames ``[T, H, W]`` to a clean multiple of 16x16 macroblocks."""
+    np = _import_numpy()
+    _, h, w = luma.shape
+    target_h = ((h + _MB_SIZE - 1) // _MB_SIZE) * _MB_SIZE
+    target_w = ((w + _MB_SIZE - 1) // _MB_SIZE) * _MB_SIZE
+    # When token grid aligns with 2x2 macroblocks (32px/token), pad cleanly to 2*tok*16.
+    if h_tok * 2 * _MB_SIZE >= h and (h_tok * 2 * _MB_SIZE - h) < 2 * _MB_SIZE:
+        target_h = h_tok * 2 * _MB_SIZE
+    if w_tok * 2 * _MB_SIZE >= w and (w_tok * 2 * _MB_SIZE - w) < 2 * _MB_SIZE:
+        target_w = w_tok * 2 * _MB_SIZE
+
+    pad_h = max(0, target_h - h)
+    pad_w = max(0, target_w - w)
+    if pad_h == 0 and pad_w == 0:
+        return luma
+    mode_h = "reflect" if (h > 1 and pad_h < h) else "edge"
+    mode_w = "reflect" if (w > 1 and pad_w < w) else "edge"
+    out = luma
+    if pad_h > 0:
+        out = np.pad(out, ((0, 0), (0, pad_h), (0, 0)), mode=mode_h)
+    if pad_w > 0:
+        out = np.pad(out, ((0, 0), (0, 0), (0, pad_w)), mode=mode_w)
+    return np.ascontiguousarray(out)
+
+
+def _dct_deadzone_energy(residual_blocks: Any, deadzone: float) -> tuple[Any, Any]:
+    """Compute per-16x16 macroblock coded residual energy and dead-zone skip flags via 2D 8x8 DCT.
+
+    Parameters
+    ----------
+    residual_blocks:
+        Array of shape ``[mb_h, mb_w, 16, 16]`` (float32 pixel-domain residuals).
+    deadzone:
+        Non-negative transform-domain dead-zone threshold. Coefficients with
+        ``|D| <= deadzone`` are quantized to zero; macroblocks whose coefficients
+        all fall inside the dead-zone are marked ``skip = 1`` with zero energy.
+    """
+    np = _import_numpy()
+    mb_h, mb_w = int(residual_blocks.shape[0]), int(residual_blocks.shape[1])
+    # Partition each 16x16 macroblock into 2x2 sub-blocks of 8x8.
+    sub = residual_blocks.reshape(mb_h, mb_w, 2, _DCT_SIZE, 2, _DCT_SIZE).transpose(0, 1, 2, 4, 3, 5)
+    c = _dct8_matrix()
+    # Forward 2D orthonormal DCT: D = C @ B @ C^T
+    coeff = np.matmul(np.matmul(c, sub), c.T)
+    if deadzone > 0.0:
+        kept_mask = np.abs(coeff) > float(deadzone)
+        coeff_q = np.where(kept_mask, coeff, 0.0)
+        any_coded = kept_mask.any(axis=(2, 3, 4, 5))
+        skip = (~any_coded).astype(np.uint8)
+    else:
+        coeff_q = coeff
+        skip = np.zeros((mb_h, mb_w), dtype=np.uint8)
+
+    # Inverse 2D orthonormal DCT back to pixel luma units (exact Parseval scale).
+    recon = np.matmul(np.matmul(c.T, coeff_q), c)
+    res_sum = np.abs(recon).sum(axis=(2, 3, 4, 5), dtype=np.float64).astype(np.float32)
+    res_sum = np.where(skip == 0, res_sum, np.float32(0.0))
+    return res_sum, skip
+
+
+def _compute_intra_macroblock_signals(frame: Any, deadzone: float) -> tuple[Any, Any]:
+    """Compute 16x16 Intra DC/H/V/Planar minimum-SAD residual followed by 8x8 DCT dead-zone energy."""
+    np = _import_numpy()
+    h, w = int(frame.shape[0]), int(frame.shape[1])
+    mb_h = h // _MB_SIZE
+    mb_w = w // _MB_SIZE
+    blocks = frame.reshape(mb_h, _MB_SIZE, mb_w, _MB_SIZE).transpose(0, 2, 1, 3)
+
+    # Causal top and left 1-pixel borders for Intra_16x16 prediction modes.
+    top_border = np.empty((mb_h, mb_w, 1, _MB_SIZE), dtype=np.float32)
+    left_border = np.empty((mb_h, mb_w, _MB_SIZE, 1), dtype=np.float32)
+
+    if mb_h > 1:
+        top_border[1:, :, 0, :] = blocks[:-1, :, -1, :]
+    top_border[0, :, 0, :] = blocks[0, :, 0, :].mean(axis=-1, keepdims=True)
+
+    if mb_w > 1:
+        left_border[:, 1:, :, 0] = blocks[:, :-1, :, -1]
+    left_border[:, 0, :, 0] = blocks[:, 0, :, 0].mean(axis=-1, keepdims=True)
+
+    # DC predictor from available causal border pixels (top-left falls back to block mean).
+    top_mean = top_border.mean(axis=-1, keepdims=True)
+    left_mean = left_border.mean(axis=-2, keepdims=True)
+    dc_val = 0.5 * (top_mean + left_mean)
+    if mb_h > 0:
+        dc_val[0, :, :, :] = left_mean[0, :, :, :]
+    if mb_w > 0:
+        dc_val[:, 0, :, :] = top_mean[:, 0, :, :]
+    dc_val[0, 0, :, :] = blocks[0, 0].mean()
+
+    pred_dc = np.broadcast_to(dc_val, blocks.shape)
+    pred_v = np.broadcast_to(top_border, blocks.shape)
+    pred_h = np.broadcast_to(left_border, blocks.shape)
+    pred_planar = 0.5 * (pred_v + pred_h)
+
+    res_dc = blocks - pred_dc
+    res_v = blocks - pred_v
+    res_h = blocks - pred_h
+    res_p = blocks - pred_planar
+
+    sad_dc = np.abs(res_dc).sum(axis=(-2, -1))
+    sad_v = np.abs(res_v).sum(axis=(-2, -1))
+    sad_h = np.abs(res_h).sum(axis=(-2, -1))
+    sad_p = np.abs(res_p).sum(axis=(-2, -1))
+
+    # Disable border modes where causal border is absent.
+    inf_val = np.float32(1e30)
+    sad_v[0, :] = inf_val
+    sad_h[:, 0] = inf_val
+    sad_p[0, :] = inf_val
+    sad_p[:, 0] = inf_val
+
+    sads = np.stack([sad_dc, sad_v, sad_h, sad_p], axis=0)
+    best_mode = np.argmin(sads, axis=0)
+    all_res = np.stack([res_dc, res_v, res_h, res_p], axis=0)
+    iy, ix = np.ogrid[:mb_h, :mb_w]
+    best_res = all_res[best_mode, iy, ix]
+
+    return _dct_deadzone_energy(best_res, deadzone)
+
+
+def _extract_shifted_blocks(
+    ref_padded: Any,
+    pad: int,
+    dy: Any,
+    dx: Any,
+    mb_h: int,
+    mb_w: int,
+    block_size: int,
+) -> Any:
+    """Gather ``[mb_h, mb_w, block_size, block_size]`` shifted reference blocks via vectorized indexing."""
+    np = _import_numpy()
+    base_y = (np.arange(mb_h, dtype=np.int32) * block_size + pad)[:, None] + dy
+    base_x = (np.arange(mb_w, dtype=np.int32) * block_size + pad)[None, :] + dx
+    offs = np.arange(block_size, dtype=np.int32)
+    yy = base_y[:, :, None, None] + offs[None, None, :, None]
+    xx = base_x[:, :, None, None] + offs[None, None, None, :]
+    return ref_padded[yy, xx]
+
+
+def _compute_inter_macroblock_signals(
+    cur_frame: Any,
+    ref_frame: Any,
+    *,
+    skip_sad: float,
+    intra_deadzone: float,
+) -> tuple[Any, Any, Any]:
+    """Compute P-frame 16x16 zero-MV SKIP, 2x coarse + +-2px diamond motion search, and residual energy."""
+    np = _import_numpy()
+    h, w = int(cur_frame.shape[0]), int(cur_frame.shape[1])
+    mb_h = h // _MB_SIZE
+    mb_w = w // _MB_SIZE
+
+    cur_blocks = cur_frame.reshape(mb_h, _MB_SIZE, mb_w, _MB_SIZE).transpose(0, 2, 1, 3)
+    ref_blocks0 = ref_frame.reshape(mb_h, _MB_SIZE, mb_w, _MB_SIZE).transpose(0, 2, 1, 3)
+
+    # Zero-MV SKIP check (forces motion and residual strictly to 0 for static macroblocks).
+    diff0 = np.abs(cur_blocks - ref_blocks0)
+    sad0 = diff0.sum(axis=(-2, -1), dtype=np.float64).astype(np.float32)
+    mad0 = sad0 / np.float32(_MB_PIXELS)
+    zero_skip = mad0 <= float(skip_sad)
+
+    if bool(zero_skip.all()):
+        zeros_f = np.zeros((mb_h, mb_w), dtype=np.float32)
+        ones_u8 = np.ones((mb_h, mb_w), dtype=np.uint8)
+        return zeros_f, zeros_f.copy(), ones_u8
+
+    # Stage 1 & 2: 2x average-pooled coarse block matching (8x8 blocks at half resolution).
+    half_h = h // 2
+    half_w = w // 2
+    half_bs = _MB_SIZE // 2
+    cur_half = cur_frame.reshape(half_h, 2, half_w, 2).mean(axis=(1, 3))
+    ref_half = ref_frame.reshape(half_h, 2, half_w, 2).mean(axis=(1, 3))
+    cur_half_blocks = cur_half.reshape(mb_h, half_bs, mb_w, half_bs).transpose(0, 2, 1, 3)
+
+    pad_half = max(abs(o) for o in _COARSE_OFFSETS_HALF) + 2
+    ref_half_pad = np.pad(ref_half, ((pad_half, pad_half), (pad_half, pad_half)), mode="edge")
+
+    best_cost = np.full((mb_h, mb_w), np.float32(1e30), dtype=np.float32)
+    best_dy_h = np.zeros((mb_h, mb_w), dtype=np.int32)
+    best_dx_h = np.zeros((mb_h, mb_w), dtype=np.int32)
+
+    for sy in _COARSE_OFFSETS_HALF:
+        for sx in _COARSE_OFFSETS_HALF:
+            cand = ref_half_pad[
+                pad_half + sy : pad_half + sy + half_h,
+                pad_half + sx : pad_half + sx + half_w,
+            ].reshape(mb_h, half_bs, mb_w, half_bs).transpose(0, 2, 1, 3)
+            # Tiny deterministic preference for smaller MV magnitude on exact ties.
+            mv_bias = np.float32(1e-3 * (sy * sy + sx * sx))
+            cost = np.abs(cur_half_blocks - cand).sum(axis=(-2, -1)) + mv_bias
+            better = cost < best_cost
+            best_cost = np.where(better, cost, best_cost)
+            best_dy_h = np.where(better, sy, best_dy_h)
+            best_dx_h = np.where(better, sx, best_dx_h)
+
+    # Half-res +-1 refinement around coarse winner.
+    base_dy_h = best_dy_h.copy()
+    base_dx_h = best_dx_h.copy()
+    for oy, ox in _HALF_REFINE_OFFSETS:
+        if oy == 0 and ox == 0:
+            continue
+        dy_c = base_dy_h + oy
+        dx_c = base_dx_h + ox
+        cand = _extract_shifted_blocks(ref_half_pad, pad_half, dy_c, dx_c, mb_h, mb_w, half_bs)
+        mv_bias = (dy_c * dy_c + dx_c * dx_c).astype(np.float32) * np.float32(1e-3)
+        cost = np.abs(cur_half_blocks - cand).sum(axis=(-2, -1)) + mv_bias
+        better = cost < best_cost
+        best_cost = np.where(better, cost, best_cost)
+        best_dy_h = np.where(better, dy_c, best_dy_h)
+        best_dx_h = np.where(better, dx_c, best_dx_h)
+
+    # Stage 3: Full-resolution +-2px diamond refinement.
+    pad_full = (pad_half + 1) * 2 + 4
+    ref_full_pad = np.pad(ref_frame, ((pad_full, pad_full), (pad_full, pad_full)), mode="edge")
+
+    best_dy = best_dy_h * 2
+    best_dx = best_dx_h * 2
+    best_full_cost = np.full((mb_h, mb_w), np.float32(1e30), dtype=np.float32)
+
+    for diamond in (_DIAMOND_LARGE, _DIAMOND_SMALL):
+        seed_dy = best_dy.copy()
+        seed_dx = best_dx.copy()
+        for oy, ox in diamond:
+            dy_c = seed_dy + oy
+            dx_c = seed_dx + ox
+            cand = _extract_shifted_blocks(ref_full_pad, pad_full, dy_c, dx_c, mb_h, mb_w, _MB_SIZE)
+            mv_bias = (dy_c * dy_c + dx_c * dx_c).astype(np.float32) * np.float32(1e-3)
+            cost = np.abs(cur_blocks - cand).sum(axis=(-2, -1)) + mv_bias
+            better = cost < best_full_cost
+            best_full_cost = np.where(better, cost, best_full_cost)
+            best_dy = np.where(better, dy_c, best_dy)
+            best_dx = np.where(better, dx_c, best_dx)
+
+    # Guarantee zero-MV wins whenever it is at least as good as the best searched candidate.
+    zero_better = sad0 <= best_full_cost
+    best_dy = np.where(zero_better | zero_skip, 0, best_dy)
+    best_dx = np.where(zero_better | zero_skip, 0, best_dx)
+
+    best_ref = _extract_shifted_blocks(ref_full_pad, pad_full, best_dy, best_dx, mb_h, mb_w, _MB_SIZE)
+    res_inter = cur_blocks - best_ref
+    res_sum, dct_skip = _dct_deadzone_energy(res_inter, intra_deadzone)
+
+    motion_sq = (best_dy.astype(np.float32) ** 2 + best_dx.astype(np.float32) ** 2)
+    # A P-frame macroblock is skipped iff zero-MV SKIP triggered or both MV and coded residual are zero.
+    skip = (zero_skip | ((motion_sq == 0.0) & (dct_skip != 0))).astype(np.uint8)
+    motion_sq = np.where(skip == 0, motion_sq, np.float32(0.0))
+    res_sum = np.where(skip == 0, res_sum, np.float32(0.0))
+    return motion_sq, res_sum, skip
+
+
+def _build_frame_groups(
+    num_frames: int,
+    t_tok: int,
+    temporal_grid: tuple[int, int | None] | None,
+) -> list[list[int]]:
+    """Map pixel frame indices ``0..num_frames-1`` into ``t_tok`` temporal token groups."""
+    if t_tok <= 0 or num_frames <= 0:
+        raise ValueError(f"num_frames ({num_frames}) and t_tok ({t_tok}) must be positive")
+    if temporal_grid is not None:
+        stride, clip_len = temporal_grid
+        if isinstance(stride, bool) or not isinstance(stride, int) or stride <= 0:
+            raise ValueError(f"temporal_grid stride must be positive int, got {stride!r}")
+        if clip_len is not None and (isinstance(clip_len, bool) or not isinstance(clip_len, int) or clip_len <= 0):
+            raise ValueError(f"temporal_grid clip_len must be positive int or None, got {clip_len!r}")
+        groups: list[list[int]] = []
+        pos = 0
+        while pos < num_frames:
+            clip_end = min(num_frames, pos + clip_len) if clip_len is not None else num_frames
+            groups.append([pos])
+            cur = pos + 1
+            while cur < clip_end:
+                nxt = min(clip_end, cur + stride)
+                groups.append(list(range(cur, nxt)))
+                cur = nxt
+            pos = clip_end
+        if len(groups) == t_tok:
+            return groups
+        # When VAE clip padding/token-drop yields a different latent temporal count
+        # (e.g. 17f->2, 25f->7, 49f->12), fall through to deterministic proportional mapping.
+
+    if t_tok == 1:
+        return [list(range(num_frames))]
+    if num_frames == t_tok:
+        return [[t] for t in range(num_frames)]
+    if num_frames == 1 + 4 * (t_tok - 1):
+        out = [[0]]
+        for k in range(t_tok - 1):
+            start = 1 + 4 * k
+            out.append(list(range(start, start + 4)))
+        return out
+    # General proportional partitioning ensuring every group is non-empty.
+    if num_frames < t_tok:
+        return [[min(num_frames - 1, (i * num_frames) // t_tok)] for i in range(t_tok)]
+    out_gen: list[list[int]] = []
+    for i in range(t_tok):
+        s = (i * num_frames) // t_tok
+        e = ((i + 1) * num_frames) // t_tok
+        out_gen.append(list(range(s, max(s + 1, e))))
+    return out_gen
+
+
+def _aggregate_macroblocks_to_tokens(
+    motion_sq: Any,
+    res_sum: Any,
+    skip: Any,
+    *,
+    orig_grid: tuple[int, int, int],
+    frame_groups: Sequence[Sequence[int]],
+) -> tuple[Any, Any]:
+    """Aggregate ``[T, mb_h, mb_w]`` macroblock signals into ``[T_tok, H_tok, W_tok]`` token ``(M, R)``."""
+    np = _import_numpy()
+    t_tok, h_tok, w_tok = orig_grid
+    _, mb_h, mb_w = motion_sq.shape
+
+    coded = (skip == 0).astype(np.float32)
+    m_coded = motion_sq * coded
+    r_coded = res_sum * coded
+
+    # Spatial reduction: fast vectorized path for exact 2x2 or 1x1 macroblock-per-token grids.
+    if mb_h == 2 * h_tok and mb_w == 2 * w_tok:
+        m_sp = m_coded.reshape(motion_sq.shape[0], h_tok, 2, w_tok, 2).max(axis=(2, 4))
+        r_sp = r_coded.reshape(res_sum.shape[0], h_tok, 2, w_tok, 2).sum(axis=(2, 4)) / np.float32(
+            4.0 * _MB_PIXELS
+        )
+    elif mb_h == h_tok and mb_w == w_tok:
+        m_sp = m_coded
+        r_sp = r_coded / np.float32(_MB_PIXELS)
+    else:
+        t_len = int(motion_sq.shape[0])
+        m_sp = np.zeros((t_len, h_tok, w_tok), dtype=np.float32)
+        r_sp = np.zeros((t_len, h_tok, w_tok), dtype=np.float32)
+        for ty in range(h_tok):
+            y0 = (ty * mb_h) // h_tok
+            y1 = max(y0 + 1, ((ty + 1) * mb_h) // h_tok)
+            for tx in range(w_tok):
+                x0 = (tx * mb_w) // w_tok
+                x1 = max(x0 + 1, ((tx + 1) * mb_w) // w_tok)
+                area_px = float((y1 - y0) * (x1 - x0)) * _MB_PIXELS
+                m_sp[:, ty, tx] = m_coded[:, y0:y1, x0:x1].max(axis=(1, 2))
+                r_sp[:, ty, tx] = r_coded[:, y0:y1, x0:x1].sum(axis=(1, 2)) / np.float32(area_px)
+
+    tok_m = np.zeros((t_tok, h_tok, w_tok), dtype=np.float32)
+    tok_r = np.zeros((t_tok, h_tok, w_tok), dtype=np.float32)
+    for g_idx, f_idxs in enumerate(frame_groups):
+        idx_arr = list(f_idxs)
+        tok_m[g_idx] = np.sqrt(np.maximum(0.0, m_sp[idx_arr].max(axis=0)))
+        tok_r[g_idx] = r_sp[idx_arr].max(axis=0)
+    return tok_m, tok_r
+
+
+def _percentile_ranks(values_1d: Any) -> Any:
+    """Compute deterministic mid-rank percentiles in ``[0.0, 1.0]`` for a 1D float array."""
+    np = _import_numpy()
+    n = int(values_1d.shape[0])
+    if n <= 1:
+        return np.ones((n,), dtype=np.float64) if n == 1 else np.zeros((0,), dtype=np.float64)
+    if float(values_1d.max()) == float(values_1d.min()):
+        return np.zeros((n,), dtype=np.float64)
+    order = np.argsort(values_1d, kind="mergesort")
+    sorted_v = values_1d[order]
+    ranks = np.empty((n,), dtype=np.float64)
+    i = 0
+    while i < n:
+        j = i + 1
+        while j < n and sorted_v[j] == sorted_v[i]:
+            j += 1
+        avg_rank = 0.5 * float(i + j - 1)
+        ranks[order[i:j]] = avg_rank
+        i = j
+    return ranks / float(n - 1)
+
+
+def _select_keep_mask_1d(
+    m_flat: Any,
+    r_flat: Any,
+    *,
+    tau_m: float,
+    tau_r: float,
+    config: ConditionSelectConfig,
+) -> Any:
+    """Apply threshold / priority / hybrid token selection with deterministic tie-breaking."""
+    np = _import_numpy()
+    n = int(r_flat.shape[0])
+    min_keep = min(n, int(config.min_keep_tokens))
+    idx = np.arange(n, dtype=np.int64)
+
+    keep_thresh = (m_flat >= float(tau_m)) | (r_flat > float(tau_r))
+    if int(keep_thresh.sum()) < min_keep:
+        # Deterministic top-up by (-R, -M, index).
+        thresh_order = np.lexsort((idx, -m_flat.astype(np.float64), -r_flat.astype(np.float64)))
+        keep_thresh = keep_thresh.copy()
+        for pos in thresh_order:
+            if not keep_thresh[pos]:
+                keep_thresh[pos] = True
+                if int(keep_thresh.sum()) >= min_keep:
+                    break
+
+    if config.mode == "threshold":
+        return keep_thresh
+
+    # Priority score E_i = rank(R_i) * (1 + lambda * rank(M_i)), with pure-motion tie-break.
+    r_bar = _percentile_ranks(r_flat.astype(np.float64))
+    m_bar = _percentile_ranks(m_flat.astype(np.float64))
+    score = r_bar * (1.0 + float(config.priority_lambda) * m_bar) + 1e-6 * m_bar
+
+    eff_drop = config.effective_drop_ratio
+    if eff_drop is None:
+        eff_drop = _DEFAULT_PRIORITY_DROP_RATIO
+    target_k = max(min_keep, min(n, int(round((1.0 - eff_drop) * n))))
+
+    # Deterministic tie-break: (-E, -R, -M, index).
+    order = np.lexsort((idx, -m_flat.astype(np.float64), -r_flat.astype(np.float64), -score))
+    keep_prio = np.zeros((n,), dtype=bool)
+    keep_prio[order[:target_k]] = True
+
+    if config.mode == "priority":
+        return keep_prio
+
+    # Hybrid ("max" drop): prefer whichever branch keeps fewer tokens (both satisfy >= min_keep).
+    if int(keep_thresh.sum()) <= target_k:
+        return keep_thresh
+    return keep_prio
+
+
+class NativeMacroblockProvider:
+    """Clean-room NumPy 16x16 macroblock + 8x8 DCT + coarse-to-fine motion condition mask provider."""
+
+    name: str = "native_mb"
+    algo_version: int = NATIVE_MB_ALGO_VERSION
+
+    def _compute_signals(
+        self,
+        luma_padded: Any,
+        *,
+        is_video: bool,
+        config: ConditionSelectConfig,
+    ) -> tuple[Any, Any, Any]:
+        np = _import_numpy()
+        t_len, h_pad, w_pad = luma_padded.shape
+        mb_h = h_pad // _MB_SIZE
+        mb_w = w_pad // _MB_SIZE
+
+        motion_sq = np.zeros((t_len, mb_h, mb_w), dtype=np.float32)
+        res_sum = np.zeros((t_len, mb_h, mb_w), dtype=np.float32)
+        skip = np.zeros((t_len, mb_h, mb_w), dtype=np.uint8)
+
+        intra_dz = float(config.video_intra_deadzone if is_video else config.image_deadzone)
+        r0, s0 = _compute_intra_macroblock_signals(luma_padded[0], intra_dz)
+        res_sum[0] = r0
+        skip[0] = s0
+
+        if is_video and t_len > 1:
+            for t in range(1, t_len):
+                mt, rt, st = _compute_inter_macroblock_signals(
+                    luma_padded[t],
+                    luma_padded[t - 1],
+                    skip_sad=float(config.skip_sad),
+                    intra_deadzone=float(config.video_intra_deadzone),
+                )
+                motion_sq[t] = mt
+                res_sum[t] = rt
+                skip[t] = st
+        return motion_sq, res_sum, skip
+
+    def compute_entry(
+        self,
+        pixels: Any,
+        *,
+        cond_index: int,
+        orig_grid: tuple[int, int, int],
+        config: ConditionSelectConfig,
+        is_video: bool = False,
+        temporal_grid: tuple[int, int | None] | None = None,
+    ) -> CondKeepEntry:
+        """Compute a ``CondKeepEntry`` from pixel image or video frames."""
+        if not isinstance(orig_grid, tuple | list) or len(orig_grid) != 3:
+            raise ValueError(f"orig_grid must be (T_tok, H_tok, W_tok), got {orig_grid!r}")
+        t_tok, h_tok, w_tok = (int(orig_grid[0]), int(orig_grid[1]), int(orig_grid[2]))
+        if t_tok <= 0 or h_tok <= 0 or w_tok <= 0:
+            raise ValueError(f"orig_grid entries must be positive, got {orig_grid!r}")
+        if t_tok * h_tok * w_tok > MAX_COND_KEEP_TOKENS:
+            raise ValueError(
+                f"orig_grid token count ({t_tok * h_tok * w_tok}) exceeds MAX_COND_KEEP_TOKENS"
+            )
+
+        luma, orig_h, orig_w = _extract_luma_frames(pixels, is_video=is_video)
+        luma_pad = _pad_luma_for_grid(luma, h_tok, w_tok)
+        motion_sq, res_sum, skip = self._compute_signals(luma_pad, is_video=is_video, config=config)
+
+        groups = _build_frame_groups(int(luma.shape[0]), t_tok, temporal_grid)
+        tok_m, tok_r = _aggregate_macroblocks_to_tokens(
+            motion_sq,
+            res_sum,
+            skip,
+            orig_grid=(t_tok, h_tok, w_tok),
+            frame_groups=groups,
+        )
+
+        if is_video:
+            tau_m, tau_r = rescale_thresholds(
+                orig_h, orig_w, config.tau_m, config.tau_r, residual_short_side=None
+            )
+        else:
+            tau_m, tau_r = rescale_thresholds(
+                orig_h,
+                orig_w,
+                config.tau_m,
+                config.image_tau_r,
+                residual_short_side=_IMAGE_RESIDUAL_SHORT_SIDE,
+            )
+
+        m_flat = tok_m.reshape(-1)
+        r_flat = tok_r.reshape(-1)
+        keep_1d = _select_keep_mask_1d(m_flat, r_flat, tau_m=tau_m, tau_r=tau_r, config=config)
+        keep_tuple = tuple(bool(v) for v in keep_1d.tolist())
+
+        vlm_keep_tuple: tuple[bool, ...] | None = None
+        if config.select_vlm_vision:
+            if not is_video:
+                vlm_tau_r = float(config.vlm_image_tau_scale) * tau_r
+                vlm_loose = (m_flat >= float(tau_m)) | (r_flat > vlm_tau_r)
+                vlm_or = keep_1d | vlm_loose
+                vlm_keep_tuple = tuple(bool(v) for v in vlm_or.tolist())
+            else:
+                vlm_keep_tuple = keep_tuple
+
+        return CondKeepEntry(
+            cond_index=cond_index,
+            orig_grid=(t_tok, h_tok, w_tok),
+            keep_mask=keep_tuple,
+            vlm_keep_mask=vlm_keep_tuple,
+        )
+
+    def compute_plan(
+        self,
+        items: Sequence[Mapping[str, Any]],
+        *,
+        config: ConditionSelectConfig,
+    ) -> ConditionKeepPlan:
+        """Compute a ``ConditionKeepPlan`` over a sequence of condition descriptors."""
+        return compute_condition_masks_parallel(items, config=config, provider=self)
+
+
+class CustomMaskProvider:
+    """Provider consuming caller-supplied boolean masks, RFC 4648 base64 bitsets, or float priority maps."""
+
+    name: str = "custom_mask"
+
+    def _resolve_raw_mask(
+        self,
+        pixels_or_mask: Any,
+        *,
+        cond_index: int,
+        config: ConditionSelectConfig,
+    ) -> Any:
+        if pixels_or_mask is not None:
+            return pixels_or_mask
+        cm = config.custom_masks
+        if cm is None:
+            raise ValueError(
+                f"CustomMaskProvider requires an explicit mask for cond_index={cond_index} "
+                "(pass mask directly or set config.custom_masks)"
+            )
+        if isinstance(cm, Mapping):
+            if cond_index not in cm:
+                raise ValueError(f"config.custom_masks missing entry for cond_index={cond_index}")
+            return cm[cond_index]
+        if isinstance(cm, Sequence) and not isinstance(cm, str | bytes | bytearray):
+            if cond_index >= len(cm):
+                raise ValueError(
+                    f"config.custom_masks length ({len(cm)}) does not cover cond_index={cond_index}"
+                )
+            return cm[cond_index]
+        raise ValueError(
+            f"config.custom_masks must be a mapping or sequence, got {type(cm).__name__}"
+        )
+
+    def compute_entry(
+        self,
+        pixels: Any,
+        *,
+        cond_index: int,
+        orig_grid: tuple[int, int, int],
+        config: ConditionSelectConfig,
+        is_video: bool = False,
+        temporal_grid: tuple[int, int | None] | None = None,
+    ) -> CondKeepEntry:
+        """Validate and materialize a caller-supplied mask or priority score map into ``CondKeepEntry``."""
+        _ = (is_video, temporal_grid)
+        if not isinstance(orig_grid, tuple | list) or len(orig_grid) != 3:
+            raise ValueError(f"orig_grid must be (T_tok, H_tok, W_tok), got {orig_grid!r}")
+        grid = (int(orig_grid[0]), int(orig_grid[1]), int(orig_grid[2]))
+        if grid[0] <= 0 or grid[1] <= 0 or grid[2] <= 0:
+            raise ValueError(f"orig_grid entries must be positive, got {orig_grid!r}")
+        expected = grid[0] * grid[1] * grid[2]
+        if expected > MAX_COND_KEEP_TOKENS:
+            raise ValueError(f"orig_grid token count ({expected}) exceeds MAX_COND_KEEP_TOKENS")
+
+        raw = self._resolve_raw_mask(pixels, cond_index=cond_index, config=config)
+
+        # Case 1: Canonical RFC 4648 base64 bitset string.
+        if isinstance(raw, str):
+            bits = unpack_keep_mask_b64(raw, expected, max_tokens=MAX_COND_KEEP_TOKENS)
+            return CondKeepEntry(cond_index=cond_index, orig_grid=grid, keep_mask=bits)
+
+        np = _import_numpy()
+        arr = _to_numpy_array(raw, name="custom_mask")
+
+        # Validate shape strictly: either 1D (expected,) or 3D matching grid (or 2D matching (H,W) when T==1).
+        valid_shapes: set[tuple[int, ...]] = {(expected,), grid}
+        if grid[0] == 1:
+            valid_shapes.add((grid[1], grid[2]))
+        if tuple(int(d) for d in arr.shape) not in valid_shapes:
+            raise ValueError(
+                f"custom_mask shape {tuple(int(d) for d in arr.shape)} does not match "
+                f"orig_grid={grid} (expected {expected} tokens)"
+            )
+
+        flat = arr.reshape(-1)
+        if arr.dtype == np.bool_:
+            bits_list = [bool(v) for v in flat.tolist()]
+            if not any(bits_list):
+                raise ValueError("custom_mask must retain at least 1 token (all-zero mask rejected)")
+            return CondKeepEntry(cond_index=cond_index, orig_grid=grid, keep_mask=bits_list)
+
+        if np.issubdtype(arr.dtype, np.integer):
+            vals = flat.tolist()
+            if any(v not in (0, 1) for v in vals):
+                raise ValueError("Integer custom_mask entries must be 0 or 1")
+            bits_list = [bool(v) for v in vals]
+            if not any(bits_list):
+                raise ValueError("custom_mask must retain at least 1 token (all-zero mask rejected)")
+            return CondKeepEntry(cond_index=cond_index, orig_grid=grid, keep_mask=bits_list)
+
+        if np.issubdtype(arr.dtype, np.floating):
+            f64 = flat.astype(np.float64, copy=False)
+            if not bool(np.isfinite(f64).all()):
+                raise ValueError("Floating-point custom_mask contains NaN or Inf values")
+            eff_drop = config.effective_drop_ratio
+            if config.mode in ("priority", "hybrid") or eff_drop is not None:
+                drop = eff_drop if eff_drop is not None else _DEFAULT_PRIORITY_DROP_RATIO
+                min_keep = min(expected, int(config.min_keep_tokens))
+                target_k = max(min_keep, min(expected, int(round((1.0 - drop) * expected))))
+                idx = np.arange(expected, dtype=np.int64)
+                order = np.lexsort((idx, -f64))
+                keep = [False] * expected
+                for pos in order[:target_k]:
+                    keep[int(pos)] = True
+                return CondKeepEntry(cond_index=cond_index, orig_grid=grid, keep_mask=keep)
+            bits_list = [bool(v > 0.0) for v in f64.tolist()]
+            if not any(bits_list):
+                raise ValueError(
+                    "Floating-point custom_mask has zero positive entries (all-zero mask rejected)"
+                )
+            return CondKeepEntry(cond_index=cond_index, orig_grid=grid, keep_mask=bits_list)
+
+        raise ValueError(f"Unsupported custom_mask dtype {arr.dtype}")
+
+    def compute_plan(
+        self,
+        items: Sequence[Mapping[str, Any]],
+        *,
+        config: ConditionSelectConfig,
+    ) -> ConditionKeepPlan:
+        return compute_condition_masks_parallel(items, config=config, provider=self)
+
+
+def resolve_mask_provider(config: ConditionSelectConfig) -> ConditionMaskProvider:
+    """Instantiate the configured clean-room host mask provider."""
+    if config.provider == "native_mb":
+        return NativeMacroblockProvider()
+    if config.provider == "custom_mask":
+        return CustomMaskProvider()
+    raise ValueError(f"Unsupported condition mask provider {config.provider!r}")
+
+
+def _compute_one_item(
+    provider: ConditionMaskProvider,
+    item: Mapping[str, Any],
+    config: ConditionSelectConfig,
+) -> CondKeepEntry:
+    cond_index = int(item["cond_index"])
+    orig_grid = tuple(int(d) for d in item["orig_grid"])
+    if len(orig_grid) != 3:
+        raise ValueError(f"orig_grid must have length 3, got {orig_grid!r}")
+    pixels = item.get("mask") if config.provider == "custom_mask" and "mask" in item else item.get("pixels")
+    if pixels is None and "mask" in item:
+        pixels = item["mask"]
+    return provider.compute_entry(
+        pixels,
+        cond_index=cond_index,
+        orig_grid=(orig_grid[0], orig_grid[1], orig_grid[2]),
+        config=config,
+        is_video=bool(item.get("is_video", False)),
+        temporal_grid=item.get("temporal_grid"),
+    )
+
+
+def submit_condition_masks(
+    executor: ThreadPoolExecutor,
+    items: Sequence[Mapping[str, Any]],
+    *,
+    config: ConditionSelectConfig,
+    provider: ConditionMaskProvider | None = None,
+) -> list[Future[CondKeepEntry]]:
+    """Submit per-condition mask jobs onto an existing ``ThreadPoolExecutor`` to overlap with GPU encoding."""
+    eff_provider = provider if provider is not None else resolve_mask_provider(config)
+    return [executor.submit(_compute_one_item, eff_provider, item, config) for item in items]
+
+
+def compute_condition_masks_parallel(
+    items: Sequence[Mapping[str, Any]],
+    *,
+    config: ConditionSelectConfig,
+    provider: ConditionMaskProvider | None = None,
+) -> ConditionKeepPlan:
+    """Compute a ``ConditionKeepPlan`` across ``items`` using a bounded ``ThreadPoolExecutor``."""
+    eff_provider = provider if provider is not None else resolve_mask_provider(config)
+    if not items:
+        return ConditionKeepPlan(
+            provider=eff_provider.name,
+            entries=(),
+            schedule=config.resolved_schedule,
+        )
+
+    workers = min(len(items), max(1, min(2, int(config.max_workers))))
+    if workers <= 1:
+        entries = tuple(_compute_one_item(eff_provider, item, config) for item in items)
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = submit_condition_masks(pool, items, config=config, provider=eff_provider)
+            entries = tuple(f.result() for f in futures)
+
+    return ConditionKeepPlan(
+        provider=eff_provider.name,
+        entries=entries,
+        schedule=config.resolved_schedule,
+    )
+
+
+__all__ = [
+    "NATIVE_MB_ALGO_VERSION",
+    "NativeMacroblockProvider",
+    "CustomMaskProvider",
+    "resolve_mask_provider",
+    "submit_condition_masks",
+    "compute_condition_masks_parallel",
+]

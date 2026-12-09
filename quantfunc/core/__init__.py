@@ -16,6 +16,23 @@ from .checkpoint import (
     safetensors_header_has_key_markers,
     sniff_safetensors_header,
 )
+from .cond_select import (
+    MAX_COND_KEEP_TOKENS,
+    MAX_DENSE_TAIL_STEPS,
+    MAX_STEP_REF_MASK_TOKENS,
+    MAX_TEXT_KEEP_TOKENS,
+    NATIVE_MB_ALGO_VERSION,
+    ConditionKeepPlan,
+    ConditionMaskProvider,
+    ConditionSelectConfig,
+    ConditionSelectionSchedule,
+    CondKeepEntry,
+    compute_cond_plan_hash,
+    pack_keep_mask_b64,
+    project_contiguous_ranges,
+    rescale_thresholds,
+    unpack_keep_mask_b64,
+)
 from .config import (
     ATTENTION_BACKENDS,
     DEFAULT_MAX_CONTEXT_SEQ,
@@ -40,11 +57,15 @@ from .config import (
     validate_api_key,
 )
 from .lora import (
+    VALID_LORA_SCOPES,
     LoRAEntry,
     LoRAManager,
     convert_lora_file,
     detect_lora_format,
+    detect_lora_metadata_scope,
+    inspect_lora_metadata,
     normalize_lora_entries,
+    parse_metadata_lora_alpha,
     resolve_lora_path,
     unsupported_lora_kind,
 )
@@ -112,9 +133,13 @@ __all__ = [
     "SamplingSession",
     "AutoSessionTracker",
     # lora
+    "VALID_LORA_SCOPES",
     "LoRAEntry",
     "normalize_lora_entries",
     "resolve_lora_path",
+    "parse_metadata_lora_alpha",
+    "detect_lora_metadata_scope",
+    "inspect_lora_metadata",
     "detect_lora_format",
     "unsupported_lora_kind",
     "convert_lora_file",
@@ -122,6 +147,29 @@ __all__ = [
     # overrides
     "UNSET",
     "RuntimeOverrides",
+    # selection
+    "NATIVE_MB_ALGO_VERSION",
+    "MAX_COND_KEEP_TOKENS",
+    "MAX_TEXT_KEEP_TOKENS",
+    "MAX_STEP_REF_MASK_TOKENS",
+    "MAX_DENSE_TAIL_STEPS",
+    "ConditionSelectionSchedule",
+    "ConditionSelectConfig",
+    "CondKeepEntry",
+    "ConditionKeepPlan",
+    "ConditionMaskProvider",
+    "pack_keep_mask_b64",
+    "unpack_keep_mask_b64",
+    "rescale_thresholds",
+    "project_contiguous_ranges",
+    "compute_cond_plan_hash",
+    # cond_select_providers (lazy PEP 562)
+    "cond_select_providers",
+    "NativeMacroblockProvider",
+    "CustomMaskProvider",
+    "resolve_mask_provider",
+    "submit_condition_masks",
+    "compute_condition_masks_parallel",
     # checkpoint
     "PresetMetadata",
     "name_matches_hints",
@@ -160,6 +208,17 @@ _LAZY_CONVERT_EXPORTS: frozenset[str] = frozenset(
 )
 
 
+_LAZY_COND_SELECT_PROVIDER_EXPORTS: frozenset[str] = frozenset(
+    {
+        "NativeMacroblockProvider",
+        "CustomMaskProvider",
+        "resolve_mask_provider",
+        "submit_condition_masks",
+        "compute_condition_masks_parallel",
+    }
+)
+
+
 def __getattr__(name: str) -> Any:
     if name == "checkpoint_convert":
         mod = importlib.import_module("quantfunc.core.checkpoint_convert")
@@ -167,6 +226,15 @@ def __getattr__(name: str) -> Any:
         return mod
     if name in _LAZY_CONVERT_EXPORTS:
         mod = importlib.import_module("quantfunc.core.checkpoint_convert")
+        val = getattr(mod, name)
+        globals()[name] = val
+        return val
+    if name == "cond_select_providers":
+        mod = importlib.import_module("quantfunc.core.cond_select_providers")
+        globals()[name] = mod
+        return mod
+    if name in _LAZY_COND_SELECT_PROVIDER_EXPORTS:
+        mod = importlib.import_module("quantfunc.core.cond_select_providers")
         val = getattr(mod, name)
         globals()[name] = val
         return val

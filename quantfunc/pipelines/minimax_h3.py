@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import os
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from typing import Any, Literal
 
 import torch
 
-from quantfunc.models.minimax_h3 import QuantFuncMiniMaxH3Transformer3DModel
+from quantfunc.core.cond_select import ConditionKeepPlan, ConditionSelectConfig
+from quantfunc.core.cond_select_providers import resolve_mask_provider, submit_condition_masks
+from quantfunc.models.base import _build_vlm_text_keep_plan
+from quantfunc.models.minimax_h3 import (
+    QuantFuncMiniMaxH3Transformer3DModel,
+    _derive_text_vision_row_ranges,
+)
 from quantfunc.pipelines._common import (
     align_size,
     finalize_pipeline_load,
@@ -307,6 +315,174 @@ def encode_h3_image_latent(
     if dtype is not None and dtype != lat.dtype:
         target_kwargs["dtype"] = dtype
     return lat.to(**target_kwargs) if target_kwargs else lat
+
+
+def encode_h3_conditions_with_select(
+    pipe_or_vae: Any,
+    items: Sequence[Mapping[str, Any]],
+    *,
+    config: ConditionSelectConfig | None = None,
+    spatial_scale: int = 16,
+    patch_size: tuple[int, int, int] = (1, 2, 2),
+    temporal_grid: tuple[int, int | None] = (4, 17),
+    device: torch.device | str | None = None,
+    dtype: torch.dtype | None = None,
+    provider: Any | None = None,
+) -> tuple[list[dict[str, Any]], ConditionKeepPlan | None]:
+    """Encode MiniMax-H3 visual conditions while overlapping CPU condition mask calculation with VAE encode.
+
+    When ``config`` is ``None`` or ``config.enabled`` is ``False``, encodes latents with zero
+    selection overhead and returns ``(conds, None)``. When enabled, submits mask jobs to a bounded
+    ``ThreadPoolExecutor`` before invoking ``vae.encode()`` so CPU mask computation overlaps with
+    GPU VAE encoding.
+    """
+    pt, ph, pw = (int(patch_size[0]), int(patch_size[1]), int(patch_size[2]))
+    conds_out: list[dict[str, Any]] = []
+    if not items:
+        return conds_out, None
+
+    select_active = config is not None and bool(config.enabled)
+    mask_tasks: list[dict[str, Any]] = []
+    task_to_cond_idx: list[int] = []
+
+    def _infer_orig_grid(item: Mapping[str, Any]) -> tuple[int, int, int]:
+        if "orig_grid" in item and item["orig_grid"] is not None:
+            g = tuple(int(d) for d in item["orig_grid"])
+            if len(g) != 3:
+                raise ValueError(f"orig_grid must be (T_tok, H_tok, W_tok), got {g!r}")
+            return (g[0], g[1], g[2])
+        w = int(item["width"])
+        h = int(item["height"])
+        lat_h = h // spatial_scale
+        lat_w = w // spatial_scale
+        if item.get("kind") in ("video", "video_audio"):
+            t_lat = int(item.get("latent_t", 1))
+        else:
+            t_lat = 1
+        return (max(1, t_lat // pt), max(1, lat_h // ph), max(1, lat_w // pw))
+
+    vis_slot_counter = 0
+    task_to_vis_slot: list[int] = []
+    if select_active:
+        assert config is not None
+        for idx, item in enumerate(items):
+            kind = str(item.get("kind", "image"))
+            if kind == "audio":
+                continue
+            cur_vis_slot = vis_slot_counter
+            vis_slot_counter += 1
+            has_px = item.get("pixels") is not None or item.get("image") is not None
+            has_mask = item.get("mask") is not None or (
+                config.provider == "custom_mask" and config.custom_masks is not None
+            )
+            if not (has_px or has_mask):
+                continue
+            orig_grid = _infer_orig_grid(item)
+            is_vid = kind in ("video", "video_audio")
+            task: dict[str, Any] = {
+                "cond_index": idx,
+                "orig_grid": orig_grid,
+                "is_video": is_vid,
+            }
+            if item.get("pixels") is not None:
+                task["pixels"] = item["pixels"]
+            elif item.get("image") is not None:
+                task["pixels"] = item["image"]
+            if item.get("mask") is not None:
+                task["mask"] = item["mask"]
+            if is_vid:
+                task["temporal_grid"] = item.get("temporal_grid", temporal_grid)
+            mask_tasks.append(task)
+            task_to_cond_idx.append(idx)
+            task_to_vis_slot.append(cur_vis_slot)
+
+    eff_provider = (
+        provider
+        if provider is not None
+        else (resolve_mask_provider(config) if select_active and config is not None else None)
+    )
+    workers = (
+        min(len(mask_tasks), max(1, min(2, int(config.max_workers))))
+        if (select_active and config is not None and mask_tasks)
+        else 0
+    )
+
+    def _encode_all() -> list[dict[str, Any]]:
+        encoded_list: list[dict[str, Any]] = []
+        for item in items:
+            kind = str(item.get("kind", "image"))
+            rec: dict[str, Any] = {"kind": kind}
+            if "frame_index" in item:
+                rec["frame_index"] = int(item["frame_index"])
+            if "audio_latent" in item and item["audio_latent"] is not None:
+                rec["audio_latent"] = item["audio_latent"]
+            if "latent" in item and item["latent"] is not None:
+                rec["latent"] = item["latent"]
+            elif kind != "audio":
+                encode_fn = item.get("encode_fn")
+                if callable(encode_fn):
+                    rec["latent"] = encode_fn()
+                else:
+                    src = item.get("image", item.get("pixels"))
+                    if src is None:
+                        raise ValueError("Visual condition item requires 'latent', 'image', 'pixels', or 'encode_fn'")
+                    rec["latent"] = encode_h3_image_latent(
+                        pipe_or_vae,
+                        src,
+                        int(item["width"]),
+                        int(item["height"]),
+                        device=device,
+                        dtype=dtype,
+                    )
+            encoded_list.append(rec)
+        return encoded_list
+
+    if not select_active or not mask_tasks:
+        return _encode_all(), None
+
+    assert config is not None
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = submit_condition_masks(pool, mask_tasks, config=config, provider=eff_provider)
+        conds_out = _encode_all()
+        entries = tuple(
+            dataclasses.replace(f.result(), vis_slot=vslot)
+            for f, vslot in zip(futures, task_to_vis_slot, strict=True)
+        )
+
+    plan = ConditionKeepPlan(
+        provider=eff_provider.name if eff_provider is not None else config.provider,
+        entries=entries,
+        schedule=config.resolved_schedule,
+    )
+    for idx_pos, ent in zip(task_to_cond_idx, entries, strict=True):
+        conds_out[idx_pos]["keep_mask_b64"] = ent.keep_mask_b64
+    return conds_out, plan
+
+
+def build_h3_vlm_text_keep_plan(
+    text_token_tags: Any,
+    plan: ConditionKeepPlan | None,
+    *,
+    already_compacted: bool = False,
+) -> dict[str, Any] | None:
+    """Derive a ``text_keep_plan`` dict from ``text_token_tags`` and a ``ConditionKeepPlan``'s VLM masks."""
+    if text_token_tags is None or plan is None or not plan.entries:
+        return None
+    vision_ranges = _derive_text_vision_row_ranges(text_token_tags)
+    slot_entries = [
+        (ent.vis_slot if ent.vis_slot is not None else ent.cond_index, ent)
+        for ent in plan.entries
+    ]
+    max_slot = max(slot for slot, _ in slot_entries)
+    vlm_masks: list[Sequence[bool] | None] = [None] * (max_slot + 1)
+    for slot, ent in slot_entries:
+        vlm_masks[slot] = ent.vlm_keep_mask if ent.vlm_keep_mask is not None else ent.keep_mask
+    return _build_vlm_text_keep_plan(
+        text_token_tags,
+        vision_ranges,
+        vlm_masks,
+        already_compacted=already_compacted,
+    )
 
 
 def reuse_h3_stage2_conditioning(

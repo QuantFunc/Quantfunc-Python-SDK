@@ -14,12 +14,17 @@ import torch.nn.functional as F
 
 from quantfunc.core import registry as _core_registry
 from quantfunc.core.checkpoint import sniff_safetensors_header
+from quantfunc.core.cond_select import ConditionKeepPlan, ConditionSelectConfig
+from quantfunc.core.cond_select_providers import compute_condition_masks_parallel
 from quantfunc.core.registry import register_model
 from quantfunc.models.base import (
     QuantFuncBaseTransformer,
     Transformer2DModelOutput,
+    _build_vlm_text_keep_plan,
+    _normalize_single_visual_keep_mask,
     _parse_to_args,
     _torch_dtype_to_qf,
+    _validate_text_keep_plan_wire,
 )
 from quantfunc.models.minimax_h3 import _derive_text_vision_row_ranges
 from quantfunc.native import handle as _native_handle
@@ -242,6 +247,7 @@ class QuantFuncMiniMaxH3ImageTransformer2DModel(QuantFuncBaseTransformer):
     """Drop-in MiniMax-H3-Image PDD 2D/5D transformer backed by the QuantFunc PC Engine."""
 
     model_arch: str = "minimax_h3_image"
+    _supports_condition_select: bool = True
 
     def __init__(
         self,
@@ -254,6 +260,8 @@ class QuantFuncMiniMaxH3ImageTransformer2DModel(QuantFuncBaseTransformer):
         self._active_sample_sigmas: list[float] | None = None
         self._active_image_refs: list[dict[str, Any]] = []
         self._active_text_token_tags: Any = None
+        self._active_text_keep_plan: dict[str, Any] | None = None
+        self._active_cond_select_schedule: dict[str, Any] | None = None
         self._image_cond_version: int = 0
         self._image_cond_device_cache: dict[
             tuple[Any, ...], tuple[list[dict[str, Any]], list[torch.Tensor]]
@@ -381,16 +389,40 @@ class QuantFuncMiniMaxH3ImageTransformer2DModel(QuantFuncBaseTransformer):
         self._active_sample_sigmas = validated
         return list(validated)
 
-    def _validate_image_refs(self, refs: Sequence[Mapping[str, Any]] | None) -> list[dict[str, Any]]:
+    def _validate_image_refs(
+        self,
+        refs: Sequence[Mapping[str, Any]] | None,
+        *,
+        condition_keep_plan: ConditionKeepPlan | None = None,
+        condition_select: ConditionSelectConfig | Mapping[str, Any] | None = None,
+    ) -> tuple[list[dict[str, Any]], list[Sequence[bool] | None], dict[str, Any] | None]:
         if refs is None:
-            return []
+            return [], [], None
         if isinstance(refs, str | bytes | bytearray) or not isinstance(refs, Sequence):
             raise ValueError(
                 f"MiniMax-H3-Image image_refs must be a sequence of mappings, got {type(refs).__name__}"
             )
         in_ch = self._video_in_channels()
         _, ph, pw = self._patch_sizes()
+
+        eff_cfg: ConditionSelectConfig | None = None
+        if condition_select is not None:
+            eff_cfg = (
+                ConditionSelectConfig.from_dict(condition_select)
+                if isinstance(condition_select, Mapping)
+                else condition_select
+            )
+        elif self._condition_select_config is not None:
+            eff_cfg = self._condition_select_config
+
+        eff_plan = condition_keep_plan if condition_keep_plan is not None else self._active_condition_keep_plan
+        plan_by_idx = {e.cond_index: e for e in eff_plan.entries} if eff_plan is not None else {}
+
         validated: list[dict[str, Any]] = []
+        pixel_tasks: list[dict[str, Any]] = []
+        pixel_indices: list[int] = []
+        vlm_masks: list[Sequence[bool] | None] = []
+
         for idx, entry in enumerate(refs):
             if not isinstance(entry, Mapping):
                 raise ValueError(f"MiniMax-H3-Image image_refs[{idx}] must be a mapping")
@@ -429,19 +461,107 @@ class QuantFuncMiniMaxH3ImageTransformer2DModel(QuantFuncBaseTransformer):
                 raise ValueError(
                     f"MiniMax-H3-Image image_refs[{idx}] spatial dims ({rh}, {rw}) must be positive multiples of patch ({ph}, {pw})"
                 )
-            validated.append({"kind": "image", "latent": lat_5d})
-        return validated
+
+            orig_grid = (1, rh // ph, rw // pw)
+            rec: dict[str, Any] = {"kind": "image", "latent": lat_5d}
+            km_b64 = _normalize_single_visual_keep_mask(entry, orig_grid)
+            vlm_m: Sequence[bool] | None = None
+            if idx in plan_by_idx:
+                ent = plan_by_idx[idx]
+                orig_tok = orig_grid[1] * orig_grid[2]
+                if ent.orig_tokens != orig_tok:
+                    raise ValueError(
+                        f"MiniMax-H3-Image condition_keep_plan entry {idx} orig_tokens ({ent.orig_tokens}) != {orig_tok}"
+                    )
+                if km_b64 is None:
+                    km_b64 = ent.keep_mask_b64
+                vlm_m = ent.vlm_keep_mask
+            if km_b64 is not None:
+                rec["keep_mask_b64"] = km_b64
+                vlm_masks.append(vlm_m)
+            elif eff_cfg is not None and eff_cfg.enabled:
+                has_px = "pixels" in entry and entry["pixels"] is not None
+                is_custom = eff_cfg.provider == "custom_mask" and eff_cfg.custom_masks is not None
+                if has_px or is_custom:
+                    task: dict[str, Any] = {
+                        "cond_index": idx,
+                        "orig_grid": orig_grid,
+                        "is_video": False,
+                    }
+                    if has_px:
+                        task["pixels"] = entry["pixels"]
+                    pixel_tasks.append(task)
+                    pixel_indices.append(len(validated))
+                vlm_masks.append(None)
+            else:
+                vlm_masks.append(None)
+            validated.append(rec)
+
+        if pixel_tasks and eff_cfg is not None and eff_cfg.enabled:
+            computed = compute_condition_masks_parallel(pixel_tasks, config=eff_cfg)
+            for pos, ent in zip(pixel_indices, computed.entries, strict=True):
+                validated[pos]["keep_mask_b64"] = ent.keep_mask_b64
+                vlm_masks[pos] = ent.vlm_keep_mask
+
+        eff_sched: dict[str, Any] | None = None
+        if any("keep_mask_b64" in r for r in validated):
+            if eff_plan is not None:
+                eff_sched = eff_plan.schedule.to_wire_dict()
+            elif eff_cfg is not None and eff_cfg.enabled:
+                eff_sched = eff_cfg.resolved_schedule.to_wire_dict()
+            else:
+                eff_sched = {"mode": "static", "dense_tail_steps": 0}
+        return validated, vlm_masks, eff_sched
 
     def set_image_conditions(
         self,
         refs: Sequence[Mapping[str, Any]] | None = None,
         text_token_tags: Any = None,
+        *,
+        text_keep_plan: Mapping[str, Any] | None = None,
+        condition_keep_plan: ConditionKeepPlan | None = None,
+        condition_select: ConditionSelectConfig | Mapping[str, Any] | None = None,
     ) -> None:
-        """Bind clean image reference latents and optional ``text_token_tags``."""
-        validated_refs = self._validate_image_refs(refs)
-        _ = _derive_text_vision_row_ranges(text_token_tags)
+        """Bind clean image reference latents, optional ``text_token_tags``, and condition selection plans."""
+        eff_cfg: ConditionSelectConfig | None = None
+        if condition_select is not None:
+            eff_cfg = (
+                ConditionSelectConfig.from_dict(condition_select)
+                if isinstance(condition_select, Mapping)
+                else condition_select
+            )
+        elif self._condition_select_config is not None:
+            eff_cfg = self._condition_select_config
+
+        validated_refs, vlm_masks, eff_sched = self._validate_image_refs(
+            refs,
+            condition_keep_plan=condition_keep_plan,
+            condition_select=eff_cfg,
+        )
+        vision_ranges = _derive_text_vision_row_ranges(text_token_tags)
+
+        eff_plan = condition_keep_plan if condition_keep_plan is not None else self._active_condition_keep_plan
+        eff_tkp: dict[str, Any] | None = None
+        vlm_explicitly_disabled = eff_cfg is not None and (not eff_cfg.enabled or not eff_cfg.select_vlm_vision)
+        if text_keep_plan is not None:
+            eff_tkp = _validate_text_keep_plan_wire(text_keep_plan)
+        elif eff_plan is not None and eff_plan.text_keep_plan_wire_dict() is not None:
+            eff_tkp = eff_plan.text_keep_plan_wire_dict()
+        elif not vlm_explicitly_disabled and any(m is not None for m in vlm_masks):
+            eff_tkp = _build_vlm_text_keep_plan(text_token_tags, vision_ranges, vlm_masks)
+
+        if eff_sched is None and eff_tkp is not None:
+            if eff_plan is not None:
+                eff_sched = eff_plan.schedule.to_wire_dict()
+            elif eff_cfg is not None and eff_cfg.enabled:
+                eff_sched = eff_cfg.resolved_schedule.to_wire_dict()
+            else:
+                eff_sched = {"mode": "static", "dense_tail_steps": 0}
+
         self._active_image_refs = validated_refs
         self._active_text_token_tags = text_token_tags
+        self._active_text_keep_plan = eff_tkp
+        self._active_cond_select_schedule = eff_sched
         self._image_cond_version += 1
         self._image_cond_device_cache.clear()
 
@@ -449,6 +569,8 @@ class QuantFuncMiniMaxH3ImageTransformer2DModel(QuantFuncBaseTransformer):
         """Clear bound image reference latents and vision token ranges."""
         self._active_image_refs = []
         self._active_text_token_tags = None
+        self._active_text_keep_plan = None
+        self._active_cond_select_schedule = None
         self._image_cond_version += 1
         self._image_cond_device_cache.clear()
 
@@ -525,7 +647,11 @@ class QuantFuncMiniMaxH3ImageTransformer2DModel(QuantFuncBaseTransformer):
             return [], ranges
 
         cache_key: tuple[Any, ...] = (
-            (str(device), "explicit", tuple(_ref_cache_identity(r["latent"]) for r in refs))
+            (
+                str(device),
+                "explicit",
+                tuple((_ref_cache_identity(r["latent"]), r.get("keep_mask_b64")) for r in refs),
+            )
             if is_explicit
             else (str(device), self._image_cond_version)
         )
@@ -538,14 +664,15 @@ class QuantFuncMiniMaxH3ImageTransformer2DModel(QuantFuncBaseTransformer):
                 lat = src_lat.to(device=device).contiguous()
                 keepalive.append(src_lat)
                 keepalive.append(lat)
-                conds.append(
-                    {
-                        "kind": "image",
-                        "latent_ptr": hex(lat.data_ptr()),
-                        "latent_dims": [int(d) for d in lat.shape],
-                        "latent_dtype": int(_torch_dtype_to_qf(lat.dtype)),
-                    }
-                )
+                rec: dict[str, Any] = {
+                    "kind": "image",
+                    "latent_ptr": hex(lat.data_ptr()),
+                    "latent_dims": [int(d) for d in lat.shape],
+                    "latent_dtype": int(_torch_dtype_to_qf(lat.dtype)),
+                }
+                if "keep_mask_b64" in entry:
+                    rec["keep_mask_b64"] = entry["keep_mask_b64"]
+                conds.append(rec)
             if is_explicit:
                 explicit_keys = [k for k in self._image_cond_device_cache if len(k) >= 2 and k[1] == "explicit"]
                 while len(explicit_keys) >= _MAX_EXPLICIT_COND_CACHE:
@@ -600,11 +727,29 @@ class QuantFuncMiniMaxH3ImageTransformer2DModel(QuantFuncBaseTransformer):
             if ranges:
                 merged_opts["text_vision_row_ranges"] = ranges
 
+        if "text_keep_plan" not in merged_opts and self._active_text_keep_plan is not None:
+            merged_opts["text_keep_plan"] = dict(self._active_text_keep_plan)
+        if "cond_select_schedule" not in merged_opts and self._active_cond_select_schedule is not None:
+            merged_opts["cond_select_schedule"] = dict(self._active_cond_select_schedule)
+
         self._bound_sample_sigmas = tuple(validated_sigmas) if validated_sigmas is not None else None
-        if "av_conds" in merged_opts or "text_vision_row_ranges" in merged_opts:
+        if (
+            "av_conds" in merged_opts
+            or "text_vision_row_ranges" in merged_opts
+            or "text_keep_plan" in merged_opts
+            or "cond_select_schedule" in merged_opts
+        ):
+            tkp_w = merged_opts.get("text_keep_plan")
+            cps_w = merged_opts.get("cond_select_schedule")
             self._bound_cond_sig = (
-                tuple(c.get("latent_ptr") for c in merged_opts.get("av_conds", ())),
+                tuple((c.get("latent_ptr"), c.get("keep_mask_b64")) for c in merged_opts.get("av_conds", ())),
                 tuple(tuple(r) for r in merged_opts.get("text_vision_row_ranges", ())),
+                (
+                    (tkp_w["orig_len"], tkp_w["keep_mask_b64"], bool(tkp_w.get("already_compacted", False)))
+                    if isinstance(tkp_w, Mapping)
+                    else None
+                ),
+                (cps_w["mode"], int(cps_w.get("dense_tail_steps", 0))) if isinstance(cps_w, Mapping) else None,
             )
         else:
             self._bound_cond_sig = None
@@ -654,6 +799,8 @@ class QuantFuncMiniMaxH3ImageTransformer2DModel(QuantFuncBaseTransformer):
         sample_sigmas: Sequence[float] | torch.Tensor | None = None,
         image_refs: Sequence[Mapping[str, Any]] | None = None,
         text_token_tags: Any = None,
+        text_keep_plan: Mapping[str, Any] | None = None,
+        condition_keep_plan: ConditionKeepPlan | None = None,
         data_direction: bool | None = None,
         audio_hidden_states: Any = None,
         audio_dims: Any = None,
@@ -764,7 +911,14 @@ class QuantFuncMiniMaxH3ImageTransformer2DModel(QuantFuncBaseTransformer):
             )
 
         eff_sample_sigmas = self._resolve_sample_sigmas(sample_sigmas)
-        eff_refs = self._validate_image_refs(image_refs) if image_refs is not None else self._active_image_refs
+        if image_refs is not None:
+            eff_refs, step_vlm_masks, eff_cps = self._validate_image_refs(
+                image_refs, condition_keep_plan=condition_keep_plan
+            )
+        else:
+            eff_refs = self._active_image_refs
+            step_vlm_masks = []
+            eff_cps = self._active_cond_select_schedule
         eff_tags = text_token_tags if text_token_tags is not None else self._active_text_token_tags
 
         dev = x_5d.device
@@ -777,9 +931,35 @@ class QuantFuncMiniMaxH3ImageTransformer2DModel(QuantFuncBaseTransformer):
             eff_tags,
             is_explicit=(image_refs is not None),
         )
+        eff_plan = condition_keep_plan if condition_keep_plan is not None else self._active_condition_keep_plan
+        step_vlm_explicitly_disabled = (
+            self._condition_select_config is not None
+            and (not self._condition_select_config.enabled or not self._condition_select_config.select_vlm_vision)
+        )
+        if text_keep_plan is not None:
+            eff_tkp: dict[str, Any] | None = _validate_text_keep_plan_wire(text_keep_plan)
+        elif eff_plan is not None and eff_plan.text_keep_plan_wire_dict() is not None:
+            eff_tkp = eff_plan.text_keep_plan_wire_dict()
+        elif image_refs is not None and not step_vlm_explicitly_disabled and any(m is not None for m in step_vlm_masks):
+            eff_tkp = _build_vlm_text_keep_plan(eff_tags, vision_ranges, step_vlm_masks)
+        else:
+            eff_tkp = self._active_text_keep_plan
+
+        if eff_cps is None and (any("keep_mask_b64" in c for c in cond_list) or eff_tkp is not None):
+            eff_cps = self._active_cond_select_schedule_wire(eff_plan) or {
+                "mode": "static",
+                "dense_tail_steps": 0,
+            }
+
         cond_sig = (
-            tuple(c.get("latent_ptr") for c in cond_list),
+            tuple((c.get("latent_ptr"), c.get("keep_mask_b64")) for c in cond_list),
             tuple(tuple(r) for r in vision_ranges),
+            (
+                (eff_tkp["orig_len"], eff_tkp["keep_mask_b64"], bool(eff_tkp.get("already_compacted", False)))
+                if eff_tkp is not None
+                else None
+            ),
+            (eff_cps["mode"], int(eff_cps.get("dense_tail_steps", 0))) if eff_cps is not None else None,
         )
         sigmas_tuple = tuple(eff_sample_sigmas) if eff_sample_sigmas is not None else None
 
@@ -791,7 +971,8 @@ class QuantFuncMiniMaxH3ImageTransformer2DModel(QuantFuncBaseTransformer):
                 raise ValueError(
                     "MiniMax-H3-Image sample_sigmas changed inside an active explicit SamplingSession"
                 )
-            if self._bound_cond_sig != (cond_sig if (cond_list or vision_ranges) else None):
+            has_any_cond = bool(cond_list or vision_ranges or eff_tkp is not None or eff_cps is not None)
+            if self._bound_cond_sig != (cond_sig if has_any_cond else None):
                 raise ValueError(
                     "MiniMax-H3-Image image_refs / text_vision_row_ranges changed inside an active explicit SamplingSession"
                 )
@@ -823,6 +1004,10 @@ class QuantFuncMiniMaxH3ImageTransformer2DModel(QuantFuncBaseTransformer):
             opts["av_conds"] = cond_list
         if vision_ranges:
             opts["text_vision_row_ranges"] = [list(r) for r in vision_ranges]
+        if eff_tkp is not None:
+            opts["text_keep_plan"] = dict(eff_tkp)
+        if eff_cps is not None:
+            opts["cond_select_schedule"] = dict(eff_cps)
 
         geom_key = (
             pad_lat_h,
@@ -835,7 +1020,8 @@ class QuantFuncMiniMaxH3ImageTransformer2DModel(QuantFuncBaseTransformer):
 
         def _after_begin() -> None:
             self._bound_sample_sigmas = sigmas_tuple
-            self._bound_cond_sig = cond_sig if (cond_list or vision_ranges) else None
+            has_any_cond = bool(cond_list or vision_ranges or eff_tkp is not None or eff_cps is not None)
+            self._bound_cond_sig = cond_sig if has_any_cond else None
 
         with self._step_error_cleanup():
             step_idx, total_steps, ctx_key = self._ensure_session_step(

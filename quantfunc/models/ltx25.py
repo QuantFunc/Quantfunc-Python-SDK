@@ -844,6 +844,15 @@ class QuantFuncLTX25Transformer3DModel(QuantFuncBaseTransformer):
         **kwargs: Any,
     ) -> Transformer2DModelOutput | tuple[torch.Tensor, ...]:
         """Run one LTX-2.5 AV denoising step via qf_xfm_step_av."""
+        for forbidden in (
+            "ref_keep_masks",
+            "condition_keep_plan",
+            "text_keep_plan",
+            "step_ref_keep_masks",
+            "cond_select_schedule",
+        ):
+            if kwargs.get(forbidden) is not None:
+                raise ValueError(f"LTX-2.5 does not support '{forbidden}' conditioning")
         if "video_timestep" in kwargs and timestep is None:
             timestep = kwargs.pop("video_timestep")
         if timestep is None and sigma is None:

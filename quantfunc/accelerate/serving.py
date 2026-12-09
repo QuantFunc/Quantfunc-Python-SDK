@@ -44,6 +44,7 @@ _KNOWN_OVERRIDE_KEYS: frozenset[str] = frozenset(
         "step_cache",
         "stepcache",
         "sol",
+        "condition_select",
         "attention_backend",
         "loras",
         "default_steps",
@@ -51,7 +52,15 @@ _KNOWN_OVERRIDE_KEYS: frozenset[str] = frozenset(
     }
 )
 _VALID_AV_CONDITION_KEYS: frozenset[str] = frozenset(
-    {"keyframes", "refs", "text_token_tags", "audio_cond_noise_aug"}
+    {
+        "keyframes",
+        "refs",
+        "text_token_tags",
+        "audio_cond_noise_aug",
+        "text_keep_plan",
+        "condition_keep_plan",
+        "condition_select",
+    }
 )
 
 
@@ -415,6 +424,18 @@ def apply_runtime_overrides(
                 else:
                     transformer.sol_config = parsed.sol
 
+            if parsed.condition_select is not UNSET:
+                prev_cp = getattr(transformer, "condition_select", _MISSING)
+                if prev_cp is _MISSING:
+                    prev_cp = getattr(transformer, "_condition_select_config", None)
+                rec = ("condition_select", prev_cp)
+                saved.append(rec)
+                rollback_saved.append(rec)
+                if callable(getattr(transformer, "set_condition_select", None)):
+                    transformer.set_condition_select(parsed.condition_select)
+                else:
+                    transformer.condition_select = parsed.condition_select
+
             if parsed.attention_backend is not UNSET:
                 prev_ab = getattr(transformer, "attention_backend", None)
                 if prev_ab is None and hasattr(transformer, "_engine_config"):
@@ -511,6 +532,11 @@ def restore_runtime_overrides(
                         transformer.set_sol(prev)
                     else:
                         transformer.sol_config = prev
+                elif key == "condition_select":
+                    if callable(getattr(transformer, "set_condition_select", None)):
+                        transformer.set_condition_select(prev)
+                    else:
+                        transformer.condition_select = prev
                 elif key == "attention_backend":
                     if callable(getattr(transformer, "set_attention_backend", None)) and prev is not None:
                         transformer.set_attention_backend(prev)
@@ -583,6 +609,9 @@ def _apply_av_conditions(transformers: Sequence[Any], av_conditions: dict[str, A
             }
             if "audio_cond_noise_aug" in av_conditions:
                 av_kw["audio_cond_noise_aug"] = av_conditions["audio_cond_noise_aug"]
+            for opt_k in ("text_keep_plan", "condition_keep_plan", "condition_select"):
+                if opt_k in av_conditions:
+                    av_kw[opt_k] = av_conditions[opt_k]
             transformer.set_av_conditions(**av_kw)
 
 

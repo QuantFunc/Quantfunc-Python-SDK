@@ -12,6 +12,7 @@ from typing import Any
 import torch
 
 from quantfunc.core.checkpoint import PresetMetadata, sniff_safetensors_header
+from quantfunc.core.cond_select import ConditionKeepPlan
 from quantfunc.core.config import DEFAULT_MAX_CONTEXT_SEQ
 from quantfunc.core.registry import register_model
 from quantfunc.core.session import SamplingSession
@@ -356,6 +357,7 @@ class QuantFuncMOSSImageTransformer2DModel(QuantFuncBaseTransformer):
     """Drop-in 4D MOSS-Image transformer with dynamic control width, RoPE scaling, refs, and CA bias."""
 
     model_arch: str = "moss_image"
+    _supports_condition_select: bool = True
 
     def __init__(
         self,
@@ -578,6 +580,14 @@ class QuantFuncMOSSImageTransformer2DModel(QuantFuncBaseTransformer):
                 {"cfg_context_key": k, "bias": list(self._ctx_biases_by_key[k][0])}
                 for k in sorted(self._ctx_biases_by_key)
             ]
+        if self._active_ref_latents:
+            srkm_s, cps_s = self._resolve_step_ref_select_options(refs=self._active_ref_latents)
+            if srkm_s is not None:
+                merged_opts["step_ref_keep_masks"] = [
+                    (dict(m) if m is not None else None) for m in srkm_s
+                ]
+            if cps_s is not None:
+                merged_opts["cond_select_schedule"] = dict(cps_s)
 
         if options:
             opt_copy = dict(options)
@@ -743,6 +753,9 @@ class QuantFuncMOSSImageTransformer2DModel(QuantFuncBaseTransformer):
         ref_latents: Sequence[torch.Tensor] | torch.Tensor | None = None,
         ref_latents_method: str | None = None,
         image_slots: Sequence[int] | None = None,
+        ref_keep_masks: Sequence[Any] | None = None,
+        ref_pixels: Sequence[Any] | None = None,
+        condition_keep_plan: ConditionKeepPlan | None = None,
         context_attention_bias: torch.Tensor | None = None,
         encoder_attention_mask: torch.Tensor | None = None,
         return_dict: bool = True,
@@ -877,6 +890,12 @@ class QuantFuncMOSSImageTransformer2DModel(QuantFuncBaseTransformer):
                 )
 
         eff_ref_method = self._effective_ref_latents_method(ref_latents_method, has_refs=has_refs)
+        step_ref_keep_masks, cond_select_schedule = self._resolve_step_ref_select_options(
+            refs=refs_seq,
+            ref_keep_masks=ref_keep_masks,
+            ref_pixels=ref_pixels,
+            condition_keep_plan=condition_keep_plan,
+        )
         biases_per_sample = _normalize_step_bias_tensor(
             context_attention_bias,
             batch=batch,
@@ -896,7 +915,20 @@ class QuantFuncMOSSImageTransformer2DModel(QuantFuncBaseTransformer):
         out_latent = torch.empty((batch, latent_ch, lat_h, lat_w), dtype=act_torch_dtype, device=dev)
         rope_key = tuple(sorted(eff_rope.items())) if eff_rope else ()
         ref_geom_key = tuple((int(r.shape[1]), int(r.shape[2]), int(r.shape[3])) for r in refs_seq)
-        geom_key = (pixel_h, pixel_w, in_ch, len(refs_seq), ref_geom_key, rope_key)
+        select_sig = (
+            tuple(
+                (int(m["orig_tokens"]), str(m["keep_mask_b64"])) if m is not None else None
+                for m in step_ref_keep_masks
+            )
+            if step_ref_keep_masks is not None
+            else None
+        )
+        sched_sig = (
+            (str(cond_select_schedule["mode"]), int(cond_select_schedule.get("dense_tail_steps", 0)))
+            if cond_select_schedule is not None
+            else None
+        )
+        geom_key = (pixel_h, pixel_w, in_ch, len(refs_seq), ref_geom_key, rope_key, select_sig, sched_sig)
         stream_ptr = self._producer_stream_ptr(hidden_states)
 
         # 5. Per-sample B=1 dispatch to PC Engine.
@@ -976,6 +1008,12 @@ class QuantFuncMOSSImageTransformer2DModel(QuantFuncBaseTransformer):
                         {"cfg_context_key": e["cfg_context_key"], "bias": list(e["bias"])}
                         for e in bound_wire
                     ]
+                if step_ref_keep_masks is not None:
+                    opts["step_ref_keep_masks"] = [
+                        (dict(m) if m is not None else None) for m in step_ref_keep_masks
+                    ]
+                if cond_select_schedule is not None:
+                    opts["cond_select_schedule"] = dict(cond_select_schedule)
                 exp_mcd = explicit_sess.max_context_dims
                 if exp_mcd is not None and any(int(d) > 0 for d in exp_mcd):
                     max_ctx_dims = (int(exp_mcd[0]), int(exp_mcd[1]), int(exp_mcd[2]))
@@ -1031,6 +1069,12 @@ class QuantFuncMOSSImageTransformer2DModel(QuantFuncBaseTransformer):
                         {"cfg_context_key": k, "bias": list(self._ctx_biases_by_key[k][0])}
                         for k in sorted(self._ctx_biases_by_key)
                     ]
+                if step_ref_keep_masks is not None:
+                    opts["step_ref_keep_masks"] = [
+                        (dict(m) if m is not None else None) for m in step_ref_keep_masks
+                    ]
+                if cond_select_schedule is not None:
+                    opts["cond_select_schedule"] = dict(cond_select_schedule)
 
             oi = torch.empty((1, latent_ch, lat_h, lat_w), dtype=act_torch_dtype, device=dev)
             step_idx, total_steps, ctx_key = self._ensure_session_step(

@@ -83,13 +83,18 @@ def _format_safe_lora_entry(
     lora_registry: Mapping[str, str] | None,
     realpath_to_alias: Mapping[str, str],
 ) -> dict[str, Any]:
+    scope = "auto"
     if isinstance(entry, LoRAEntry):
-        raw_path, scale = entry.path, float(entry.scale)
+        raw_path, scale, scope = entry.path, float(entry.scale), entry.scope
     elif isinstance(entry, tuple | list) and len(entry) == 2:
         raw_path, scale = str(entry[0]), float(entry[1])
+    elif isinstance(entry, tuple | list) and len(entry) == 3:
+        raw_path, scale, scope = str(entry[0]), float(entry[1]), str(entry[2])
     elif isinstance(entry, Mapping):
         raw_path = str(entry.get("name") or entry.get("path") or "")
         scale = float(entry.get("scale", 1.0))
+        if "scope" in entry:
+            scope = str(entry["scope"])
     else:
         raw_path, scale = str(entry), 1.0
 
@@ -101,7 +106,10 @@ def _format_safe_lora_entry(
             safe_name = realpath_to_alias[resolved]
         else:
             safe_name = os.path.basename(raw_path)
-    return {"name": safe_name, "scale": scale}
+    out: dict[str, Any] = {"name": safe_name, "scale": scale}
+    if scope != "auto":
+        out["scope"] = scope
+    return out
 
 
 class ServingPipeline:

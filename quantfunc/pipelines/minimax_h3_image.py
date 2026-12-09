@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import ctypes
+import dataclasses
+import logging
 import math
 import os
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from typing import Any, Literal
 
 import torch
 
+from quantfunc.core.cond_select import ConditionKeepPlan, ConditionSelectConfig
+from quantfunc.core.cond_select_providers import resolve_mask_provider, submit_condition_masks
 from quantfunc.models.minimax_h3_image import QuantFuncMiniMaxH3ImageTransformer2DModel
 from quantfunc.pipelines._common import (
     align_size,
@@ -18,11 +23,16 @@ from quantfunc.pipelines._common import (
     infer_module_device_dtype,
     resolve_pipeline_execution_device,
 )
-from quantfunc.pipelines.minimax_h3 import _validate_h3_vae_args, encode_h3_image_latent
+from quantfunc.pipelines.minimax_h3 import (
+    _validate_h3_vae_args,
+    build_h3_vlm_text_keep_plan,
+    encode_h3_image_latent,
+)
 from quantfunc.sampling.res_multistep import FlowMatchResMultistepScheduler, _sample_randn
 from quantfunc.sampling.sigmas import build_linear_sigmas, interpolate_anchor_sigmas
 
 _DEFAULT_SPATIAL_SCALE = 16
+logger = logging.getLogger(__name__)
 _DEFAULT_IMAGENET_MEAN: tuple[float, float, float] = (0.485, 0.456, 0.406)
 _DEFAULT_IMAGENET_STD: tuple[float, float, float] = (0.229, 0.224, 0.225)
 _VALID_OUTPUT_TYPES: tuple[str, ...] = ("pil", "pt", "latent", "np")
@@ -316,6 +326,7 @@ class QuantFuncMiniMaxH3ImagePipeline:
         device: torch.device,
         dtype: torch.dtype,
     ) -> list[dict[str, Any]]:
+        self._last_ref_keep_plan: ConditionKeepPlan | None = None
         if image is None:
             return []
 
@@ -335,7 +346,13 @@ class QuantFuncMiniMaxH3ImagePipeline:
         ref_mult_h = spatial_scale * ph
         in_ch = self.transformer._video_in_channels()
 
+        cp_cfg: ConditionSelectConfig | None = getattr(self.transformer, "condition_select", None)
+        select_active = cp_cfg is not None and bool(cp_cfg.enabled)
+
         refs: list[dict[str, Any]] = []
+        prepared_jobs: list[tuple[int, Any, int, int, Any | None]] = []
+        mask_tasks: list[dict[str, Any]] = []
+
         for idx, item in enumerate(items):
             if torch.is_tensor(item):
                 if item.ndim not in (4, 5):
@@ -349,21 +366,22 @@ class QuantFuncMiniMaxH3ImagePipeline:
                             f"MiniMax-H3-Image image[{idx}] latent must be [1, {in_ch}, 1, H, W], "
                             f"got {tuple(lat_5d.shape)}."
                         )
-                    refs.append({"kind": "image", "latent": lat_5d.to(device=device, dtype=dtype)})
+                    prepared_jobs.append((idx, None, 0, 0, lat_5d.to(device=device, dtype=dtype)))
                     continue
                 if int(item.shape[1]) == 3:
                     raw_h, raw_w = int(item.shape[-2]), int(item.shape[-1])
                     ref_w = align_size(raw_w, ref_mult_w)
                     ref_h = align_size(raw_h, ref_mult_h)
-                    ref_lat = encode_h3_image_latent(
-                        self.vae,
-                        item,
-                        ref_w,
-                        ref_h,
-                        device=device,
-                        dtype=dtype,
-                    )
-                    refs.append({"kind": "image", "latent": ref_lat})
+                    prepared_jobs.append((idx, item, ref_w, ref_h, None))
+                    if select_active:
+                        mask_tasks.append(
+                            {
+                                "cond_index": idx,
+                                "orig_grid": (1, ref_h // ref_mult_h, ref_w // ref_mult_w),
+                                "pixels": item,
+                                "is_video": False,
+                            }
+                        )
                     continue
                 raise ValueError(
                     f"MiniMax-H3-Image image[{idx}] tensor channels={int(item.shape[1])} "
@@ -374,6 +392,11 @@ class QuantFuncMiniMaxH3ImagePipeline:
                 raw_w, raw_h = int(item.size[0]), int(item.size[1])
                 ref_w = align_size(raw_w, ref_mult_w)
                 ref_h = align_size(raw_h, ref_mult_h)
+                px_for_mask: Any = None
+                if select_active:
+                    from quantfunc.pipelines.media import pil_to_tensor
+
+                    px_for_mask = pil_to_tensor(item, size=(ref_w, ref_h), dtype=torch.float32, normalize="0_1")
             elif isinstance(item, str | os.PathLike):
                 from PIL import Image
 
@@ -381,20 +404,62 @@ class QuantFuncMiniMaxH3ImagePipeline:
                     raw_w, raw_h = int(opened.size[0]), int(opened.size[1])
                 ref_w = align_size(raw_w, ref_mult_w)
                 ref_h = align_size(raw_h, ref_mult_h)
+                px_for_mask = None
+                if select_active:
+                    from quantfunc.pipelines.media import pil_to_tensor
+
+                    px_for_mask = pil_to_tensor(item, size=(ref_w, ref_h), dtype=torch.float32, normalize="0_1")
             else:
                 raise TypeError(
                     f"MiniMax-H3-Image image[{idx}] unsupported type {type(item).__name__}."
                 )
 
-            ref_lat = encode_h3_image_latent(
-                self.vae,
-                item,
-                ref_w,
-                ref_h,
-                device=device,
-                dtype=dtype,
+            prepared_jobs.append((idx, item, ref_w, ref_h, None))
+            if select_active and px_for_mask is not None:
+                mask_tasks.append(
+                    {
+                        "cond_index": idx,
+                        "orig_grid": (1, ref_h // ref_mult_h, ref_w // ref_mult_w),
+                        "pixels": px_for_mask,
+                        "is_video": False,
+                    }
+                )
+
+        def _encode_jobs() -> list[dict[str, Any]]:
+            out: list[dict[str, Any]] = []
+            for _idx, src_item, rw, rh, pre_lat in prepared_jobs:
+                if pre_lat is not None:
+                    out.append({"kind": "image", "latent": pre_lat})
+                else:
+                    ref_lat = encode_h3_image_latent(
+                        self.vae,
+                        src_item,
+                        rw,
+                        rh,
+                        device=device,
+                        dtype=dtype,
+                    )
+                    out.append({"kind": "image", "latent": ref_lat})
+            return out
+
+        if select_active and cp_cfg is not None and mask_tasks:
+            provider = resolve_mask_provider(cp_cfg)
+            workers = min(len(mask_tasks), max(1, min(2, int(cp_cfg.max_workers))))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = submit_condition_masks(pool, mask_tasks, config=cp_cfg, provider=provider)
+                refs = _encode_jobs()
+                entries = tuple(f.result() for f in futures)
+            plan = ConditionKeepPlan(
+                provider=provider.name,
+                entries=entries,
+                schedule=cp_cfg.resolved_schedule,
             )
-            refs.append({"kind": "image", "latent": ref_lat})
+            self._last_ref_keep_plan = plan
+            for ent in entries:
+                if 0 <= ent.cond_index < len(refs):
+                    refs[ent.cond_index]["keep_mask_b64"] = ent.keep_mask_b64
+        else:
+            refs = _encode_jobs()
         return refs
 
     def _decode_latents_to_01(self, latents: torch.Tensor) -> torch.Tensor:
@@ -564,7 +629,27 @@ class QuantFuncMiniMaxH3ImagePipeline:
         try:
             self.transformer.set_sample_sigmas(full_sigmas)
             if ref_conds or eff_tags is not None:
-                self.transformer.set_image_conditions(refs=ref_conds, text_token_tags=eff_tags)
+                cp_cfg = getattr(self.transformer, "condition_select", None)
+                tkp: dict[str, Any] | None = None
+                cs_override: ConditionSelectConfig | None = None
+                if cp_cfg is not None and cp_cfg.enabled and cp_cfg.select_vlm_vision:
+                    if do_cfg and uncond_embeds is not None:
+                        logger.warning(
+                            "MiniMax-H3-Image pipeline: skipping session-level text_keep_plan when "
+                            "do_cfg=True so uncond_embeds is never mismatched or compacted; visual "
+                            "reference selection remains active."
+                        )
+                        cs_override = dataclasses.replace(cp_cfg, select_vlm_vision=False)
+                    else:
+                        tkp = build_h3_vlm_text_keep_plan(
+                            eff_tags, getattr(self, "_last_ref_keep_plan", None)
+                        )
+                self.transformer.set_image_conditions(
+                    refs=ref_conds,
+                    text_token_tags=eff_tags,
+                    text_keep_plan=tkp,
+                    condition_select=cs_override,
+                )
 
             for t in timesteps:
                 v_cond = self.transformer(
@@ -587,6 +672,7 @@ class QuantFuncMiniMaxH3ImagePipeline:
                     noise_pred = v_cond
                 latents_5d = self.scheduler.step(noise_pred, t, latents_5d, return_dict=True).prev_sample
         finally:
+            self._last_ref_keep_plan = None
             self.transformer.reset_request_state()
 
         if output_type == "latent":

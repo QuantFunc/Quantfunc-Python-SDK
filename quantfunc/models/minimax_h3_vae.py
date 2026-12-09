@@ -3138,24 +3138,24 @@ class QuantFuncMiniMaxH3VideoVAE(_BaseModelMixin, _BaseConfigMixin):
                 row.append(self._encode_moments_direct(tile))
             rows.append(row)
 
+        lat_y_idx = [p // self.vae_ratio for p in y_idx]
+        lat_y_len = [length // self.vae_ratio for length in y_len]
         lat_y_ov = [o // self.vae_ratio for o in y_overlap]
+        lat_x_idx = [p // self.vae_ratio for p in x_idx]
+        lat_x_len = [length // self.vae_ratio for length in x_len]
         lat_x_ov = [o // self.vae_ratio for o in x_overlap]
 
-        result_rows: list[torch.Tensor] = []
-        for i, row in enumerate(rows):
-            result_row: list[torch.Tensor] = []
-            for j, tile in enumerate(row):
-                if i > 0 and lat_y_ov[i - 1] > 0:
-                    tile = _blend_along_dim(rows[i - 1][j], tile, lat_y_ov[i - 1], dim=-2)
-                if j > 0 and lat_x_ov[j - 1] > 0:
-                    tile = _blend_along_dim(row[j - 1], tile, lat_x_ov[j - 1], dim=-1)
-                if i < len(rows) - 1 and lat_y_ov[i] > 0:
-                    tile = tile[..., : -lat_y_ov[i], :]
-                if j < len(row) - 1 and lat_x_ov[j] > 0:
-                    tile = tile[..., :, : -lat_x_ov[j]]
-                result_row.append(tile)
-            result_rows.append(torch.cat(result_row, dim=-1))
-        return torch.cat(result_rows, dim=-2)
+        return _stitch_2d_tiles(
+            rows,
+            lat_y_idx,
+            lat_y_len,
+            lat_y_ov,
+            lat_x_idx,
+            lat_x_len,
+            lat_x_ov,
+            height // self.vae_ratio,
+            width // self.vae_ratio,
+        )
 
     def _adaptive_encode(self, x: torch.Tensor) -> torch.Tensor:
         if self.tiling and (x.shape[-2] > self.tile_size or x.shape[-1] > self.tile_size):

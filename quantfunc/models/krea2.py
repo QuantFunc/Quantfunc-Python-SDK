@@ -286,6 +286,11 @@ class QuantFuncKrea2Transformer2DModel(QuantFuncBaseTransformer):
             "controlnet_block_samples",
             "controlnet_single_block_samples",
             "control",
+            "ref_keep_masks",
+            "condition_keep_plan",
+            "text_keep_plan",
+            "step_ref_keep_masks",
+            "cond_select_schedule",
         ):
             if kwargs.get(forbidden) is not None:
                 raise ValueError(f"Krea-2 does not support '{forbidden}' conditioning")

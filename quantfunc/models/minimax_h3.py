@@ -10,12 +10,20 @@ from typing import Any
 
 import torch
 
+from quantfunc.core.cond_select import (
+    ConditionKeepPlan,
+    ConditionSelectConfig,
+)
+from quantfunc.core.cond_select_providers import compute_condition_masks_parallel
 from quantfunc.core.registry import register_model
 from quantfunc.models.base import (
     QuantFuncBaseTransformer,
     Transformer2DModelOutput,
+    _build_vlm_text_keep_plan,
+    _normalize_single_visual_keep_mask,
     _parse_to_args,
     _torch_dtype_to_qf,
+    _validate_text_keep_plan_wire,
 )
 from quantfunc.native.errors import UnsupportedError
 
@@ -104,24 +112,26 @@ def _av_condition_sigs(
             0 if int(e.get("frame_index", 0)) == 0 else -1,
             tuple(int(d) for d in e["latent"].shape),
             e["latent"].dtype,
+            e.get("keep_mask_b64"),
         )
         for e in (pl.get("keyframes") or ())
         if e.get("latent") is not None
     )
-    vis_refs: list[tuple[Any, Any]] = []
-    full_refs: list[tuple[Any, Any, Any]] = []
+    vis_refs: list[tuple[Any, Any, Any]] = []
+    full_refs: list[tuple[Any, Any, Any, Any]] = []
     has_aud = False
     for r in (pl.get("refs") or ()):
         kind = r.get("kind")
         lat = r.get("latent")
         alat = r.get("audio_latent")
+        km = r.get("keep_mask_b64")
         lat_sig = (tuple(int(d) for d in lat.shape), lat.dtype) if lat is not None else None
         alat_sig = (tuple(int(d) for d in alat.shape), alat.dtype) if alat is not None else None
-        full_refs.append((kind, lat_sig, alat_sig))
+        full_refs.append((kind, lat_sig, alat_sig, km))
         if kind in ("audio", "video_audio"):
             has_aud = True
         if kind != "audio":
-            vis_refs.append(("video" if kind == "video_audio" else kind, lat_sig))
+            vis_refs.append(("video" if kind == "video_audio" else kind, lat_sig, km))
     return (kf_sig, tuple(vis_refs)), (kf_sig, tuple(full_refs)), has_aud
 
 
@@ -162,7 +172,7 @@ def _tensor_cache_identity(t: torch.Tensor) -> tuple[Any, ...]:
 
 def _spec_source_cache_key(spec: Mapping[str, Any]) -> tuple[Any, ...]:
     kf_key = tuple(
-        (int(e["frame_index"]), _tensor_cache_identity(e["latent"]))
+        (int(e["frame_index"]), _tensor_cache_identity(e["latent"]), e.get("keep_mask_b64"))
         for e in spec.get("keyframes", ())
     )
     ref_key = tuple(
@@ -170,6 +180,7 @@ def _spec_source_cache_key(spec: Mapping[str, Any]) -> tuple[Any, ...]:
             e["kind"],
             _tensor_cache_identity(e["latent"]) if "latent" in e else None,
             _tensor_cache_identity(e["audio_latent"]) if "audio_latent" in e else None,
+            e.get("keep_mask_b64"),
         )
         for e in spec.get("refs", ())
     )
@@ -186,6 +197,7 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
     """Drop-in MiniMax-H3 joint AV transformer with packed-row stripping, sign inversion, and av_conds."""
 
     model_arch: str = "minimax_h3"
+    _supports_condition_select: bool = True
 
     def __init__(
         self,
@@ -401,18 +413,49 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
         """Set reference-audio noise augmentation blending weight in [0.0, 1.0]."""
         self._audio_cond_noise_aug = _validate_audio_cond_noise_aug(value)
 
+    def _temporal_grid_spec(self) -> tuple[int, int | None] | None:
+        try:
+            fg = self._frame_grid()
+            t_scale = self._temporal_scale()
+            return (int(t_scale), int(fg["frame_stride"]))
+        except Exception:  # noqa: BLE001
+            return None
+
     def _validate_av_condition_spec(
         self,
         keyframes: Sequence[Mapping[str, Any]] | None = None,
         refs: Sequence[Mapping[str, Any]] | None = None,
         text_token_tags: Any = None,
+        *,
+        text_keep_plan: Mapping[str, Any] | None = None,
+        condition_keep_plan: ConditionKeepPlan | None = None,
+        condition_select: ConditionSelectConfig | Mapping[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         in_ch = self._video_in_channels()
         aud_ch = self._audio_in_channels()
         stereo = self._audio_stereo_channels()
-        _, ph, pw = self._patch_sizes()
+        pt, ph, pw = self._patch_sizes()
+
+        eff_cfg: ConditionSelectConfig | None = None
+        if condition_select is not None:
+            eff_cfg = (
+                ConditionSelectConfig.from_dict(condition_select)
+                if isinstance(condition_select, Mapping)
+                else condition_select
+            )
+        elif self._condition_select_config is not None:
+            eff_cfg = self._condition_select_config
+
+        eff_plan = condition_keep_plan if condition_keep_plan is not None else self._active_condition_keep_plan
+        plan_by_idx = {e.cond_index: e for e in eff_plan.entries} if eff_plan is not None else {}
+
+        pixel_tasks: list[dict[str, Any]] = []
+        pixel_targets: list[tuple[str, int, int]] = []
+        vlm_masks: list[Sequence[bool] | None] = []
+        temporal_grid = self._temporal_grid_spec()
 
         validated_kf: list[dict[str, Any]] = []
+        flat_idx = 0
         if keyframes is not None:
             for idx, entry in enumerate(keyframes):
                 if not isinstance(entry, Mapping):
@@ -435,7 +478,48 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
                 raw_fidx = entry.get("frame_index", entry.get("resolved_frame_index", 0))
                 if isinstance(raw_fidx, bool) or not isinstance(raw_fidx, int):
                     raise ValueError(f"MiniMax-H3 keyframes[{idx}] frame_index must be int, got {raw_fidx!r}")
-                validated_kf.append({"latent": lat, "frame_index": 0 if raw_fidx == 0 else -1})
+                lat_t = int(lat.shape[2]) if lat.ndim == _RANK_5D else 1
+                if lat_t % pt != 0:
+                    raise ValueError(
+                        f"MiniMax-H3 keyframes[{idx}] temporal dim {lat_t} must be divisible by patch_size[0]={pt}"
+                    )
+                orig_grid = (lat_t // pt, int(lat.shape[-2]) // ph, int(lat.shape[-1]) // pw)
+                km_b64 = _normalize_single_visual_keep_mask(entry, orig_grid)
+                vlm_m: Sequence[bool] | None = None
+                if flat_idx in plan_by_idx:
+                    ent = plan_by_idx[flat_idx]
+                    orig_tok = orig_grid[0] * orig_grid[1] * orig_grid[2]
+                    if ent.orig_tokens != orig_tok:
+                        raise ValueError(
+                            f"MiniMax-H3 condition_keep_plan entry {flat_idx} orig_tokens ({ent.orig_tokens}) != {orig_tok}"
+                        )
+                    if km_b64 is None:
+                        km_b64 = ent.keep_mask_b64
+                    vlm_m = ent.vlm_keep_mask
+                vis_slot = len(vlm_masks)
+                rec_kf: dict[str, Any] = {"latent": lat, "frame_index": 0 if raw_fidx == 0 else -1}
+                if km_b64 is not None:
+                    rec_kf["keep_mask_b64"] = km_b64
+                    vlm_masks.append(vlm_m)
+                elif (
+                    eff_cfg is not None
+                    and eff_cfg.enabled
+                    and ("pixels" in entry and entry["pixels"] is not None)
+                ):
+                    pixel_tasks.append(
+                        {
+                            "cond_index": flat_idx,
+                            "orig_grid": orig_grid,
+                            "pixels": entry["pixels"],
+                            "is_video": False,
+                        }
+                    )
+                    pixel_targets.append(("kf", len(validated_kf), vis_slot))
+                    vlm_masks.append(None)
+                else:
+                    vlm_masks.append(None)
+                validated_kf.append(rec_kf)
+                flat_idx += 1
 
         validated_refs: list[dict[str, Any]] = []
         if refs is not None:
@@ -447,6 +531,15 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
                     raise ValueError(
                         f"MiniMax-H3 refs[{idx}] kind must be one of {sorted(_VALID_REF_KINDS)}, got {kind!r}"
                     )
+                if kind == "audio":
+                    if (
+                        ("keep_mask_b64" in entry and entry["keep_mask_b64"] is not None)
+                        or ("keep_mask" in entry and entry["keep_mask"] is not None)
+                        or flat_idx in plan_by_idx
+                    ):
+                        raise ValueError(
+                            f"MiniMax-H3 refs[{idx}] with kind='audio' cannot be compacted (ref_audio is never compacted)"
+                        )
                 item: dict[str, Any] = {"kind": str(kind)}
                 if kind in ("image", "video", "video_audio"):
                     lat = entry.get("latent")
@@ -468,7 +561,48 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
                         raise ValueError(
                             f"MiniMax-H3 refs[{idx}] spatial dims must be divisible by patch ({ph}, {pw})"
                         )
+                    lat_t = int(lat.shape[2]) if lat.ndim == _RANK_5D else 1
+                    if lat_t % pt != 0:
+                        raise ValueError(
+                            f"MiniMax-H3 refs[{idx}] temporal dim {lat_t} must be divisible by patch_size[0]={pt}"
+                        )
                     item["latent"] = lat
+                    orig_grid = (lat_t // pt, int(lat.shape[-2]) // ph, int(lat.shape[-1]) // pw)
+                    km_b64 = _normalize_single_visual_keep_mask(entry, orig_grid)
+                    vlm_m_ref: Sequence[bool] | None = None
+                    if flat_idx in plan_by_idx:
+                        ent = plan_by_idx[flat_idx]
+                        orig_tok = orig_grid[0] * orig_grid[1] * orig_grid[2]
+                        if ent.orig_tokens != orig_tok:
+                            raise ValueError(
+                                f"MiniMax-H3 condition_keep_plan entry {flat_idx} orig_tokens ({ent.orig_tokens}) != {orig_tok}"
+                            )
+                        if km_b64 is None:
+                            km_b64 = ent.keep_mask_b64
+                        vlm_m_ref = ent.vlm_keep_mask
+                    vis_slot = len(vlm_masks)
+                    if km_b64 is not None:
+                        item["keep_mask_b64"] = km_b64
+                        vlm_masks.append(vlm_m_ref)
+                    elif eff_cfg is not None and eff_cfg.enabled:
+                        has_px = "pixels" in entry and entry["pixels"] is not None
+                        is_custom = eff_cfg.provider == "custom_mask" and eff_cfg.custom_masks is not None
+                        if has_px or is_custom:
+                            is_vid = kind in ("video", "video_audio")
+                            task: dict[str, Any] = {
+                                "cond_index": flat_idx,
+                                "orig_grid": orig_grid,
+                                "is_video": is_vid,
+                            }
+                            if has_px:
+                                task["pixels"] = entry["pixels"]
+                            if is_vid and temporal_grid is not None:
+                                task["temporal_grid"] = temporal_grid
+                            pixel_tasks.append(task)
+                            pixel_targets.append(("ref", len(validated_refs), vis_slot))
+                        vlm_masks.append(None)
+                    else:
+                        vlm_masks.append(None)
                 if kind in ("audio", "video_audio"):
                     alat = entry.get("audio_latent")
                     if not torch.is_tensor(alat) or alat.ndim not in (_RANK_3D, _RANK_4D):
@@ -495,15 +629,54 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
                         )
                     item["audio_latent"] = alat
                 validated_refs.append(item)
+                flat_idx += 1
+
+        if pixel_tasks and eff_cfg is not None and eff_cfg.enabled:
+            computed_plan = compute_condition_masks_parallel(pixel_tasks, config=eff_cfg)
+            for (kind_tag, pos, vis_slot), ent in zip(pixel_targets, computed_plan.entries, strict=True):
+                if kind_tag == "kf":
+                    validated_kf[pos]["keep_mask_b64"] = ent.keep_mask_b64
+                else:
+                    validated_refs[pos]["keep_mask_b64"] = ent.keep_mask_b64
+                vlm_masks[vis_slot] = ent.vlm_keep_mask
 
         vision_ranges = _derive_text_vision_row_ranges(text_token_tags)
-        if not validated_kf and not validated_refs and not vision_ranges:
+
+        eff_tkp: dict[str, Any] | None = None
+        vlm_explicitly_disabled = eff_cfg is not None and (not eff_cfg.enabled or not eff_cfg.select_vlm_vision)
+        if text_keep_plan is not None:
+            eff_tkp = _validate_text_keep_plan_wire(text_keep_plan)
+        elif eff_plan is not None and eff_plan.text_keep_plan_wire_dict() is not None:
+            eff_tkp = eff_plan.text_keep_plan_wire_dict()
+        elif not vlm_explicitly_disabled and any(m is not None for m in vlm_masks):
+            eff_tkp = _build_vlm_text_keep_plan(text_token_tags, vision_ranges, vlm_masks)
+
+        has_any_mask = (
+            any("keep_mask_b64" in e for e in validated_kf)
+            or any("keep_mask_b64" in e for e in validated_refs)
+            or eff_tkp is not None
+        )
+        eff_schedule: dict[str, Any] | None = None
+        if has_any_mask:
+            if eff_plan is not None:
+                eff_schedule = eff_plan.schedule.to_wire_dict()
+            elif eff_cfg is not None and eff_cfg.enabled:
+                eff_schedule = eff_cfg.resolved_schedule.to_wire_dict()
+            else:
+                eff_schedule = {"mode": "static", "dense_tail_steps": 0}
+
+        if not validated_kf and not validated_refs and not vision_ranges and eff_tkp is None:
             return None
-        return {
+        spec_out: dict[str, Any] = {
             "keyframes": validated_kf,
             "refs": validated_refs,
             "text_vision_row_ranges": vision_ranges,
         }
+        if eff_tkp is not None:
+            spec_out["text_keep_plan"] = eff_tkp
+        if eff_schedule is not None:
+            spec_out["cond_select_schedule"] = eff_schedule
+        return spec_out
 
     def _validate_av_condition_mapping(
         self, raw: Mapping[str, Any] | None
@@ -518,6 +691,9 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
             keyframes=raw.get("keyframes"),
             refs=raw.get("refs"),
             text_token_tags=raw.get("text_token_tags"),
+            text_keep_plan=raw.get("text_keep_plan"),
+            condition_keep_plan=raw.get("condition_keep_plan"),
+            condition_select=raw.get("condition_select"),
         )
         return spec, aug
 
@@ -583,14 +759,20 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
         text_token_tags: Any = None,
         *,
         audio_cond_noise_aug: float | torch.Tensor | None = None,
+        text_keep_plan: Mapping[str, Any] | None = None,
+        condition_keep_plan: ConditionKeepPlan | None = None,
+        condition_select: ConditionSelectConfig | Mapping[str, Any] | None = None,
     ) -> None:
-        """Bind clean (un-noised) visual/audio conditions and optional text vision token tags."""
+        """Bind clean (un-noised) visual/audio conditions and optional condition selection plans."""
         if audio_cond_noise_aug is not None:
             self._audio_cond_noise_aug = _validate_audio_cond_noise_aug(audio_cond_noise_aug)
         spec = self._validate_av_condition_spec(
             keyframes=keyframes,
             refs=refs,
             text_token_tags=text_token_tags,
+            text_keep_plan=text_keep_plan,
+            condition_keep_plan=condition_keep_plan,
+            condition_select=condition_select,
         )
         self._av_cond_version += 1
         self._av_cond_device_cache.clear()
@@ -691,15 +873,16 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
                 lat = src_lat.to(device=device).contiguous()
                 keepalive.append(src_lat)
                 keepalive.append(lat)
-                conds.append(
-                    {
-                        "kind": "keyframe",
-                        "frame_index": int(entry["frame_index"]),
-                        "latent_ptr": hex(lat.data_ptr()),
-                        "latent_dims": [int(d) for d in lat.shape],
-                        "latent_dtype": int(_torch_dtype_to_qf(lat.dtype)),
-                    }
-                )
+                kf_rec: dict[str, Any] = {
+                    "kind": "keyframe",
+                    "frame_index": int(entry["frame_index"]),
+                    "latent_ptr": hex(lat.data_ptr()),
+                    "latent_dims": [int(d) for d in lat.shape],
+                    "latent_dtype": int(_torch_dtype_to_qf(lat.dtype)),
+                }
+                if "keep_mask_b64" in entry:
+                    kf_rec["keep_mask_b64"] = entry["keep_mask_b64"]
+                conds.append(kf_rec)
 
             for entry in eff_spec.get("refs", ()):
                 rec: dict[str, Any] = {"kind": entry["kind"]}
@@ -711,6 +894,8 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
                     rec["latent_ptr"] = hex(lat.data_ptr())
                     rec["latent_dims"] = [int(d) for d in lat.shape]
                     rec["latent_dtype"] = int(_torch_dtype_to_qf(lat.dtype))
+                if "keep_mask_b64" in entry and entry["kind"] != "audio":
+                    rec["keep_mask_b64"] = entry["keep_mask_b64"]
                 if "audio_latent" in entry:
                     src_alat = entry["audio_latent"]
                     alat = src_alat.to(device=device).contiguous()
@@ -1232,8 +1417,21 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
 
         if spec_is_bound:
             cond_list, vision_ranges = self._serialize_av_conditions(dev)
+            eff_spec_meta = self._av_conditions or {}
         else:
             cond_list, vision_ranges = self._serialize_av_conditions(dev, template_cond)
+            eff_spec_meta = template_cond or {}
+        spec_tkp = eff_spec_meta.get("text_keep_plan")
+        spec_cps = eff_spec_meta.get("cond_select_schedule")
+        if spec_tkp is None and self._active_condition_keep_plan is not None:
+            spec_tkp = self._active_condition_keep_plan.text_keep_plan_wire_dict()
+        if spec_cps is None and (
+            any("keep_mask_b64" in c for c in cond_list) or spec_tkp is not None
+        ):
+            spec_cps = self._active_cond_select_schedule_wire() or {
+                "mode": "static",
+                "dense_tail_steps": 0,
+            }
         cond_sig = (
             tuple(
                 (
@@ -1241,10 +1439,17 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
                     c.get("frame_index"),
                     c.get("latent_ptr"),
                     c.get("audio_latent_ptr"),
+                    c.get("keep_mask_b64"),
                 )
                 for c in cond_list
             ),
             tuple(tuple(r) for r in vision_ranges),
+            (
+                (spec_tkp["orig_len"], spec_tkp["keep_mask_b64"], bool(spec_tkp.get("already_compacted", False)))
+                if spec_tkp is not None
+                else None
+            ),
+            (spec_cps["mode"], int(spec_cps.get("dense_tail_steps", 0))) if spec_cps is not None else None,
         )
         geom_key = (
             t_lat,
@@ -1297,6 +1502,10 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
                     opts["av_conds"] = [dict(rec) for rec in cond_list]
                 if vision_ranges:
                     opts["text_vision_row_ranges"] = [list(r) for r in vision_ranges]
+                if spec_tkp is not None:
+                    opts["text_keep_plan"] = dict(spec_tkp)
+                if spec_cps is not None:
+                    opts["cond_select_schedule"] = dict(spec_cps)
 
                 step_idx, total_steps, ctx_key = self._ensure_session_step(
                     width=pixel_w,

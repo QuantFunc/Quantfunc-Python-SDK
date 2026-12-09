@@ -75,6 +75,11 @@ _VALID_ATTN_BACKENDS = frozenset({"auto", "int8", "int4_pv8", "i4xi8", "int4", "
 _TRACK2_IMAGE_SESSION_KEYS = frozenset(
     {"sample_sigmas", "rope_options", "ref_latents_method", "context_attention_biases"}
 )
+_COND_SELECT_SESSION_KEYS = frozenset(
+    {"text_keep_plan", "step_ref_keep_masks", "cond_select_schedule"}
+)
+_VALID_LORA_SCOPES = frozenset({"auto", "all", "ref_only", "ref_visual_only"})
+_COND_SELECT_ARCHES = frozenset({"minimax_h3", "minimax_h3_image", "qwenimage21", "moss_image"})
 _MAX_SAMPLE_SIGMAS_LEN = 1024
 _ROPE_OPTIONS_SUBKEYS = frozenset({"scale_x", "scale_y", "shift_t", "shift_y", "shift_x"})
 _ROPE_SCALE_MIN_F32 = struct.unpack("<f", struct.pack("<f", 1e-3))[0]
@@ -518,6 +523,13 @@ class FakeQFLib:
             return self._fail(QF_ERR_INVALID_ARG, f"qf_xfm_set_loras: invalid json: {exc}")
         if not isinstance(parsed, list):
             return self._fail(QF_ERR_INVALID_ARG, "qf_xfm_set_loras: expected JSON array")
+        for item in parsed:
+            if not isinstance(item, dict):
+                return self._fail(QF_ERR_INVALID_ARG, "qf_xfm_set_loras: entry must be object")
+            if "scope" in item:
+                sc = item["scope"]
+                if not isinstance(sc, str) or sc not in _VALID_LORA_SCOPES:
+                    return self._fail(QF_ERR_INVALID_ARG, f"qf_xfm_set_loras: invalid scope {sc!r}")
         self.loras_history.append(parsed)
         return self._ok()
 
@@ -599,9 +611,9 @@ class FakeQFLib:
         if _json_depth(parsed) > MAX_API_JSON_DEPTH:
             return None, QF_ERR_INVALID_ARG, "options_json exceeds max depth 16"
         allowed_keys = (
-            (SESSION_OPTIONS_ALLOWLIST - _TRACK2_IMAGE_SESSION_KEYS)
+            (SESSION_OPTIONS_ALLOWLIST - _TRACK2_IMAGE_SESSION_KEYS - _COND_SELECT_SESSION_KEYS)
             if self.legacy_v0024
-            else (SESSION_OPTIONS_ALLOWLIST | _TRACK2_IMAGE_SESSION_KEYS)
+            else (SESSION_OPTIONS_ALLOWLIST | _TRACK2_IMAGE_SESSION_KEYS | _COND_SELECT_SESSION_KEYS)
         )
         for k, v in parsed.items():
             if k in REJECTED_LEGACY_OPTION_KEYS:
@@ -646,6 +658,18 @@ class FakeQFLib:
                             return None, QF_ERR_INVALID_ARG, "minimax_h3_image av_conds only allows kind=='image'"
                         if any(ak in item for ak in ("audio_latent_ptr", "audio_latent_dims", "audio_latent_dtype")):
                             return None, QF_ERR_INVALID_ARG, "minimax_h3_image av_conds refuses audio_latent fields"
+                for item in v:
+                    if isinstance(item, dict) and "keep_mask_b64" in item and item.get("kind") == "audio":
+                        return None, QF_ERR_INVALID_ARG, "av_conds audio entry cannot have keep_mask_b64"
+            if k == "text_keep_plan":
+                if model_arch not in ("minimax_h3", "minimax_h3_image"):
+                    return None, QF_ERR_INVALID_ARG, f"text_keep_plan refused on {model_arch}"
+            if k == "step_ref_keep_masks":
+                if model_arch not in ("qwenimage21", "moss_image"):
+                    return None, QF_ERR_INVALID_ARG, f"step_ref_keep_masks refused on {model_arch}"
+            if k == "cond_select_schedule":
+                if model_arch not in _COND_SELECT_ARCHES:
+                    return None, QF_ERR_INVALID_ARG, f"cond_select_schedule refused on {model_arch}"
             if k == "text_vision_row_ranges" and model_arch == "moss_image":
                 return None, QF_ERR_INVALID_ARG, "text_vision_row_ranges refused on moss_image"
             if k == "sample_sigmas":

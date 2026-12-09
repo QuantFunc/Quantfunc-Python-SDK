@@ -7,6 +7,7 @@ from typing import Any
 
 import torch
 
+from quantfunc.core.cond_select import ConditionKeepPlan
 from quantfunc.core.config import WIRE_QUALITY_RATIO_KEY
 from quantfunc.core.registry import register_model
 from quantfunc.models.base import (
@@ -53,6 +54,7 @@ class QuantFuncQwenImage21Transformer2DModel(QuantFuncBaseTransformer):
     """Drop-in Qwen-Image-2.1 transformer supporting T2I, multi-reference Edit, and full-quality guard."""
 
     model_arch: str = "qwenimage21"
+    _supports_condition_select: bool = True
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
@@ -262,6 +264,9 @@ class QuantFuncQwenImage21Transformer2DModel(QuantFuncBaseTransformer):
         img_shapes: Any = None,
         height: int | None = None,
         width: int | None = None,
+        ref_keep_masks: Sequence[Any] | None = None,
+        ref_pixels: Sequence[Any] | None = None,
+        condition_keep_plan: ConditionKeepPlan | None = None,
         return_dict: bool = True,
         **kwargs: Any,
     ) -> Transformer2DModelOutput | tuple[torch.Tensor]:
@@ -300,6 +305,12 @@ class QuantFuncQwenImage21Transformer2DModel(QuantFuncBaseTransformer):
         txt_len = int(ctx.shape[1])
         slots = self._validate_refs_and_slots(refs, image_slots, txt_len, batch)
         has_refs = len(refs) > 0
+        step_ref_keep_masks, cond_select_schedule = self._resolve_step_ref_select_options(
+            refs=refs,
+            ref_keep_masks=ref_keep_masks,
+            ref_pixels=ref_pixels,
+            condition_keep_plan=condition_keep_plan,
+        )
 
         sigmas = self._extract_batch_sigmas(timestep, batch)
         act_dtype = self.dtype if self.dtype in (torch.float16, torch.bfloat16, torch.float32) else orig_dtype
@@ -323,7 +334,20 @@ class QuantFuncQwenImage21Transformer2DModel(QuantFuncBaseTransformer):
             self._split_cfg_forced_full = False
 
         out4d = torch.empty_like(x_in)
-        geom_key = (in_ch, th, tw, has_refs, int(ctx_in.shape[2]))
+        select_sig = (
+            tuple(
+                (int(m["orig_tokens"]), str(m["keep_mask_b64"])) if m is not None else None
+                for m in step_ref_keep_masks
+            )
+            if step_ref_keep_masks is not None
+            else None
+        )
+        sched_sig = (
+            (str(cond_select_schedule["mode"]), int(cond_select_schedule.get("dense_tail_steps", 0)))
+            if cond_select_schedule is not None
+            else None
+        )
+        geom_key = (in_ch, th, tw, has_refs, int(ctx_in.shape[2]), select_sig, sched_sig)
         stream_ptr = self._producer_stream_ptr(x_in)
         cond_qf_dtype = _torch_dtype_to_qf(ctx_in.dtype)
 
@@ -341,6 +365,12 @@ class QuantFuncQwenImage21Transformer2DModel(QuantFuncBaseTransformer):
                     batch=batch,
                     single_cond_group=single_cond,
                 )
+                if step_ref_keep_masks is not None:
+                    opts["step_ref_keep_masks"] = [
+                        (dict(m) if m is not None else None) for m in step_ref_keep_masks
+                    ]
+                if cond_select_schedule is not None:
+                    opts["cond_select_schedule"] = dict(cond_select_schedule)
                 step_idx, total_steps, ctx_key = self._ensure_session_step(
                     width=pixel_w,
                     height=pixel_h,
@@ -372,6 +402,12 @@ class QuantFuncQwenImage21Transformer2DModel(QuantFuncBaseTransformer):
                         batch=batch,
                         single_cond_group=False,
                     )
+                    if step_ref_keep_masks is not None:
+                        full_opts["step_ref_keep_masks"] = [
+                            (dict(m) if m is not None else None) for m in step_ref_keep_masks
+                        ]
+                    if cond_select_schedule is not None:
+                        full_opts["cond_select_schedule"] = dict(cond_select_schedule)
                     step_idx, total_steps, ctx_key = self._ensure_session_step(
                         width=pixel_w,
                         height=pixel_h,

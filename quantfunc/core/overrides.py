@@ -9,6 +9,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Final
 
+from .cond_select import ConditionSelectConfig
 from .config import CacheConfig, normalize_attention_backend
 from .lora import LoRAEntry, normalize_lora_entries
 from .sol import SolConfig
@@ -52,6 +53,7 @@ _CANONICAL_FIELDS: frozenset[str] = frozenset(
         "block_cache",
         "step_cache",
         "sol",
+        "condition_select",
         "attention_backend",
         "loras",
         "default_steps",
@@ -79,6 +81,7 @@ class RuntimeOverrides:
     block_cache: float | _UnsetType = UNSET
     step_cache: float | _UnsetType = UNSET
     sol: SolConfig | str | None | _UnsetType = UNSET
+    condition_select: ConditionSelectConfig | Mapping[str, Any] | None | _UnsetType = UNSET
     attention_backend: str | _UnsetType = UNSET
     loras: tuple[LoRAEntry, ...] | _UnsetType = UNSET
     default_steps: int | _UnsetType = UNSET
@@ -107,6 +110,19 @@ class RuntimeOverrides:
             else:
                 raise ValueError(
                     f"RuntimeOverrides.sol must be SolConfig, profile string, mapping, or None, got {type(self.sol).__name__}"
+                )
+
+        if self.condition_select is not UNSET:
+            if self.condition_select is None or isinstance(self.condition_select, ConditionSelectConfig):
+                pass
+            elif isinstance(self.condition_select, Mapping):
+                object.__setattr__(
+                    self, "condition_select", ConditionSelectConfig.from_dict(self.condition_select)
+                )
+            else:
+                raise ValueError(
+                    "RuntimeOverrides.condition_select must be ConditionSelectConfig, mapping, or None, "
+                    f"got {type(self.condition_select).__name__}"
                 )
 
         if self.attention_backend is not UNSET:
@@ -204,6 +220,7 @@ class RuntimeOverrides:
             and self.block_cache is UNSET
             and self.step_cache is UNSET
             and self.sol is UNSET
+            and self.condition_select is UNSET
             and self.attention_backend is UNSET
             and self.loras is UNSET
             and self.default_steps is UNSET
@@ -221,10 +238,21 @@ class RuntimeOverrides:
             out["step_cache"] = float(self.step_cache)
         if self.sol is not UNSET:
             out["sol"] = None if self.sol is None else self.sol.to_dict()
+        if self.condition_select is not UNSET:
+            out["condition_select"] = (
+                None if self.condition_select is None else self.condition_select.to_dict()
+            )
         if self.attention_backend is not UNSET:
             out["attention_backend"] = str(self.attention_backend)
         if self.loras is not UNSET:
-            out["loras"] = [{"path": entry.path, "scale": float(entry.scale)} for entry in self.loras]
+            out["loras"] = [
+                (
+                    {"path": entry.path, "scale": float(entry.scale), "scope": entry.scope}
+                    if entry.scope != "auto"
+                    else {"path": entry.path, "scale": float(entry.scale)}
+                )
+                for entry in self.loras
+            ]
         if self.default_steps is not UNSET:
             out["default_steps"] = int(self.default_steps)
         if self.sampler is not UNSET:

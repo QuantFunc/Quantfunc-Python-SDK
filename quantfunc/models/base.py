@@ -21,6 +21,17 @@ from quantfunc.core.checkpoint import (
     resolve_checkpoint,
     resolve_transformer_config,
 )
+from quantfunc.core.cond_select import (
+    MAX_COND_KEEP_TOKENS,
+    MAX_STEP_REF_MASK_TOKENS,
+    MAX_TEXT_KEEP_TOKENS,
+    ConditionKeepPlan,
+    ConditionSelectConfig,
+    CondKeepEntry,
+    pack_keep_mask_b64,
+    unpack_keep_mask_b64,
+)
+from quantfunc.core.cond_select_providers import compute_condition_masks_parallel
 from quantfunc.core.config import (
     DEFAULT_MAX_CONTEXT_SEQ,
     DEFAULT_QUALITY_RATIO,
@@ -331,6 +342,122 @@ def _validate_finite_nonneg(value: Any, name: str) -> float:
     return fval
 
 
+def _validate_text_keep_plan_wire(raw_tkp: Any) -> dict[str, Any]:
+    """Validate a ``text_keep_plan`` wire dict against the 3-key schema and strict base64 bitset rules."""
+    if not isinstance(raw_tkp, Mapping):
+        raise ValueError(f"text_keep_plan must be a mapping, got {type(raw_tkp).__name__}")
+    allowed = frozenset({"orig_len", "keep_mask_b64", "already_compacted"})
+    unknown = sorted(k for k in raw_tkp if not isinstance(k, str) or k not in allowed)
+    if unknown:
+        raise ValueError(f"Unknown text_keep_plan key(s): {unknown}")
+    if "orig_len" not in raw_tkp or "keep_mask_b64" not in raw_tkp:
+        raise ValueError("text_keep_plan requires 'orig_len' and 'keep_mask_b64'")
+    orig_len = raw_tkp["orig_len"]
+    if isinstance(orig_len, bool) or not isinstance(orig_len, int) or not (1 <= orig_len <= MAX_TEXT_KEEP_TOKENS):
+        raise ValueError(
+            f"text_keep_plan.orig_len must be an int in [1, {MAX_TEXT_KEEP_TOKENS}], got {orig_len!r}"
+        )
+    already_compacted = raw_tkp.get("already_compacted", False)
+    if not isinstance(already_compacted, bool):
+        raise ValueError(
+            f"text_keep_plan.already_compacted must be bool, got {already_compacted!r}"
+        )
+    b64 = raw_tkp["keep_mask_b64"]
+    _ = unpack_keep_mask_b64(b64, orig_len, max_tokens=MAX_TEXT_KEEP_TOKENS)
+    return {
+        "orig_len": int(orig_len),
+        "keep_mask_b64": str(b64),
+        "already_compacted": bool(already_compacted),
+    }
+
+
+def _or_pool_bool_mask(src: Sequence[bool], target_len: int) -> list[bool]:
+    """Deterministically OR-pool a 1D boolean mask onto ``target_len`` positions (retaining >= 1)."""
+    n = len(src)
+    if target_len <= 0:
+        return []
+    if n == target_len:
+        return [bool(v) for v in src]
+    if n == 0:
+        return [True] * target_len
+    out = [False] * target_len
+    for i in range(target_len):
+        s = (i * n) // target_len
+        e = max(s + 1, ((i + 1) * n) // target_len)
+        out[i] = any(src[s : min(n, e)])
+    if not any(out):
+        out[0] = True
+    return out
+
+
+def _build_vlm_text_keep_plan(
+    text_token_tags: Any,
+    vision_ranges: Sequence[Sequence[int]],
+    vlm_masks: Sequence[Sequence[bool] | None],
+    *,
+    already_compacted: bool = False,
+) -> dict[str, Any] | None:
+    """Build a ``text_keep_plan`` preserving all text tokens while compacting aligned vision spans."""
+    if text_token_tags is None or not vision_ranges:
+        return None
+    if not any(m is not None for m in vlm_masks):
+        return None
+    if torch.is_tensor(text_token_tags):
+        orig_len = int(text_token_tags.numel())
+    else:
+        orig_len = len(text_token_tags)
+    if orig_len <= 0 or orig_len > MAX_TEXT_KEEP_TOKENS:
+        return None
+
+    full_mask = [True] * orig_len
+    any_applied = False
+    for span_idx, span in enumerate(vision_ranges):
+        start, length = int(span[0]), int(span[1])
+        if start < 0 or length <= 0 or start + length > orig_len:
+            continue
+        if span_idx >= len(vlm_masks) or vlm_masks[span_idx] is None:
+            # Keep the full vision span whenever the corresponding visual condition has no VLM mask.
+            continue
+        src_mask = vlm_masks[span_idx]
+        assert src_mask is not None
+        pooled = _or_pool_bool_mask(src_mask, length)
+        full_mask[start : start + length] = pooled
+        any_applied = True
+    if not any_applied:
+        return None
+    return {
+        "orig_len": int(orig_len),
+        "keep_mask_b64": pack_keep_mask_b64(full_mask, max_tokens=MAX_TEXT_KEEP_TOKENS),
+        "already_compacted": bool(already_compacted),
+    }
+
+
+def _normalize_single_visual_keep_mask(
+    entry: Mapping[str, Any],
+    orig_grid: tuple[int, int, int],
+) -> str | None:
+    """Validate an explicit ``keep_mask_b64`` or ``keep_mask`` on a visual condition mapping."""
+    orig_tokens = orig_grid[0] * orig_grid[1] * orig_grid[2]
+    has_b64 = "keep_mask_b64" in entry and entry["keep_mask_b64"] is not None
+    has_mask = "keep_mask" in entry and entry["keep_mask"] is not None
+    if has_b64 and has_mask:
+        b64_val = str(entry["keep_mask_b64"])
+        packed = pack_keep_mask_b64(entry["keep_mask"], max_tokens=MAX_COND_KEEP_TOKENS)
+        _ = unpack_keep_mask_b64(b64_val, orig_tokens, max_tokens=MAX_COND_KEEP_TOKENS)
+        if packed != b64_val:
+            raise ValueError("Conflicting 'keep_mask_b64' and 'keep_mask' on visual condition entry")
+        return b64_val
+    if has_b64:
+        b64_val = entry["keep_mask_b64"]
+        _ = unpack_keep_mask_b64(b64_val, orig_tokens, max_tokens=MAX_COND_KEEP_TOKENS)
+        return str(b64_val)
+    if has_mask:
+        packed = pack_keep_mask_b64(entry["keep_mask"], max_tokens=MAX_COND_KEEP_TOKENS)
+        _ = unpack_keep_mask_b64(packed, orig_tokens, max_tokens=MAX_COND_KEEP_TOKENS)
+        return packed
+    return None
+
+
 class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixin):
     """Base drop-in transformer delegating compute to a QuantFunc PC Engine handle."""
 
@@ -338,6 +465,7 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
     model_arch: str = ""
     _is_quantfunc_transformer: bool = True
     _supports_gradient_checkpointing: bool = False
+    _supports_condition_select: bool = False
     _no_split_modules: list[str] = []
 
     def __init__(
@@ -397,6 +525,9 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
 
         self._cache_config: CacheConfig = CacheConfig()
         self._sol_config: SolConfig | None = None
+        self._condition_select_config: ConditionSelectConfig | None = None
+        self._active_condition_keep_plan: ConditionKeepPlan | None = None
+        self._active_ref_keep_masks: list[Any] | None = None
         self._quality_enhance: bool = False
         self._attention_backend: str = normalize_attention_backend(
             getattr(self._engine_config, "attention_backend", "auto")
@@ -471,6 +602,7 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         block_cache: float = 0.0,
         step_cache: float = 0.0,
         sol_config: SolConfig | str | None = None,
+        condition_select: ConditionSelectConfig | Mapping[str, Any] | None = None,
         loras: Sequence[Any] | None = None,
         default_steps: int | None = None,
         **kwargs: Any,
@@ -621,6 +753,8 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
             model.set_cache(block_cache=block_cache, step_cache=step_cache)
         if sol_config is not None:
             model.set_sol(sol_config)
+        if condition_select is not None:
+            model.set_condition_select(condition_select)
         if default_steps is not None:
             model.set_default_steps(default_steps)
         if loras:
@@ -866,6 +1000,7 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         path: str | os.PathLike[str],
         scale: float = 1.0,
         *,
+        scope: str = "auto",
         force: bool = False,
         lora_registry: Mapping[str, str | os.PathLike[str]] | None = None,
         allowed_lora_roots: Sequence[str | os.PathLike[str]] | None = None,
@@ -873,7 +1008,7 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
     ) -> None:
         """Hot-load a single LoRA adapter into the live engine handle."""
         self.set_loras(
-            [LoRAEntry(path=os.fspath(path), scale=scale)],
+            [LoRAEntry(path=os.fspath(path), scale=scale, scope=scope)],
             force=force,
             lora_registry=lora_registry,
             allowed_lora_roots=allowed_lora_roots,
@@ -971,8 +1106,208 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         self.set_sol(config)
 
     @property
+    def condition_select(self) -> ConditionSelectConfig | None:
+        return self._condition_select_config
+
+    @condition_select.setter
+    def condition_select(self, config: ConditionSelectConfig | Mapping[str, Any] | None) -> None:
+        self.set_condition_select(config)
+
+    @property
+    def condition_keep_plan(self) -> ConditionKeepPlan | None:
+        return self._active_condition_keep_plan
+
+    @property
     def active_loras(self) -> list[LoRAEntry]:
         return list(self._lora_manager.active_loras)
+
+    def set_condition_select(
+        self,
+        config: ConditionSelectConfig | Mapping[str, Any] | None,
+    ) -> ConditionSelectConfig | None:
+        """Configure host-side condition token selection (fail-closed on unsupported architectures)."""
+        if config is None:
+            self._condition_select_config = None
+            self._active_condition_keep_plan = None
+            return None
+        if isinstance(config, Mapping):
+            parsed = ConditionSelectConfig.from_dict(config)
+        elif isinstance(config, ConditionSelectConfig):
+            parsed = config
+        else:
+            raise TypeError(
+                "condition_select must be ConditionSelectConfig, mapping, or None, "
+                f"got {type(config).__name__}"
+            )
+        if parsed.enabled and not self._supports_condition_select:
+            raise UnsupportedError(
+                f"Model architecture '{self.model_arch or type(self).__name__}' does not support condition selection."
+            )
+        self._condition_select_config = parsed
+        return parsed
+
+    def set_condition_keep_plan(self, plan: ConditionKeepPlan | None) -> None:
+        """Bind a precomputed per-request ``ConditionKeepPlan`` (cleared by ``reset_request_state()``)."""
+        if plan is None:
+            self._active_condition_keep_plan = None
+            return
+        if not self._supports_condition_select:
+            raise UnsupportedError(
+                f"Model architecture '{self.model_arch or type(self).__name__}' does not support condition selection."
+            )
+        if not isinstance(plan, ConditionKeepPlan):
+            raise TypeError(f"condition_keep_plan must be ConditionKeepPlan or None, got {type(plan).__name__}")
+        self._active_condition_keep_plan = plan
+
+    def set_ref_keep_masks(self, masks: Sequence[Any] | ConditionKeepPlan | None) -> None:
+        """Bind per-reference keep masks for step-reference models (cleared by ``reset_request_state()``)."""
+        if masks is None:
+            self._active_ref_keep_masks = None
+            return
+        if not self._supports_condition_select:
+            raise UnsupportedError(
+                f"Model architecture '{self.model_arch or type(self).__name__}' does not support condition selection."
+            )
+        if isinstance(masks, ConditionKeepPlan):
+            self._active_condition_keep_plan = masks
+            self._active_ref_keep_masks = None
+            return
+        if isinstance(masks, str | bytes | bytearray) or not isinstance(masks, Sequence):
+            raise ValueError(
+                f"ref_keep_masks must be a sequence or ConditionKeepPlan, got {type(masks).__name__}"
+            )
+        self._active_ref_keep_masks = list(masks)
+
+    def _active_cond_select_schedule_wire(self, plan: ConditionKeepPlan | None = None) -> dict[str, Any] | None:
+        eff_plan = plan if plan is not None else self._active_condition_keep_plan
+        if eff_plan is not None:
+            return eff_plan.schedule.to_wire_dict()
+        cfg = self._condition_select_config
+        if cfg is not None and cfg.enabled:
+            return cfg.resolved_schedule.to_wire_dict()
+        return None
+
+    def _resolve_step_ref_select_options(
+        self,
+        *,
+        refs: Sequence[torch.Tensor],
+        ref_keep_masks: Sequence[Any] | None = None,
+        ref_pixels: Sequence[Any] | None = None,
+        condition_keep_plan: ConditionKeepPlan | None = None,
+    ) -> tuple[list[dict[str, Any] | None] | None, dict[str, Any] | None]:
+        """Resolve validated ``(step_ref_keep_masks, cond_select_schedule)`` for step-reference models."""
+        eff_plan = condition_keep_plan if condition_keep_plan is not None else self._active_condition_keep_plan
+        eff_masks = ref_keep_masks if ref_keep_masks is not None else self._active_ref_keep_masks
+        cfg = self._condition_select_config
+        num_refs = len(refs)
+
+        if num_refs == 0:
+            if (eff_masks is not None and len(eff_masks) > 0) or (
+                eff_plan is not None and len(eff_plan.entries) > 0
+            ):
+                raise ValueError("step_ref_keep_masks cannot be configured when no reference latents are provided")
+            return None, None
+
+        if eff_plan is not None and eff_plan.entries:
+            wire_slots = eff_plan.step_ref_keep_masks_wire(num_refs=num_refs)
+            for idx, (ref, slot) in enumerate(zip(refs, wire_slots, strict=True)):
+                if slot is None:
+                    continue
+                expected_tok = int(ref.shape[-2]) * int(ref.shape[-1])
+                if int(slot["orig_tokens"]) != expected_tok:
+                    raise ValueError(
+                        f"step_ref_keep_masks[{idx}].orig_tokens ({slot['orig_tokens']}) != "
+                        f"ref_latents[{idx}] spatial token count ({expected_tok})"
+                    )
+            return wire_slots, eff_plan.schedule.to_wire_dict()
+
+        if eff_masks is not None:
+            if len(eff_masks) != num_refs:
+                raise ValueError(
+                    f"ref_keep_masks length ({len(eff_masks)}) must match ref_latents count ({num_refs})"
+                )
+            wire_slots_out: list[dict[str, Any] | None] = []
+            any_active = False
+            for idx, (ref, item) in enumerate(zip(refs, eff_masks, strict=True)):
+                if item is None:
+                    wire_slots_out.append(None)
+                    continue
+                any_active = True
+                expected_tok = int(ref.shape[-2]) * int(ref.shape[-1])
+                if expected_tok > MAX_STEP_REF_MASK_TOKENS:
+                    raise ValueError(
+                        f"ref_latents[{idx}] token count ({expected_tok}) exceeds MAX_STEP_REF_MASK_TOKENS "
+                        f"({MAX_STEP_REF_MASK_TOKENS})"
+                    )
+                if isinstance(item, CondKeepEntry):
+                    if item.orig_tokens != expected_tok:
+                        raise ValueError(
+                            f"ref_keep_masks[{idx}] orig_tokens ({item.orig_tokens}) != {expected_tok}"
+                        )
+                    wire_slots_out.append(item.to_step_ref_wire_dict())
+                elif isinstance(item, Mapping):
+                    allowed = frozenset({"orig_tokens", "keep_mask_b64"})
+                    if set(item.keys()) != allowed:
+                        raise ValueError(
+                            f"ref_keep_masks[{idx}] mapping must have exact keys 'orig_tokens' and 'keep_mask_b64'"
+                        )
+                    ot = item["orig_tokens"]
+                    if isinstance(ot, bool) or not isinstance(ot, int) or ot != expected_tok:
+                        raise ValueError(
+                            f"ref_keep_masks[{idx}].orig_tokens ({ot!r}) != expected {expected_tok}"
+                        )
+                    b64 = item["keep_mask_b64"]
+                    _ = unpack_keep_mask_b64(b64, expected_tok, max_tokens=MAX_STEP_REF_MASK_TOKENS)
+                    wire_slots_out.append({"orig_tokens": expected_tok, "keep_mask_b64": str(b64)})
+                elif isinstance(item, str):
+                    _ = unpack_keep_mask_b64(item, expected_tok, max_tokens=MAX_STEP_REF_MASK_TOKENS)
+                    wire_slots_out.append({"orig_tokens": expected_tok, "keep_mask_b64": item})
+                else:
+                    b64 = pack_keep_mask_b64(item, max_tokens=MAX_STEP_REF_MASK_TOKENS)
+                    _ = unpack_keep_mask_b64(b64, expected_tok, max_tokens=MAX_STEP_REF_MASK_TOKENS)
+                    wire_slots_out.append({"orig_tokens": expected_tok, "keep_mask_b64": b64})
+            if not any_active:
+                return None, None
+            sched = self._active_cond_select_schedule_wire()
+            if sched is None:
+                sched = {"mode": "static", "dense_tail_steps": 0}
+            return wire_slots_out, sched
+
+        if cfg is not None and cfg.enabled:
+            if ref_pixels is not None:
+                if len(ref_pixels) != num_refs:
+                    raise ValueError(
+                        f"ref_pixels length ({len(ref_pixels)}) must match ref_latents count ({num_refs})"
+                    )
+                tasks: list[dict[str, Any]] = []
+                for idx, (ref, px) in enumerate(zip(refs, ref_pixels, strict=True)):
+                    if px is None:
+                        continue
+                    tasks.append(
+                        {
+                            "cond_index": idx,
+                            "orig_grid": (1, int(ref.shape[-2]), int(ref.shape[-1])),
+                            "pixels": px,
+                            "is_video": False,
+                        }
+                    )
+                if not tasks:
+                    return None, None
+                plan = compute_condition_masks_parallel(tasks, config=cfg)
+                return plan.step_ref_keep_masks_wire(num_refs=num_refs), plan.schedule.to_wire_dict()
+            if cfg.provider == "custom_mask" and cfg.custom_masks is not None:
+                tasks = [
+                    {
+                        "cond_index": idx,
+                        "orig_grid": (1, int(ref.shape[-2]), int(ref.shape[-1])),
+                        "is_video": False,
+                    }
+                    for idx, ref in enumerate(refs)
+                ]
+                plan = compute_condition_masks_parallel(tasks, config=cfg)
+                return plan.step_ref_keep_masks_wire(num_refs=num_refs), plan.schedule.to_wire_dict()
+
+        return None, None
 
     def set_cache(
         self,
@@ -1168,6 +1503,8 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         self.set_staged_schedule(None)
         self._sol_sigmas = None
         self._active_cache_context = None
+        self._active_condition_keep_plan = None
+        self._active_ref_keep_masks = None
         self._release_scratch()
 
     def _reset_timestep_scale_tracking(self) -> None:
