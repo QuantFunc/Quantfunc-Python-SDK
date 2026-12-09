@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import importlib
+from typing import Any
+
 from .checkpoint import (
     PresetMetadata,
     bundled_preset_dir,
@@ -137,4 +140,38 @@ __all__ = [
     "get_model_class",
     "list_registered_models",
     "detect_model_arch",
+    # checkpoint_convert (lazy PEP 562)
+    "checkpoint_convert",
+    "ConversionPlan",
+    "build_conversion_plan",
+    "write_converted_checkpoint",
+    "self_check_output_header",
+    "verify_converted_checkpoint",
 ]
+
+_LAZY_CONVERT_EXPORTS: frozenset[str] = frozenset(
+    {
+        "ConversionPlan",
+        "build_conversion_plan",
+        "write_converted_checkpoint",
+        "self_check_output_header",
+        "verify_converted_checkpoint",
+    }
+)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "checkpoint_convert":
+        mod = importlib.import_module("quantfunc.core.checkpoint_convert")
+        globals()[name] = mod
+        return mod
+    if name in _LAZY_CONVERT_EXPORTS:
+        mod = importlib.import_module("quantfunc.core.checkpoint_convert")
+        val = getattr(mod, name)
+        globals()[name] = val
+        return val
+    raise AttributeError(f"module 'quantfunc.core' has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals().keys()) | set(__all__))

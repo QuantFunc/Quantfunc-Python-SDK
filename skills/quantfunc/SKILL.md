@@ -1,9 +1,9 @@
 ---
 name: quantfunc
-description: "Use QuantFunc Python SDK (v0.1.5 · Engine 0.0.25) for accelerated CUDA inference, two-stage workflows, LoRA hot-swapping & block-streaming offload, cooperative cancellation, native C++ H3 Video/Image VAE, audio-video MP4 export, and HTTP serving across MiniMax-H3, MiniMax-H3-Image, MOSS-Image, LTX-2.5, Krea-2, and Qwen-Image-2.1 on SM75/SM86/SM89/SM120 GPUs."
+description: "Use QuantFunc Python SDK (v0.1.6 · Engine 0.0.25) for accelerated CUDA inference, two-stage workflows, LoRA hot-swapping & block-streaming offload, cooperative cancellation, ConvRot INT8 checkpoint conversion, native C++ H3 Video/Image VAE, audio-video MP4 export, and HTTP serving across MiniMax-H3, MiniMax-H3-Image, MOSS-Image, LTX-2.5, Krea-2, and Qwen-Image-2.1 on SM75/SM86/SM89/SM120 GPUs."
 ---
 
-# QuantFunc Python SDK (`v0.1.5` · `Engine 0.0.25`)
+# QuantFunc Python SDK (`v0.1.6` · `Engine 0.0.25`)
 
 Layered (`L0 -> L4`) drop-in acceleration runtime for PyTorch and Diffusers across consumer & prosumer NVIDIA GPUs (**SM75, SM86, SM89, SM120**, 6 GB+ VRAM, Linux & Windows, CUDA 12/13).
 
@@ -32,7 +32,7 @@ quantfunc doctor --json    # inspect SDK version, GPU/engine status, auth, optio
 | Layer | Subpackages | Scope & Key Exports |
 |---|---|---|
 | **L0** | `quantfunc.native` | Frozen 25-sym C-API + optional 11-sym `qf_vae_*` (`has_native_vae_api`), cooperative cancel (`CancelledError`, `QF_ERR_CANCELLED`, `set_cancel_callback` / `qf_set_cancel_cb`), sync host OOM reclaim (`qf_set_host_oom_reclaim_cb`), HTTPS/SHA-256 installer, `QFEngineHandle` |
-| **L1** | `quantfunc.core` | Model-agnostic (`torch`-free `sol.py`/`overrides.py`): `SolConfig`, `EngineConfig`, `normalize_attention_backend`, `clear_api_key`, `convert_lora_file`, `preflight_lora_compatibility`, `quant_ops.py` |
+| **L1** | `quantfunc.core` | Model-agnostic (`torch`-free `sol.py`/`overrides.py`, optional-torch `checkpoint_convert.py`): `SolConfig`, `EngineConfig`, `normalize_attention_backend`, `clear_api_key`, `convert_lora_file`, `preflight_lora_compatibility`, `build_conversion_plan`, `quant_ops.py` |
 | **L2** | `quantfunc.models` | `QuantFuncBaseTransformer`, `AutoQuantFuncTransformer`, all 6 model wrappers, `QuantFuncMiniMaxH3VideoVAE` (Video 24L Sol / 36L ViT3D & Image 24L ViT2D / PH3-Image native 4-SM C-API + PyTorch fallback) |
 | **L3a** | `quantfunc.accelerate` | `attach_session_hooks`, `pipe_session`, `apply_cache_on_pipe`, `apply_sol_on_pipe`, `enable_offload`, `request_scope` |
 | **L3b** | `quantfunc.sampling` | Model-agnostic sampling: `FlowMatchResMultistepScheduler`, `FlowMatchLCMScheduler`, `use_lcm_scheduler`, `InterpolateLatentUpscaler` (incl. `bislerp`), `apply_image_cas` (Luma-Coring CAS), `interpolate_anchor_sigmas`, `MultiStageRunner`, `StageSpec` |
@@ -115,10 +115,13 @@ quantfunc auth set-key --stdin [--keyfile ...]
 quantfunc auth status [--json]
 quantfunc auth clear-key [--keyfile ...] [--json]
 
-# Engine & LoRA tools
+# Engine, LoRA & checkpoint conversion tools
 quantfunc install-engine [--device-idx 0] [--force]
 quantfunc update-engine [--check] [--force]
 quantfunc convert-lora --in in.safetensors --out out.safetensors
+quantfunc convert-checkpoint --in in.safetensors --inspect [--json]
+quantfunc convert-checkpoint --in in.safetensors --out out.safetensors [--verify]
+quantfunc convert-int8 --in in.safetensors --out out.safetensors
 quantfunc estimate-vram model.safetensors --arch minimax_h3 --json
 
 # Single-shot rendering (all 6 models, native H3 VAE, two-stage, neural upscaler, AV MP4, PNG)

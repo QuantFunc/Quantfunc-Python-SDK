@@ -365,6 +365,12 @@ def _cmd_convert_lora(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_convert_checkpoint(args: argparse.Namespace) -> int:
+    from quantfunc.core.checkpoint_convert import run_parsed_args
+
+    return int(run_parsed_args(args))
+
+
 def _cmd_estimate_vram(args: argparse.Namespace) -> int:
     weights_path = Path(args.weights)
     if not weights_path.exists():
@@ -1532,6 +1538,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_lora.set_defaults(func=_cmd_convert_lora)
 
+    # convert-checkpoint (alias: convert-int8)
+    from quantfunc.core.checkpoint_convert import add_convert_arguments
+
+    p_ckpt = subparsers.add_parser(
+        "convert-checkpoint",
+        aliases=["convert-int8"],
+        help="Inspect or convert a checkpoint into canonical QuantFunc INT8 ConvRot format.",
+    )
+    add_convert_arguments(p_ckpt)
+    p_ckpt.set_defaults(func=_cmd_convert_checkpoint)
+
     # estimate-vram
     p_vram = subparsers.add_parser(
         "estimate-vram",
@@ -1703,8 +1720,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point returning an integer process exit code."""
+    raw_argv = list(argv) if argv is not None else sys.argv[1:]
+    if raw_argv and raw_argv[0] in ("convert-checkpoint", "convert-int8"):
+        from quantfunc.core.checkpoint_convert import main as convert_checkpoint_main
+
+        return int(convert_checkpoint_main(raw_argv[1:], prog=f"quantfunc {raw_argv[0]}"))
     parser = build_parser()
-    args = parser.parse_args(list(argv) if argv is not None else None)
+    args = parser.parse_args(raw_argv)
     return int(args.func(args))
 
 

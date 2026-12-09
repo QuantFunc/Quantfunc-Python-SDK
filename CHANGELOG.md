@@ -5,6 +5,15 @@ All notable changes to **QuantFunc Python SDK** are documented in this file.
 
 ---
 
+## [0.1.6] - 2026-12-09 (Engine 0.0.25)
+
+### Added · 新增
+- **ConvRot INT8 Checkpoint Inspector & Converter (`quantfunc.core.checkpoint_convert` / `quantfunc convert-checkpoint` / `convert-int8`):**
+  - Added model-agnostic ConvRot-256 symmetric per-row INT8 checkpoint inspection and conversion across 8 QuantFunc-supported architectures (`krea2`, `ltx2`, `ltx2-connectors`, `minimax-h3`, `minimax-h3-image`, `qwenimage21`, `moss-image`, `h3-video-vae`) — zero third-party deps for `--inspect`, PyTorch-only for conversion and `--verify`, and exact `0/2/3/4/5/130` exit codes (`python3 -m quantfunc.core.checkpoint_convert` or `quantfunc convert-checkpoint` / `quantfunc convert-int8`).
+  - Automatically handles BF16/FP16/FP32 floating-point inputs, scaled/unscaled FP8 (`E4M3` / `E5M2` across all 5 scale layouts, while dequantizing must-stay-dense/1D layers back to `--dense-dtype`), community INT8 lossless repack / ConvRot re-quantization, and bare INT8 explicit flags (`--assume-unrotated`, `--assume-rotated-gs256`) with atomic write, header self-check, and optional mathematical `--verify`.
+  - Added bilingual guide [`docs/checkpoint-convert.md`](docs/checkpoint-convert.md); reuses native `Engine 0.0.25` without requiring engine upgrades (`tag: v0.1.06-engine-0.0.25`).
+  - 新增通用 ConvRot-256 对称按行 INT8 权重检查与转换工具（`quantfunc convert-checkpoint`、别名 `quantfunc convert-int8` 以及独立入口 `python3 -m quantfunc.core.checkpoint_convert`）：`--inspect` 零第三方依赖瞬时检测，转换与 `--verify` 仅依赖 `torch`，支持 8 大架构家族、BF16/FP16/FP32 浮点与 5 种布局 FP8 权重、社区非标 INT8 自动规范化/重旋转，以及裸 INT8 显式保护（`--assume-unrotated` / `--assume-rotated-gs256`）；附双语指南 [`docs/checkpoint-convert.md`](docs/checkpoint-convert.md)，直接复用 Engine `0.0.25`。
+
 ## [0.1.5] - 2026-12-08 (Engine 0.0.25)
 
 > Release tag: `v0.1.05-engine-0.0.25` · Package version: `0.1.5` · Engine: `0.0.25`

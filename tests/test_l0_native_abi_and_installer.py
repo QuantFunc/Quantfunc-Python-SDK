@@ -2089,7 +2089,7 @@ def test_s08_version_bump_l0_zero_torch_and_0_0_19_compat_matrix(
 ) -> None:
     import quantfunc
 
-    assert quantfunc.__version__ == "0.1.5"
+    assert quantfunc.__version__ == "0.1.6"
     assert installer.ENGINE_COMPAT_VERSION == "0.0.08"
 
     # L0 pure-stdlib direct import check with torch + all 7 optional deps blocked

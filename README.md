@@ -369,7 +369,7 @@ quantfunc doctor           # optional: `quantfunc auth set-key` (only for first-
       <tr>
         <td align="left"><b>L1</b></td>
         <td align="left"><code>quantfunc.core</code></td>
-        <td align="left"><code>SolConfig</code>, <code>EngineConfig</code>, <code>RuntimeOverrides</code>, <code>clear_api_key</code>, LoRA converter, <code>@register_model</code></td>
+        <td align="left"><code>SolConfig</code>, <code>EngineConfig</code>, <code>RuntimeOverrides</code>, <code>clear_api_key</code>, LoRA &amp; checkpoint converters, <code>@register_model</code></td>
       </tr>
       <tr>
         <td align="left"><b>L2</b></td>
@@ -389,7 +389,7 @@ quantfunc doctor           # optional: `quantfunc auth set-key` (only for first-
     </tbody>
   </table>
 
-  **CLI:** `quantfunc doctor` · `install-engine` · `update-engine` · `convert-lora` · `estimate-vram` · `render` · `serve` · `auth set-key / status / clear-key`
+  **CLI:** `quantfunc doctor` · `install-engine` · `update-engine` · `convert-lora` · `convert-checkpoint` · `estimate-vram` · `render` · `serve` · `auth set-key / status / clear-key`
 
   **Examples ([`examples/`](examples/)):** [`krea2_t2i.py`](examples/krea2_t2i.py) · [`krea2_t2i_two_stage.py`](examples/krea2_t2i_two_stage.py) · [`qwen_image21_t2i.py`](examples/qwen_image21_t2i.py) · [`qwen_image21_transparent.py`](examples/qwen_image21_transparent.py) · [`qwen_image21_edit.py`](examples/qwen_image21_edit.py) · [`ltx25_t2v_two_stage.py`](examples/ltx25_t2v_two_stage.py) · [`minimax_h3_fl2va.py`](examples/minimax_h3_fl2va.py) · [`minimax_h3_fl2va_two_stage.py`](examples/minimax_h3_fl2va_two_stage.py) · [`minimax_h3_ref2va.py`](examples/minimax_h3_ref2va.py) · [`minimax_h3_ref2va_two_stage.py`](examples/minimax_h3_ref2va_two_stage.py) · [`minimax_h3_image_t2i.py`](examples/minimax_h3_image_t2i.py) · [`moss_image_t2i.py`](examples/moss_image_t2i.py) · [`custom_multi_stage.py`](examples/custom_multi_stage.py) · [`12_http_fastapi_server.py`](examples/12_http_fastapi_server.py)
 
@@ -436,6 +436,10 @@ Full network policy: [`docs/NETWORK.md`](docs/NETWORK.md) · SDK source: **Apach
 ## Recent Updates
 
 Full bilingual release history: [`CHANGELOG.md`](CHANGELOG.md).
+
+### SDK 0.1.6 · Engine 0.0.25
+
+- **ConvRot INT8 Checkpoint Converter (`0.1.6`):** Added `quantfunc convert-checkpoint` (alias `convert-int8` and standalone `python3 -m quantfunc.core.checkpoint_convert`) for inspecting (`--inspect`, zero `torch` import) and converting BF16/FP16/FP32 floating-point, FP8, and community/bare INT8 safetensors weights across all 8 QuantFunc-supported architectures with atomic writes, header self-checks, and optional `--verify`; see [`docs/checkpoint-convert.md`](docs/checkpoint-convert.md). Reuses Engine `0.0.25`.
 
 ### SDK 0.1.5 · Engine 0.0.25
 

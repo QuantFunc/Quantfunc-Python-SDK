@@ -1,0 +1,280 @@
+{
+  "families": [
+    "krea2",
+    "ltx2",
+    "ltx2-connectors",
+    "minimax-h3",
+    "minimax-h3-image",
+    "qwenimage21",
+    "moss-image",
+    "h3-video-vae"
+  ],
+  "transformer_families": [
+    "krea2",
+    "ltx2",
+    "minimax-h3",
+    "minimax-h3-image",
+    "qwenimage21",
+    "moss-image"
+  ],
+  "connector_family": "ltx2-connectors",
+  "connector_wrapper_families": [
+    "ltx2",
+    "ltx2-connectors"
+  ],
+  "connector_short_alias_context": "short-alias LTX2 connectors (video_connector.*/audio_connector.*)",
+  "connector_anchor_re": "^((video|audio)_embeddings_connector\\.transformer_1d_blocks|(video|audio)_connector\\.(transformer_1d_blocks|transformer_blocks))\\.0\\.attn1\\.to_q\\.",
+  "video_vae_family": "h3-video-vae",
+  "video_vae_meta_keys": [
+    "minimax_h3_video_vae"
+  ],
+  "forbidden_audio_vae_meta_keys": [
+    "minimax_h3_audio_vae"
+  ],
+  "tb_normalize_families": [
+    "minimax-h3",
+    "minimax-h3-image"
+  ],
+  "tb_normalize_warning": "normalized MiniMax-H3 'transformer_blocks.<N>.' keys to 'blocks.<N>.'",
+  "family_specs": {
+    "krea2": {
+      "main": [
+        "^blocks\\.\\d+\\.(attn\\.(wq|wk|wv|gate|wo)|mlp\\.(gate|up|down))$",
+        "^transformer_blocks\\.\\d+\\.(attn\\.(to_q|to_k|to_v|to_gate|to_out\\.0)|ff\\.(gate|up|down))$"
+      ]
+    },
+    "ltx2": {
+      "main": [
+        "^transformer_blocks\\.\\d+\\.((attn1|attn2|audio_attn1|audio_attn2|audio_to_video_attn|video_to_audio_attn)\\.(to_q|to_k|to_v|to_out\\.0)|(ff|audio_ff)\\.net\\.(0\\.proj|2))$",
+        "^((video|audio)_embeddings_connector\\.transformer_1d_blocks|(video|audio)_connector\\.(transformer_1d_blocks|transformer_blocks))\\.\\d+\\.(attn1\\.(to_q|to_k|to_v|to_out\\.0)|ff\\.net\\.(0\\.proj|2))$"
+      ]
+    },
+    "ltx2-connectors": {
+      "main": [
+        "^((video|audio)_embeddings_connector\\.transformer_1d_blocks|(video|audio)_connector\\.(transformer_1d_blocks|transformer_blocks))\\.\\d+\\.(attn1\\.(to_q|to_k|to_v|to_out\\.0)|ff\\.net\\.(0\\.proj|2))$"
+      ]
+    },
+    "minimax-h3": {
+      "main": [
+        "^blocks\\.\\d+\\.(attn\\.(qkv_proj|out_proj)|mlp\\.(fc1|fc2))$"
+      ],
+      "refiner": [
+        "^token_refiner\\.blocks\\.\\d+\\.(attn\\.(qkv_proj|out_proj)|mlp\\.(fc1|fc2))$"
+      ]
+    },
+    "minimax-h3-image": {
+      "main": [
+        "^blocks\\.\\d+\\.(attn\\.(qkv_proj|out_proj)|mlp\\.(fc1|fc2))$"
+      ],
+      "refiner": [
+        "^token_refiner\\.blocks\\.\\d+\\.(attn\\.(qkv_proj|out_proj)|mlp\\.(fc1|fc2))$"
+      ]
+    },
+    "qwenimage21": {
+      "main": [
+        "^transformer_blocks\\.\\d+\\.(attn\\.(to_q|to_k|to_v|to_out\\.0)|img_mlp\\.(gate_up|out))$"
+      ]
+    },
+    "moss-image": {
+      "main": [
+        "^layers\\.\\d+\\.proj\\.(qkv|q|k|v|o|ffn_up_gate|ffn_down)$"
+      ]
+    },
+    "h3-video-vae": {
+      "main": [
+        "^(decoder\\.|dwd_pixel_refiner\\.|)(blocks|transformer_blocks)\\.\\d+\\.(attn\\.(to_qkv|to_out)|ff\\.(w1|w2))$"
+      ]
+    }
+  },
+  "transformer_detect_rules": [
+    {
+      "family": "ltx2",
+      "rule": {
+        "all": [
+          {"prefix": "transformer_blocks.0."},
+          {
+            "any": [
+              {"substr": ".audio_attn1."},
+              {"substr": ".audio_to_video_attn."},
+              {"substr": ".video_to_audio_attn."},
+              {"prefix": "av_cross_attn_video_scale_shift."},
+              {"prefix": "av_ca_video_scale_shift_adaln_single."},
+              {"prefix": "audio_patchify_proj."},
+              {"prefix": "audio_proj_in."}
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "family": "minimax-h3",
+      "rule": {
+        "all": [
+          {
+            "any": [
+              {"exact": "adaln_t_table"},
+              {"prefix": "token_refiner."},
+              {"prefix": "adaln_fold_basis."},
+              {
+                "all": [
+                  {"prefix": "blocks.0.attn.qkv_proj."},
+                  {
+                    "any": [
+                      {"prefix": "blocks.0.adaln_proj."},
+                      {"prefix": "blocks.0.mlp.fc1."}
+                    ]
+                  }
+                ]
+              },
+              {
+                "all": [
+                  {"prefix": "transformer_blocks.0.attn.qkv_proj."},
+                  {
+                    "any": [
+                      {"prefix": "transformer_blocks.0.adaln_proj."},
+                      {"prefix": "transformer_blocks.0.mlp.fc1."}
+                    ]
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "any": [
+              {"prefix": "audio_patch_proj."},
+              {"exact": "final_layer.audio_out.weight"},
+              {"prefix": "final_layer.audio_out."}
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "family": "minimax-h3-image",
+      "rule": {
+        "any": [
+          {"exact": "adaln_t_table"},
+          {"prefix": "token_refiner."},
+          {"prefix": "adaln_fold_basis."},
+          {
+            "all": [
+              {"prefix": "blocks.0.attn.qkv_proj."},
+              {
+                "any": [
+                  {"prefix": "blocks.0.adaln_proj."},
+                  {"prefix": "blocks.0.mlp.fc1."}
+                ]
+              }
+            ]
+          },
+          {
+            "all": [
+              {"prefix": "transformer_blocks.0.attn.qkv_proj."},
+              {
+                "any": [
+                  {"prefix": "transformer_blocks.0.adaln_proj."},
+                  {"prefix": "transformer_blocks.0.mlp.fc1."}
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "family": "moss-image",
+      "rule": {
+        "all": [
+          {"exact": "shared_block_modulation.weight"},
+          {
+            "any": [
+              {"exact": "video_head_modulation.weight"},
+              {"prefix": "layers.0.proj.ffn_up_gate."}
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "family": "krea2",
+      "rule": {
+        "any": [
+          {"prefix": "text_fusion.projector."},
+          {"prefix": "text_fusion.layerwise_blocks."},
+          {"prefix": "txtfusion.projector."},
+          {"prefix": "txtfusion.layerwise_blocks."},
+          {
+            "all": [
+              {"prefix": "transformer_blocks.0.attn.to_gate."},
+              {"prefix": "transformer_blocks.0.ff.gate."}
+            ]
+          },
+          {
+            "all": [
+              {
+                "any": [
+                  {"prefix": "blocks.0.attn.wq."},
+                  {"prefix": "blocks.0.attn.gate."}
+                ]
+              },
+              {"prefix": "blocks.0.mlp.gate."}
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "family": "qwenimage21",
+      "rule": {
+        "all": [
+          {"prefix": "txt_in.text_norm."},
+          {
+            "any": [
+              {"prefix": "modulation.1."},
+              {"prefix": "transformer_blocks.0.img_mlp.gate_up."}
+            ]
+          }
+        ]
+      }
+    }
+  ],
+  "key_style_rules": {
+    "krea2": {
+      "default": "default",
+      "cases": [
+        {"style": "bfl_comfy", "rule": {"prefix": "blocks."}},
+        {"style": "diffusers", "rule": {"prefix": "transformer_blocks."}}
+      ]
+    },
+    "moss-image": {
+      "default": "default",
+      "cases": [
+        {"style": "fused", "rule": {"substr": ".proj.qkv."}},
+        {"style": "unfused", "rule": {"substr": ".proj.q."}}
+      ]
+    },
+    "h3-video-vae": {
+      "default": "sol_vae",
+      "cases": [
+        {
+          "style": "dwd_vae",
+          "rule": {
+            "any": [
+              {"prefix": "dwd_pixel_refiner."},
+              {"exact": "feature_expand.weight"}
+            ]
+          }
+        },
+        {
+          "style": "native_vae",
+          "rule": {
+            "any": [
+              {"prefix": "transformer_blocks."},
+              {"prefix": "decoder.transformer_blocks."}
+            ]
+          }
+        }
+      ]
+    }
+  }
+}

@@ -420,7 +420,7 @@ for mod in BLOCKED:
 
 import quantfunc
 
-assert quantfunc.__version__ == "0.1.5"
+assert quantfunc.__version__ == "0.1.6"
 assert quantfunc.SPARSE_PROFILES == ("off", "balanced", "quality", "fast")
 for mod in BLOCKED:
     assert sys.modules.get(mod) is None, f"Optional dependency eagerly imported: {mod}"
@@ -671,7 +671,7 @@ def test_mutation_m6_static_gates(tmp_path: Path) -> None:
 def test_version_and_packaging_metadata_parity() -> None:
     import quantfunc
 
-    assert quantfunc.__version__ == "0.1.5"
+    assert quantfunc.__version__ == "0.1.6"
 
     pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
     if sys.version_info >= (3, 11):
@@ -679,7 +679,7 @@ def test_version_and_packaging_metadata_parity() -> None:
 
         meta = tomllib.loads(pyproject_text)
         project = meta["project"]
-        assert project["version"] == "0.1.5"
+        assert project["version"] == "0.1.6"
         assert "Programming Language :: Python :: 3.13" in project["classifiers"]
         opt = project["optional-dependencies"]
         for extra in ("serve", "video", "all"):
@@ -687,23 +687,23 @@ def test_version_and_packaging_metadata_parity() -> None:
         assert set(opt["serve"]).issubset(set(opt["all"]))
         assert set(opt["video"]).issubset(set(opt["all"]))
     else:
-        assert 'version = "0.1.5"' in pyproject_text
+        assert 'version = "0.1.6"' in pyproject_text
         assert "Programming Language :: Python :: 3.13" in pyproject_text
         for extra in ("serve =", "video =", "all ="):
             assert extra in pyproject_text
 
     req_text = (REPO_ROOT / "requirements.txt").read_text(encoding="utf-8")
-    assert "0.1.5" in req_text
+    assert "0.1.6" in req_text
     assert "0.1.2" not in req_text
     assert "0.1.03" not in req_text
 
     for doc_name in ("README.md", "README_zh.md"):
         doc_text = (REPO_ROOT / doc_name).read_text(encoding="utf-8")
-        assert "0.1.5" in doc_text
+        assert "0.1.6" in doc_text
         assert "0.1.03" not in doc_text
 
     skill_text = (REPO_ROOT / "skills" / "quantfunc" / "SKILL.md").read_text(encoding="utf-8")
-    assert "0.1.5" in skill_text
+    assert "0.1.6" in skill_text
 
     http_src = (REPO_ROOT / "quantfunc" / "pipelines" / "http_server.py").read_text(encoding="utf-8")
     assert '"0.1.2"' not in http_src

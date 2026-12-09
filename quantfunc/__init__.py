@@ -11,7 +11,7 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
-__version__ = "0.1.5"
+__version__ = "0.1.6"
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # L0: quantfunc.native
@@ -65,6 +65,11 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "PresetMetadata": ("quantfunc.core.checkpoint", "PresetMetadata"),
     "resolve_checkpoint": ("quantfunc.core.checkpoint", "resolve_checkpoint"),
     "resolve_transformer_config": ("quantfunc.core.checkpoint", "resolve_transformer_config"),
+    "ConversionPlan": ("quantfunc.core.checkpoint_convert", "ConversionPlan"),
+    "build_conversion_plan": ("quantfunc.core.checkpoint_convert", "build_conversion_plan"),
+    "write_converted_checkpoint": ("quantfunc.core.checkpoint_convert", "write_converted_checkpoint"),
+    "self_check_output_header": ("quantfunc.core.checkpoint_convert", "self_check_output_header"),
+    "verify_converted_checkpoint": ("quantfunc.core.checkpoint_convert", "verify_converted_checkpoint"),
     "ModelSpec": ("quantfunc.core.registry", "ModelSpec"),
     "register_model": ("quantfunc.core.registry", "register_model"),
     "get_model_class": ("quantfunc.core.registry", "get_model_class"),

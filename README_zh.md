@@ -369,7 +369,7 @@ quantfunc doctor           # 可选：`quantfunc auth set-key`（仅首次加载
       <tr>
         <td align="left"><b>L1</b></td>
         <td align="left"><code>quantfunc.core</code></td>
-        <td align="left"><code>SolConfig</code>、<code>EngineConfig</code>、<code>RuntimeOverrides</code>、<code>clear_api_key</code>、LoRA 转换器、<code>@register_model</code></td>
+        <td align="left"><code>SolConfig</code>、<code>EngineConfig</code>、<code>RuntimeOverrides</code>、<code>clear_api_key</code>、LoRA 与权重转换器、<code>@register_model</code></td>
       </tr>
       <tr>
         <td align="left"><b>L2</b></td>
@@ -389,7 +389,7 @@ quantfunc doctor           # 可选：`quantfunc auth set-key`（仅首次加载
     </tbody>
   </table>
 
-  **CLI：** `quantfunc doctor` · `install-engine` · `update-engine` · `convert-lora` · `estimate-vram` · `render` · `serve` · `auth set-key / status / clear-key`
+  **CLI：** `quantfunc doctor` · `install-engine` · `update-engine` · `convert-lora` · `convert-checkpoint` · `estimate-vram` · `render` · `serve` · `auth set-key / status / clear-key`
 
   **示例（[`examples/`](examples/)）：** [`krea2_t2i.py`](examples/krea2_t2i.py) · [`krea2_t2i_two_stage.py`](examples/krea2_t2i_two_stage.py) · [`qwen_image21_t2i.py`](examples/qwen_image21_t2i.py) · [`qwen_image21_transparent.py`](examples/qwen_image21_transparent.py) · [`qwen_image21_edit.py`](examples/qwen_image21_edit.py) · [`ltx25_t2v_two_stage.py`](examples/ltx25_t2v_two_stage.py) · [`minimax_h3_fl2va.py`](examples/minimax_h3_fl2va.py) · [`minimax_h3_fl2va_two_stage.py`](examples/minimax_h3_fl2va_two_stage.py) · [`minimax_h3_ref2va.py`](examples/minimax_h3_ref2va.py) · [`minimax_h3_ref2va_two_stage.py`](examples/minimax_h3_ref2va_two_stage.py) · [`minimax_h3_image_t2i.py`](examples/minimax_h3_image_t2i.py) · [`moss_image_t2i.py`](examples/moss_image_t2i.py) · [`custom_multi_stage.py`](examples/custom_multi_stage.py) · [`12_http_fastapi_server.py`](examples/12_http_fastapi_server.py)
 
@@ -436,6 +436,10 @@ quantfunc doctor           # 可选：`quantfunc auth set-key`（仅首次加载
 ## 最近更新
 
 完整双语更新历史见 [`CHANGELOG.md`](CHANGELOG.md)。
+
+### SDK 0.1.6 · Engine 0.0.25
+
+- **ConvRot INT8 权重检查与转换（`0.1.6`）：** 新增 `quantfunc convert-checkpoint`（别名 `convert-int8` 及 `python3 -m quantfunc.core.checkpoint_convert`），支持零 `torch` 依赖的 `--inspect` 快速体检，并将 BF16/FP16/FP32 浮点、FP8（5 种 scale 布局）与社区/裸 INT8 safetensors 权重安全转换为 QuantFunc Canonical ConvRot-256 INT8 格式（覆盖 8 大模型家族，含原子写入、头自检与可选 `--verify` 数值验算），详见 [`docs/checkpoint-convert.md`](docs/checkpoint-convert.md)；直接复用 Engine `0.0.25`。
 
 ### SDK 0.1.5 · Engine 0.0.25
 
