@@ -49,6 +49,11 @@ _RTLD_DI_LINKMAP = 2
 _CUDA_LIB_RE = re.compile(
     r"lib(?:cudart|cublas|cublasLt|cusolver|cusolverMg|cusparse|cufft|cufftw|curand|nvrtc|nvJitLink|cudnn\w*)\.so\.\d+"
 )
+_STRICT_ENGINE_SEMVER_RE = re.compile(
+    r"^v?(\d+)\.(\d+)\.(\d+)(?:\+[A-Za-z0-9._-]+)?$",
+    re.ASCII,
+)
+_LEGACY_PC_PLACEHOLDER_SUFFIX = "-pc"
 
 
 class _LinkMap(ctypes.Structure):
@@ -412,6 +417,96 @@ def set_cancel_callback(
         return True
 
 
+def parse_engine_version_string(raw: Any) -> tuple[int, int, int] | None:
+    """Strictly parse a runtime ``qf_version()`` string into a ``(major, minor, patch)`` tuple.
+
+    - Legacy pre-0.0.26 placeholder strings containing ``-pc`` (e.g. ``"1.0.0-pc"``) map
+      explicitly to ``(0, 0, 0)`` so they can never bypass ``>= (0, 0, 26)`` checks.
+    - Release strings must strictly match ``^v?(\\d+)\\.(\\d+)\\.(\\d+)(?:\\+[A-Za-z0-9._-]+)?$``.
+    - Any unparseable or unknown suffix string returns ``None``.
+    """
+    if isinstance(raw, bytes | bytearray):
+        text = raw.decode("utf-8", errors="replace").strip()
+    elif isinstance(raw, str):
+        text = raw.strip()
+    else:
+        return None
+    if not text:
+        return None
+    if _LEGACY_PC_PLACEHOLDER_SUFFIX in text.lower():
+        return (0, 0, 0)
+    match = _STRICT_ENGINE_SEMVER_RE.fullmatch(text)
+    if match is None:
+        return None
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+
+
+def _read_runtime_version_string(lib: Any) -> str | None:
+    """Best-effort decode of ``lib.qf_version()`` into a stripped string, or ``None``."""
+    fn = getattr(lib, "qf_version", None)
+    if not callable(fn):
+        return None
+    try:
+        raw = fn()
+    except Exception:  # noqa: BLE001
+        return None
+    if isinstance(raw, bytes | bytearray):
+        return raw.decode("utf-8", errors="replace").strip()
+    if isinstance(raw, str):
+        return raw.strip()
+    return None
+
+
+def _parse_marker_version(lib: Any) -> tuple[int, int, int] | None:
+    """Read a valid 3-int ``lib._qf_engine_version`` tuple if attached, else ``None``."""
+    raw = getattr(lib, "_qf_engine_version", None)
+    if not isinstance(raw, tuple | list) or len(raw) != 3:
+        return None
+    parts: list[int] = []
+    for elem in raw:
+        if isinstance(elem, bool) or not isinstance(elem, int) or elem < 0:
+            return None
+        parts.append(int(elem))
+    return (parts[0], parts[1], parts[2])
+
+
+def resolve_effective_engine_version(lib: Any) -> tuple[int, int, int] | None:
+    """Resolve the effective engine version tuple from managed marker and runtime ``qf_version()``.
+
+    Requires a parseable runtime ``lib.qf_version()`` (strict fail-closed: returns ``None``
+    whenever ``qf_version()`` is missing, raises, or returns an empty/unparseable string,
+    even if a managed marker claims ``>= 0.0.26``). When both marker and runtime yield valid
+    3-int tuples, returns ``min(marker_ver, runtime_ver)`` so neither side can over-report.
+    """
+    if lib is None:
+        return None
+    marker_ver = _parse_marker_version(lib)
+    raw_runtime = _read_runtime_version_string(lib)
+    runtime_ver = parse_engine_version_string(raw_runtime) if raw_runtime is not None else None
+    if runtime_ver is None:
+        return None
+    if marker_ver is not None:
+        return min(marker_ver, runtime_ver)
+    return runtime_ver
+
+
+def describe_engine_version(lib: Any, eff_ver: tuple[int, int, int] | None) -> str:
+    """Format a clear diagnostic version label including raw ``qf_version()`` when helpful."""
+    raw_runtime = _read_runtime_version_string(lib) if lib is not None else None
+    if eff_ver is None:
+        if raw_runtime:
+            return f"unknown (qf_version={raw_runtime!r})"
+        return "unknown (qf_version unavailable)"
+    if eff_ver == (0, 0, 0):
+        if raw_runtime:
+            return f"legacy pre-0.0.26 (qf_version={raw_runtime!r})"
+        return "0.0.0"
+    ver_str = ".".join(str(x) for x in eff_ver)
+    if raw_runtime and parse_engine_version_string(raw_runtime) != eff_ver:
+        return f"{ver_str} (qf_version={raw_runtime!r})"
+    return ver_str
+
+
 def _parse_engine_version_tuple(raw: Any) -> tuple[int, int, int] | None:
     if not isinstance(raw, str):
         return None
@@ -708,6 +803,9 @@ __all__ = [
     "get_log_level",
     "set_log_stderr",
     "last_err",
+    "parse_engine_version_string",
+    "resolve_effective_engine_version",
+    "describe_engine_version",
     "query_device_caps",
     "has_native_vae_api",
     "has_cancel_callback_api",

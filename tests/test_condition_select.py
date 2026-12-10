@@ -86,6 +86,7 @@ from quantfunc.models import (
     QuantFuncMOSSImageTransformer2DModel,
     QuantFuncQwenImage21Transformer2DModel,
 )
+from quantfunc.models import base as base_mod
 from quantfunc.models.minimax_h3_vae import QuantFuncMiniMaxH3VideoVAE
 from quantfunc.native import handle as handle_mod
 from quantfunc.native.capi import QF_DTYPE_BF16
@@ -97,6 +98,10 @@ from quantfunc.native.handle import (
     QFEngineHandle,
     _normalize_lora_payload,
     validate_session_options,
+)
+from quantfunc.native.loader import (
+    parse_engine_version_string,
+    resolve_effective_engine_version,
 )
 from quantfunc.pipelines.minimax_h3 import (
     build_h3_vlm_text_keep_plan,
@@ -1886,3 +1891,168 @@ def test_audio_interleaved_vlm_alignment_and_prefilled_plan_handoff(fake_qf_lib:
         assert fake_qf_lib.sessions[-1]["options"]["text_keep_plan"] == explicit_tkp
     finally:
         h3img.close()
+
+
+def test_strict_fail_closed_version_gate_for_legacy_pc_and_local_so() -> None:
+    """Verify strict fail-closed version gating for legacy '1.0.0-pc', QF_NATIVE_SO_PATH (marker=None), and unparseable strings."""
+    # 1. parse_engine_version_string unit matrix
+    assert parse_engine_version_string(b"1.0.0-pc") == (0, 0, 0)
+    assert parse_engine_version_string(" 1.0.0-pc ") == (0, 0, 0)
+    assert parse_engine_version_string("0.0.25-pc") == (0, 0, 0)
+    assert parse_engine_version_string("1.0.0-PC+cu12") == (0, 0, 0)
+    assert parse_engine_version_string(b"0.0.26") == (0, 0, 26)
+    assert parse_engine_version_string("0.0.27") == (0, 0, 27)
+    assert parse_engine_version_string("1.0.0") == (1, 0, 0)
+    assert parse_engine_version_string("v0.0.26") == (0, 0, 26)
+    assert parse_engine_version_string("0.0.26+cu13") == (0, 0, 26)
+    for bad_ver in (b"dev-unknown", b"1.0.0-fake", "0.0.26-rc1", "", "   ", "0.0", "abc", None, 123):
+        assert parse_engine_version_string(bad_ver) is None
+
+    valid_b64_4 = pack_keep_mask_b64([True, False, True, False])
+    t16_payloads: tuple[dict[str, Any], ...] = (
+        {"cond_select_schedule": {"mode": "static", "dense_tail_steps": 0}},
+        {"text_keep_plan": {"orig_len": 4, "keep_mask_b64": valid_b64_4}},
+        {"step_ref_keep_masks": [{"orig_tokens": 4, "keep_mask_b64": valid_b64_4}]},
+        {"av_conds": [{"kind": "image", "keep_mask_b64": valid_b64_4}]},
+    )
+
+    def _make_lib(marker: tuple[int, int, int] | None, qf_ver: Any, *, omit_qf_version: bool = False) -> FakeQFLib:
+        lib = FakeQFLib(engine_version=marker)
+        if omit_qf_version:
+            delattr(lib, "qf_version")
+        elif callable(qf_ver):
+            lib.qf_version = qf_ver  # type: ignore[assignment]
+        else:
+            lib.qf_version = lambda: qf_ver  # type: ignore[assignment]
+        return lib
+
+    # 2. Real published 0.0.25 loaded via QF_NATIVE_SO_PATH: marker=None + qf_version()==b"1.0.0-pc"
+    lib_real_025 = _make_lib(None, b"1.0.0-pc")
+    assert resolve_effective_engine_version(lib_real_025) == (0, 0, 0)
+    h_025 = QFEngineHandle.create(lib_real_025, weights_path="m.st", create_cfg={"model_arch": "minimax_h3"})
+    try:
+        # Non-T16 baseline calls (plain LoRA + non-T16 session + Track-2 options) remain backward compatible
+        h_025.set_loras([("flex.safetensors", 1.0)])
+        h_025.session_begin(64, 64, 4, (1, 16, 5120), QF_DTYPE_BF16, {"attention_backend": "auto"})
+        h_025.session_end()
+        h_025.session_begin(64, 64, 4, (1, 16, 5120), QF_DTYPE_BF16, {"sample_sigmas": [1.0, 0.0]})
+        h_025.session_end()
+
+        # LoRA explicit scope & ALL T16 session options (including silent av_conds.keep_mask_b64) fail-closed
+        with pytest.raises(UnsupportedError, match="0.0.26") as exc_lora:
+            h_025.set_loras([("codec.safetensors", 1.0, "ref_visual_only")])
+        assert "1.0.0-pc" in str(exc_lora.value)
+
+        before_sessions = len(lib_real_025.sessions)
+        for opts in t16_payloads:
+            with pytest.raises(UnsupportedError, match="0.0.26") as exc_sess:
+                h_025.session_begin(64, 64, 4, (1, 16, 5120), QF_DTYPE_BF16, opts)
+            assert "1.0.0-pc" in str(exc_sess.value)
+        assert len(lib_real_025.sessions) == before_sessions
+    finally:
+        h_025.destroy()
+
+    # 3. Spoofed / mismatched marker=(0,0,26) with runtime qf_version()==b"1.0.0-pc" -> min() -> STILL rejected
+    lib_spoof = _make_lib((0, 0, 26), b"1.0.0-pc")
+    assert resolve_effective_engine_version(lib_spoof) == (0, 0, 0)
+    h_spoof = QFEngineHandle.create(lib_spoof, weights_path="m.st", create_cfg={"model_arch": "minimax_h3"})
+    try:
+        with pytest.raises(UnsupportedError, match="0.0.26") as exc_sp_l:
+            h_spoof.set_loras([("codec.safetensors", 1.0, "ref_visual_only")])
+        assert "1.0.0-pc" in str(exc_sp_l.value)
+        with pytest.raises(UnsupportedError, match="0.0.26") as exc_sp_s:
+            h_spoof.session_begin(
+                64,
+                64,
+                4,
+                (1, 16, 5120),
+                QF_DTYPE_BF16,
+                {"av_conds": [{"kind": "image", "keep_mask_b64": valid_b64_4}]},
+            )
+        assert "1.0.0-pc" in str(exc_sp_s.value)
+    finally:
+        h_spoof.destroy()
+
+    # Mirror mismatch: marker=(0,0,25) with runtime qf_version()==b"0.0.26" -> min() == (0,0,25) -> STILL rejected
+    lib_low_marker = _make_lib((0, 0, 25), b"0.0.26")
+    assert resolve_effective_engine_version(lib_low_marker) == (0, 0, 25)
+    h_lm = QFEngineHandle.create(lib_low_marker, weights_path="m.st", create_cfg={"model_arch": "minimax_h3"})
+    try:
+        with pytest.raises(UnsupportedError, match="0.0.26"):
+            h_lm.set_loras([("codec.safetensors", 1.0, "ref_visual_only")])
+    finally:
+        h_lm.destroy()
+
+    # 4. marker=None + valid >= 0.0.26 runtime versions pass cleanly (0.0.26, 0.0.27, 1.0.0, v0.0.26, 0.0.26+cu13)
+    for ok_raw, expected_ver in (
+        (b"0.0.26", (0, 0, 26)),
+        (b"0.0.27", (0, 0, 27)),
+        (b"1.0.0", (1, 0, 0)),
+        (b"v0.0.26", (0, 0, 26)),
+        (b"0.0.26+cu13", (0, 0, 26)),
+    ):
+        lib_ok = _make_lib(None, ok_raw)
+        assert resolve_effective_engine_version(lib_ok) == expected_ver
+        h_ok = QFEngineHandle.create(lib_ok, weights_path="m.st", create_cfg={"model_arch": "minimax_h3"})
+        try:
+            h_ok.set_loras([("codec.safetensors", 1.0, "ref_visual_only")])
+            h_ok.session_begin(
+                64,
+                64,
+                4,
+                (1, 16, 5120),
+                QF_DTYPE_BF16,
+                {
+                    "cond_select_schedule": {"mode": "static", "dense_tail_steps": 0},
+                    "av_conds": [{"kind": "image", "keep_mask_b64": valid_b64_4}],
+                },
+            )
+            h_ok.session_end()
+        finally:
+            h_ok.destroy()
+
+    def _raising_qf_version() -> bytes:
+        raise RuntimeError("qf_version probe failed")
+
+    # 5. Missing, raising, empty, or unparseable qf_version() -> strict fail-closed BOTH with marker=None AND marker=(0,0,26)
+    bad_runtime_libs: list[FakeQFLib] = [
+        _make_lib(None, b"dev-unknown"),
+        _make_lib(None, b"1.0.0-fake"),
+        _make_lib(None, None, omit_qf_version=True),
+        _make_lib((0, 0, 26), None, omit_qf_version=True),
+        _make_lib((0, 0, 26), _raising_qf_version),
+        _make_lib((0, 0, 26), b""),
+        _make_lib((0, 0, 26), b"dev-unknown"),
+        _make_lib((0, 0, 26), b"1.0.0-fake"),
+    ]
+    for bad_lib in bad_runtime_libs:
+        assert resolve_effective_engine_version(bad_lib) is None
+        h_bad = QFEngineHandle.create(bad_lib, weights_path="m.st", create_cfg={"model_arch": "minimax_h3"})
+        try:
+            with pytest.raises(UnsupportedError, match="0.0.26"):
+                h_bad.set_loras([("codec.safetensors", 1.0, "ref_visual_only")])
+            for opts in t16_payloads:
+                with pytest.raises(UnsupportedError, match="0.0.26"):
+                    h_bad.session_begin(64, 64, 4, (1, 16, 5120), QF_DTYPE_BF16, opts)
+        finally:
+            h_bad.destroy()
+        with pytest.raises(UnsupportedError, match="0.0.26"):
+            base_mod._check_min_engine_version(bad_lib, "0.0.26", arch="minimax_h3")
+
+    # 6. models/base.py::_check_min_engine_version hardening (>= 0.0.26 fail-closed; 0.0.25 legacy compat)
+    for bad_026_lib in (
+        _make_lib(None, b"1.0.0-pc"),
+        _make_lib((0, 0, 26), b"1.0.0-pc"),
+        _make_lib(None, b"0.0.25"),
+    ):
+        with pytest.raises(UnsupportedError, match="0.0.26"):
+            base_mod._check_min_engine_version(bad_026_lib, "0.0.26", arch="minimax_h3")
+    base_mod._check_min_engine_version(_make_lib(None, b"0.0.26"), "0.0.26", arch="minimax_h3")
+    base_mod._check_min_engine_version(_make_lib(None, b"1.0.0"), "0.0.26", arch="minimax_h3")
+
+    # Managed 0.0.25 real binary ('1.0.0-pc') still passes 0.0.25 model minimum; managed 0.0.24 still fails
+    base_mod._check_min_engine_version(_make_lib((0, 0, 25), b"1.0.0-pc"), "0.0.25", arch="moss_image")
+    with pytest.raises(UnsupportedError, match="0.0.25"):
+        base_mod._check_min_engine_version(_make_lib((0, 0, 24), b"1.0.0-pc"), "0.0.25", arch="moss_image")
+    with pytest.raises(UnsupportedError, match="0.0.25"):
+        base_mod._check_min_engine_version(_make_lib(None, b"0.0.24"), "0.0.25", arch="moss_image")

@@ -336,7 +336,9 @@ class FakeQFLib:
     # ── 1..5: Version & Diagnostics ──
 
     def _qf_version(self) -> bytes:
-        return b"1.0.0-fake"
+        if self._qf_engine_version is not None:
+            return ".".join(str(x) for x in self._qf_engine_version).encode("ascii")
+        return b"0.0.26"
 
     def _qf_last_error(self) -> bytes:
         return self._last_error

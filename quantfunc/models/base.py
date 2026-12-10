@@ -69,8 +69,18 @@ from quantfunc.native.capi import (
     QFStepRefsParams,
 )
 from quantfunc.native.errors import UnsupportedError
-from quantfunc.native.handle import QFEngineHandle, estimate_vram, make_create_params
-from quantfunc.native.loader import load_lib
+from quantfunc.native.handle import (
+    MIN_ENGINE_VERSION_FOR_COND_SELECT,
+    QFEngineHandle,
+    estimate_vram,
+    make_create_params,
+)
+from quantfunc.native.loader import (
+    _parse_marker_version,
+    describe_engine_version,
+    load_lib,
+    resolve_effective_engine_version,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -230,25 +240,34 @@ def _check_min_engine_version(
     *,
     arch: str,
 ) -> None:
-    """Fail closed when managed engine version is known and older than preset minimum."""
+    """Fail closed when loaded engine version is older than preset minimum (strict fail-closed for >= 0.0.26)."""
     if not min_engine_version or native_lib is None:
-        return
-    detected = getattr(native_lib, "_qf_engine_version", None)
-    if detected is None:
         return
     req_parts = str(min_engine_version).strip().lstrip("vV").split(".")
     if len(req_parts) != 3 or not all(part.isdigit() for part in req_parts):
         return
     required = tuple(int(part) for part in req_parts)
-    try:
-        actual = tuple(int(part) for part in detected)
-    except (TypeError, ValueError):
+    req_str = ".".join(str(x) for x in required)
+
+    eff_ver = resolve_effective_engine_version(native_lib)
+    if required >= MIN_ENGINE_VERSION_FOR_COND_SELECT:
+        if eff_ver is None or eff_ver < required:
+            ver_desc = describe_engine_version(native_lib, eff_ver)
+            raise UnsupportedError(
+                f"Model architecture '{arch}' requires libquantfunc >= v{req_str}, "
+                f"but the loaded engine is {ver_desc}. "
+                "Run 'quantfunc update-engine' to upgrade the native engine."
+            )
         return
-    if len(actual) != 3:
+
+    actual: tuple[int, int, int] | None = (
+        eff_ver if (eff_ver is not None and eff_ver > (0, 0, 0)) else _parse_marker_version(native_lib)
+    )
+
+    if actual is None:
         return
     if actual < required:
         actual_str = ".".join(str(x) for x in actual)
-        req_str = ".".join(str(x) for x in required)
         raise UnsupportedError(
             f"Model architecture '{arch}' requires libquantfunc >= v{req_str}, "
             f"but the loaded managed engine is v{actual_str}. "

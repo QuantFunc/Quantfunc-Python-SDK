@@ -32,7 +32,12 @@ from .capi import (
     QFXfmCreateParams,
 )
 from .errors import InvalidArgError, UnsupportedError, raise_for_status, status_to_exception
-from .loader import last_err
+from .loader import (
+    _parse_marker_version,
+    describe_engine_version,
+    last_err,
+    resolve_effective_engine_version,
+)
 
 MAX_CREATE_JSON_BYTES = 256 * 1024
 MAX_SESSION_JSON_BYTES = 1024 * 1024
@@ -1031,14 +1036,14 @@ class QFEngineHandle:
         """Hot-swap the active LoRA stack via ``qf_xfm_set_loras`` (``[]`` clears)."""
         self._require_live("set_loras")
         payload = _normalize_lora_payload(loras)
-        eng_ver = getattr(self.lib, "_qf_engine_version", None)
-        if eng_ver is not None and tuple(int(x) for x in eng_ver) < MIN_ENGINE_VERSION_FOR_COND_SELECT:
-            scoped = [item["scope"] for item in payload if "scope" in item and item["scope"] != "auto"]
-            if scoped:
-                ver_str = ".".join(str(x) for x in eng_ver)
+        scoped = [item["scope"] for item in payload if "scope" in item and item["scope"] != "auto"]
+        if scoped:
+            eff_ver = resolve_effective_engine_version(self.lib)
+            if eff_ver is None or eff_ver < MIN_ENGINE_VERSION_FOR_COND_SELECT:
+                ver_desc = describe_engine_version(self.lib, eff_ver)
                 min_str = ".".join(str(x) for x in MIN_ENGINE_VERSION_FOR_COND_SELECT)
                 raise UnsupportedError(
-                    f"QuantFunc native engine {ver_str} does not support explicit LoRA scope "
+                    f"QuantFunc native engine {ver_desc} does not support explicit LoRA scope "
                     f"{scoped!r} (requires >= {min_str}); run `quantfunc update-engine`."
                 )
         serialized = json.dumps(payload, allow_nan=False, separators=(",", ":"))
@@ -1107,34 +1112,36 @@ class QFEngineHandle:
             raise InvalidArgError(f"max_context_dims must have length 3, got {len(max_context_dims)}")
         encoded_opts = validate_session_options(options_dict)
         if encoded_opts is not None:
-            eng_ver = getattr(self.lib, "_qf_engine_version", None)
-            if eng_ver is not None:
-                parsed_ver = tuple(int(x) for x in eng_ver)
-                if parsed_ver < MIN_ENGINE_VERSION_FOR_SESSION_KEYS:
-                    opts_obj = json.loads(encoded_opts.decode("utf-8"))
-                    used_track2 = sorted(k for k in TRACK2_IMAGE_SESSION_KEYS if k in opts_obj)
-                    if used_track2:
-                        ver_str = ".".join(str(x) for x in eng_ver)
-                        min_str = ".".join(str(x) for x in MIN_ENGINE_VERSION_FOR_SESSION_KEYS)
-                        raise UnsupportedError(
-                            f"QuantFunc native engine {ver_str} does not support session option(s) "
-                            f"{', '.join(used_track2)} (requires >= {min_str}); run `quantfunc update-engine`."
-                        )
-                if parsed_ver < MIN_ENGINE_VERSION_FOR_COND_SELECT:
-                    opts_obj = json.loads(encoded_opts.decode("utf-8"))
-                    used_cp = sorted(k for k in T16_COND_SELECT_SESSION_KEYS if k in opts_obj)
-                    av_conds = opts_obj.get("av_conds")
-                    if isinstance(av_conds, list) and any(
-                        isinstance(entry, dict) and "keep_mask_b64" in entry for entry in av_conds
-                    ):
-                        used_cp.append("av_conds.keep_mask_b64")
-                    if used_cp:
-                        ver_str = ".".join(str(x) for x in eng_ver)
-                        min_str = ".".join(str(x) for x in MIN_ENGINE_VERSION_FOR_COND_SELECT)
-                        raise UnsupportedError(
-                            f"QuantFunc native engine {ver_str} does not support condition selection session option(s) "
-                            f"{', '.join(used_cp)} (requires >= {min_str}); run `quantfunc update-engine`."
-                        )
+            opts_obj = json.loads(encoded_opts.decode("utf-8"))
+            used_cp = sorted(k for k in T16_COND_SELECT_SESSION_KEYS if k in opts_obj)
+            av_conds = opts_obj.get("av_conds")
+            if isinstance(av_conds, list) and any(
+                isinstance(entry, dict) and "keep_mask_b64" in entry for entry in av_conds
+            ):
+                used_cp.append("av_conds.keep_mask_b64")
+            if used_cp:
+                eff_ver = resolve_effective_engine_version(self.lib)
+                if eff_ver is None or eff_ver < MIN_ENGINE_VERSION_FOR_COND_SELECT:
+                    ver_desc = describe_engine_version(self.lib, eff_ver)
+                    min_str = ".".join(str(x) for x in MIN_ENGINE_VERSION_FOR_COND_SELECT)
+                    raise UnsupportedError(
+                        f"QuantFunc native engine {ver_desc} does not support condition selection session option(s) "
+                        f"{', '.join(used_cp)} (requires >= {min_str}); run `quantfunc update-engine`."
+                    )
+
+            used_track2 = sorted(k for k in TRACK2_IMAGE_SESSION_KEYS if k in opts_obj)
+            if used_track2:
+                eff_ver = resolve_effective_engine_version(self.lib)
+                t2_ver: tuple[int, int, int] | None = (
+                    eff_ver if (eff_ver is not None and eff_ver > (0, 0, 0)) else _parse_marker_version(self.lib)
+                )
+                if t2_ver is not None and t2_ver < MIN_ENGINE_VERSION_FOR_SESSION_KEYS:
+                    ver_str = ".".join(str(x) for x in t2_ver)
+                    min_str = ".".join(str(x) for x in MIN_ENGINE_VERSION_FOR_SESSION_KEYS)
+                    raise UnsupportedError(
+                        f"QuantFunc native engine {ver_str} does not support session option(s) "
+                        f"{', '.join(used_track2)} (requires >= {min_str}); run `quantfunc update-engine`."
+                    )
         bpx = QFSessionBeginParams()
         ctypes.memset(ctypes.byref(bpx), 0, ctypes.sizeof(bpx))
         bpx.struct_size = ctypes.sizeof(QFSessionBeginParams)
