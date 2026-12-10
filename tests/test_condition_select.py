@@ -23,6 +23,7 @@ Covers:
 from __future__ import annotations
 
 import base64
+import gc
 import json
 import logging
 import math
@@ -32,6 +33,7 @@ import struct
 import subprocess
 import sys
 import time
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -2056,3 +2058,352 @@ def test_strict_fail_closed_version_gate_for_legacy_pc_and_local_so() -> None:
         base_mod._check_min_engine_version(_make_lib((0, 0, 24), b"1.0.0-pc"), "0.0.25", arch="moss_image")
     with pytest.raises(UnsupportedError, match="0.0.25"):
         base_mod._check_min_engine_version(_make_lib(None, b"0.0.24"), "0.0.25", arch="moss_image")
+
+
+def test_step_ref_select_options_cache_hit_invalidation_and_gc(
+    fake_qf_lib: FakeQFLib,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify _resolve_step_ref_select_options caches tensor ref_pixels across steps and invalidates safely."""
+    fake_qf_lib._qf_engine_version = (0, 0, 26)
+    orig_compute = base_mod.compute_condition_masks_parallel
+    call_counter = {"n": 0}
+
+    def _spy_compute(*args: Any, **kwargs: Any) -> ConditionKeepPlan:
+        call_counter["n"] += 1
+        return orig_compute(*args, **kwargs)
+
+    monkeypatch.setattr(base_mod, "compute_condition_masks_parallel", _spy_compute)
+
+    fg_np = _make_textured_quadrant_image(128, 128, noise_amp=0.6)
+    px_t = torch.from_numpy(fg_np.copy())
+
+    # ── 1. Direct _resolve_step_ref_select_options + MOSS-Image 4x forward cache hit + deep-copy isolation ──
+    moss_cfg = {"latent_channels": 128, "in_channels": 128, "text_dim": 64, "spatial_compression": 16}
+    moss_h = QFEngineHandle.create(fake_qf_lib, weights_path="moss.st", create_cfg={"model_arch": "moss_image"})
+    moss = QuantFuncMOSSImageTransformer2DModel(handle=moss_h, config=moss_cfg, lib=fake_qf_lib)
+    try:
+        cfg_base = ConditionSelectConfig(
+            enabled=True,
+            mode="priority",
+            target_drop_ratio=0.5,
+            schedule_mode="prefix_sparse_tail_full",
+            dense_tail_steps=2,
+        )
+        moss.set_condition_select(cfg_base)
+        r_m = torch.randn(1, 128, 4, 4)
+
+        # 4 consecutive direct calls with same tensor ref_pixels -> computed exactly once
+        results = [
+            moss._resolve_step_ref_select_options(refs=[r_m], ref_pixels=[px_t])
+            for _ in range(4)
+        ]
+        assert call_counter["n"] == 1
+        assert all(res == results[0] for res in results[1:])
+        expected_masks, expected_sched = results[0]
+        assert expected_masks is not None and expected_masks[0] is not None and expected_sched is not None
+
+        # Mutating returned dicts/lists MUST NOT corrupt the internal cache
+        expected_masks[0]["orig_tokens"] = 999999
+        expected_masks[0]["keep_mask_b64"] = "CORRUPT"
+        expected_masks.append(None)
+        expected_sched["dense_tail_steps"] = 999
+        fresh_masks, fresh_sched = moss._resolve_step_ref_select_options(refs=[r_m], ref_pixels=[px_t])
+        assert call_counter["n"] == 1
+        assert fresh_masks is not None and len(fresh_masks) == 1
+        assert fresh_masks[0] is not None and fresh_masks[0]["orig_tokens"] == 16
+        assert fresh_sched == {"mode": "prefix_sparse_tail_full", "dense_tail_steps": 2}
+
+        # 4 consecutive MOSS forward() calls with same ref_pixels -> still cache hit (total calls == 1)
+        x_m = torch.randn(1, 128, 4, 4)
+        ctx_m = torch.randn(1, 8, 64)
+        for step_t in (0.9, 0.7, 0.5, 0.3):
+            moss(
+                x_m,
+                encoder_hidden_states=ctx_m,
+                timestep=step_t,
+                ref_latents=[r_m],
+                ref_pixels=[px_t],
+            )
+        assert call_counter["n"] == 1
+
+        # Mutation 1: in-place pixel modification increments px_t._version -> MUST miss & recompute
+        px_t.mul_(0.5)
+        moss._resolve_step_ref_select_options(refs=[r_m], ref_pixels=[px_t])
+        assert call_counter["n"] == 2
+
+        # Mutation 2: changing ANY ConditionSelectConfig field via set_condition_select -> MUST invalidate & recompute
+        moss.set_condition_select(
+            ConditionSelectConfig(
+                enabled=True,
+                mode="priority",
+                target_drop_ratio=0.75,
+                schedule_mode="prefix_sparse_tail_full",
+                dense_tail_steps=2,
+            )
+        )
+        m_75, _ = moss._resolve_step_ref_select_options(refs=[r_m], ref_pixels=[px_t])
+        assert call_counter["n"] == 3
+        assert m_75 is not None and m_75[0] is not None
+        assert sum(unpack_keep_mask_b64(m_75[0]["keep_mask_b64"], 16)) == 4
+
+        # Changing non-ratio config knob (image_deadzone) also invalidates & recomputes
+        moss.set_condition_select(
+            ConditionSelectConfig(
+                enabled=True,
+                mode="threshold",
+                image_deadzone=4.0,
+            )
+        )
+        moss._resolve_step_ref_select_options(refs=[r_m], ref_pixels=[px_t])
+        assert call_counter["n"] == 4
+        moss.set_condition_select(
+            ConditionSelectConfig(
+                enabled=True,
+                mode="threshold",
+                image_deadzone=24.0,
+            )
+        )
+        moss._resolve_step_ref_select_options(refs=[r_m], ref_pixels=[px_t])
+        assert call_counter["n"] == 5
+
+        # Mutation 3: refs spatial grid size change -> MUST miss & recompute
+        r_m_6x6 = torch.randn(1, 128, 6, 6)
+        m_6x6, _ = moss._resolve_step_ref_select_options(refs=[r_m_6x6], ref_pixels=[px_t])
+        assert call_counter["n"] == 6
+        assert m_6x6 is not None and m_6x6[0] is not None and m_6x6[0]["orig_tokens"] == 36
+
+        # Mutation 4: mutable np.ndarray ref_pixels MUST bypass cache every single call (zero stale risk)
+        np_px = fg_np.copy()
+        moss._resolve_step_ref_select_options(refs=[r_m], ref_pixels=[np_px])
+        assert call_counter["n"] == 7
+        moss._resolve_step_ref_select_options(refs=[r_m], ref_pixels=[np_px])
+        assert call_counter["n"] == 8
+        assert moss._step_ref_select_cache is None
+
+        # Mutation 5: reset_request_state() clears cache and releases strong tensor ref (weakref check)
+        px_ephemeral = torch.from_numpy(fg_np.copy())
+        wref_reset = weakref.ref(px_ephemeral)
+        moss._resolve_step_ref_select_options(refs=[r_m], ref_pixels=[px_ephemeral])
+        assert call_counter["n"] == 9
+        del px_ephemeral
+        gc.collect()
+        assert wref_reset() is not None, "Cache must hold strong ref while active to prevent data_ptr reuse"
+        moss.reset_request_state()
+        assert moss._step_ref_select_cache is None
+        gc.collect()
+        assert wref_reset() is None, "reset_request_state() must release cached strong ref to ref_pixels"
+
+        # Mutation 6: set_ref_keep_masks() and set_condition_keep_plan() clear cache
+        moss._resolve_step_ref_select_options(refs=[r_m], ref_pixels=[px_t])
+        assert moss._step_ref_select_cache is not None
+        moss.set_ref_keep_masks(None)
+        assert moss._step_ref_select_cache is None
+        moss._resolve_step_ref_select_options(refs=[r_m], ref_pixels=[px_t])
+        assert moss._step_ref_select_cache is not None
+        moss.set_condition_keep_plan(None)
+        assert moss._step_ref_select_cache is None
+
+        # Mutation 7: close() clears cache and releases strong tensor ref (weakref check)
+        px_for_close = torch.from_numpy(fg_np.copy())
+        wref_close = weakref.ref(px_for_close)
+        moss._resolve_step_ref_select_options(refs=[r_m], ref_pixels=[px_for_close])
+        del px_for_close
+        gc.collect()
+        assert wref_close() is not None
+    finally:
+        moss.close()
+    assert moss._step_ref_select_cache is None
+    gc.collect()
+    assert wref_close() is None, "close() must release cached strong ref to ref_pixels"
+
+    # ── 2. Qwen-Image-2.1 4x forward cache hit verification ──
+    call_counter["n"] = 0
+    qi_cfg = {"in_channels": 16, "context_in_dim": 64, "spatial_compression": 16}
+    qi_h = QFEngineHandle.create(fake_qf_lib, weights_path="qi21.st", create_cfg={"model_arch": "qwenimage21"})
+    qi = QuantFuncQwenImage21Transformer2DModel(handle=qi_h, config=qi_cfg, lib=fake_qf_lib)
+    try:
+        qi.set_condition_select(
+            ConditionSelectConfig(
+                enabled=True,
+                mode="priority",
+                target_drop_ratio=0.5,
+                schedule_mode="prefix_sparse_tail_full",
+                dense_tail_steps=1,
+            )
+        )
+        x_q = torch.randn(1, 16, 4, 4)
+        ctx_q = torch.randn(1, 8, 64)
+        ref_q = torch.randn(1, 16, 4, 4)
+        px_q = torch.from_numpy(fg_np.copy())
+        for step_t in (0.9, 0.7, 0.5, 0.3):
+            qi(
+                x_q,
+                encoder_hidden_states=ctx_q,
+                timestep=step_t,
+                ref_latents=[ref_q],
+                ref_pixels=[px_q],
+            )
+        assert call_counter["n"] == 1
+        qi_opts = fake_qf_lib.sessions[-1]["options"]
+        assert qi_opts["step_ref_keep_masks"][0]["orig_tokens"] == 16
+        assert qi_opts["cond_select_schedule"] == {"mode": "prefix_sparse_tail_full", "dense_tail_steps": 1}
+
+        # ── 3. Special Tensor bypasses (meta, sparse, inference_mode, nested, Tensor subclass) ──
+        class _CustomSubTensor(torch.Tensor):
+            pass
+
+        with torch.inference_mode():
+            px_inf = torch.from_numpy(fg_np.copy())
+        assert px_inf.is_inference()
+
+        special_tensors: list[torch.Tensor] = [
+            torch.empty((128, 128, 3), device="meta"),
+            torch.sparse_coo_tensor(torch.tensor([[0], [0]]), torch.tensor([1.0]), (4, 4)),
+            px_inf,
+            torch.nested.nested_tensor([torch.zeros((4, 4))]),
+            torch.Tensor._make_subclass(_CustomSubTensor, torch.zeros((4, 4, 3))),
+        ]
+        for spec_t in special_tensors:
+            assert base_mod._step_ref_pixel_fingerprints([spec_t]) is None
+
+        # Inference-mode tensor runs cleanly in BOTH QI21 and MOSS forward() with zero crash and cache bypass
+        call_counter["n"] = 0
+        with torch.inference_mode():
+            px_inf_qi = torch.from_numpy(fg_np.copy())
+            for step_t in (0.8, 0.4):
+                qi(
+                    x_q,
+                    encoder_hidden_states=ctx_q,
+                    timestep=step_t,
+                    ref_latents=[ref_q],
+                    ref_pixels=[px_inf_qi],
+                )
+        assert call_counter["n"] == 2
+        assert qi._step_ref_select_cache is None
+
+        # ── 4. Mixed [px, None] cache hit & [None] empty-tasks cache clear + weakref release ──
+        call_counter["n"] = 0
+        ref_q2 = torch.randn(1, 16, 4, 4)
+        px_mix = torch.from_numpy(fg_np.copy())
+        wref_mix = weakref.ref(px_mix)
+        m_mix1, s_mix1 = qi._resolve_step_ref_select_options(refs=[ref_q, ref_q2], ref_pixels=[px_mix, None])
+        m_mix2, s_mix2 = qi._resolve_step_ref_select_options(refs=[ref_q, ref_q2], ref_pixels=[px_mix, None])
+        assert call_counter["n"] == 1
+        assert m_mix1 == m_mix2 and s_mix1 == s_mix2
+        assert m_mix1 is not None and m_mix1[0] is not None and m_mix1[1] is None
+        del px_mix
+        gc.collect()
+        assert wref_mix() is not None
+        # All-None ref_pixels hits `if not tasks:` -> clears cache and releases strong ref
+        assert qi._resolve_step_ref_select_options(refs=[ref_q], ref_pixels=[None]) == (None, None)
+        assert qi._step_ref_select_cache is None
+        gc.collect()
+        assert wref_mix() is None
+
+        # ── 5. model.unload_vram() & model.to("meta") clear cache and release strong refs ──
+        px_unload = torch.from_numpy(fg_np.copy())
+        wref_unload = weakref.ref(px_unload)
+        qi._resolve_step_ref_select_options(refs=[ref_q], ref_pixels=[px_unload])
+        del px_unload
+        gc.collect()
+        assert wref_unload() is not None
+        qi.unload_vram()
+        assert qi._step_ref_select_cache is None
+        gc.collect()
+        assert wref_unload() is None
+
+        px_meta_clear = torch.from_numpy(fg_np.copy())
+        wref_meta_clear = weakref.ref(px_meta_clear)
+        qi._resolve_step_ref_select_options(refs=[ref_q], ref_pixels=[px_meta_clear])
+        del px_meta_clear
+        gc.collect()
+        assert wref_meta_clear() is not None
+        qi.to("meta")
+        assert qi._step_ref_select_cache is None
+        gc.collect()
+        assert wref_meta_clear() is None
+        qi.to("cpu")
+
+        # ── 6. cfg.custom_masks is not None with ref_pixels forces cache bypass & clears prior cache ──
+        call_counter["n"] = 0
+        px_prior = torch.from_numpy(fg_np.copy())
+        wref_prior = weakref.ref(px_prior)
+        qi._resolve_step_ref_select_options(refs=[ref_q], ref_pixels=[px_prior])
+        assert qi._step_ref_select_cache is not None
+        del px_prior
+        gc.collect()
+        assert wref_prior() is not None
+        # Directly swap internal config to verify _resolve_step_ref_select_options itself clears old cache
+        qi._condition_select_config = ConditionSelectConfig(
+            enabled=True,
+            provider="native_mb",
+            custom_masks=[[True, False] * 8],
+        )
+        qi._resolve_step_ref_select_options(refs=[ref_q], ref_pixels=[px_q])
+        assert qi._step_ref_select_cache is None
+        gc.collect()
+        assert wref_prior() is None
+        qi._resolve_step_ref_select_options(refs=[ref_q], ref_pixels=[px_q])
+        assert call_counter["n"] == 3  # 1 prior + 2 uncached calls when custom_masks is set
+
+        # ── 7. Non-contiguous permute, slice view, and expand view invalidate on parent base.mul_(0.5) ──
+        qi.set_condition_select(
+            ConditionSelectConfig(enabled=True, mode="threshold", tau_r=1.0, image_tau_r=1.5)
+        )
+        # (a) non-contiguous permute [H, W, 3] -> [3, H, W]
+        call_counter["n"] = 0
+        base_perm = torch.from_numpy(fg_np.copy())
+        view_perm = base_perm.permute(2, 0, 1)
+        assert not view_perm.is_contiguous()
+        qi._resolve_step_ref_select_options(refs=[ref_q], ref_pixels=[view_perm])
+        qi._resolve_step_ref_select_options(refs=[ref_q], ref_pixels=[view_perm])
+        assert call_counter["n"] == 1
+        base_perm.mul_(0.5)
+        qi._resolve_step_ref_select_options(refs=[ref_q], ref_pixels=[view_perm])
+        assert call_counter["n"] == 2
+
+        # (b) slice view base[0:1] -> [1, H, W, 3]
+        call_counter["n"] = 0
+        base_slice = torch.from_numpy(np.stack([fg_np, fg_np], axis=0).copy())
+        view_slice = base_slice[0:1]
+        qi._resolve_step_ref_select_options(refs=[ref_q], ref_pixels=[view_slice])
+        qi._resolve_step_ref_select_options(refs=[ref_q], ref_pixels=[view_slice])
+        assert call_counter["n"] == 1
+        base_slice.mul_(0.5)
+        qi._resolve_step_ref_select_options(refs=[ref_q], ref_pixels=[view_slice])
+        assert call_counter["n"] == 2
+
+        # (c) expand view [H, W, 1] -> [H, W, 3]
+        call_counter["n"] = 0
+        base_exp = torch.from_numpy(fg_np[..., :1].copy())
+        view_exp = base_exp.expand(128, 128, 3)
+        qi._resolve_step_ref_select_options(refs=[ref_q], ref_pixels=[view_exp])
+        qi._resolve_step_ref_select_options(refs=[ref_q], ref_pixels=[view_exp])
+        assert call_counter["n"] == 1
+        base_exp.mul_(0.5)
+        qi._resolve_step_ref_select_options(refs=[ref_q], ref_pixels=[view_exp])
+        assert call_counter["n"] == 2
+    finally:
+        qi.close()
+
+    # Verify MOSS-Image forward() also handles inference_mode ref_pixels cleanly with zero crash
+    call_counter["n"] = 0
+    moss2_h = QFEngineHandle.create(fake_qf_lib, weights_path="moss.st", create_cfg={"model_arch": "moss_image"})
+    moss2 = QuantFuncMOSSImageTransformer2DModel(handle=moss2_h, config=moss_cfg, lib=fake_qf_lib)
+    try:
+        moss2.set_condition_select(ConditionSelectConfig(enabled=True, mode="priority", target_drop_ratio=0.5))
+        with torch.inference_mode():
+            px_inf_m = torch.from_numpy(fg_np.copy())
+            for step_t in (0.8, 0.4):
+                moss2(
+                    torch.randn(1, 128, 4, 4),
+                    encoder_hidden_states=torch.randn(1, 8, 64),
+                    timestep=step_t,
+                    ref_latents=[torch.randn(1, 128, 4, 4)],
+                    ref_pixels=[px_inf_m],
+                )
+        assert call_counter["n"] == 2
+        assert moss2._step_ref_select_cache is None
+    finally:
+        moss2.close()

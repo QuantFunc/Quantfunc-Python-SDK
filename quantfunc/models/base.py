@@ -451,6 +451,66 @@ def _build_vlm_text_keep_plan(
     }
 
 
+def _cond_select_cfg_cache_key(cfg: ConditionSelectConfig) -> tuple[Any, ...]:
+    """Return a complete hashable key covering every mask/schedule-affecting field of ``ConditionSelectConfig``."""
+    sched = cfg.resolved_schedule
+    return (
+        cfg.enabled,
+        cfg.provider,
+        cfg.mode,
+        cfg.tau_m,
+        cfg.tau_r,
+        cfg.image_tau_r,
+        cfg.target_drop_ratio,
+        cfg.keep_ratio,
+        cfg.priority_lambda,
+        sched.mode,
+        sched.dense_tail_steps,
+        sched.step_table,
+        cfg.select_vlm_vision,
+        cfg.vlm_image_tau_scale,
+        cfg.min_keep_tokens,
+        cfg.image_deadzone,
+        cfg.video_intra_deadzone,
+        cfg.skip_sad,
+        cfg.max_workers,
+    )
+
+
+def _step_ref_pixel_fingerprints(
+    ref_pixels: Sequence[Any],
+) -> tuple[tuple[Any, ...] | None, ...] | None:
+    """Return strict per-tensor fingerprints for ``ref_pixels`` or ``None`` if any non-None item is uncacheable."""
+    fps: list[tuple[Any, ...] | None] = []
+    for px in ref_pixels:
+        if px is None:
+            fps.append(None)
+            continue
+        if (
+            type(px) is not torch.Tensor
+            or px.is_meta
+            or px.is_nested
+            or px.is_inference()
+            or px.layout != torch.strided
+        ):
+            return None
+        ver = getattr(px, "_version", None)
+        if isinstance(ver, bool) or not isinstance(ver, int) or ver < 0:
+            return None
+        fps.append(
+            (
+                id(px),
+                int(px.data_ptr()),
+                tuple(int(d) for d in px.shape),
+                tuple(int(s) for s in px.stride()),
+                str(px.dtype),
+                str(px.device),
+                int(ver),
+            )
+        )
+    return tuple(fps)
+
+
 def _normalize_single_visual_keep_mask(
     entry: Mapping[str, Any],
     orig_grid: tuple[int, int, int],
@@ -547,6 +607,9 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         self._condition_select_config: ConditionSelectConfig | None = None
         self._active_condition_keep_plan: ConditionKeepPlan | None = None
         self._active_ref_keep_masks: list[Any] | None = None
+        self._step_ref_select_cache: (
+            tuple[Any, list[dict[str, Any] | None], dict[str, Any], tuple[Any, ...]] | None
+        ) = None
         self._quality_enhance: bool = False
         self._attention_backend: str = normalize_attention_backend(
             getattr(self._engine_config, "attention_backend", "auto")
@@ -860,6 +923,7 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
                 self._recreate_handle_on_device(new_dev_id)
         elif target_dev is not None and target_dev.type == "meta":
             self._session_ctx_keepalive.clear()
+            self._step_ref_select_cache = None
 
         anchor = self._qf_device_anchor
         eff_dtype = target_dtype if target_dtype is not None else anchor.dtype
@@ -1148,6 +1212,7 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         if config is None:
             self._condition_select_config = None
             self._active_condition_keep_plan = None
+            self._step_ref_select_cache = None
             return None
         if isinstance(config, Mapping):
             parsed = ConditionSelectConfig.from_dict(config)
@@ -1163,12 +1228,14 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
                 f"Model architecture '{self.model_arch or type(self).__name__}' does not support condition selection."
             )
         self._condition_select_config = parsed
+        self._step_ref_select_cache = None
         return parsed
 
     def set_condition_keep_plan(self, plan: ConditionKeepPlan | None) -> None:
         """Bind a precomputed per-request ``ConditionKeepPlan`` (cleared by ``reset_request_state()``)."""
         if plan is None:
             self._active_condition_keep_plan = None
+            self._step_ref_select_cache = None
             return
         if not self._supports_condition_select:
             raise UnsupportedError(
@@ -1177,11 +1244,13 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         if not isinstance(plan, ConditionKeepPlan):
             raise TypeError(f"condition_keep_plan must be ConditionKeepPlan or None, got {type(plan).__name__}")
         self._active_condition_keep_plan = plan
+        self._step_ref_select_cache = None
 
     def set_ref_keep_masks(self, masks: Sequence[Any] | ConditionKeepPlan | None) -> None:
         """Bind per-reference keep masks for step-reference models (cleared by ``reset_request_state()``)."""
         if masks is None:
             self._active_ref_keep_masks = None
+            self._step_ref_select_cache = None
             return
         if not self._supports_condition_select:
             raise UnsupportedError(
@@ -1190,12 +1259,14 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         if isinstance(masks, ConditionKeepPlan):
             self._active_condition_keep_plan = masks
             self._active_ref_keep_masks = None
+            self._step_ref_select_cache = None
             return
         if isinstance(masks, str | bytes | bytearray) or not isinstance(masks, Sequence):
             raise ValueError(
                 f"ref_keep_masks must be a sequence or ConditionKeepPlan, got {type(masks).__name__}"
             )
         self._active_ref_keep_masks = list(masks)
+        self._step_ref_select_cache = None
 
     def _active_cond_select_schedule_wire(self, plan: ConditionKeepPlan | None = None) -> dict[str, Any] | None:
         eff_plan = plan if plan is not None else self._active_condition_keep_plan
@@ -1298,8 +1369,24 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
                     raise ValueError(
                         f"ref_pixels length ({len(ref_pixels)}) must match ref_latents count ({num_refs})"
                     )
+                strong_refs = tuple(ref_pixels)
+                px_fps = _step_ref_pixel_fingerprints(strong_refs) if cfg.custom_masks is None else None
+                cache_key: tuple[Any, ...] | None = None
+                if px_fps is not None:
+                    ref_grids = tuple((int(r.shape[-2]), int(r.shape[-1])) for r in refs)
+                    cache_key = (_cond_select_cfg_cache_key(cfg), ref_grids, px_fps)
+                    cached = self._step_ref_select_cache
+                    if cached is not None and cached[0] == cache_key:
+                        cached_wire, cached_sched = cached[1], cached[2]
+                        return (
+                            [dict(m) if m is not None else None for m in cached_wire],
+                            dict(cached_sched),
+                        )
+                else:
+                    self._step_ref_select_cache = None
+
                 tasks: list[dict[str, Any]] = []
-                for idx, (ref, px) in enumerate(zip(refs, ref_pixels, strict=True)):
+                for idx, (ref, px) in enumerate(zip(refs, strong_refs, strict=True)):
                     if px is None:
                         continue
                     tasks.append(
@@ -1311,9 +1398,20 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
                         }
                     )
                 if not tasks:
+                    self._step_ref_select_cache = None
                     return None, None
                 plan = compute_condition_masks_parallel(tasks, config=cfg)
-                return plan.step_ref_keep_masks_wire(num_refs=num_refs), plan.schedule.to_wire_dict()
+                wire_masks = plan.step_ref_keep_masks_wire(num_refs=num_refs)
+                sched_wire = plan.schedule.to_wire_dict()
+                if cache_key is not None:
+                    stored_wire = [dict(m) if m is not None else None for m in wire_masks]
+                    stored_sched = dict(sched_wire)
+                    self._step_ref_select_cache = (cache_key, stored_wire, stored_sched, strong_refs)
+                    return (
+                        [dict(m) if m is not None else None for m in stored_wire],
+                        dict(stored_sched),
+                    )
+                return wire_masks, sched_wire
             if cfg.provider == "custom_mask" and cfg.custom_masks is not None:
                 tasks = [
                     {
@@ -1524,6 +1622,7 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         self._active_cache_context = None
         self._active_condition_keep_plan = None
         self._active_ref_keep_masks = None
+        self._step_ref_select_cache = None
         self._release_scratch()
 
     def _reset_timestep_scale_tracking(self) -> None:
@@ -1543,6 +1642,7 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
 
     def unload_vram(self, bytes_requested: int = QF_UINT64_MAX) -> int:
         """Unload up to bytes_requested of engine GPU memory."""
+        self._step_ref_select_cache = None
         self._release_scratch()
         if self._handle is None:
             return 0
@@ -1569,6 +1669,7 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         """Close any active session, free scratch buffers, and destroy the engine handle."""
         if self._closed:
             return
+        self._step_ref_select_cache = None
         self._release_scratch()
         try:
             self._end_session_if_open()
