@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import base64
 import gc
+import inspect
 import json
 import logging
 import math
@@ -32,6 +33,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import textwrap
 import time
 import weakref
 from pathlib import Path
@@ -1149,8 +1151,9 @@ def test_mutation_m_p1_disable_skip_zeroing_turns_red(monkeypatch: pytest.Monkey
     baseline_ent = mb_provider.compute_entry(static_vid, cond_index=0, orig_grid=(7, 4, 4), config=cfg, is_video=True)
     assert (1.0 - baseline_ent.keep_ratio) >= 0.95
 
-    # Mutate: disable SKIP zeroing and dead-zone clearing inside inter-frame signal estimator
+    # Mutate: disable SKIP zeroing and dead-zone clearing inside both CPU and GPU inter-frame estimators
     orig_inter = providers_mod._compute_inter_macroblock_signals
+    orig_inter_torch = providers_mod._compute_inter_macroblock_signals_torch
 
     def _mutated_inter_no_skip(
         cur_frame: Any,
@@ -1162,7 +1165,19 @@ def test_mutation_m_p1_disable_skip_zeroing_turns_red(monkeypatch: pytest.Monkey
         _ = (skip_sad, intra_deadzone)
         return orig_inter(cur_frame, ref_frame, skip_sad=-1.0, intra_deadzone=0.0)
 
+    def _mutated_inter_torch_no_skip(
+        cur_batch: Any,
+        ref_batch: Any,
+        *,
+        skip_sad: float,
+        intra_deadzone: float,
+        dct_c: Any,
+    ) -> tuple[Any, Any, Any]:
+        _ = (skip_sad, intra_deadzone)
+        return orig_inter_torch(cur_batch, ref_batch, skip_sad=-1.0, intra_deadzone=0.0, dct_c=dct_c)
+
     monkeypatch.setattr(providers_mod, "_compute_inter_macroblock_signals", _mutated_inter_no_skip)
+    monkeypatch.setattr(providers_mod, "_compute_inter_macroblock_signals_torch", _mutated_inter_torch_no_skip)
     mutated_ent = mb_provider.compute_entry(static_vid, cond_index=0, orig_grid=(7, 4, 4), config=cfg, is_video=True)
     mutated_drop = 1.0 - mutated_ent.keep_ratio
     assert mutated_drop < 0.95, (
@@ -2407,3 +2422,829 @@ def test_step_ref_select_options_cache_hit_invalidation_and_gc(
         assert moss2._step_ref_select_cache is None
     finally:
         moss2.close()
+
+
+# ── P4 (U19-U24): native_mb PyTorch/CPU Parity, VRAM Cap, Bounded Digest LRU & OFF Bypass ──
+
+
+class _MockCudaTensor:
+    """Pure-CPU duck-typed CUDA tensor proxy for verifying CUDA digest & zero-copy paths without GPU."""
+
+    def __init__(self, inner: torch.Tensor, *, copy_log: list[int] | None = None) -> None:
+        self._inner = inner
+        self._copy_log = copy_log
+        self.device = SimpleNamespace(type="cuda", index=0)
+
+    @property
+    def shape(self) -> torch.Size:
+        return self._inner.shape
+
+    @property
+    def ndim(self) -> int:
+        return self._inner.ndim
+
+    @property
+    def dtype(self) -> torch.dtype:
+        return self._inner.dtype
+
+    def numel(self) -> int:
+        return int(self._inner.numel())
+
+    def element_size(self) -> int:
+        return int(self._inner.element_size())
+
+    def is_contiguous(self) -> bool:
+        return bool(self._inner.is_contiguous())
+
+    def detach(self) -> _MockCudaTensor:
+        return _MockCudaTensor(self._inner.detach(), copy_log=self._copy_log)
+
+    def permute(self, *dims: int) -> _MockCudaTensor:
+        return _MockCudaTensor(self._inner.permute(*dims), copy_log=self._copy_log)
+
+    def unsqueeze(self, dim: int) -> _MockCudaTensor:
+        return _MockCudaTensor(self._inner.unsqueeze(dim), copy_log=self._copy_log)
+
+    def __getitem__(self, idx: Any) -> _MockCudaTensor:
+        return _MockCudaTensor(self._inner[idx], copy_log=self._copy_log)
+
+    def contiguous(self) -> _MockCudaTensor:
+        c = self._inner.contiguous()
+        if self._copy_log is not None:
+            self._copy_log.append(int(c.numel()) * int(c.element_size()))
+        return _MockCudaTensor(c, copy_log=self._copy_log)
+
+    def reshape(self, *shape: int) -> _MockCudaTensor:
+        return _MockCudaTensor(self._inner.reshape(*shape), copy_log=self._copy_log)
+
+    def view(self, *args: Any) -> _MockCudaTensor:
+        return _MockCudaTensor(self._inner.view(*args), copy_log=self._copy_log)
+
+    def to(self, *args: Any, **kwargs: Any) -> Any:
+        target = args[0] if args else kwargs.get("device")
+        if str(target) == "cpu":
+            return self._inner
+        return _MockCudaTensor(self._inner.to(*args, **kwargs), copy_log=self._copy_log)
+
+    def min(self) -> Any:
+        return self._inner.min()
+
+    def max(self) -> Any:
+        return self._inner.max()
+
+    def numpy(self) -> np.ndarray:
+        return self._inner.numpy()
+
+
+def test_native_mb_torch_cpu_parity_zero_copy_and_edges(monkeypatch: pytest.MonkeyPatch) -> None:
+    """U19 & U20: PyTorch vectorized path matches NumPy CPU (<=1e-4, >=99.9% mask) across all edges & zero-copy."""
+    providers_mod.clear_native_mb_cache()
+    mb = NativeMacroblockProvider()
+    rng = np.random.default_rng(2026)
+
+    def _compare_torch_vs_cpu(
+        pixels_t: torch.Tensor,
+        orig_grid: tuple[int, int, int],
+        *,
+        is_video: bool,
+        cfg: ConditionSelectConfig,
+        b_chunk: int = 2,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        t_tok, h_tok, w_tok = orig_grid
+        frames_t, orig_h, orig_w = providers_mod._normalize_tensor_thwc(pixels_t, is_video=is_video)
+        scale_t = providers_mod._scan_scale_mode_torch(frames_t)
+        res_torch = providers_mod._compute_signals_torch(
+            frames_t,
+            scale_mode=scale_t,
+            h_tok=h_tok,
+            w_tok=w_tok,
+            is_video=is_video,
+            config=cfg,
+            device=torch.device("cpu"),
+            b_chunk=b_chunk,
+        )
+        assert res_torch is not None
+        m_torch, r_torch, s_torch = res_torch
+
+        # Reference CPU NumPy path
+        luma_ref, ref_h, ref_w = providers_mod._extract_luma_frames(pixels_t.detach().cpu().numpy(), is_video=is_video)
+        assert (ref_h, ref_w) == (orig_h, orig_w)
+        luma_pad_ref = providers_mod._pad_luma_for_grid(luma_ref, h_tok, w_tok)
+        m_cpu, r_cpu, s_cpu = mb._compute_signals(luma_pad_ref, is_video=is_video, config=cfg)
+
+        groups = providers_mod._build_frame_groups(int(frames_t.shape[0]), t_tok, None)
+        tm_t, tr_t = providers_mod._aggregate_macroblocks_to_tokens(
+            m_torch, r_torch, s_torch, orig_grid=orig_grid, frame_groups=groups
+        )
+        tm_c, tr_c = providers_mod._aggregate_macroblocks_to_tokens(
+            m_cpu, r_cpu, s_cpu, orig_grid=orig_grid, frame_groups=groups
+        )
+        assert float(np.max(np.abs(tm_t - tm_c))) <= 1e-4
+        assert float(np.max(np.abs(tr_t - tr_c))) <= 1e-4
+
+        tau_m, tau_r = rescale_thresholds(
+            orig_h,
+            orig_w,
+            cfg.tau_m,
+            cfg.tau_r if is_video else cfg.image_tau_r,
+            residual_short_side=None if is_video else 1024,
+        )
+        k_t = providers_mod._select_keep_mask_1d(tm_t.reshape(-1), tr_t.reshape(-1), tau_m=tau_m, tau_r=tau_r, config=cfg)
+        k_c = providers_mod._select_keep_mask_1d(tm_c.reshape(-1), tr_c.reshape(-1), tau_m=tau_m, tau_r=tau_r, config=cfg)
+        agree = float(np.mean(k_t == k_c))
+        assert agree >= 0.999, f"keep_mask parity {agree:.4f} < 0.999"
+        return m_torch, r_torch, m_cpu, r_cpu
+
+    cfg_default = ConditionSelectConfig(enabled=True, mode="threshold", tau_m=5.0, tau_r=1.0)
+    tf32_before = torch.backends.cuda.matmul.allow_tf32
+
+    # 1. T=1 single textured image (128x128)
+    img_t = torch.from_numpy(_make_textured_quadrant_image(128, 128, noise_amp=0.5))
+    _compare_torch_vs_cpu(img_t, (1, 4, 4), is_video=False, cfg=cfg_default)
+
+    # 2. T=9 translating + noisy video (128x128)
+    vid9 = _make_translating_video(9, 128, 128)
+    vid9 += rng.uniform(-3.0, 3.0, size=vid9.shape).astype(np.float32)
+    vid9 = np.clip(vid9, 0.0, 255.0)
+    _compare_torch_vs_cpu(torch.from_numpy(vid9), (3, 4, 4), is_video=True, cfg=cfg_default, b_chunk=3)
+
+    # 3. Non-16-divisible 250x190 video (T=5)
+    vid_odd = rng.uniform(0.0, 255.0, size=(5, 250, 190, 3)).astype(np.float32)
+    _compare_torch_vs_cpu(torch.from_numpy(vid_odd), (2, 8, 6), is_video=True, cfg=cfg_default, b_chunk=2)
+
+    # 4. Tiny frames where h==1 or pad >= h (1x1, 2x2, 8x8, 2x20) -> replicate fallback parity without crash
+    for h_small, w_small in ((1, 1), (2, 2), (8, 8), (2, 20)):
+        tiny_vid = torch.from_numpy(rng.uniform(0.0, 255.0, size=(3, h_small, w_small, 3)).astype(np.float32))
+        _compare_torch_vs_cpu(tiny_vid, (2, 1, 1), is_video=True, cfg=cfg_default, b_chunk=2)
+
+    # 5. Static SKIP video -> exact all-zero motion/residual parity
+    static_t = torch.from_numpy(_make_static_video(9, 128, 128, noise_amp=1.0))
+    m_st_t, r_st_t, m_st_c, r_st_c = _compare_torch_vs_cpu(static_t, (3, 4, 4), is_video=True, cfg=cfg_default, b_chunk=2)
+    assert float(m_st_t[1:].max()) == 0.0 and float(r_st_t[1:].max()) == 0.0
+    assert float(m_st_c[1:].max()) == 0.0 and float(r_st_c[1:].max()) == 0.0
+
+    # 6. Periodic checkerboard equal-SAD tie-breaking (strict `<` vs `mv_bias`)
+    yy, xx = np.indices((64, 64))
+    checker = np.where((((yy // 4) + (xx // 4)) % 2) > 0, 240.0, 20.0).astype(np.float32)
+    checker_vid = np.stack([checker, np.roll(checker, shift=8, axis=1)], axis=0)[..., None]
+    checker_rgb = np.repeat(checker_vid, 3, axis=-1)
+    m_chk_t, _, m_chk_c, _ = _compare_torch_vs_cpu(
+        torch.from_numpy(checker_rgb), (2, 2, 2), is_video=True, cfg=cfg_default, b_chunk=1
+    )
+    assert np.array_equal(m_chk_t, m_chk_c)
+
+    # 7. Cross-chunk global min/max scaling: chunk 0 in [0.0, 0.5], chunk 1 has 255.0 -> MUST use 0_255 globally!
+    cross_vid = np.zeros((6, 64, 64, 3), dtype=np.float32)
+    cross_vid[0, :32, :32, :] = 0.0
+    cross_vid[1, :32, :32, :] = 0.5  # If scaled locally as [0,1], this would blow up to 127.5!
+    cross_vid[2, :32, :32, :] = 0.25
+    cross_vid[4, 16:48, 16:48, :] = 255.0
+    cross_vid[5, 20:52, 20:52, :] = 200.0
+    _compare_torch_vs_cpu(torch.from_numpy(cross_vid), (2, 2, 2), is_video=True, cfg=cfg_default, b_chunk=2)
+
+    # Also test [-1, 1] global min_v triggered only in later chunk
+    neg_vid = np.full((6, 64, 64, 3), 0.4, dtype=np.float32)
+    neg_vid[1, :32, :32, :] = 0.8
+    neg_vid[4, 16:48, 16:48, :] = -0.9
+    _compare_torch_vs_cpu(torch.from_numpy(neg_vid), (2, 2, 2), is_video=True, cfg=cfg_default, b_chunk=2)
+
+    # 8. DCT micro-batching multi-iteration parity (force 4096-block micro-batch over 8192 8x8 blocks)
+    big_res = torch.from_numpy(rng.uniform(-50.0, 50.0, size=(2, 32, 32, 16, 16)).astype(np.float32))
+    dct_c = torch.from_numpy(providers_mod._dct8_matrix())
+    with monkeypatch.context() as mp_dct:
+        mp_dct.setattr(providers_mod, "_DCT_MICRO_BATCH_BLOCKS", 4096)
+        rt_big, st_big = providers_mod._dct_deadzone_energy_torch(big_res, 10.0, dct_c)
+    for b_idx in range(2):
+        rc_b, sc_b = providers_mod._dct_deadzone_energy(big_res[b_idx].numpy(), 10.0)
+        # Per-pixel residual energy matches within <=1e-4 (raw 256-pixel sum matches within <=2 FP32 ULP at ~6600).
+        assert float(np.max(np.abs(rt_big[b_idx].numpy() - rc_b))) / 256.0 <= 1e-4
+        assert np.array_equal(st_big[b_idx].numpy(), sc_b)
+
+    # Global allow_tf32 must NEVER be mutated
+    assert torch.backends.cuda.matmul.allow_tf32 == tf32_before
+
+    # 9. Zero-copy torch.Tensor RGBA & BF16 path: _to_numpy_array MUST be called 0 times!
+    orig_to_np = providers_mod._to_numpy_array
+    to_np_calls = [0]
+
+    def _spy_to_np(*args: Any, **kwargs: Any) -> Any:
+        to_np_calls[0] += 1
+        return orig_to_np(*args, **kwargs)
+
+    monkeypatch.setattr(providers_mod, "_to_numpy_array", _spy_to_np)
+    rgba_t = torch.cat([img_t, torch.full((128, 128, 1), 127.0)], dim=-1)  # [128, 128, 4]
+    bf16_t = (img_t / 255.0).to(dtype=torch.bfloat16)
+    ent_rgba = mb.compute_entry(rgba_t, cond_index=0, orig_grid=(1, 4, 4), config=cfg_default)
+    ent_bf16 = mb.compute_entry(bf16_t, cond_index=0, orig_grid=(1, 4, 4), config=cfg_default)
+    assert to_np_calls[0] == 0, f"torch.Tensor path must never call _to_numpy_array, got {to_np_calls[0]} calls"
+    assert ent_rgba.kept_tokens >= 1 and ent_bf16.kept_tokens >= 1
+
+    # ── U20 Mutation Arms (REAL exec() production-source mutations) ──
+    # M-U20(a): Scaling chunk 0 locally without global min/max scan breaks cross_vid parity (>10.0 error -> RED)
+    frames_cross, _, _ = providers_mod._normalize_tensor_thwc(torch.from_numpy(cross_vid), is_video=True)
+    bad_local_scale = providers_mod._scan_scale_mode_torch(frames_cross[:2])
+    assert bad_local_scale == "0_1"  # Wrong local scale for chunk 0!
+    assert providers_mod._scan_scale_mode_torch(frames_cross) == "0_255"  # True global scale!
+    bad_res = providers_mod._compute_signals_torch(
+        frames_cross[:2],
+        scale_mode=bad_local_scale,
+        h_tok=2,
+        w_tok=2,
+        is_video=True,
+        config=cfg_default,
+        device=torch.device("cpu"),
+        b_chunk=2,
+    )
+    good_res = providers_mod._compute_signals_torch(
+        frames_cross,
+        scale_mode="0_255",
+        h_tok=2,
+        w_tok=2,
+        is_video=True,
+        config=cfg_default,
+        device=torch.device("cpu"),
+        b_chunk=2,
+    )
+    assert bad_res is not None and good_res is not None
+    assert float(np.max(np.abs(bad_res[1][1] - good_res[1][1]))) > 10.0
+
+    # M-U20(b): REAL exec() production-source mutation flipping strict `<` -> `<=` in
+    # _compute_inter_macroblock_signals_torch on an ASYMMETRIC equal-half-res-cost tie input!
+    # At y=16..32, dy=-8 (ref[8:24]) and dy=+8 (ref[24:40]) are disjoint with IDENTICAL 2x2 averages
+    # (top-half 200, bottom-half 50 -> exact Stage-1 tie in SAD & mv_bias!), while dy=0 is inverted (huge SAD).
+    # At full-res, dy=-8 matches cur's high-frequency pattern (0 residual), whereas dy=+8 is flat per-half (>5000).
+    hi_top = torch.tensor([[250.0, 150.0], [150.0, 250.0]], dtype=torch.float32).repeat(4, 8)
+    hi_bot = torch.tensor([[100.0, 0.0], [0.0, 100.0]], dtype=torch.float32).repeat(4, 8)
+    pat_hi = torch.cat([hi_top, hi_bot], dim=0)
+    pat_flat = torch.cat([torch.full((8, 16), 200.0), torch.full((8, 16), 50.0)], dim=0)
+    asym_ref = torch.full((1, 64, 64), 125.0, dtype=torch.float32)
+    asym_cur = torch.full((1, 64, 64), 125.0, dtype=torch.float32)
+    asym_cur[0, 16:32, 16:32] = pat_hi
+    asym_ref[0, 8:24, 16:32] = pat_hi
+    asym_ref[0, 24:40, 16:32] = pat_flat
+
+    m_prod_as, r_prod_as, _ = providers_mod._compute_inter_macroblock_signals_torch(
+        asym_cur, asym_ref, skip_sad=1.0, intra_deadzone=8.0, dct_c=dct_c
+    )
+    m_cpu_as, r_cpu_as, _ = providers_mod._compute_inter_macroblock_signals(
+        asym_cur[0].numpy(), asym_ref[0].numpy(), skip_sad=1.0, intra_deadzone=8.0
+    )
+    assert float(m_prod_as[0, 1, 1].item()) == float(m_cpu_as[1, 1]) == 64.0
+    assert float(r_prod_as[0, 1, 1].item()) == float(r_cpu_as[1, 1]) == 0.0
+
+    inter_src = textwrap.dedent(inspect.getsource(providers_mod._compute_inter_macroblock_signals_torch))
+    assert "better = row_min_cost < best_cost" in inter_src
+    assert "better_h = min_cost_h < best_cost" in inter_src
+    mut_inter_src = (
+        inter_src.replace("def _compute_inter_macroblock_signals_torch", "def _mut_inter_le", 1)
+        .replace("better = row_min_cost < best_cost", "better = row_min_cost <= best_cost", 1)
+        .replace("better_h = min_cost_h < best_cost", "better_h = min_cost_h <= best_cost", 1)
+    )
+    assert mut_inter_src != inter_src
+    mut_ns: dict[str, Any] = {}
+    exec(mut_inter_src, providers_mod.__dict__, mut_ns)
+    _, r_mut_as, _ = mut_ns["_mut_inter_le"](asym_cur, asym_ref, skip_sad=1.0, intra_deadzone=8.0, dct_c=dct_c)
+    assert float(r_mut_as[0, 1, 1].item()) > 5000.0
+    with pytest.raises(AssertionError):
+        assert float(np.max(np.abs(r_mut_as[0].numpy() - r_cpu_as))) / 256.0 <= 1e-4
+
+    # M-U20(c): REAL exec() production-source mutation bypassing zero-copy tensor normalization in
+    # NativeMacroblockProvider._compute_token_scores_np forces _to_numpy_array > 0 -> turns zero-copy RED!
+    scores_src = textwrap.dedent(inspect.getsource(NativeMacroblockProvider._compute_token_scores_np))
+    assert "if is_tensor:" in scores_src
+    mut_scores_src = scores_src.replace(
+        "def _compute_token_scores_np", "def _mut_compute_token_scores_np", 1
+    ).replace("if is_tensor:", "if False:", 1)
+    assert mut_scores_src != scores_src
+    exec(mut_scores_src, providers_mod.__dict__, mut_ns)
+    providers_mod.clear_native_mb_cache()
+    to_np_calls[0] = 0
+    mut_ns["_mut_compute_token_scores_np"](
+        mb,
+        rgba_t,
+        orig_grid=(1, 4, 4),
+        config=cfg_default,
+        is_video=False,
+        temporal_grid=None,
+    )
+    assert to_np_calls[0] > 0
+    with pytest.raises(AssertionError):
+        assert to_np_calls[0] == 0
+
+
+def test_native_mb_device_env_vram_cap_4k_oom_and_empty_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    """U21: QF_COND_SELECT_DEVICE 3-state, <=128 MiB cap, 4K CPU fallback, mocked OOM & unconditional empty_cache."""
+    providers_mod.clear_native_mb_cache()
+    mb = NativeMacroblockProvider()
+    cfg = ConditionSelectConfig(enabled=True, mode="threshold")
+    sample_t = torch.from_numpy(_make_translating_video(5, 128, 128))
+
+    # 1. Mock CUDA environment to test device selection & VRAM budget math strictly on CPU.
+    free_vram_box = [24 * (1 << 30)]
+    empty_cache_calls = [0]
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _dev=0: (free_vram_box[0], 24 * (1 << 30)))
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: empty_cache_calls.__setitem__(0, empty_cache_calls[0] + 1))
+
+    # QF_COND_SELECT_DEVICE="cpu" forces CPU fallback even with 24 GiB free VRAM
+    monkeypatch.setenv("QF_COND_SELECT_DEVICE", "cpu")
+    assert providers_mod._select_gpu_execution(248, 1152, 896, sample_t) == (None, 0)
+
+    # QF_COND_SELECT_DEVICE="auto" & "cuda" & invalid (falls back to auto) on 1152x896 with 24 GiB free -> B_chunk=4
+    for env_val in ("auto", "cuda", "invalid_value"):
+        monkeypatch.setenv("QF_COND_SELECT_DEVICE", env_val)
+        dev, b_chunk = providers_mod._select_gpu_execution(248, 1152, 896, sample_t)
+        assert dev is not None and dev.type == "cuda"
+        assert b_chunk == 4
+        assert b_chunk * 6 * (1152 * 896 * 4) <= 128 * 1024 * 1024
+
+    # 4K 3840x2160: 6 * (3840*2160*4) = 189.84 MiB > 128 MiB -> MUST fall back to CPU under BOTH auto & cuda!
+    for env_val in ("auto", "cuda"):
+        monkeypatch.setenv("QF_COND_SELECT_DEVICE", env_val)
+        assert providers_mod._select_gpu_execution(10, 3840, 2160, sample_t) == (None, 0)
+
+    # Low free VRAM (< 256 MiB) -> automatic CPU fallback
+    free_vram_box[0] = 200 * 1024 * 1024
+    monkeypatch.setenv("QF_COND_SELECT_DEVICE", "auto")
+    assert providers_mod._select_gpu_execution(10, 128, 128, sample_t) == (None, 0)
+
+    # Single frame exceeds min(96 MiB, free_vram * 0.25) -> raw_chunk == 0 -> NEVER clamp up to 1!
+    free_vram_box[0] = 300 * 1024 * 1024  # 25% = 75 MiB; 2560x1440 => 6 * 14.06 MiB = 84.38 MiB > 75 MiB
+    assert providers_mod._select_gpu_execution(10, 2560, 1440, sample_t) == (None, 0)
+
+    # 2. Mocked CUDA OOM auto-halve (b_chunk=4 -> 2 -> 1) + full OOM fallback to CPU + finally empty_cache()
+    free_vram_box[0] = 24 * (1 << 30)
+    monkeypatch.setenv("QF_COND_SELECT_DEVICE", "auto")
+    attempted_batches: list[int] = []
+
+    def _oom_then_succeed(cur_batch: Any, ref_batch: Any, **kwargs: Any) -> tuple[Any, Any, Any]:
+        b = int(cur_batch.shape[0])
+        attempted_batches.append(b)
+        if b > 1:
+            raise RuntimeError("CUDA out of memory while testing auto-halve")
+        return providers_mod._compute_inter_macroblock_signals_torch(cur_batch, ref_batch, **kwargs)
+
+    # Route _frame_to_padded_luma_torch onto CPU while simulating a cuda device tag on _compute_signals_torch
+    orig_frame_luma = providers_mod._frame_to_padded_luma_torch
+    orig_dct8 = providers_mod._dct8_matrix
+
+    class _FakeCudaDevice:
+        type = "cuda"
+        index = 0
+
+    # Test auto-halve inside _compute_signals_torch: patch torch.Tensor.to only for FakeCudaDevice via wrapper
+    def _mock_frame_on_cpu(frames_thwc: Any, t_idx: int, scale_mode: str, h_tok: int, w_tok: int, _dev: Any) -> Any:
+        return orig_frame_luma(frames_thwc, t_idx, scale_mode, h_tok, w_tok, torch.device("cpu"))
+
+    def _mock_slice_on_cpu(
+        frames_thwc: Any,
+        start: int,
+        end: int,
+        scale_mode: str,
+        h_tok: int,
+        w_tok: int,
+        h_pad: int,
+        w_pad: int,
+        _dev: Any,
+    ) -> Any:
+        out = torch.empty((end - start, h_pad, w_pad), dtype=torch.float32)
+        for off, idx in enumerate(range(start, end)):
+            out[off] = orig_frame_luma(frames_thwc, idx, scale_mode, h_tok, w_tok, torch.device("cpu"))
+        return out
+
+    # Use a real CPU device for tensor ops while simulating cuda_used=True through a subclassed helper spy
+    orig_from_numpy = torch.from_numpy
+
+    def _from_np_ignore_cuda(arr: Any) -> Any:
+        t = orig_from_numpy(arr)
+
+        class _ProxyC:
+            def to(self, device: Any = None, dtype: Any = None) -> torch.Tensor:
+                _ = device
+                return t.to(dtype=dtype) if dtype is not None else t
+
+        if arr is orig_dct8():
+            return _ProxyC()
+        return t
+
+    monkeypatch.setattr(providers_mod, "_frame_to_padded_luma_torch", _mock_frame_on_cpu)
+    monkeypatch.setattr(providers_mod, "_frames_slice_to_padded_luma_torch", _mock_slice_on_cpu)
+    monkeypatch.setattr(torch, "from_numpy", _from_np_ignore_cuda)
+
+    orig_inter_torch = providers_mod._compute_inter_macroblock_signals_torch
+    monkeypatch.setattr(
+        providers_mod,
+        "_compute_inter_macroblock_signals_torch",
+        lambda cb, rb, **kw: (
+            attempted_batches.append(int(cb.shape[0])),
+            (_ for _ in ()).throw(RuntimeError("CUDA out of memory"))
+            if int(cb.shape[0]) > 1
+            else orig_inter_torch(cb, rb, **kw),
+        )[1],
+    )
+
+    frames_v, _, _ = providers_mod._normalize_tensor_thwc(sample_t, is_video=True)
+    empty_cache_calls[0] = 0
+    res_halved = providers_mod._compute_signals_torch(
+        frames_v,
+        scale_mode="0_255",
+        h_tok=4,
+        w_tok=4,
+        is_video=True,
+        config=cfg,
+        device=_FakeCudaDevice(),
+        b_chunk=4,
+    )
+    assert res_halved is not None
+    # Verified auto-halving sequence: 4 -> 2 -> 1 -> 1 -> 1 -> 1
+    assert attempted_batches[:3] == [4, 2, 1]
+    assert empty_cache_calls[0] >= 3  # OOM retries + unconditional finally empty_cache()!
+
+    # Now force OOM even at b_chunk == 1 -> _compute_signals_torch returns None AND finally calls empty_cache(),
+    # and NativeMacroblockProvider falls back transparently to optimized CPU!
+    monkeypatch.setattr(
+        providers_mod,
+        "_compute_inter_macroblock_signals_torch",
+        lambda cb, rb, **kw: (_ for _ in ()).throw(RuntimeError("CUDA out of memory at b=1")),
+    )
+    empty_cache_calls[0] = 0
+    res_oom = providers_mod._compute_signals_torch(
+        frames_v,
+        scale_mode="0_255",
+        h_tok=4,
+        w_tok=4,
+        is_video=True,
+        config=cfg,
+        device=_FakeCudaDevice(),
+        b_chunk=2,
+    )
+    assert res_oom is None
+    assert empty_cache_calls[0] >= 2
+
+    # End-to-end provider fallback after GPU OOM returns exact CPU result
+    monkeypatch.setattr(providers_mod, "_select_gpu_execution", lambda *a, **kw: (_FakeCudaDevice(), 2))
+    cpu_calls = [0]
+    orig_cpu_sig = mb._compute_signals
+
+    def _spy_cpu_sig(*args: Any, **kwargs: Any) -> tuple[Any, Any, Any]:
+        cpu_calls[0] += 1
+        return orig_cpu_sig(*args, **kwargs)
+
+    monkeypatch.setattr(mb, "_compute_signals", _spy_cpu_sig)
+    empty_cache_calls[0] = 0
+    ent_fallback = mb.compute_entry(sample_t, cond_index=0, orig_grid=(2, 4, 4), config=cfg, is_video=True)
+    assert ent_fallback.kept_tokens >= 1
+    assert cpu_calls[0] == 1
+    assert empty_cache_calls[0] >= 1
+
+    # 3. ExactPeakTracker (TorchDispatchMode): 2560x1440 (b_chunk=1) and 2048x2048 (b_chunk=1)
+    # MUST stay strictly <= 128 MiB across FULL Intra (DC/V/H/Planar + DCT) and Inter (71-pt + DCT)
+    # with 0 B live residual storage after return!
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    class _ExactPeakTracker(TorchDispatchMode):
+        def __init__(self, exclude_ptrs: set[int]) -> None:
+            super().__init__()
+            self._exclude = exclude_ptrs
+            self._live: dict[int, int] = {}
+            self.cur_bytes = 0
+            self.peak_bytes = 0
+
+        def _track(self, obj: Any) -> None:
+            if isinstance(obj, torch.Tensor):
+                st = obj.untyped_storage()
+                ptr = int(st.data_ptr())
+                nbytes = int(st.nbytes())
+                if ptr == 0 or nbytes == 0 or ptr in self._exclude or ptr in self._live:
+                    return
+                self._live[ptr] = nbytes
+                self.cur_bytes += nbytes
+                if self.cur_bytes > self.peak_bytes:
+                    self.peak_bytes = self.cur_bytes
+
+                def _on_free(p_key: int = ptr, nb: int = nbytes) -> None:
+                    if p_key in self._live:
+                        del self._live[p_key]
+                        self.cur_bytes -= nb
+
+                weakref.finalize(st, _on_free)
+            elif isinstance(obj, tuple | list):
+                for item in obj:
+                    self._track(item)
+
+        def __torch_dispatch__(self, func: Any, types: Any, args: tuple[Any, ...] = (), kwargs: Any = None) -> Any:
+            res = func(*args, **(kwargs or {}))
+            self._track(res)
+            return res
+
+    # Restore all prior monkeypatches before exact peak measurement on real production helpers.
+    monkeypatch.undo()
+
+    rng_peak = np.random.default_rng(77)
+    for peak_h, peak_w, peak_grid in ((1440, 2560, (2, 45, 80)), (2048, 2048, (2, 64, 64))):
+        fr0 = rng_peak.integers(0, 256, size=(peak_h, peak_w, 3), dtype=np.uint8)
+        fr1 = np.roll(np.roll(fr0, shift=5, axis=0), shift=-7, axis=1)
+        vid_peak = torch.from_numpy(np.stack([fr0, fr1], axis=0))
+        ft_peak, _, _ = providers_mod._normalize_tensor_thwc(vid_peak, is_video=True)
+        tracker = _ExactPeakTracker({int(vid_peak.untyped_storage().data_ptr())})
+        with tracker:
+            res_peak = providers_mod._compute_signals_torch(
+                ft_peak,
+                scale_mode="u8",
+                h_tok=peak_grid[1],
+                w_tok=peak_grid[2],
+                is_video=True,
+                config=cfg,
+                device=torch.device("cpu"),
+                b_chunk=1,
+            )
+        gc.collect()
+        assert res_peak is not None
+        assert float(res_peak[2][1].mean()) < 0.5  # Confirmed active Inter search (not zero-skip shortcut)
+        assert tracker.peak_bytes <= 128 * 1024 * 1024, (
+            f"{peak_w}x{peak_h} peak {tracker.peak_bytes / (1024 * 1024):.2f} MiB > 128 MiB"
+        )
+        assert tracker.cur_bytes == 0, f"{peak_w}x{peak_h} leaked {tracker.cur_bytes} B after return"
+
+    # 4. Non-contiguous CUDA (_MockCudaTensor) MUST trigger empty_cache >= 1 on BOTH CPU fallback AND LRU hit,
+    #    and CUDA float64 scan MUST trigger empty_cache >= 1 (including on NaN/Inf error)!
+    providers_mod.clear_native_mb_cache()
+    empty_cache_calls[0] = 0
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: empty_cache_calls.__setitem__(0, empty_cache_calls[0] + 1))
+    monkeypatch.setenv("QF_COND_SELECT_DEVICE", "cpu")
+    cpu_calls[0] = 0
+    monkeypatch.setattr(mb, "_compute_signals", _spy_cpu_sig)
+
+    rgba_nc_cpu = torch.randint(0, 255, (4, 48, 48, 4), dtype=torch.uint8).to(dtype=torch.float32)[..., :3]
+    assert not rgba_nc_cpu.is_contiguous()
+    cuda_nc_proxy = _MockCudaTensor(rgba_nc_cpu)
+
+    # First call: CPU fallback on non-contiguous CUDA input -> digest + scan + CPU fallback -> empty_cache >= 1
+    ent_nc_1 = mb.compute_entry(cuda_nc_proxy, cond_index=0, orig_grid=(2, 2, 2), config=cfg, is_video=True)
+    assert ent_nc_1.kept_tokens >= 1
+    assert cpu_calls[0] == 1
+    assert empty_cache_calls[0] >= 1
+
+    # Second call: LRU HIT on non-contiguous CUDA input -> 0 recomputes, digest still clears CUDA tmp -> empty_cache >= 1
+    empty_cache_calls[0] = 0
+    ent_nc_2 = mb.compute_entry(cuda_nc_proxy, cond_index=0, orig_grid=(2, 2, 2), config=cfg, is_video=True)
+    assert ent_nc_2.keep_mask == ent_nc_1.keep_mask
+    assert cpu_calls[0] == 1
+    assert empty_cache_calls[0] >= 1
+
+    # Multi-slice (>64 MiB path) non-contiguous CUDA digest raising mid-way (on slice 2) MUST still call empty_cache!
+    class _FailSecondSliceCuda(_MockCudaTensor):
+        def __init__(self, inner: torch.Tensor, counter: list[int]) -> None:
+            super().__init__(inner)
+            self._counter = counter
+
+        def __getitem__(self, idx: Any) -> _FailSecondSliceCuda:
+            return _FailSecondSliceCuda(self._inner[idx], self._counter)
+
+        def contiguous(self) -> _MockCudaTensor:
+            self._counter[0] += 1
+            if self._counter[0] >= 2:
+                raise RuntimeError("mid-digest simulated CUDA fault")
+            return super().contiguous()
+
+    with monkeypatch.context() as mp_fail:
+        mp_fail.setattr(providers_mod, "_DIGEST_DIRECT_MAX_BYTES", 16 * 1024)
+        mp_fail.setattr(providers_mod, "_DIGEST_PAR_SLICE_BYTES", 8 * 1024)
+        empty_cache_calls[0] = 0
+        with pytest.raises(RuntimeError, match="mid-digest"):
+            providers_mod._compute_pixels_content_digest(_FailSecondSliceCuda(rgba_nc_cpu, [0]))
+        assert empty_cache_calls[0] >= 1
+
+    # CUDA float64 scan -> finite + NaN rejection BOTH call empty_cache >= 1!
+    f64_cuda = _MockCudaTensor(torch.full((2, 16, 16, 3), 0.5, dtype=torch.float64))
+    empty_cache_calls[0] = 0
+    assert providers_mod._scan_scale_mode_torch(f64_cuda) == "0_1"
+    assert empty_cache_calls[0] >= 1
+
+    f64_nan = torch.full((2, 16, 16, 3), 0.5, dtype=torch.float64)
+    f64_nan[1, 3, 3, 1] = float("nan")
+    empty_cache_calls[0] = 0
+    with pytest.raises(ValueError, match="NaN or Inf"):
+        providers_mod._scan_scale_mode_torch(_MockCudaTensor(f64_nan))
+    assert empty_cache_calls[0] >= 1
+
+    # 5. Edge coverage: int_clip dtype branch (torch + numpy) & _validate_orig_grid invalid inputs
+    int16_t = torch.full((2, 16, 16, 3), 300, dtype=torch.int16)
+    assert providers_mod._scan_scale_mode_torch(int16_t) == "int_clip"
+    assert providers_mod._scan_scale_mode_np(int16_t.numpy()) == "int_clip"
+    for bad_grid in ("1x2x3", (1, 2), (0, 2, 2), (1, -1, 2), (1, 1000, 1000)):
+        with pytest.raises(ValueError, match="orig_grid"):
+            providers_mod._validate_orig_grid(bad_grid)
+
+
+def test_native_mb_bounded_digest_and_lru_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    """U22 & U23: Bounded <=32 MiB digest (CPU/CUDA parity, RGBA non-contig, BF16/FP16), LRU hit/miss/evict/GC."""
+    providers_mod.clear_native_mb_cache()
+    monkeypatch.setenv("QF_COND_SELECT_DEVICE", "cpu")
+    mb = NativeMacroblockProvider()
+    cfg = ConditionSelectConfig(enabled=True, mode="threshold", tau_m=5.0, tau_r=1.0)
+
+    # 1. LRU hit + clone isolation + config-change miss
+    compute_calls = [0]
+    orig_sig = mb._compute_signals
+
+    def _spy_sig(*args: Any, **kwargs: Any) -> tuple[Any, Any, Any]:
+        compute_calls[0] += 1
+        return orig_sig(*args, **kwargs)
+
+    monkeypatch.setattr(mb, "_compute_signals", _spy_sig)
+
+    vid = torch.from_numpy(_make_translating_video(5, 128, 128).copy())
+    m1, r1, hw1 = mb.compute_token_scores(vid, (2, 4, 4), config=cfg, is_video=True)
+    m2, r2, hw2 = mb.compute_token_scores(vid, (2, 4, 4), config=cfg, is_video=True)
+    assert compute_calls[0] == 1
+    assert hw1 == hw2 == (128, 128)
+    assert torch.equal(m1, m2) and torch.equal(r1, r2)
+
+    # Clone isolation: mutating returned tensors MUST NOT corrupt cached values!
+    orig_m1 = m1.clone()
+    orig_r1 = r1.clone()
+    m1.fill_(999.0)
+    r1.fill_(888.0)
+    m3, r3, _ = mb.compute_token_scores(vid, (2, 4, 4), config=cfg, is_video=True)
+    assert compute_calls[0] == 1
+    assert torch.equal(m3, orig_m1) and torch.equal(r3, orig_r1)
+
+    # Signal-config change (skip_sad / video_intra_deadzone / orig_grid) -> cache MISS
+    cfg_alt_sad = ConditionSelectConfig(enabled=True, mode="threshold", skip_sad=4.0)
+    mb.compute_token_scores(vid, (2, 4, 4), config=cfg_alt_sad, is_video=True)
+    assert compute_calls[0] == 2
+
+    mb.compute_token_scores(vid, (2, 2, 2), config=cfg, is_video=True)
+    assert compute_calls[0] == 3
+
+    # 2. In-place 1-pixel mutation in middle frame (SAME data_ptr!) -> MUST miss on BOTH <=64 MiB & >64 MiB paths!
+    ptr_before = vid.data_ptr()
+    vid[2, 64, 64, 0] = float(vid[2, 64, 64, 0].item()) + 1.0
+    assert vid.data_ptr() == ptr_before
+    mb.compute_token_scores(vid, (2, 4, 4), config=cfg, is_video=True)
+    assert compute_calls[0] == 4, "In-place mid-frame 1px mutation must miss direct blake2b LRU"
+
+    # Force >64 MiB parallel zlib.crc32 path by lowering thresholds in monkeypatch
+    with monkeypatch.context() as mp:
+        mp.setattr(providers_mod, "_DIGEST_DIRECT_MAX_BYTES", 32 * 1024)
+        mp.setattr(providers_mod, "_DIGEST_PAR_SLICE_BYTES", 8 * 1024)
+        providers_mod.clear_native_mb_cache()
+        compute_calls[0] = 0
+        mb.compute_token_scores(vid, (2, 4, 4), config=cfg, is_video=True)
+        mb.compute_token_scores(vid, (2, 4, 4), config=cfg, is_video=True)
+        assert compute_calls[0] == 1
+        vid[2, 64, 64, 1] = float(vid[2, 64, 64, 1].item()) + 1.0
+        assert vid.data_ptr() == ptr_before
+        mb.compute_token_scores(vid, (2, 4, 4), config=cfg, is_video=True)
+        assert compute_calls[0] == 2, "In-place mid-frame 1px mutation must miss parallel zlib.crc32 LRU"
+
+    # 3. Non-contiguous RGBA view t[..., :3], bfloat16, float16 + bounded <=32 MiB slice + CPU/CUDA digest parity!
+    for dt in (torch.float32, torch.float16, torch.bfloat16, torch.uint8):
+        base_rgba = torch.randint(0, 255, (6, 64, 64, 4), dtype=torch.uint8).to(dtype=dt)
+        view_rgb = base_rgba[..., :3]
+        assert not view_rgb.is_contiguous()
+        contig_rgb = view_rgb.contiguous()
+
+        copy_log_direct: list[int] = []
+        cuda_proxy = _MockCudaTensor(view_rgb, copy_log=copy_log_direct)
+
+        # Direct <=64 MiB path: CPU non-contig == CPU contig == mocked CUDA non-contig
+        d_cpu_nc = providers_mod._compute_pixels_content_digest(view_rgb)
+        d_cpu_c = providers_mod._compute_pixels_content_digest(contig_rgb)
+        d_cuda_nc = providers_mod._compute_pixels_content_digest(cuda_proxy)
+        assert d_cpu_nc == d_cpu_c == d_cuda_nc
+        assert copy_log_direct and max(copy_log_direct) <= providers_mod._STREAM_SLICE_MAX_BYTES
+
+        # Parallel >64 MiB crc32 path: CPU parallel == mocked CUDA sequential & slice cap respected!
+        with monkeypatch.context() as mp:
+            mp.setattr(providers_mod, "_DIGEST_DIRECT_MAX_BYTES", 16 * 1024)
+            mp.setattr(providers_mod, "_DIGEST_PAR_SLICE_BYTES", 8 * 1024)
+            copy_log_par: list[int] = []
+            cuda_proxy_par = _MockCudaTensor(view_rgb, copy_log=copy_log_par)
+            dp_cpu = providers_mod._compute_pixels_content_digest(view_rgb)
+            dp_cuda = providers_mod._compute_pixels_content_digest(cuda_proxy_par)
+            assert dp_cpu == dp_cuda
+            assert copy_log_par and max(copy_log_par) <= 8 * 1024
+
+    # 4. 16-entry LRU eviction + weakref GC (zero strong reference to input pixels!)
+    providers_mod.clear_native_mb_cache()
+    compute_calls[0] = 0
+    first_img = torch.full((32, 32, 3), 10.0, dtype=torch.float32)
+    last_img: torch.Tensor | None = None
+    for idx in range(17):
+        px_i = first_img if idx == 0 else torch.full((32, 32, 3), float(10 + idx * 5), dtype=torch.float32)
+        last_img = px_i
+        mb.compute_entry(px_i, cond_index=0, orig_grid=(1, 1, 1), config=cfg)
+    assert len(providers_mod._NATIVE_MB_SCORE_CACHE) == 16
+    assert compute_calls[0] == 17
+
+    # Most recent entry (16th) hits; oldest entry (0th) was evicted and misses
+    assert last_img is not None
+    mb.compute_entry(last_img, cond_index=0, orig_grid=(1, 1, 1), config=cfg)
+    assert compute_calls[0] == 17
+    mb.compute_entry(first_img, cond_index=0, orig_grid=(1, 1, 1), config=cfg)
+    assert compute_calls[0] == 18
+
+    # Weakref check: LRU MUST NOT retain any strong reference to input pixels!
+    ephemeral_px = torch.rand((32, 32, 3), dtype=torch.float32)
+    wref = weakref.ref(ephemeral_px)
+    mb.compute_entry(ephemeral_px, cond_index=0, orig_grid=(1, 1, 1), config=cfg)
+    del ephemeral_px
+    gc.collect()
+    assert wref() is None, "LRU cache must not hold strong reference to input pixels"
+
+    # ── U23 Mutation Arms ──
+    # M-U23(a): Viewing non-contiguous RGBA slice directly as 1D uint8 without .contiguous() raises RuntimeError -> RED
+    rgba_nc = torch.zeros((4, 32, 32, 4), dtype=torch.float32)[..., :3]
+    assert not rgba_nc.is_contiguous()
+    with pytest.raises(RuntimeError):
+        _ = rgba_nc.view(torch.uint8).view(-1)
+    with pytest.raises(RuntimeError):
+        _ = rgba_nc.permute(0, 3, 1, 2).view(torch.uint8)
+
+    # M-U23(b): Naive (id, data_ptr) key misses in-place mid-frame mutation (unlike our full-byte digest!)
+    mut_vid = torch.zeros((5, 32, 32, 3), dtype=torch.float32)
+    naive_before = (id(mut_vid), mut_vid.data_ptr(), tuple(mut_vid.shape))
+    digest_before = providers_mod._compute_pixels_content_digest(mut_vid)
+    mut_vid[2, 16, 16, 0] = 42.0
+    naive_after = (id(mut_vid), mut_vid.data_ptr(), tuple(mut_vid.shape))
+    digest_after = providers_mod._compute_pixels_content_digest(mut_vid)
+    assert naive_before == naive_after  # Naive key fails to detect mutation!
+    assert digest_before != digest_after  # Bounded full-byte digest catches it!
+
+
+def test_native_mb_disabled_zero_overhead_bypass(monkeypatch: pytest.MonkeyPatch) -> None:
+    """U24: enabled=False bypasses native_mb, digest, LRU, GPU, and holds zero strong pixel references."""
+    providers_mod.clear_native_mb_cache()
+    mb = NativeMacroblockProvider()
+    cfg_off = ConditionSelectConfig(enabled=False, select_vlm_vision=True)
+
+    counts = {"digest": 0, "signals_cpu": 0, "signals_torch": 0, "to_np": 0, "cuda_info": 0}
+    orig_digest = providers_mod._compute_pixels_content_digest
+    orig_cpu = mb._compute_signals
+    orig_torch = providers_mod._compute_signals_torch
+    orig_to_np = providers_mod._to_numpy_array
+
+    def _spy_digest(*a: Any, **kw: Any) -> str:
+        counts["digest"] += 1
+        return orig_digest(*a, **kw)
+
+    def _spy_cpu(*a: Any, **kw: Any) -> tuple[Any, Any, Any]:
+        counts["signals_cpu"] += 1
+        return orig_cpu(*a, **kw)
+
+    def _spy_torch(*a: Any, **kw: Any) -> Any:
+        counts["signals_torch"] += 1
+        return orig_torch(*a, **kw)
+
+    def _spy_to_np(*a: Any, **kw: Any) -> Any:
+        counts["to_np"] += 1
+        return orig_to_np(*a, **kw)
+
+    monkeypatch.setattr(providers_mod, "_compute_pixels_content_digest", _spy_digest)
+    monkeypatch.setattr(mb, "_compute_signals", _spy_cpu)
+    monkeypatch.setattr(providers_mod, "_compute_signals_torch", _spy_torch)
+    monkeypatch.setattr(providers_mod, "_to_numpy_array", _spy_to_np)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d=0: (counts.__setitem__("cuda_info", counts["cuda_info"] + 1) or (0, 0)))
+
+    big_px = torch.zeros((4, 128, 128, 3), dtype=torch.float32)
+    wref = weakref.ref(big_px)
+
+    ent_off = mb.compute_entry(big_px, cond_index=0, orig_grid=(2, 4, 4), config=cfg_off, is_video=True)
+    assert ent_off.keep_mask == (True,) * 32
+    assert ent_off.vlm_keep_mask == (True,) * 32
+
+    tm_off, tr_off, hw_off = mb.compute_token_scores(big_px, (2, 4, 4), config=cfg_off, is_video=True)
+    assert tuple(tm_off.shape) == (2, 4, 4) and tuple(tr_off.shape) == (2, 4, 4) and hw_off == (0, 0)
+
+    items = [{"cond_index": 0, "orig_grid": (2, 4, 4), "pixels": big_px, "is_video": True}]
+    plan_off = mb.compute_plan(items, config=cfg_off)
+    assert plan_off.provider == "off" and plan_off.entries == ()
+
+    plan_par_off = compute_condition_masks_parallel(items, config=cfg_off)
+    assert plan_par_off.provider == "off" and plan_par_off.entries == ()
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        futs = providers_mod.submit_condition_masks(pool, items, config=cfg_off, provider=mb)
+        assert futs == []
+
+    assert counts == {"digest": 0, "signals_cpu": 0, "signals_torch": 0, "to_np": 0, "cuda_info": 0}
+    assert len(providers_mod._NATIVE_MB_SCORE_CACHE) == 0
+
+    del items, big_px
+    gc.collect()
+    assert wref() is None, "Disabled path must not retain strong reference to input pixels"
+
+    # Mutation arm: enabling config MUST trigger digest + compute + LRU write (turns 0-overhead assertions RED)
+    cfg_on = ConditionSelectConfig(enabled=True)
+    px_on = torch.zeros((4, 128, 128, 3), dtype=torch.float32)
+    mb.compute_entry(px_on, cond_index=0, orig_grid=(2, 4, 4), config=cfg_on, is_video=True)
+    assert counts["digest"] == 1
+    assert counts["signals_cpu"] == 1
+    assert len(providers_mod._NATIVE_MB_SCORE_CACHE) == 1
+

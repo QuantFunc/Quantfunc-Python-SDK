@@ -308,37 +308,44 @@ def _unregister_cancel_cb() -> None:
         _drain_cancel_cb_locked()
 
 
-def bind_optional_cancel_cb(lib: Any) -> bool:
-    """Non-intrusively probe and bind optional 38th symbol ``qf_set_cancel_cb`` (25/37-sym engines stay valid)."""
+def _bind_optional_cb_symbol(lib: Any, symbol_name: str, flag_attr: str) -> bool:
+    """Non-intrusively probe and bind an optional ``int (*)(void*, void*)`` callback setter."""
     if lib is None:
         return False
-    fn = getattr(lib, "qf_set_cancel_cb", None)
+    fn = getattr(lib, symbol_name, None)
     if fn is None or not callable(fn):
         try:
-            lib._qf_has_cancel_cb_api = False
+            setattr(lib, flag_attr, False)
         except (AttributeError, TypeError):
             pass
         return False
     try:
         fn.restype = ctypes.c_int
-        # c_void_p accepts both QF_CANCEL_CB_TYPE callbacks and None (NULL) on real CDLLs;
+        # c_void_p accepts both CFUNCTYPE callbacks and None (NULL) on real CDLLs;
         # CFUNCTYPE.from_param rejects None during unregister drain.
         fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     except (AttributeError, TypeError):
         pass
     try:
-        lib._qf_has_cancel_cb_api = True
+        setattr(lib, flag_attr, True)
     except (AttributeError, TypeError):
         pass
     return True
 
 
+def _has_optional_symbol(lib: Any, symbol_name: str) -> bool:
+    target = _LIB if lib is None else lib
+    return target is not None and callable(getattr(target, symbol_name, None))
+
+
+def bind_optional_cancel_cb(lib: Any) -> bool:
+    """Non-intrusively probe and bind optional 38th symbol ``qf_set_cancel_cb`` (25/37-sym engines stay valid)."""
+    return _bind_optional_cb_symbol(lib, "qf_set_cancel_cb", "_qf_has_cancel_cb_api")
+
+
 def has_cancel_callback_api(lib: Any = None) -> bool:
     """Return True iff ``lib`` (or the process-wide loaded ``_LIB``) exposes ``qf_set_cancel_cb``."""
-    target = _LIB if lib is None else lib
-    if target is None:
-        return False
-    return callable(getattr(target, "qf_set_cancel_cb", None))
+    return _has_optional_symbol(lib, "qf_set_cancel_cb")
 
 
 def set_cancel_callback(
@@ -414,6 +421,212 @@ def set_cancel_callback(
         if not _CANCEL_CB_ATEXIT_REGISTERED:
             atexit.register(_unregister_cancel_cb)
             _CANCEL_CB_ATEXIT_REGISTERED = True
+        return True
+
+
+QF_LOAD_PROGRESS_CB_TYPE = ctypes.CFUNCTYPE(
+    None,
+    ctypes.c_uint64,
+    ctypes.c_uint64,
+    ctypes.c_char_p,
+    ctypes.c_void_p,
+)
+_LOAD_PROGRESS_CB_LOCK = threading.RLock()
+_LOAD_PROGRESS_RETIRE_LOCK = threading.Lock()
+_LOAD_PROGRESS_CB_REF: Any = None
+_LOAD_PROGRESS_CB_FN: Any = None
+_LOAD_PROGRESS_CB_LIB: Any = None
+_LOAD_PROGRESS_CB_USER_DATA: Any = None
+_LOAD_PROGRESS_CB_ATEXIT_REGISTERED: bool = False
+_LOAD_PROGRESS_CB_ACTIVE_DEPTH: int = 0
+_LOAD_PROGRESS_CB_RETIRED: list[Any] = []
+
+
+def _load_progress_cb_kind(cb: Any) -> tuple[bool, int]:
+    """Return ``(is_cfunc, positional_arity)`` for a load-progress callback."""
+    if isinstance(cb, ctypes._CFuncPtr):
+        argtypes = getattr(cb, "argtypes", None)
+        return (True, len(argtypes) if argtypes else 4)
+    try:
+        sig = inspect.signature(cb)
+    except (ValueError, TypeError):
+        return (False, 3)
+    positional = 0
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_POSITIONAL:
+            return (False, 4)
+        if param.kind in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        ):
+            positional += 1
+    return (False, positional)
+
+
+def _retire_load_progress_refs_locked(ref: Any, user_data: Any) -> None:
+    """Keep replaced/unregistered progress callback refs alive until active frames unwind."""
+    with _LOAD_PROGRESS_RETIRE_LOCK:
+        if _LOAD_PROGRESS_CB_ACTIVE_DEPTH > 0:
+            if ref is not None:
+                _LOAD_PROGRESS_CB_RETIRED.append(ref)
+            if user_data is not None:
+                _LOAD_PROGRESS_CB_RETIRED.append(user_data)
+
+
+def _make_load_progress_trampoline(cb: Callable[..., Any]) -> Callable[[int, int, Any, Any], None]:
+    is_cfunc, arity = _load_progress_cb_kind(cb)
+
+    def _load_progress_trampoline(current: int, total: int, stage: Any, user_data: Any) -> None:
+        global _LOAD_PROGRESS_CB_ACTIVE_DEPTH
+        with _LOAD_PROGRESS_RETIRE_LOCK:
+            _LOAD_PROGRESS_CB_ACTIVE_DEPTH += 1
+        try:
+            _sys = sys
+            if _sys is None or _sys.is_finalizing():
+                return
+            cur_i = int(current)
+            tot_i = int(total)
+            if is_cfunc:
+                stage_arg: Any = stage.encode("utf-8") if isinstance(stage, str) else stage
+            elif stage is None:
+                stage_arg = ""
+            elif isinstance(stage, bytes | bytearray):
+                stage_arg = stage.decode("utf-8", "replace")
+            else:
+                stage_arg = str(stage)
+            if arity == 2:
+                cb(cur_i, tot_i)
+            elif arity == 3:
+                cb(cur_i, tot_i, stage_arg)
+            else:
+                cb(cur_i, tot_i, stage_arg, user_data)
+        except BaseException:  # noqa: BLE001
+            return
+        finally:
+            to_drop: list[Any] | None = None
+            with _LOAD_PROGRESS_RETIRE_LOCK:
+                if _LOAD_PROGRESS_CB_ACTIVE_DEPTH > 0:
+                    _LOAD_PROGRESS_CB_ACTIVE_DEPTH -= 1
+                if _LOAD_PROGRESS_CB_ACTIVE_DEPTH == 0 and _LOAD_PROGRESS_CB_RETIRED:
+                    to_drop = list(_LOAD_PROGRESS_CB_RETIRED)
+                    _LOAD_PROGRESS_CB_RETIRED.clear()
+            if to_drop:
+                to_drop.clear()
+
+    return _load_progress_trampoline
+
+
+def _drain_load_progress_cb_locked() -> None:
+    """Drain native in-flight load-progress callbacks via fn(None, None) before dropping strong refs."""
+    global _LOAD_PROGRESS_CB_REF, _LOAD_PROGRESS_CB_FN, _LOAD_PROGRESS_CB_LIB, _LOAD_PROGRESS_CB_USER_DATA
+    fn = _LOAD_PROGRESS_CB_FN
+    _LOAD_PROGRESS_CB_FN = None
+    _LOAD_PROGRESS_CB_LIB = None
+    if fn is not None:
+        try:
+            fn(None, None)
+        except BaseException:  # noqa: BLE001
+            pass
+    prev_ref = _LOAD_PROGRESS_CB_REF
+    prev_ud = _LOAD_PROGRESS_CB_USER_DATA
+    _LOAD_PROGRESS_CB_REF = None
+    _LOAD_PROGRESS_CB_USER_DATA = None
+    _retire_load_progress_refs_locked(prev_ref, prev_ud)
+
+
+def _unregister_load_progress_cb() -> None:
+    """Unregister process load-progress callback so the engine drains in-flight calls before ref drop."""
+    with _LOAD_PROGRESS_CB_LOCK:
+        _drain_load_progress_cb_locked()
+
+
+def bind_optional_load_progress_cb(lib: Any) -> bool:
+    """Non-intrusively probe and bind optional 53rd symbol ``qf_set_load_progress_cb``.
+
+    Legacy 25/26/37/38/52-symbol native libraries without this symbol remain valid and return ``False``.
+    """
+    return _bind_optional_cb_symbol(lib, "qf_set_load_progress_cb", "_qf_has_load_progress_cb_api")
+
+
+def has_load_progress_callback_api(lib: Any = None) -> bool:
+    """Return True iff ``lib`` (or the process-wide loaded ``_LIB``) exposes ``qf_set_load_progress_cb``."""
+    return _has_optional_symbol(lib, "qf_set_load_progress_cb")
+
+
+def set_load_progress_callback(
+    lib: Any,
+    cb: Callable[..., Any] | None,
+    user_data: Any = None,
+) -> bool:
+    """Register or unregister (``cb=None``) an optional weight-loading progress callback on ``lib``.
+
+    Returns ``False`` gracefully on older native libraries lacking ``qf_set_load_progress_cb``.
+    """
+    global _LOAD_PROGRESS_CB_REF, _LOAD_PROGRESS_CB_FN, _LOAD_PROGRESS_CB_LIB
+    global _LOAD_PROGRESS_CB_USER_DATA, _LOAD_PROGRESS_CB_ATEXIT_REGISTERED
+    if cb is not None and not callable(cb):
+        raise TypeError(f"load progress callback must be callable or None, got {type(cb).__name__}")
+    if cb is not None and user_data is not None:
+        ctypes.c_void_p.from_param(user_data)
+    target = _LIB if lib is None else lib
+    if not bind_optional_load_progress_cb(target):
+        return False
+    fn = target.qf_set_load_progress_cb
+
+    if cb is None:
+        with _LOAD_PROGRESS_CB_LOCK:
+            prev_fn = _LOAD_PROGRESS_CB_FN
+            prev_lib = _LOAD_PROGRESS_CB_LIB
+            prev_ref = _LOAD_PROGRESS_CB_REF
+            prev_ud = _LOAD_PROGRESS_CB_USER_DATA
+            try:
+                st = fn(None, None)
+            except Exception:  # noqa: BLE001
+                return False
+            if st is not None and st != QF_OK:
+                return False
+            if prev_fn is fn or prev_lib is target:
+                _LOAD_PROGRESS_CB_FN = None
+                _LOAD_PROGRESS_CB_LIB = None
+                _LOAD_PROGRESS_CB_REF = None
+                _LOAD_PROGRESS_CB_USER_DATA = None
+                _retire_load_progress_refs_locked(prev_ref, prev_ud)
+            return True
+
+    cb_ref = QF_LOAD_PROGRESS_CB_TYPE(_make_load_progress_trampoline(cb))
+    with _LOAD_PROGRESS_CB_LOCK:
+        prev_ref = _LOAD_PROGRESS_CB_REF
+        prev_ud = _LOAD_PROGRESS_CB_USER_DATA
+        prev_fn = _LOAD_PROGRESS_CB_FN
+        prev_lib = _LOAD_PROGRESS_CB_LIB
+        if prev_fn is not None and prev_fn is not fn and prev_lib is not target:
+            _drain_load_progress_cb_locked()
+            prev_ref = None
+            prev_ud = None
+            prev_fn = None
+            prev_lib = None
+        _LOAD_PROGRESS_CB_REF = cb_ref
+        _LOAD_PROGRESS_CB_USER_DATA = user_data
+        try:
+            st = fn(cb_ref, user_data)
+        except Exception:  # noqa: BLE001
+            _LOAD_PROGRESS_CB_REF = prev_ref
+            _LOAD_PROGRESS_CB_USER_DATA = prev_ud
+            _LOAD_PROGRESS_CB_FN = prev_fn
+            _LOAD_PROGRESS_CB_LIB = prev_lib
+            return False
+        if st is not None and st != QF_OK:
+            _LOAD_PROGRESS_CB_REF = prev_ref
+            _LOAD_PROGRESS_CB_USER_DATA = prev_ud
+            _LOAD_PROGRESS_CB_FN = prev_fn
+            _LOAD_PROGRESS_CB_LIB = prev_lib
+            return False
+        _LOAD_PROGRESS_CB_FN = fn
+        _LOAD_PROGRESS_CB_LIB = target
+        _retire_load_progress_refs_locked(prev_ref, prev_ud)
+        if not _LOAD_PROGRESS_CB_ATEXIT_REGISTERED:
+            atexit.register(_unregister_load_progress_cb)
+            _LOAD_PROGRESS_CB_ATEXIT_REGISTERED = True
         return True
 
 
@@ -544,7 +757,7 @@ def _resolve_engine_version(resolved: str, *, explicit_or_local: bool) -> tuple[
 
 
 def _bind(lib: Any) -> Any:
-    """Bind exact 25 frozen C-API symbols (plus optional OOM reclaim cb, native VAE API, and cancel cb); fail-closed if required symbol is absent."""
+    """Bind exact 25 frozen C-API symbols (plus optional OOM reclaim cb, native VAE API, cancel cb, and load progress cb); fail-closed if required symbol is absent."""
     missing = [name for name, _, _ in _CAPI_SIGNATURES if not hasattr(lib, name)]
     if missing:
         raise RuntimeError(
@@ -558,6 +771,7 @@ def _bind(lib: Any) -> Any:
     _register_host_oom_reclaim_cb(lib)
     _bind_optional_vae(lib)
     bind_optional_cancel_cb(lib)
+    bind_optional_load_progress_cb(lib)
     return lib
 
 
@@ -811,6 +1025,10 @@ __all__ = [
     "has_cancel_callback_api",
     "set_cancel_callback",
     "bind_optional_cancel_cb",
+    "QF_LOAD_PROGRESS_CB_TYPE",
+    "has_load_progress_callback_api",
+    "set_load_progress_callback",
+    "bind_optional_load_progress_cb",
     "_bind",
     "_bind_optional_vae",
     "_linker_path",
