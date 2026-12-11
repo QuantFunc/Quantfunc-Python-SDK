@@ -38,7 +38,7 @@
 
 ## 核心亮点
 
-面向 `torch` 与 `diffusers`（覆盖 **6 大模型家族**：**MiniMax-H3**、**LTX-2.5**、**Krea-2**、**Qwen-Image-2.1**、**MOSS-Image**、**MiniMax-H3-Image**）的分层式（`L0 -> L4`）无缝 Python 加速运行时，由 **QuantFunc PC Engine `0.0.25`** 原生驱动，覆盖 **SM75 / SM86 / SM89 / SM120**（Linux & Windows，CUDA 12/13）。
+面向 `torch` 与 `diffusers`（覆盖 **6 大模型家族**：**MiniMax-H3**、**LTX-2.5**、**Krea-2**、**Qwen-Image-2.1**、**MOSS-Image**、**MiniMax-H3-Image**）的分层式（`L0 -> L4`）无缝 Python 加速运行时，由 **QuantFunc PC Engine `0.0.26`** 原生驱动，覆盖 **SM75 / SM86 / SM89 / SM120**（Linux & Windows，CUDA 12/13）。
 
 - **旗舰 `QuantFunc INT4` + 全系 `>=6 GB` 零 OOM：** 纯 Python Wheel（`py3-none-any`），1–3 行代码接入 `AutoQuantFuncTransformer`（`enable_offload(pipe, mode="low_vram")`；实测 `5.5 GiB` 可用显存下 MiniMax-H3 `INT8` + LoRA + 原生视频 VAE 零 OOM，RTX 5060 Ti 8 GB **`11/11`** 端到端通过）。MiniMax-H3 较 Diffusers 快 **`2.10×–2.86×`**、显存压降 **`4.5×`** 至 `14.6 GiB`，**在 RTX 50 系（Blackwell / SM120）显卡上 `INT4` 性能与原生 `NVFP4` 持平甚至更快**（`1,008` vs ComfyUI `NVFP4` `1,003 TFLOPS`，MiniMax-H3 端到端 `3.13 s` vs `4.06 s`），横扫 **17/17 GEMM** 与 **48/48 注意力**（较 ComfyUI `INT8` 快至 **`1.75×`**、较 SDPA **`5.33×`**，Blackwell 达 **`1,065 TFLOPS`**）。
 - **6 大模型家族 + `Engine 0.0.25` 无损提速与更佳音质：** 零转换直接加载官方 `INT8 ConvRot` / `A8W4` / `NVFP4` 权重，较 Diffusers 提速 **`1.50×–1.91×`** 且全面快于 Stock ComfyUI（`INT8`/`A8W4` **`1.09×–1.78×`**，SM120 `NVFP4` **`1.32×–4.26×`**，最高省 **`11.0 GiB`** 显存）；新增 **`MOSS-Image`**（SM89 对比 Stock ComfyUI `1.20×`/`1.29×`）与 **`MiniMax-H3-Image`**（SM89 `1.11×`/`1.24×`）；默认 `auto` 模式下 LTX-2.5 人声误差降低 **`65.6%`**（SM89）、**`30.1%`**（SM120）、**`28.7%`**（SM75），生成速度基本持平。
@@ -332,11 +332,11 @@ out = server.generate("ocean waves at sunset", overrides={"loras": [{"name": "st
 ```bash
 pip install "quantfunc[all] @ git+https://github.com/QuantFunc/Quantfunc-Python-SDK.git"
 # 按需安装可选分组：[diffusers]、[transformers]、[hf]、[modelscope]、[video]、[serve]、[vae-fast]
-quantfunc install-engine   # 预下载经 SHA-256 校验的 Engine 0.0.25 至 ~/.cache/quantfunc/engine/
+quantfunc install-engine   # 预下载经 SHA-256 校验的 Engine 0.0.26 至 ~/.cache/quantfunc/engine/
 quantfunc doctor           # 可选：`quantfunc auth set-key`（仅首次加载 QuantFunc INT4 拉取 metadata 需要）
 ```
 
-**引擎自动安装器与缓存路径：** `load_lib()` / `quantfunc install-engine` / `quantfunc update-engine` 按 `version.json` 的 `sdk`/`sdk-12` 键自动拉取 CUDA 12/13 原生引擎（`0.0.25`）并校验 SHA-256，仅写入用户可写缓存目录（绝不写入 `site-packages`）：
+**引擎自动安装器与缓存路径：** `load_lib()` / `quantfunc install-engine` / `quantfunc update-engine` 按 `version.json` 的 `sdk`/`sdk-12` 键自动拉取 CUDA 12/13 原生引擎（`0.0.26`）并校验 SHA-256，仅写入用户可写缓存目录（绝不写入 `site-packages`）：
 - **Linux：** `~/.cache/quantfunc/engine/`（若设置 `XDG_CACHE_HOME` 则为 `$XDG_CACHE_HOME/quantfunc/engine/`）
 - **Windows：** `%LOCALAPPDATA%\quantfunc\engine\`
 - **路径覆写与离线隔离：** 可通过 `QF_ENGINE_DIR`、`QF_NATIVE_SO_PATH`、`auto_install=False` 或 `QF_AUTO_UPDATE=0` 覆写路径或彻底关闭自动更新。
@@ -347,10 +347,11 @@ quantfunc doctor           # 可选：`quantfunc auth set-key`（仅首次加载
 
 ## 进阶用法与线上服务
 
-- **毫秒级 LoRA 热切换（`1.8 ms`）与预检：** `transformer.preflight_lora("style.safetensors")` 可在运行前无崩溃校验兼容性；`transformer.set_loras([("style.safetensors", 0.7)])` · `transformer.unload_loras()`（自动转换 Kohya / PEFT / BFL）在 6 GB+ 低显存显卡上零画质损失稳跑（实测 `5.5 GiB` 可用显存零 OOM、RTX 5060 Ti 8 GB `11/11` 通过）。
+- **一键参考图加速（`refs_speedup`，要求 `Engine >= 0.0.26`）：** 在 **MiniMax-H3**（自动适配单阶段与两阶段 `--split-step` 密集尾部调度）、**MiniMax-H3-Image**、**Qwen-Image-2.1** 与 **MOSS-Image** 中传入 `refs_speedup=True`（或 CLI `--refs-speedup` / 高级 `ConditionSelectConfig`），并支持 `ServingPipeline` / `POST /v1/generate` 单请求动态切换。
+- **毫秒级 LoRA 热切换（`1.8 ms`）与预检：** `transformer.preflight_lora("style.safetensors")` 可在运行前无崩溃校验架构族与 `ref2v_` 主干兼容性；`transformer.set_loras([("style.safetensors", 0.7)])` · `transformer.unload_loras()`（自动转换 Kohya / PEFT / BFL，支持分域 LoRA 与 `rank > 512`）在 6 GB+ 低显存显卡上零画质损失稳跑（实测 `5.5 GiB` 可用显存零 OOM、RTX 5060 Ti 8 GB `11/11` 通过）。
 - **MOSS-Image 与 MiniMax-H3-Image（要求 `Engine >= 0.0.25`）：** 使用 `load_moss_image_pipeline(..., vae_path=...)` 与 `load_minimax_h3_image_pipeline(..., vae_path=...)` 支持文生图与多参考图编辑，并原生加速 VAE 解码。
 - **MiniMax-H3 两阶段高清音视频与高速 VAE（`QuantFuncMiniMaxH3VideoVAE` + `export_av_mp4`）：** 在 `load_minimax_h3_pipeline(..., vae_path="/path/to/minimax_h3_video_vae_int8_convrot.safetensors")` 一行接入（或调用 `QuantFuncMiniMaxH3VideoVAE.from_pretrained(...)`），全离线加速 MiniMax-H3 视频（轻量 **`1.31×–6.24×`** / 标准 **`1.07×–1.33×`** 且峰值显存少 **`1.95×–2.15×`**）与图像（峰值显存降 **`14.4%–19.0%`**）解码并支持卸载后完整释放显存；无缝搭配 `MiniMaxH3NeuralLatentUpscaler`、6–10 步调度（`build_h3_flex_sigmas`）、`resolve_video_resolution` 与原生 `H.264 + AAC` MP4 导出（`export_av_mp4`）。
-- **快速中途取消（`CancelledError`）：** 通过 `quantfunc.native.set_cancel_callback(lib, fn)` 注册取消回调，可在推理步间快速中断（`768p` 约 **`0.27 s`**）并抛出 `quantfunc.CancelledError`，向后兼容旧版引擎。
+- **快速中途取消（`CancelledError`）与加载进度回调（`set_load_progress_callback`）：** 通过 `quantfunc.native.set_cancel_callback(lib, fn)` 注册取消回调，可在推理步间快速中断（`768p` 约 **`0.27 s`**）并抛出 `quantfunc.CancelledError`，或通过 `quantfunc.set_load_progress_callback(lib, fn)` 监听权重加载进度，均向后兼容旧版引擎。
 - **LTX-2.5、Krea-2 与 Qwen-Image-2.1 提示：** 默认 `auto` 模式下显著提升 LTX-2.5 音频保真度（人声误差 SM89 `−65.6%` / SM120 `−30.1%` / SM75 `−28.7%`），提供 `off`/`balanced`/`quality`/`fast` 速度与画质预设、Krea-2 8+3 两阶段（`denoise=0.3`），以及 Qwen-Image-2.1 步数建议（`t2i`/`edit` 配 4 步 Lightning LoRA 默认 **6 步**；`transparent` 透明图 **25 步且不挂接 Lightning LoRA** 以保证 Alpha 边缘纯净）。
 - **HTTP 服务与 Agent Skill：** `quantfunc serve` / `quantfunc render` / `quantfunc auth clear-key`、共享 `quantfunc.pipelines.http_server`（`GET /health`、`GET /v1/status`、`POST /v1/generate`，缺失 FastAPI/Uvicorn 时自动回退 stdlib 服务；[`examples/12_http_fastapi_server.py`](examples/12_http_fastapi_server.py)）以及开发者/Agent 指南 [`skills/quantfunc/SKILL.md`](skills/quantfunc/SKILL.md)。
 - <details><summary><strong>分层架构（`L0 -> L4`）、CLI 命令与全部可运行示例</strong></summary>
@@ -439,6 +440,10 @@ quantfunc doctor           # 可选：`quantfunc auth set-key`（仅首次加载
 ## 最近更新
 
 完整双语更新历史见 [`CHANGELOG.md`](CHANGELOG.md)。
+
+### SDK 0.1.7 · Engine 0.0.26
+
+- **一键参考图加速 `refs_speedup` 与条件 Token 选择（`0.1.7`）：** 在 MiniMax-H3、MiniMax-H3-Image、Qwen-Image-2.1、MOSS-Image 及 `ServingPipeline` / HTTP 服务全面支持 `refs_speedup=True`、`ConditionSelectConfig`、`build_refs_speedup_config`、`resolve_refs_speedup_schedule` 与 CLI `--refs-speedup` / `--split-step`（`<= 5` 步 MiniMax-H3 两阶段默认 `split_step=1`）；导出 `set_load_progress_callback` / `has_load_progress_callback_api`；新增分域 LoRA、`rank > 512` 支持与文件名优先的 `ref2v_` 主干预检，全面对齐 `Engine 0.0.26` 原生 4-bit 与量化运行时增强。
 
 ### SDK 0.1.6 · Engine 0.0.25
 

@@ -539,9 +539,51 @@ _CLI_MODEL_ALIASES: dict[str, str] = {
 _VAE_PATH_SUPPORTED_MODELS: frozenset[str] = frozenset(
     {"minimax_h3", "minimax_h3_image", "moss_image"}
 )
+_REFS_SPEEDUP_SUPPORTED_MODELS: frozenset[str] = frozenset(
+    {"minimax_h3", "minimax_h3_image", "moss_image", "qwenimage21"}
+)
 _SHARPNESS_MIN: int = 1
 _SHARPNESS_MAX: int = 6
 _MAX_TCP_PORT: int = 65535
+
+
+def _resolve_h3_two_stage_split_step(
+    total_steps: int,
+    split_step_override: int | None = None,
+) -> int:
+    """Resolve MiniMax-H3 two-stage split_step (default 1 for 2..5 steps, 3 for 6..10, 60% for >10)."""
+    if isinstance(total_steps, bool) or not isinstance(total_steps, int) or total_steps < 2:
+        raise ValueError(
+            f"MiniMax-H3 two-stage rendering requires total steps >= 2, got {total_steps!r}."
+        )
+    if split_step_override is not None:
+        if isinstance(split_step_override, bool) or not isinstance(split_step_override, int):
+            raise ValueError(f"--split-step must be a positive integer, got {split_step_override!r}.")
+        if split_step_override <= 0 or split_step_override >= total_steps:
+            raise ValueError(
+                f"--split-step must satisfy 0 < split_step < total_steps ({total_steps}), "
+                f"got {split_step_override!r}."
+            )
+        return int(split_step_override)
+    if total_steps <= 5:
+        return 1
+    if total_steps <= 10:
+        return 3
+    return max(1, (total_steps * 3) // 5)
+
+
+def _is_cond_select_active_for_cli(xfm: Any, refs_speedup_flag: bool) -> bool:
+    if xfm is not None:
+        eff_fn = getattr(xfm, "effective_condition_select", None)
+        if callable(eff_fn):
+            eff_cfg = eff_fn()
+            return bool(eff_cfg is not None and eff_cfg.enabled)
+        cs_cfg = getattr(xfm, "condition_select", None)
+        if cs_cfg is not None:
+            return bool(getattr(cs_cfg, "enabled", False))
+        if getattr(xfm, "refs_speedup", False):
+            return True
+    return bool(refs_speedup_flag)
 
 
 def _normalize_cli_model(raw: str) -> str:
@@ -563,10 +605,28 @@ def _validate_cli_model_options(
     rope_scale_x: float | None = None,
     rope_scale_y: float | None = None,
     audio_cond_noise_aug: float | None = None,
+    refs_speedup: bool = False,
+    split_step: int | None = None,
+    use_two_stage: bool = False,
 ) -> dict[str, float] | None:
     from quantfunc.native.errors import InvalidArgError
     from quantfunc.native.handle import REF_LATENTS_METHODS, validate_session_options
 
+    if not isinstance(refs_speedup, bool):
+        raise ValueError(f"--refs-speedup must be bool, got {refs_speedup!r}")
+    if refs_speedup and arch not in _REFS_SPEEDUP_SUPPORTED_MODELS:
+        raise ValueError(
+            "--refs-speedup is only supported for --model minimax_h3, minimax_h3_image, moss_image, or qwenimage21."
+        )
+    if split_step is not None:
+        if arch != "minimax_h3":
+            raise ValueError("--split-step is only supported for --model minimax_h3.")
+        if not use_two_stage:
+            raise ValueError(
+                "--split-step requires --two-stage (or --two-stage-sharp / --upscaler neural / --upscaler-path)."
+            )
+        if isinstance(split_step, bool) or not isinstance(split_step, int) or split_step <= 0:
+            raise ValueError(f"--split-step must be a positive integer, got {split_step!r}.")
     if connectors_path is not None and arch != "ltx25":
         raise ValueError("--connectors is only supported for --model ltx25.")
     if vae_path is not None and arch not in _VAE_PATH_SUPPORTED_MODELS:
@@ -665,6 +725,7 @@ def _load_cli_pipeline(
     ref_latents_method: str | None = None,
     rope_scale_x: float | None = None,
     rope_scale_y: float | None = None,
+    refs_speedup: bool = False,
 ) -> Any:
     from quantfunc.accelerate.hooks import apply_sol_on_pipe
     from quantfunc.core.config import normalize_attention_backend
@@ -682,6 +743,7 @@ def _load_cli_pipeline(
         ref_latents_method=ref_latents_method,
         rope_scale_x=rope_scale_x,
         rope_scale_y=rope_scale_y,
+        refs_speedup=refs_speedup,
     )
 
     if arch == "minimax_h3":
@@ -697,6 +759,8 @@ def _load_cli_pipeline(
         }
         if vae_path is not None:
             h3_kw["vae_path"] = vae_path
+        if refs_speedup:
+            h3_kw["refs_speedup"] = True
         pipe = load_minimax_h3_pipeline(model_id, **h3_kw)
     elif arch == "minimax_h3_image":
         from quantfunc.pipelines.minimax_h3_image import load_minimax_h3_image_pipeline
@@ -711,6 +775,8 @@ def _load_cli_pipeline(
         }
         if vae_path is not None:
             h3i_kw["vae_path"] = vae_path
+        if refs_speedup:
+            h3i_kw["refs_speedup"] = True
         pipe = load_minimax_h3_image_pipeline(model_id, **h3i_kw)
     elif arch == "moss_image":
         from quantfunc.pipelines.moss_image import load_moss_image_pipeline
@@ -725,6 +791,8 @@ def _load_cli_pipeline(
         }
         if vae_path is not None:
             moss_kw["vae_path"] = vae_path
+        if refs_speedup:
+            moss_kw["refs_speedup"] = True
         pipe = load_moss_image_pipeline(model_id, **moss_kw)
         _apply_moss_persistent_defaults(
             pipe,
@@ -760,16 +828,18 @@ def _load_cli_pipeline(
     elif arch == "qwenimage21":
         from quantfunc.pipelines.qwenimage21 import load_qwenimage21_pipeline
 
-        pipe = load_qwenimage21_pipeline(
-            model_id,
-            transformer_path=transformer_path,
-            torch_dtype=torch_dtype,
-            attention_backend=eff_attn,
-            offload_mode=eff_offload,
-            variant=variant or "t2i",
-            scheduler=sampler,
-            attach_hooks=True,
-        )
+        qwen_kw: dict[str, Any] = {
+            "transformer_path": transformer_path,
+            "torch_dtype": torch_dtype,
+            "attention_backend": eff_attn,
+            "offload_mode": eff_offload,
+            "variant": variant or "t2i",
+            "scheduler": sampler,
+            "attach_hooks": True,
+        }
+        if refs_speedup:
+            qwen_kw["refs_speedup"] = True
+        pipe = load_qwenimage21_pipeline(model_id, **qwen_kw)
     else:  # pragma: no cover - defensive
         raise ValueError(f"Unsupported model architecture {arch!r}")
 
@@ -825,6 +895,7 @@ def _build_serving_pipeline_from_args(args: argparse.Namespace) -> tuple[str, An
     ref_latents_method = getattr(args, "ref_latents_method", None)
     rope_scale_x = getattr(args, "rope_scale_x", None)
     rope_scale_y = getattr(args, "rope_scale_y", None)
+    refs_speedup = bool(getattr(args, "refs_speedup", False))
     _validate_cli_model_options(
         arch,
         connectors_path=args.connectors,
@@ -832,6 +903,7 @@ def _build_serving_pipeline_from_args(args: argparse.Namespace) -> tuple[str, An
         ref_latents_method=ref_latents_method,
         rope_scale_x=rope_scale_x,
         rope_scale_y=rope_scale_y,
+        refs_speedup=refs_speedup,
     )
     if isinstance(args.port, bool) or not isinstance(args.port, int) or not (0 <= args.port <= _MAX_TCP_PORT):
         raise ValueError(f"--port must be an integer in [0, {_MAX_TCP_PORT}], got {args.port!r}")
@@ -867,6 +939,8 @@ def _build_serving_pipeline_from_args(args: argparse.Namespace) -> tuple[str, An
         load_kw["rope_scale_x"] = rope_scale_x
     if rope_scale_y is not None:
         load_kw["rope_scale_y"] = rope_scale_y
+    if refs_speedup:
+        load_kw["refs_speedup"] = True
 
     pipe = _load_cli_pipeline(arch, **load_kw)
     server = ServingPipeline(
@@ -1011,6 +1085,11 @@ def _cmd_render(args: argparse.Namespace) -> int:
         ref_latents_method = getattr(args, "ref_latents_method", None)
         rope_scale_x = getattr(args, "rope_scale_x", None)
         rope_scale_y = getattr(args, "rope_scale_y", None)
+        refs_speedup = bool(getattr(args, "refs_speedup", False))
+        split_step_arg = getattr(args, "split_step", None)
+        use_two_stage_flag = bool(
+            args.two_stage or args.two_stage_sharp or args.upscaler == "neural" or args.upscaler_path
+        )
         rope_opts = _validate_cli_model_options(
             arch,
             connectors_path=args.connectors,
@@ -1019,6 +1098,9 @@ def _cmd_render(args: argparse.Namespace) -> int:
             rope_scale_x=rope_scale_x,
             rope_scale_y=rope_scale_y,
             audio_cond_noise_aug=args.audio_cond_noise_aug,
+            refs_speedup=refs_speedup,
+            split_step=split_step_arg,
+            use_two_stage=use_two_stage_flag,
         )
         if (args.width is None) != (args.height is None):
             raise ValueError("Pass both --width and --height, or omit both.")
@@ -1026,6 +1108,16 @@ def _cmd_render(args: argparse.Namespace) -> int:
             raise ValueError("--width and --height must be positive integers.")
         if args.steps is not None and args.steps < 1:
             raise ValueError(f"--steps must be a positive integer (>= 1), got {args.steps!r}")
+        h3_two_stage_total_steps: int | None = None
+        h3_two_stage_split_step: int | None = None
+        if arch == "minimax_h3" and use_two_stage_flag:
+            h3_two_stage_total_steps = (
+                int(args.steps) if args.steps is not None else (6 if args.flex_6step else 8)
+            )
+            h3_two_stage_split_step = _resolve_h3_two_stage_split_step(
+                h3_two_stage_total_steps,
+                split_step_arg,
+            )
         if args.stage2_steps is not None and args.stage2_steps < 1:
             raise ValueError(f"--stage2-steps must be a positive integer (>= 1), got {args.stage2_steps!r}")
         if args.num_frames is not None and args.num_frames < 1:
@@ -1093,6 +1185,8 @@ def _cmd_render(args: argparse.Namespace) -> int:
             render_load_kw["rope_scale_x"] = rope_scale_x
         if rope_scale_y is not None:
             render_load_kw["rope_scale_y"] = rope_scale_y
+        if refs_speedup:
+            render_load_kw["refs_speedup"] = True
 
         pipe = _load_cli_pipeline(arch, **render_load_kw)
 
@@ -1140,33 +1234,53 @@ def _cmd_render(args: argparse.Namespace) -> int:
                 xfm = getattr(active_pipe, "transformer", None)
                 if xfm is None or not callable(getattr(xfm, "set_av_conditions", None)):
                     return
+                want_pixels = _is_cond_select_active_for_cli(xfm, refs_speedup)
+                if want_pixels:
+                    from quantfunc.pipelines.media import pil_to_tensor
                 if args.first_frame or args.last_frame:
                     kfs: list[dict[str, Any]] = []
                     if args.first_frame:
-                        kfs.append({"frame_index": 0, "latent": encode_h3_image_latent(active_pipe, args.first_frame, w, h)})
+                        kf_first: dict[str, Any] = {
+                            "frame_index": 0,
+                            "latent": encode_h3_image_latent(active_pipe, args.first_frame, w, h),
+                        }
+                        if want_pixels:
+                            kf_first["pixels"] = pil_to_tensor(
+                                args.first_frame, size=(w, h), dtype=torch.float32, normalize="0_1"
+                            )
+                        kfs.append(kf_first)
                     if args.last_frame:
-                        kfs.append(
-                            {
-                                "frame_index": num_frames - 1,
-                                "latent": encode_h3_image_latent(active_pipe, args.last_frame, w, h),
-                            }
-                        )
+                        kf_last: dict[str, Any] = {
+                            "frame_index": num_frames - 1,
+                            "latent": encode_h3_image_latent(active_pipe, args.last_frame, w, h),
+                        }
+                        if want_pixels:
+                            kf_last["pixels"] = pil_to_tensor(
+                                args.last_frame, size=(w, h), dtype=torch.float32, normalize="0_1"
+                            )
+                        kfs.append(kf_last)
                     xfm.set_av_conditions(keyframes=kfs)
                 elif args.ref_image:
-                    refs = [
-                        {"kind": "image", "latent": encode_h3_image_latent(active_pipe, p, w, h)}
-                        for p in args.ref_image
-                    ]
+                    refs: list[dict[str, Any]] = []
+                    for p in args.ref_image:
+                        ref_rec: dict[str, Any] = {
+                            "kind": "image",
+                            "latent": encode_h3_image_latent(active_pipe, p, w, h),
+                        }
+                        if want_pixels:
+                            ref_rec["pixels"] = pil_to_tensor(
+                                p, size=(w, h), dtype=torch.float32, normalize="0_1"
+                            )
+                        refs.append(ref_rec)
                     xfm.set_av_conditions(refs=refs)
 
             _bind_h3_conditions(pipe, stage1_w, stage1_h)
 
-            use_two_stage = bool(
-                args.two_stage or args.two_stage_sharp or args.upscaler == "neural" or args.upscaler_path
-            )
+            use_two_stage = use_two_stage_flag
             if use_two_stage:
-                total_steps = int(args.steps) if args.steps is not None else (6 if args.flex_6step else 8)
-                split_step = 3 if total_steps <= 10 else max(1, (total_steps * 3) // 5)
+                assert h3_two_stage_total_steps is not None and h3_two_stage_split_step is not None
+                total_steps = h3_two_stage_total_steps
+                split_step = h3_two_stage_split_step
                 schedule = "two_stage_sharp" if args.two_stage_sharp else ("standard" if args.flex_6step else None)
                 upscaler_kind = "neural" if (args.upscaler == "neural" or args.upscaler_path) else "interp"
 
@@ -1446,7 +1560,25 @@ def _cmd_render(args: argparse.Namespace) -> int:
             call_kw["guidance_scale"] = args.guidance_scale
         if args.ref_image:
             call_kw["image"] = _open_cli_ref_images(args.ref_image)
-        result = pipe(**call_kw)
+        xfm_qwen = getattr(pipe, "transformer", None)
+        bound_qwen_pixels = False
+        if (
+            args.ref_image
+            and _is_cond_select_active_for_cli(xfm_qwen, refs_speedup)
+            and xfm_qwen is not None
+            and callable(getattr(xfm_qwen, "set_ref_pixels", None))
+        ):
+            from quantfunc.pipelines.media import pil_to_tensor
+
+            xfm_qwen.set_ref_pixels(
+                [pil_to_tensor(p, dtype=torch.float32, normalize="0_1") for p in args.ref_image]
+            )
+            bound_qwen_pixels = True
+        try:
+            result = pipe(**call_kw)
+        finally:
+            if bound_qwen_pixels and xfm_qwen is not None:
+                xfm_qwen.set_ref_pixels(None)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         result.images[0].save(out_path)
         print(f"Rendered Qwen-Image-2.1 image to {out_path}")
@@ -1644,6 +1776,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--offload", choices=("none", "model", "low_vram"), default="none", help="CPU offload mode.")
     p_serve.add_argument("--attention-backend", default="auto", help="Attention backend (auto, int8, i4xi8, int4, fp16).")
     p_serve.add_argument("--sol-profile", default=None, help="Optional Sol sparse attention profile (off, balanced, quality, fast).")
+    p_serve.add_argument(
+        "--refs-speedup",
+        action="store_true",
+        default=False,
+        help="Enable reference token selection speedup (minimax_h3, minimax_h3_image, moss_image, qwenimage21).",
+    )
     p_serve.add_argument("--sampler", choices=("res_multistep", "euler", "lcm"), default=None, help="Initial sampler mode (auto per model if omitted).")
     p_serve.add_argument("--lora-dir", default=None, help="Authorized LoRA root directory (default: deny all LoRA paths).")
     p_serve.add_argument("--lora-registry", default=None, help="Optional JSON file mapping LoRA alias -> path.")
@@ -1679,6 +1817,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_render.add_argument("--height", type=int, default=None, help="Explicit height in pixels (pairs with --width).")
     p_render.add_argument("--num-frames", type=int, default=None, help="Number of video frames.")
     p_render.add_argument("--steps", type=int, default=None, help="Inference steps (or total steps for two-stage).")
+    p_render.add_argument(
+        "--split-step",
+        type=int,
+        default=None,
+        help="Override MiniMax-H3 two-stage split step (0 < split_step < steps; default 1 for <=5 steps, 3 for 6..10).",
+    )
     p_render.add_argument("--stage2-steps", type=int, default=None, help="Optional Stage-2 step count.")
     p_render.add_argument("--guidance-scale", type=float, default=None, help="Classifier-free guidance scale.")
     p_render.add_argument("--denoise", type=float, default=None, help="Stage-2 denoise fraction.")
@@ -1703,6 +1847,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="MiniMax-H3 reference audio conditioning blend weight in [0, 1] (default: 1.0).",
     )
     p_render.add_argument("--sol-profile", default=None, help="Optional Sol sparse attention profile.")
+    p_render.add_argument(
+        "--refs-speedup",
+        action="store_true",
+        default=False,
+        help="Enable reference token selection speedup (minimax_h3, minimax_h3_image, moss_image, qwenimage21).",
+    )
     p_render.add_argument("--sampler", choices=("res_multistep", "euler", "lcm"), default=None, help="Sampling algorithm.")
     p_render.add_argument("--attention-backend", default="auto", help="Attention backend.")
     p_render.add_argument("--dtype", choices=("bfloat16", "float16", "float32"), default="bfloat16", help="Model dtype.")

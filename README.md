@@ -38,7 +38,7 @@
 
 ## Highlights
 
-Drop-in, layered (`L0 -> L4`) Python acceleration runtime for `torch` & `diffusers` covering **6 model families** (**MiniMax-H3**, **LTX-2.5**, **Krea-2**, **Qwen-Image-2.1**, **MOSS-Image**, **MiniMax-H3-Image**) powered by **QuantFunc PC Engine `0.0.25`** across **SM75, SM86, SM89, and SM120** (Linux & Windows, CUDA 12/13).
+Drop-in, layered (`L0 -> L4`) Python acceleration runtime for `torch` & `diffusers` covering **6 model families** (**MiniMax-H3**, **LTX-2.5**, **Krea-2**, **Qwen-Image-2.1**, **MOSS-Image**, **MiniMax-H3-Image**) powered by **QuantFunc PC Engine `0.0.26`** across **SM75, SM86, SM89, and SM120** (Linux & Windows, CUDA 12/13).
 
 - **Flagship `QuantFunc INT4` + Universal `>=6 GB` Zero-OOM:** Pure-Python wheel (`py3-none-any`), 1–3 line swap via `AutoQuantFuncTransformer` (`enable_offload(pipe, mode="low_vram")`; verified zero-OOM at **`5.5 GiB` free VRAM** with MiniMax-H3 `INT8` + LoRA + native video VAE and **`11/11`** workflows on RTX 5060 Ti 8 GB). Cuts MiniMax-H3 latency **`2.10×–2.86×`** vs Diffusers and VRAM **`4.5×`** to `14.6 GiB`, **matches native `NVFP4` performance on RTX 50-series / Blackwell** (`1,008` vs `1,003 TFLOPS` Stock `NVFP4`; faster E2E on MiniMax-H3 `3.13 s` vs `4.06 s`), and sweeps **17/17 GEMM** & **48/48 attention** wins (up to **`1.75×`** vs ComfyUI `INT8` / **`5.33×`** vs SDPA, **`1,065 TFLOPS`**).
 - **6 Model Families + Lossless `Engine 0.0.25` & Cleaner Audio:** Drop in official ComfyUI `INT8 ConvRot` / `A8W4` / `NVFP4` weights directly — beats Diffusers by **`1.50×–1.91×`** and Stock ComfyUI (**`1.09×–1.78×`** on `INT8`/`A8W4`, **`1.32×–4.26×`** on SM120 `NVFP4`, up to **`−11.0 GiB`** VRAM), adds **`MOSS-Image`** (`1.20×`/`1.29×` vs Stock ComfyUI on SM89) & **`MiniMax-H3-Image`** (`1.11×`/`1.24×` vs Stock ComfyUI on SM89), and cuts LTX-2.5 default `auto` mode speech error by **`65.6%`** (SM89), **`30.1%`** (SM120), and **`28.7%`** (SM75) with unchanged step speed.
@@ -332,11 +332,11 @@ out = server.generate("ocean waves at sunset", overrides={"loras": [{"name": "st
 ```bash
 pip install "quantfunc[all] @ git+https://github.com/QuantFunc/Quantfunc-Python-SDK.git"
 # Targeted optional extras: [diffusers], [transformers], [hf], [modelscope], [video], [serve], [vae-fast]
-quantfunc install-engine   # pre-download SHA-256-verified Engine 0.0.25 into ~/.cache/quantfunc/engine/
+quantfunc install-engine   # pre-download SHA-256-verified Engine 0.0.26 into ~/.cache/quantfunc/engine/
 quantfunc doctor           # optional: `quantfunc auth set-key` (only for first-load QuantFunc INT4 metadata)
 ```
 
-**Engine Auto-Installer & Cache Path:** `load_lib()` / `quantfunc install-engine` / `quantfunc update-engine` automatically download and SHA-256-verify the matching CUDA 12/13 engine release (`0.0.25` via `version.json` `sdk`/`sdk-12` keys) exclusively into a user-writable cache (never `site-packages`):
+**Engine Auto-Installer & Cache Path:** `load_lib()` / `quantfunc install-engine` / `quantfunc update-engine` automatically download and SHA-256-verify the matching CUDA 12/13 engine release (`0.0.26` via `version.json` `sdk`/`sdk-12` keys) exclusively into a user-writable cache (never `site-packages`):
 - **Linux:** `~/.cache/quantfunc/engine/` (or `$XDG_CACHE_HOME/quantfunc/engine/`)
 - **Windows:** `%LOCALAPPDATA%\quantfunc\engine\`
 - **Overrides & Air-Gapped:** Set `QF_ENGINE_DIR=<dir>`, `QF_NATIVE_SO_PATH=<path>`, `auto_install=False`, or `QF_AUTO_UPDATE=0`.
@@ -347,10 +347,11 @@ quantfunc doctor           # optional: `quantfunc auth set-key` (only for first-
 
 ## Recipes & Serving
 
-- **Hot-swap LoRAs (`1.8 ms`) & Preflight:** `transformer.preflight_lora("style.safetensors")` validates compatibility before running; `transformer.set_loras([("style.safetensors", 0.7)])` · `transformer.unload_loras()` (auto-converts Kohya / PEFT / BFL) work smoothly on 6 GB+ GPUs with zero quality loss (verified zero-OOM at `5.5 GiB` free VRAM & `11/11` workflows on RTX 5060 Ti 8 GB).
+- **One-Switch Reference Speedup (`refs_speedup`, `Engine >= 0.0.26`):** Pass `refs_speedup=True` (or CLI `--refs-speedup`, or advanced `ConditionSelectConfig`) across **MiniMax-H3** (automatic adaptive single-stage and two-stage `--split-step` scheduling), **MiniMax-H3-Image**, **Qwen-Image-2.1**, and **MOSS-Image**, plus per-request `ServingPipeline` / `POST /v1/generate` overrides.
+- **Hot-swap LoRAs (`1.8 ms`) & Preflight:** `transformer.preflight_lora("style.safetensors")` validates family and `ref2v_` trunk compatibility before running; `transformer.set_loras([("style.safetensors", 0.7)])` · `transformer.unload_loras()` (auto-converts Kohya / PEFT / BFL, supports scoped LoRAs and `rank > 512`) work smoothly on 6 GB+ GPUs with zero quality loss (verified zero-OOM at `5.5 GiB` free VRAM & `11/11` workflows on RTX 5060 Ti 8 GB).
 - **MOSS-Image & MiniMax-H3-Image (`Engine >= 0.0.25`):** Use `load_moss_image_pipeline(..., vae_path=...)` and `load_minimax_h3_image_pipeline(..., vae_path=...)` for text-to-image and multi-reference image editing with accelerated VAE decoding.
 - **MiniMax-H3 HD Two-Stage AV & Fast VAE (`QuantFuncMiniMaxH3VideoVAE` + `export_av_mp4`):** Pass `vae_path="/path/to/minimax_h3_video_vae_int8_convrot.safetensors"` to `load_minimax_h3_pipeline(...)` (or load via `QuantFuncMiniMaxH3VideoVAE.from_pretrained(...)`) for 100% offline accelerated MiniMax-H3 video (**`1.31×–6.24×`** faster lightweight / **`1.07×–1.33×`** faster & **`1.95×–2.15×`** less VRAM standard) and image (**`14.4%–19.0%`** less VRAM) decoding with full VRAM release on unload; pairs cleanly with `MiniMaxH3NeuralLatentUpscaler`, 6–10 step schedules (`build_h3_flex_sigmas`), `resolve_video_resolution`, and native `H.264 + AAC` MP4 export via `export_av_mp4`.
-- **Fast Cancellation (`CancelledError`):** Register a stop predicate via `quantfunc.native.set_cancel_callback(lib, fn)` to abort active generation cleanly (**`~0.27 s`** at `768p`), raising `quantfunc.CancelledError` while staying backward compatible with older engines.
+- **Fast Cancellation (`CancelledError`) & Load Progress (`set_load_progress_callback`):** Register a stop predicate via `quantfunc.native.set_cancel_callback(lib, fn)` to abort active generation cleanly (**`~0.27 s`** at `768p`), raising `quantfunc.CancelledError`, or monitor model loading via `quantfunc.set_load_progress_callback(lib, fn)`, both staying backward compatible with older engines.
 - **LTX-2.5, Krea-2 & Qwen-Image-2.1 Tips:** Improved LTX-2.5 audio fidelity under default `auto` mode (`−65.6%` SM89 / `−30.1%` SM120 / `−28.7%` SM75 speech error), deterministic scheduler support, `off`/`balanced`/`quality`/`fast` speed-quality presets, Krea-2 8+3 two-stage (`denoise=0.3`), and Qwen-Image-2.1 step guidance (**6 steps** with 4-step Lightning LoRA for `t2i`/`edit`; **25 steps without LoRA** for clean `transparent` RGBA alpha).
 - **HTTP Serving & Agent Skill:** `quantfunc serve` / `quantfunc render` / `quantfunc auth clear-key`, shared `quantfunc.pipelines.http_server` (`GET /health`, `GET /v1/status`, `POST /v1/generate`, automatic stdlib fallback; [`examples/12_http_fastapi_server.py`](examples/12_http_fastapi_server.py)), and Agent developer guide at [`skills/quantfunc/SKILL.md`](skills/quantfunc/SKILL.md).
 - <details><summary><strong>Architecture (`L0 -> L4`), CLI Commands &amp; Runnable Examples</strong></summary>
@@ -439,6 +440,10 @@ Full network policy: [`docs/NETWORK.md`](docs/NETWORK.md) · SDK source: **Apach
 ## Recent Updates
 
 Full bilingual release history: [`CHANGELOG.md`](CHANGELOG.md).
+
+### SDK 0.1.7 · Engine 0.0.26
+
+- **One-Switch `refs_speedup` & Condition Selection (`0.1.7`):** Added `refs_speedup=True`, `ConditionSelectConfig`, `build_refs_speedup_config`, `resolve_refs_speedup_schedule`, and CLI `--refs-speedup` / `--split-step` (defaulting `<= 5`-step MiniMax-H3 two-stage to `split_step=1`) across MiniMax-H3, MiniMax-H3-Image, Qwen-Image-2.1, MOSS-Image, and `ServingPipeline` / HTTP serving; exported `set_load_progress_callback` / `has_load_progress_callback_api`; added scoped LoRAs, `rank > 512` support, and `ref2v_` filename-precedence LoRA trunk preflight aligned with `Engine 0.0.26` native 4-bit and quantized runtime enhancements.
 
 ### SDK 0.1.6 · Engine 0.0.25
 

@@ -753,7 +753,7 @@ def test_cli_doctor_vram_render_serve_and_examples(
     # (a) doctor --json
     assert cli.main(["doctor", "--json"]) == 0
     doc = json.loads(capsys.readouterr().out)
-    assert doc["sdk_version"] == "0.1.6"
+    assert doc["sdk_version"] == "0.1.7"
     assert doc["auth"]["status"] == "unconfigured"
     assert "minimax_h3_image" in doc["registered_models"]
     assert "moss_image" in doc["registered_models"]

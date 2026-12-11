@@ -28,6 +28,7 @@ from quantfunc.core.cond_select import (
     ConditionKeepPlan,
     ConditionSelectConfig,
     CondKeepEntry,
+    build_refs_speedup_config,
     pack_keep_mask_b64,
     unpack_keep_mask_b64,
 )
@@ -276,7 +277,7 @@ def _check_min_engine_version(
 
 _H3_LORA_TRUNK_RULES: tuple[LoRATrunkMismatchRule, ...] = (
     LoRATrunkMismatchRule(
-        lora_tokens=("ref2va", "ref2av", "transformer_ref"),
+        lora_tokens=("ref2va", "ref2av", "transformer_ref", "ref2v_"),
         exclude_lora_tokens=("fl2va", "fl2av", "fl2v_"),
         base_tokens=("fl2va", "fl2av"),
         exclude_base_tokens=("ref2va", "ref2av"),
@@ -284,7 +285,7 @@ _H3_LORA_TRUNK_RULES: tuple[LoRATrunkMismatchRule, ...] = (
     ),
     LoRATrunkMismatchRule(
         lora_tokens=("fl2va", "fl2av", "fl2v_"),
-        exclude_lora_tokens=("ref2va", "ref2av", "transformer_ref"),
+        exclude_lora_tokens=("ref2va", "ref2av", "transformer_ref", "ref2v_"),
         base_tokens=("ref2va", "ref2av"),
         exclude_base_tokens=("fl2va", "fl2av"),
         warning_detail="LoRA targets FL2VA trunk, but base transformer is Ref2VA; output quality may degrade.",
@@ -545,6 +546,7 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
     _is_quantfunc_transformer: bool = True
     _supports_gradient_checkpointing: bool = False
     _supports_condition_select: bool = False
+    _refs_speedup_adaptive_schedule: bool = False
     _no_split_modules: list[str] = []
 
     def __init__(
@@ -605,8 +607,11 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         self._cache_config: CacheConfig = CacheConfig()
         self._sol_config: SolConfig | None = None
         self._condition_select_config: ConditionSelectConfig | None = None
+        self._refs_speedup: bool = False
+        self._refs_speedup_stage_hint: tuple[int | None, bool] | None = None
         self._active_condition_keep_plan: ConditionKeepPlan | None = None
         self._active_ref_keep_masks: list[Any] | None = None
+        self._active_ref_pixels: list[Any] | None = None
         self._step_ref_select_cache: (
             tuple[Any, list[dict[str, Any] | None], dict[str, Any], tuple[Any, ...]] | None
         ) = None
@@ -684,12 +689,19 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         block_cache: float = 0.0,
         step_cache: float = 0.0,
         sol_config: SolConfig | str | None = None,
+        refs_speedup: bool = False,
         condition_select: ConditionSelectConfig | Mapping[str, Any] | None = None,
         loras: Sequence[Any] | None = None,
         default_steps: int | None = None,
         **kwargs: Any,
     ) -> QuantFuncBaseTransformer:
         """Load a QuantFunc transformer from a local file/dir, HuggingFace Hub, or ModelScope."""
+        if not isinstance(refs_speedup, bool):
+            raise ValueError(f"refs_speedup must be bool, got {refs_speedup!r}")
+        if refs_speedup and not cls._supports_condition_select:
+            raise UnsupportedError(
+                f"Model architecture '{cls.model_arch or cls.__name__}' does not support refs_speedup."
+            )
         arch = cls.model_arch or str(kwargs.pop("model_arch", "") or "")
         spec = None
         if arch:
@@ -835,6 +847,8 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
             model.set_cache(block_cache=block_cache, step_cache=step_cache)
         if sol_config is not None:
             model.set_sol(sol_config)
+        if refs_speedup:
+            model.set_refs_speedup(True)
         if condition_select is not None:
             model.set_condition_select(condition_select)
         if default_steps is not None:
@@ -1189,6 +1203,14 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         self.set_sol(config)
 
     @property
+    def refs_speedup(self) -> bool:
+        return self._refs_speedup
+
+    @refs_speedup.setter
+    def refs_speedup(self, enabled: bool) -> None:
+        self.set_refs_speedup(enabled)
+
+    @property
     def condition_select(self) -> ConditionSelectConfig | None:
         return self._condition_select_config
 
@@ -1204,6 +1226,135 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
     def active_loras(self) -> list[LoRAEntry]:
         return list(self._lora_manager.active_loras)
 
+    @staticmethod
+    def _coerce_condition_select_arg(
+        config: ConditionSelectConfig | Mapping[str, Any],
+    ) -> ConditionSelectConfig:
+        if isinstance(config, Mapping):
+            return ConditionSelectConfig.from_dict(config)
+        if isinstance(config, ConditionSelectConfig):
+            return config
+        raise TypeError(
+            "condition_select must be ConditionSelectConfig, mapping, or None, "
+            f"got {type(config).__name__}"
+        )
+
+    def set_refs_speedup(self, enabled: bool) -> bool:
+        """Enable or disable one-switch reference token speedup (fail-closed on unsupported architectures)."""
+        if not isinstance(enabled, bool):
+            raise ValueError(f"refs_speedup must be bool, got {enabled!r}")
+        if enabled and not self._supports_condition_select:
+            raise UnsupportedError(
+                f"Model architecture '{self.model_arch or type(self).__name__}' does not support refs_speedup."
+            )
+        self._refs_speedup = enabled
+        self._step_ref_select_cache = None
+        return enabled
+
+    @contextmanager
+    def refs_speedup_stage_context(
+        self,
+        num_steps: int | None,
+        *,
+        is_terminal_stage: bool = True,
+    ) -> Iterator[None]:
+        """Transiently scope stage step count and terminal-stage flag for adaptive ``refs_speedup`` schedules."""
+        if not isinstance(is_terminal_stage, bool):
+            raise ValueError(f"is_terminal_stage must be bool, got {is_terminal_stage!r}")
+        eff_steps: int | None = None
+        if num_steps is not None:
+            if isinstance(num_steps, bool) or not isinstance(num_steps, int) or num_steps < 0:
+                raise ValueError(f"num_steps must be a non-negative integer or None, got {num_steps!r}")
+            eff_steps = int(num_steps)
+        prev = self._refs_speedup_stage_hint
+        self._refs_speedup_stage_hint = (eff_steps, is_terminal_stage)
+        self._step_ref_select_cache = None
+        try:
+            yield
+        finally:
+            self._refs_speedup_stage_hint = prev
+            self._step_ref_select_cache = None
+
+    def _resolve_refs_speedup_step_context(self) -> tuple[int | None, bool, float | None]:
+        """Resolve ``(num_steps, is_terminal_stage, last_sigma)`` from active stage/session/schedule state."""
+        if self._refs_speedup_stage_hint is not None:
+            hint_steps, hint_term = self._refs_speedup_stage_hint
+            return hint_steps, hint_term, None
+
+        explicit_sess = getattr(self._session_tracker, "_explicit_session", None)
+        if explicit_sess is not None:
+            sess_steps = getattr(explicit_sess, "num_steps", None)
+            sess_sigmas = getattr(explicit_sess, "sigmas", None)
+            if sess_steps is not None:
+                n_steps = int(sess_steps)
+                last_sig = (
+                    float(sess_sigmas[-1])
+                    if (sess_sigmas is not None and len(sess_sigmas) == n_steps + 1)
+                    else None
+                )
+                return n_steps, True, last_sig
+            if sess_sigmas is not None and len(sess_sigmas) >= 2:
+                return len(sess_sigmas) - 1, True, float(sess_sigmas[-1])
+
+        if self._staged_schedule is not None:
+            n_steps = int(self._staged_schedule.num_steps)
+            sigmas = self._staged_schedule.sigmas
+            last_sig = (
+                float(sigmas[-1])
+                if (sigmas is not None and len(sigmas) == n_steps + 1)
+                else None
+            )
+            return n_steps, True, last_sig
+
+        if self._sol_sigmas is not None and len(self._sol_sigmas) >= 2:
+            return len(self._sol_sigmas) - 1, True, float(self._sol_sigmas[-1])
+
+        if self._default_steps != DEFAULT_AUTO_SESSION_MAX_STEPS:
+            return int(self._default_steps), True, None
+
+        return None, True, None
+
+    def _resolve_effective_condition_select(
+        self,
+        explicit_override: ConditionSelectConfig | Mapping[str, Any] | None = None,
+        *,
+        num_steps: int | None = None,
+        is_terminal_stage: bool | None = None,
+        last_sigma: float | None = None,
+    ) -> tuple[ConditionSelectConfig | None, bool]:
+        """Resolve ``(effective_config, is_auto_from_refs_speedup)`` honoring strict precedence."""
+        if explicit_override is not None:
+            parsed = self._coerce_condition_select_arg(explicit_override)
+            if parsed.enabled and not self._supports_condition_select:
+                raise UnsupportedError(
+                    f"Model architecture '{self.model_arch or type(self).__name__}' does not support condition selection."
+                )
+            return parsed, False
+        if self._condition_select_config is not None:
+            return self._condition_select_config, False
+        if self._refs_speedup and self._supports_condition_select:
+            if self._refs_speedup_adaptive_schedule:
+                ctx_steps, ctx_term, ctx_last_sigma = self._resolve_refs_speedup_step_context()
+                eff_steps = ctx_steps if num_steps is None else num_steps
+                eff_term = ctx_term if is_terminal_stage is None else is_terminal_stage
+                eff_last_sigma = ctx_last_sigma if last_sigma is None else last_sigma
+                return (
+                    build_refs_speedup_config(
+                        adaptive_schedule=True,
+                        num_steps=eff_steps,
+                        is_terminal_stage=eff_term,
+                        last_sigma=eff_last_sigma,
+                    ),
+                    True,
+                )
+            return build_refs_speedup_config(adaptive_schedule=False), True
+        return None, False
+
+    def effective_condition_select(self) -> ConditionSelectConfig | None:
+        """Return the active resolved ``ConditionSelectConfig`` under current precedence and step context."""
+        cfg, _ = self._resolve_effective_condition_select()
+        return cfg
+
     def set_condition_select(
         self,
         config: ConditionSelectConfig | Mapping[str, Any] | None,
@@ -1214,15 +1365,7 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
             self._active_condition_keep_plan = None
             self._step_ref_select_cache = None
             return None
-        if isinstance(config, Mapping):
-            parsed = ConditionSelectConfig.from_dict(config)
-        elif isinstance(config, ConditionSelectConfig):
-            parsed = config
-        else:
-            raise TypeError(
-                "condition_select must be ConditionSelectConfig, mapping, or None, "
-                f"got {type(config).__name__}"
-            )
+        parsed = self._coerce_condition_select_arg(config)
         if parsed.enabled and not self._supports_condition_select:
             raise UnsupportedError(
                 f"Model architecture '{self.model_arch or type(self).__name__}' does not support condition selection."
@@ -1268,11 +1411,41 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         self._active_ref_keep_masks = list(masks)
         self._step_ref_select_cache = None
 
-    def _active_cond_select_schedule_wire(self, plan: ConditionKeepPlan | None = None) -> dict[str, Any] | None:
+    def set_ref_pixels(self, pixels: Sequence[Any] | None) -> None:
+        """Bind transient per-request reference pixels for step-reference models (cleared by ``reset_request_state()``)."""
+        if pixels is None:
+            self._active_ref_pixels = None
+            self._step_ref_select_cache = None
+            return
+        if not self._supports_condition_select:
+            raise UnsupportedError(
+                f"Model architecture '{self.model_arch or type(self).__name__}' does not support condition selection."
+            )
+        if isinstance(pixels, str | bytes | bytearray) or not isinstance(pixels, Sequence):
+            raise ValueError(
+                f"ref_pixels must be a sequence or None, got {type(pixels).__name__}"
+            )
+        self._active_ref_pixels = list(pixels)
+        self._step_ref_select_cache = None
+
+    def _active_cond_select_schedule_wire(
+        self,
+        plan: ConditionKeepPlan | None = None,
+        *,
+        condition_select: ConditionSelectConfig | Mapping[str, Any] | None = None,
+        num_steps: int | None = None,
+        is_terminal_stage: bool | None = None,
+        last_sigma: float | None = None,
+    ) -> dict[str, Any] | None:
         eff_plan = plan if plan is not None else self._active_condition_keep_plan
         if eff_plan is not None:
             return eff_plan.schedule.to_wire_dict()
-        cfg = self._condition_select_config
+        cfg, _ = self._resolve_effective_condition_select(
+            condition_select,
+            num_steps=num_steps,
+            is_terminal_stage=is_terminal_stage,
+            last_sigma=last_sigma,
+        )
         if cfg is not None and cfg.enabled:
             return cfg.resolved_schedule.to_wire_dict()
         return None
@@ -1284,11 +1457,13 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         ref_keep_masks: Sequence[Any] | None = None,
         ref_pixels: Sequence[Any] | None = None,
         condition_keep_plan: ConditionKeepPlan | None = None,
+        condition_select: ConditionSelectConfig | Mapping[str, Any] | None = None,
     ) -> tuple[list[dict[str, Any] | None] | None, dict[str, Any] | None]:
         """Resolve validated ``(step_ref_keep_masks, cond_select_schedule)`` for step-reference models."""
         eff_plan = condition_keep_plan if condition_keep_plan is not None else self._active_condition_keep_plan
         eff_masks = ref_keep_masks if ref_keep_masks is not None else self._active_ref_keep_masks
-        cfg = self._condition_select_config
+        eff_pixels = ref_pixels if ref_pixels is not None else self._active_ref_pixels
+        cfg, _ = self._resolve_effective_condition_select(condition_select)
         num_refs = len(refs)
 
         if num_refs == 0:
@@ -1358,18 +1533,18 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
                     wire_slots_out.append({"orig_tokens": expected_tok, "keep_mask_b64": b64})
             if not any_active:
                 return None, None
-            sched = self._active_cond_select_schedule_wire()
+            sched = self._active_cond_select_schedule_wire(condition_select=condition_select)
             if sched is None:
                 sched = {"mode": "static", "dense_tail_steps": 0}
             return wire_slots_out, sched
 
         if cfg is not None and cfg.enabled:
-            if ref_pixels is not None:
-                if len(ref_pixels) != num_refs:
+            if eff_pixels is not None:
+                if len(eff_pixels) != num_refs:
                     raise ValueError(
-                        f"ref_pixels length ({len(ref_pixels)}) must match ref_latents count ({num_refs})"
+                        f"ref_pixels length ({len(eff_pixels)}) must match ref_latents count ({num_refs})"
                     )
-                strong_refs = tuple(ref_pixels)
+                strong_refs = tuple(eff_pixels)
                 px_fps = _step_ref_pixel_fingerprints(strong_refs) if cfg.custom_masks is None else None
                 cache_key: tuple[Any, ...] | None = None
                 if px_fps is not None:
@@ -1622,6 +1797,8 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         self._active_cache_context = None
         self._active_condition_keep_plan = None
         self._active_ref_keep_masks = None
+        self._active_ref_pixels = None
+        self._refs_speedup_stage_hint = None
         self._step_ref_select_cache = None
         self._release_scratch()
 
@@ -1642,6 +1819,8 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
 
     def unload_vram(self, bytes_requested: int = QF_UINT64_MAX) -> int:
         """Unload up to bytes_requested of engine GPU memory."""
+        self._active_ref_pixels = None
+        self._refs_speedup_stage_hint = None
         self._step_ref_select_cache = None
         self._release_scratch()
         if self._handle is None:
@@ -1669,6 +1848,8 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         """Close any active session, free scratch buffers, and destroy the engine handle."""
         if self._closed:
             return
+        self._active_ref_pixels = None
+        self._refs_speedup_stage_hint = None
         self._step_ref_select_cache = None
         self._release_scratch()
         try:

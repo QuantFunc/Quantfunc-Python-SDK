@@ -11,7 +11,7 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
-__version__ = "0.1.6"
+__version__ = "0.1.7"
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # L0: quantfunc.native
@@ -38,6 +38,8 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "set_log_level": ("quantfunc.native.loader", "set_log_level"),
     "get_log_level": ("quantfunc.native.loader", "get_log_level"),
     "query_device_caps": ("quantfunc.native.loader", "query_device_caps"),
+    "has_load_progress_callback_api": ("quantfunc.native.loader", "has_load_progress_callback_api"),
+    "set_load_progress_callback": ("quantfunc.native.loader", "set_load_progress_callback"),
     "QFEngineHandle": ("quantfunc.native.handle", "QFEngineHandle"),
     # L1: quantfunc.core
     "SPARSE_PROFILES": ("quantfunc.core.sol", "SPARSE_PROFILES"),
@@ -63,6 +65,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "UNSET": ("quantfunc.core.overrides", "UNSET"),
     "RuntimeOverrides": ("quantfunc.core.overrides", "RuntimeOverrides"),
     "NATIVE_MB_ALGO_VERSION": ("quantfunc.core.cond_select", "NATIVE_MB_ALGO_VERSION"),
+    "DEFAULT_REFS_SPEEDUP_TAU_M": ("quantfunc.core.cond_select", "DEFAULT_REFS_SPEEDUP_TAU_M"),
+    "DEFAULT_REFS_SPEEDUP_TAU_R": ("quantfunc.core.cond_select", "DEFAULT_REFS_SPEEDUP_TAU_R"),
+    "resolve_refs_speedup_schedule": ("quantfunc.core.cond_select", "resolve_refs_speedup_schedule"),
+    "build_refs_speedup_config": ("quantfunc.core.cond_select", "build_refs_speedup_config"),
     "ConditionSelectionSchedule": ("quantfunc.core.cond_select", "ConditionSelectionSchedule"),
     "ConditionSelectConfig": ("quantfunc.core.cond_select", "ConditionSelectConfig"),
     "CondKeepEntry": ("quantfunc.core.cond_select", "CondKeepEntry"),

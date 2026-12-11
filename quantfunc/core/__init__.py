@@ -17,20 +17,25 @@ from .checkpoint import (
     sniff_safetensors_header,
 )
 from .cond_select import (
+    DEFAULT_REFS_SPEEDUP_TAU_M,
+    DEFAULT_REFS_SPEEDUP_TAU_R,
     MAX_COND_KEEP_TOKENS,
     MAX_DENSE_TAIL_STEPS,
     MAX_STEP_REF_MASK_TOKENS,
     MAX_TEXT_KEEP_TOKENS,
     NATIVE_MB_ALGO_VERSION,
+    TERMINAL_SIGMA_EPS,
     ConditionKeepPlan,
     ConditionMaskProvider,
     ConditionSelectConfig,
     ConditionSelectionSchedule,
     CondKeepEntry,
+    build_refs_speedup_config,
     compute_cond_plan_hash,
     pack_keep_mask_b64,
     project_contiguous_ranges,
     rescale_thresholds,
+    resolve_refs_speedup_schedule,
     unpack_keep_mask_b64,
 )
 from .config import (
@@ -149,6 +154,9 @@ __all__ = [
     "RuntimeOverrides",
     # selection
     "NATIVE_MB_ALGO_VERSION",
+    "DEFAULT_REFS_SPEEDUP_TAU_M",
+    "DEFAULT_REFS_SPEEDUP_TAU_R",
+    "TERMINAL_SIGMA_EPS",
     "MAX_COND_KEEP_TOKENS",
     "MAX_TEXT_KEEP_TOKENS",
     "MAX_STEP_REF_MASK_TOKENS",
@@ -163,6 +171,8 @@ __all__ = [
     "rescale_thresholds",
     "project_contiguous_ranges",
     "compute_cond_plan_hash",
+    "resolve_refs_speedup_schedule",
+    "build_refs_speedup_config",
     # cond_select_providers (lazy PEP 562)
     "cond_select_providers",
     "NativeMacroblockProvider",

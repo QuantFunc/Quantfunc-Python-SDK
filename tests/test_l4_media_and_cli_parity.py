@@ -1626,3 +1626,436 @@ def test_h3_examples_cli_flags_and_default_lcm() -> None:
 
     q_trans = _load_example("qwen_image21_transparent.py")
     assert q_trans.parse_args(["--transformer", "t.safetensors"]).steps == 25
+
+
+def test_cli_render_refs_speedup_and_split_step(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """U15 + M5: CLI render/serve --refs-speedup, _bind_h3_conditions pixel order, qwen set_ref_pixels, and --split-step."""
+    from PIL import Image
+
+    from quantfunc import cli
+    from quantfunc.pipelines import minimax_h3 as h3_pipe_mod
+    from quantfunc.sampling import runner as runner_mod
+
+    # Create deterministic input reference images with distinct colors to verify exact user ordering
+    img_a = tmp_path / "ref_a.png"
+    img_b = tmp_path / "ref_b.png"
+    img_last = tmp_path / "last.png"
+    Image.new("RGB", (64, 64), (255, 0, 0)).save(img_a)
+    Image.new("RGB", (64, 64), (0, 255, 0)).save(img_b)
+    Image.new("RGB", (64, 64), (0, 0, 255)).save(img_last)
+
+    # (a) render --refs-speedup rejected eagerly on krea2 and ltx25 (rc=1, loader never called)
+    loader_calls: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(
+        cli,
+        "_load_cli_pipeline",
+        lambda arch, **kw: (loader_calls.append((arch, dict(kw))), None)[1],
+    )
+    for bad_model in ("krea2", "ltx25"):
+        rc = cli.main(
+            ["render", "--model", bad_model, "--model-id", "dummy", "--prompt", "test", "--refs-speedup"]
+        )
+        assert rc == 1
+        assert "--refs-speedup is only supported for" in capsys.readouterr().err
+        assert loader_calls == []
+
+    # (b) serve --refs-speedup rejected eagerly on krea2/ltx25 and forwarded on all 4 supported models
+    for bad_model in ("krea2", "ltx25"):
+        rc = cli.main(["serve", "--model", bad_model, "--model-id", "dummy", "--refs-speedup"])
+        assert rc == 1
+        assert "--refs-speedup is only supported for" in capsys.readouterr().err
+        assert loader_calls == []
+
+    from quantfunc.pipelines import serving as serving_mod
+
+    class _DummyServeXfm:
+        _is_quantfunc_transformer = True
+        model_arch = "mock"
+        refs_speedup = True
+
+    class _DummyServePipe:
+        def __init__(self) -> None:
+            self.transformer = _DummyServeXfm()
+
+    monkeypatch.setattr(
+        cli,
+        "_load_cli_pipeline",
+        lambda arch, **kw: (loader_calls.append((arch, dict(kw))), _DummyServePipe())[1],
+    )
+    monkeypatch.setattr(serving_mod, "ServingPipeline", lambda pipe, **kw: SimpleNamespace(pipe=pipe, kw=kw))
+    parser = cli.build_parser()
+    for ok_model in ("minimax_h3", "minimax_h3_image", "moss_image", "qwenimage21"):
+        loader_calls.clear()
+        parsed_serve = parser.parse_args(["serve", "--model", ok_model, "--model-id", "dummy", "--refs-speedup"])
+        arch_out, _srv = cli._build_serving_pipeline_from_args(parsed_serve)
+        assert arch_out == ok_model
+        assert len(loader_calls) == 1 and loader_calls[0][0] == ok_model
+        assert loader_calls[0][1].get("refs_speedup") is True
+
+    # (a2) render --refs-speedup forwards refs_speedup=True on all 4 supported models
+    class _StubImgPipe:
+        def __init__(self, *, refs_speedup: bool = False) -> None:
+            self.pixel_events: list[Any] = []
+            outer = self
+
+            class _StubXfm:
+                _is_quantfunc_transformer = True
+
+                def __init__(self) -> None:
+                    self.refs_speedup = refs_speedup
+
+                def set_ref_pixels(self, px: Any) -> None:
+                    outer.pixel_events.append(px)
+
+            self.transformer = _StubXfm()
+
+        def __call__(self, **kw: Any) -> Any:
+            self.last_call = dict(kw)
+            return SimpleNamespace(images=[Image.new("RGB", (16, 16), (10, 20, 30))])
+
+    qwen_pipes: list[_StubImgPipe] = []
+    for img_model in ("minimax_h3_image", "moss_image", "qwenimage21"):
+        loader_calls.clear()
+        out_png = tmp_path / f"{img_model}.png"
+
+        def _make_img_pipe(arch: str, **kw: Any) -> Any:
+            loader_calls.append((arch, dict(kw)))
+            p = _StubImgPipe(refs_speedup=bool(kw.get("refs_speedup", False)))
+            if arch == "qwenimage21":
+                qwen_pipes.append(p)
+            return p
+
+        monkeypatch.setattr(cli, "_load_cli_pipeline", _make_img_pipe)
+        argv = [
+            "render",
+            "--model",
+            img_model,
+            "--model-id",
+            "dummy",
+            "--prompt",
+            "test",
+            "--refs-speedup",
+            "--output",
+            str(out_png),
+        ]
+        if img_model == "qwenimage21":
+            argv.extend(["--ref-image", str(img_a), "--ref-image", str(img_b)])
+        assert cli.main(argv) == 0
+        assert len(loader_calls) == 1 and loader_calls[0][1].get("refs_speedup") is True
+        assert out_png.is_file()
+
+    # (d) qwenimage21 bound set_ref_pixels in exact user order (red, green) and cleared to None in finally
+    assert len(qwen_pipes) == 1
+    assert len(qwen_pipes[0].pixel_events) == 2
+    bound_px = qwen_pipes[0].pixel_events[0]
+    assert isinstance(bound_px, list) and len(bound_px) == 2
+    assert tuple(bound_px[0].shape) == (1, 3, 64, 64)
+    assert float(bound_px[0][0, 0].mean().item()) > 0.9 and float(bound_px[0][0, 1].mean().item()) < 0.1
+    assert float(bound_px[1][0, 1].mean().item()) > 0.9 and float(bound_px[1][0, 0].mean().item()) < 0.1
+    assert qwen_pipes[0].pixel_events[1] is None
+
+    # (c) & (e) minimax_h3 _bind_h3_conditions pixel ordering (keyframes & refs, Stage 1 & Stage 2) + split_step defaults
+    monkeypatch.setattr(
+        h3_pipe_mod,
+        "encode_h3_image_latent",
+        lambda pipe, path, w, h: torch.zeros((1, 24, 1, max(2, h // 16), max(2, w // 16))),
+    )
+    from quantfunc.pipelines import media as media_mod
+
+    monkeypatch.setattr(media_mod, "export_av_mp4", lambda *a, **kw: Path(kw.get("output_path", "out.mp4")))
+
+    captured_stage_calls: list[dict[str, Any]] = []
+    captured_av_bindings: list[dict[str, Any]] = []
+
+    def _fake_make_stages(**kw: Any) -> list[Any]:
+        captured_stage_calls.append(dict(kw))
+        return [
+            SimpleNamespace(name="base", width=kw["width"], height=kw["height"]),
+            SimpleNamespace(
+                name="refine",
+                width=int(round(kw["width"] * kw["scale_by"])),
+                height=int(round(kw["height"] * kw["scale_by"])),
+                conditioning_callback=kw["stage2_conditioning_builder"],
+            ),
+        ]
+
+    monkeypatch.setattr(h3_pipe_mod, "make_minimax_h3_two_stage_stages", _fake_make_stages)
+
+    class _FakeRunner:
+        def __init__(self, stages: list[Any]) -> None:
+            self.stages = stages
+
+        def run(self, pipe: Any, **kw: Any) -> Any:
+            s2 = self.stages[1]
+            s2.conditioning_callback(pipe, s2, None, dict(kw))
+            return SimpleNamespace(frames=[Image.new("RGB", (32, 32))], audio=None)
+
+    monkeypatch.setattr(runner_mod, "MultiStageRunner", _FakeRunner)
+
+    class _H3StubXfm:
+        _is_quantfunc_transformer = True
+
+        def __init__(self, refs_speedup: bool) -> None:
+            self.refs_speedup = refs_speedup
+
+        def set_av_conditions(self, *, keyframes: Any = None, refs: Any = None) -> None:
+            captured_av_bindings.append({"keyframes": keyframes, "refs": refs})
+
+    def _load_h3_stub(arch: str, **kw: Any) -> Any:
+        loader_calls.append((arch, dict(kw)))
+        return SimpleNamespace(transformer=_H3StubXfm(bool(kw.get("refs_speedup", False))))
+
+    monkeypatch.setattr(cli, "_load_cli_pipeline", _load_h3_stub)
+
+    # Multi-ref with --refs-speedup & --steps 4 -> split_step=1, Stage 1 & Stage 2 attach ordered [1,3,H,W] pixels
+    captured_stage_calls.clear()
+    captured_av_bindings.clear()
+    loader_calls.clear()
+    rc = cli.main(
+        [
+            "render",
+            "--model",
+            "minimax_h3",
+            "--model-id",
+            "dummy",
+            "--prompt",
+            "ref test",
+            "--width",
+            "64",
+            "--height",
+            "64",
+            "--two-stage",
+            "--steps",
+            "4",
+            "--refs-speedup",
+            "--ref-image",
+            str(img_a),
+            "--ref-image",
+            str(img_b),
+            "--output",
+            str(tmp_path / "h3_ref.mp4"),
+        ]
+    )
+    assert rc == 0
+    assert loader_calls[0][1].get("refs_speedup") is True
+    assert captured_stage_calls[-1]["split_step"] == 1
+    assert len(captured_av_bindings) == 2  # Stage 1 + Stage 2
+    for stage_idx, exp_sz in ((0, (64, 64)), (1, (96, 96))):
+        refs_bound = captured_av_bindings[stage_idx]["refs"]
+        assert len(refs_bound) == 2
+        assert tuple(refs_bound[0]["pixels"].shape) == (1, 3, exp_sz[1], exp_sz[0])
+        assert tuple(refs_bound[1]["pixels"].shape) == (1, 3, exp_sz[1], exp_sz[0])
+        # Exact user order preserved: red then green
+        assert float(refs_bound[0]["pixels"][0, 0].mean().item()) > 0.9
+        assert float(refs_bound[1]["pixels"][0, 1].mean().item()) > 0.9
+
+    # Keyframes (--first-frame + --last-frame) with --refs-speedup attaches pixels; without --refs-speedup omits pixels
+    captured_av_bindings.clear()
+    rc = cli.main(
+        [
+            "render",
+            "--model",
+            "minimax_h3",
+            "--model-id",
+            "dummy",
+            "--prompt",
+            "kf test",
+            "--width",
+            "64",
+            "--height",
+            "64",
+            "--two-stage",
+            "--steps",
+            "4",
+            "--refs-speedup",
+            "--first-frame",
+            str(img_a),
+            "--last-frame",
+            str(img_last),
+            "--output",
+            str(tmp_path / "h3_kf_on.mp4"),
+        ]
+    )
+    assert rc == 0
+    kfs_on = captured_av_bindings[0]["keyframes"]
+    assert len(kfs_on) == 2 and "pixels" in kfs_on[0] and "pixels" in kfs_on[1]
+    assert float(kfs_on[0]["pixels"][0, 0].mean().item()) > 0.9
+    assert float(kfs_on[1]["pixels"][0, 2].mean().item()) > 0.9
+
+    captured_av_bindings.clear()
+    rc = cli.main(
+        [
+            "render",
+            "--model",
+            "minimax_h3",
+            "--model-id",
+            "dummy",
+            "--prompt",
+            "kf off",
+            "--width",
+            "64",
+            "--height",
+            "64",
+            "--two-stage",
+            "--steps",
+            "4",
+            "--first-frame",
+            str(img_a),
+            "--output",
+            str(tmp_path / "h3_kf_off.mp4"),
+        ]
+    )
+    assert rc == 0
+    assert "pixels" not in captured_av_bindings[0]["keyframes"][0]
+
+    # (e) split_step defaults across steps=4,5,6,8,20 and explicit --split-step 2 --steps 4
+    for steps_in, override_in, expected_split in (
+        (4, None, 1),
+        (5, None, 1),
+        (6, None, 3),
+        (8, None, 3),
+        (20, None, 12),
+        (4, 2, 2),
+    ):
+        assert cli._resolve_h3_two_stage_split_step(steps_in, override_in) == expected_split
+        captured_stage_calls.clear()
+        argv = [
+            "render",
+            "--model",
+            "minimax_h3",
+            "--model-id",
+            "dummy",
+            "--prompt",
+            "split test",
+            "--width",
+            "64",
+            "--height",
+            "64",
+            "--two-stage",
+            "--steps",
+            str(steps_in),
+            "--output",
+            str(tmp_path / f"split_{steps_in}_{override_in}.mp4"),
+        ]
+        if override_in is not None:
+            argv.extend(["--split-step", str(override_in)])
+        assert cli.main(argv) == 0
+        assert captured_stage_calls[-1]["split_step"] == expected_split
+
+    # (f) Invalid --split-step cases fail closed (rc=1) before loading weights
+    loader_calls.clear()
+    for bad_argv in (
+        ["render", "--model", "minimax_h3", "--model-id", "dummy", "--prompt", "t", "--two-stage", "--steps", "4", "--split-step", "0"],
+        ["render", "--model", "minimax_h3", "--model-id", "dummy", "--prompt", "t", "--two-stage", "--steps", "4", "--split-step", "4"],
+        ["render", "--model", "krea2", "--model-id", "dummy", "--prompt", "t", "--two-stage", "--split-step", "1"],
+        ["render", "--model", "minimax_h3", "--model-id", "dummy", "--prompt", "t", "--steps", "4", "--split-step", "1"],
+    ):
+        assert cli.main(bad_argv) == 1
+        assert "--split-step" in capsys.readouterr().err
+        assert loader_calls == []
+
+    # Mutation M5: reverting 4-step split_step formula to old `3 if total_steps <= 10` breaks 4-step CLI render -> RED
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            cli,
+            "_resolve_h3_two_stage_split_step",
+            lambda total_steps, split_step=None: 3 if total_steps <= 10 else max(1, (total_steps * 3) // 5),
+        )
+        captured_stage_calls.clear()
+        assert (
+            cli.main(
+                [
+                    "render",
+                    "--model",
+                    "minimax_h3",
+                    "--model-id",
+                    "dummy",
+                    "--prompt",
+                    "m5",
+                    "--width",
+                    "64",
+                    "--height",
+                    "64",
+                    "--two-stage",
+                    "--steps",
+                    "4",
+                    "--output",
+                    str(tmp_path / "split_m5.mp4"),
+                ]
+            )
+            == 0
+        )
+        assert captured_stage_calls[-1]["split_step"] == 3
+        with pytest.raises(AssertionError):
+            assert captured_stage_calls[-1]["split_step"] == 1
+
+
+def test_cli_refs_speedup_direct_loader_and_helper_branches(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Direct coverage for cli._load_cli_pipeline forwarding and CLI refs_speedup / split_step helpers."""
+    import quantfunc.pipelines.minimax_h3 as h3_pipe_mod
+    import quantfunc.pipelines.minimax_h3_image as h3i_pipe_mod
+    import quantfunc.pipelines.moss_image as moss_pipe_mod
+    import quantfunc.pipelines.qwenimage21 as qwen_pipe_mod
+    from quantfunc.core.cond_select import ConditionSelectConfig
+
+    # (1) Direct _load_cli_pipeline forwarding refs_speedup=True to all 4 supported loaders
+    seen_loader_kw: dict[str, dict[str, Any]] = {}
+
+    def _capture(name: str) -> Any:
+        def _fn(model_id: str, **kw: Any) -> Any:
+            seen_loader_kw[name] = dict(kw)
+            return SimpleNamespace(transformer=SimpleNamespace(), model_id=model_id)
+
+        return _fn
+
+    monkeypatch.setattr(h3_pipe_mod, "load_minimax_h3_pipeline", _capture("minimax_h3"))
+    monkeypatch.setattr(h3i_pipe_mod, "load_minimax_h3_image_pipeline", _capture("minimax_h3_image"))
+    monkeypatch.setattr(moss_pipe_mod, "load_moss_image_pipeline", _capture("moss_image"))
+    monkeypatch.setattr(qwen_pipe_mod, "load_qwenimage21_pipeline", _capture("qwenimage21"))
+
+    for arch in ("minimax_h3", "minimax_h3_image", "moss_image", "qwenimage21"):
+        cli._load_cli_pipeline(
+            arch,
+            model_id="dummy/model",
+            transformer_path=None,
+            connectors_path=None,
+            attention_backend="auto",
+            offload="none",
+            dtype_name="float32",
+            sampler="keep",
+            sol_profile=None,
+            refs_speedup=True,
+        )
+        assert seen_loader_kw[arch].get("refs_speedup") is True
+
+    # (2) _resolve_h3_two_stage_split_step negative guards (total_steps < 2 / bool, split_step_override non-int/bool)
+    for bad_total in (1, 0, -2, True, "4"):
+        with pytest.raises(ValueError, match="total steps >= 2"):
+            cli._resolve_h3_two_stage_split_step(bad_total)  # type: ignore[arg-type]
+    for bad_split in (True, "2", 1.5):
+        with pytest.raises(ValueError, match="positive integer"):
+            cli._resolve_h3_two_stage_split_step(4, bad_split)  # type: ignore[arg-type]
+
+    # (3) _is_cond_select_active_for_cli: effective_condition_select(), condition_select, refs_speedup, None
+    assert cli._is_cond_select_active_for_cli(
+        SimpleNamespace(effective_condition_select=lambda: ConditionSelectConfig(enabled=True)), False
+    ) is True
+    assert cli._is_cond_select_active_for_cli(
+        SimpleNamespace(effective_condition_select=lambda: ConditionSelectConfig(enabled=False)), True
+    ) is False
+    assert cli._is_cond_select_active_for_cli(
+        SimpleNamespace(condition_select=ConditionSelectConfig(enabled=True)), False
+    ) is True
+    assert cli._is_cond_select_active_for_cli(
+        SimpleNamespace(condition_select=ConditionSelectConfig(enabled=False)), True
+    ) is False
+    assert cli._is_cond_select_active_for_cli(SimpleNamespace(refs_speedup=True), False) is True
+    assert cli._is_cond_select_active_for_cli(None, True) is True
+
+    # (4) _validate_cli_model_options non-bool refs_speedup rejection
+    with pytest.raises(ValueError, match="--refs-speedup must be bool"):
+        cli._validate_cli_model_options("minimax_h3", refs_speedup=1)  # type: ignore[arg-type]

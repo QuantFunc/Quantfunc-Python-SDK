@@ -20,10 +20,12 @@ from quantfunc.accelerate.hooks import (
 )
 from quantfunc.accelerate.serving import (
     _acquire_lock,
+    _merge_refs_speedup_override,
     _merge_sampler_override,
     _resolve_active_scheduler,
     _validate_av_conditions,
     _validate_busy_timeout,
+    _validate_refs_speedup,
     _validate_sampler,
     get_pipeline_lock,
     request_scope,
@@ -135,6 +137,7 @@ class ServingPipeline:
         strict_lora_registry: bool | None = None,
         default_loras: Sequence[Any] | None = None,
         sticky_loras: bool = True,
+        refs_speedup: bool | None = None,
         busy_timeout: float | None = None,
         attach_hooks: bool = True,
         primary_scheduler: Any | None = None,
@@ -147,6 +150,8 @@ class ServingPipeline:
         self._busy_timeout: float | None = _validate_busy_timeout(busy_timeout)
         if strict_lora_registry is not None and not isinstance(strict_lora_registry, bool):
             raise ValueError(f"strict_lora_registry must be bool or None, got {strict_lora_registry!r}")
+        if refs_speedup is not None and not isinstance(refs_speedup, bool):
+            raise ValueError(f"refs_speedup must be bool or None, got {refs_speedup!r}")
 
         self._lora_registry: dict[str, str] | None = _validate_lora_registry(lora_registry)
         self._allowed_lora_roots: tuple[str, ...] | None = _validate_allowed_lora_roots(allowed_lora_roots)
@@ -197,6 +202,24 @@ class ServingPipeline:
                         f"Transformer {type(transformer).__name__} does not implement configure_lora_policy() "
                         "to enforce ServingPipeline LoRA security policy."
                     )
+
+        if refs_speedup is not None:
+            applied_rs: list[tuple[Any, bool]] = []
+            try:
+                for transformer in transformers:
+                    prev_rs = bool(getattr(transformer, "refs_speedup", False))
+                    if callable(getattr(transformer, "set_refs_speedup", None)):
+                        transformer.set_refs_speedup(refs_speedup)
+                    else:
+                        transformer.refs_speedup = refs_speedup
+                    applied_rs.append((transformer, prev_rs))
+            except BaseException:
+                for prev_xfm, old_val in reversed(applied_rs):
+                    if callable(getattr(prev_xfm, "set_refs_speedup", None)):
+                        prev_xfm.set_refs_speedup(old_val)
+                    else:
+                        prev_xfm.refs_speedup = old_val
+                raise
 
         self._pipe = pipe
         self._lock = lock if lock is not None else get_pipeline_lock(pipe)
@@ -261,6 +284,7 @@ class ServingPipeline:
         *,
         overrides: RuntimeOverrides | Mapping[str, Any] | None = None,
         sampler: str | None = None,
+        refs_speedup: bool | Any = UNSET,
         stages: MultiStageRunner | Sequence[StageSpec] | None = None,
         return_all_stages: bool = False,
         ref_audio: Any = UNSET,
@@ -295,6 +319,8 @@ class ServingPipeline:
         parsed_overrides = RuntimeOverrides.from_any(overrides)
         eff_sampler = _validate_sampler(sampler)
         parsed_overrides = _merge_sampler_override(parsed_overrides, eff_sampler)
+        eff_refs_speedup = _validate_refs_speedup(refs_speedup)
+        parsed_overrides = _merge_refs_speedup_override(parsed_overrides, eff_refs_speedup)
         _validate_av_conditions(av_conditions)
 
         call_kwargs: dict[str, Any] = dict(pipe_kwargs)
@@ -357,6 +383,7 @@ class ServingPipeline:
         *,
         overrides: RuntimeOverrides | Mapping[str, Any] | None = None,
         sampler: str | None = None,
+        refs_speedup: bool | Any = UNSET,
         stages: MultiStageRunner | Sequence[StageSpec] | None = None,
         return_all_stages: bool = False,
         ref_audio: Any = UNSET,
@@ -372,6 +399,7 @@ class ServingPipeline:
             prompt,
             overrides=overrides,
             sampler=sampler,
+            refs_speedup=refs_speedup,
             stages=stages,
             return_all_stages=return_all_stages,
             ref_audio=ref_audio,
@@ -420,6 +448,7 @@ class ServingPipeline:
                         "step_cache": float(step_c) if step_c is not None else 0.0,
                         "attention_backend": str(getattr(transformer, "attention_backend", "auto") or "auto"),
                         "sol_enabled": bool(sol_cfg is not None and getattr(sol_cfg, "enabled", False)),
+                        "refs_speedup": bool(getattr(transformer, "refs_speedup", False)),
                         "active_loras": safe_loras,
                     }
                 )

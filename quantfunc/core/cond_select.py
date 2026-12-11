@@ -14,6 +14,12 @@ from typing import Any, Literal, Protocol, runtime_checkable
 
 NATIVE_MB_ALGO_VERSION: int = 1
 
+DEFAULT_REFS_SPEEDUP_TAU_M: float = 5.0
+DEFAULT_REFS_SPEEDUP_TAU_R: float = 1.5
+TERMINAL_SIGMA_EPS: float = 1e-6
+_ADAPTIVE_TAIL2_MIN_STEPS: int = 6
+_ADAPTIVE_TAIL1_MIN_STEPS: int = 2
+
 MAX_COND_KEEP_TOKENS: int = 262144
 MAX_TEXT_KEEP_TOKENS: int = 65536
 MAX_STEP_REF_MASK_TOKENS: int = 65536
@@ -645,6 +651,77 @@ class ConditionSelectConfig:
         return cls(**dict(data))
 
 
+def resolve_refs_speedup_schedule(
+    num_steps: int | None = None,
+    *,
+    is_terminal_stage: bool = True,
+    last_sigma: float | None = None,
+) -> ConditionSelectionSchedule:
+    """Resolve the adaptive step schedule for one-switch ``refs_speedup`` mode.
+
+    Mapping:
+    - Non-terminal stage (``is_terminal_stage=False`` or ``last_sigma > TERMINAL_SIGMA_EPS``):
+      ``ConditionSelectionSchedule(mode="static", dense_tail_steps=0)``.
+    - Terminal stage with unknown ``num_steps is None`` or ``num_steps >= 6``:
+      ``ConditionSelectionSchedule(mode="prefix_sparse_tail_full", dense_tail_steps=2)``.
+    - Terminal stage with ``2 <= num_steps <= 5``:
+      ``ConditionSelectionSchedule(mode="prefix_sparse_tail_full", dense_tail_steps=1)``.
+    - Terminal stage with ``num_steps in (0, 1)``:
+      ``ConditionSelectionSchedule(mode="static", dense_tail_steps=0)``.
+    """
+    is_terminal = _require_bool(is_terminal_stage, "is_terminal_stage")
+    eff_steps: int | None = None
+    if num_steps is not None:
+        eff_steps = _require_int(num_steps, "num_steps", min_val=0)
+    eff_last_sigma: float | None = None
+    if last_sigma is not None:
+        eff_last_sigma = _require_finite_float(last_sigma, "last_sigma", min_val=0.0)
+
+    if not is_terminal or (eff_last_sigma is not None and eff_last_sigma > TERMINAL_SIGMA_EPS):
+        return ConditionSelectionSchedule(mode="static", dense_tail_steps=0)
+    if eff_steps is None or eff_steps >= _ADAPTIVE_TAIL2_MIN_STEPS:
+        return ConditionSelectionSchedule(mode="prefix_sparse_tail_full", dense_tail_steps=2)
+    if eff_steps >= _ADAPTIVE_TAIL1_MIN_STEPS:
+        return ConditionSelectionSchedule(mode="prefix_sparse_tail_full", dense_tail_steps=1)
+    return ConditionSelectionSchedule(mode="static", dense_tail_steps=0)
+
+
+def build_refs_speedup_config(
+    *,
+    adaptive_schedule: bool = False,
+    num_steps: int | None = None,
+    is_terminal_stage: bool = True,
+    last_sigma: float | None = None,
+) -> ConditionSelectConfig:
+    """Build the canonical ``ConditionSelectConfig`` recipe for one-switch ``refs_speedup=True``.
+
+    Validates all schedule arguments eagerly even when ``adaptive_schedule=False``.
+    """
+    use_adaptive = _require_bool(adaptive_schedule, "adaptive_schedule")
+    adaptive_sched = resolve_refs_speedup_schedule(
+        num_steps,
+        is_terminal_stage=is_terminal_stage,
+        last_sigma=last_sigma,
+    )
+    sched = (
+        adaptive_sched
+        if use_adaptive
+        else ConditionSelectionSchedule(mode="static", dense_tail_steps=0)
+    )
+    return ConditionSelectConfig(
+        enabled=True,
+        provider="native_mb",
+        mode="threshold",
+        tau_m=DEFAULT_REFS_SPEEDUP_TAU_M,
+        tau_r=DEFAULT_REFS_SPEEDUP_TAU_R,
+        image_tau_r=DEFAULT_REFS_SPEEDUP_TAU_R,
+        target_drop_ratio=None,
+        keep_ratio=None,
+        schedule=sched,
+        select_vlm_vision=False,
+    )
+
+
 @dataclass(frozen=True)
 class CondKeepEntry:
     """Keep mask and metadata for a single visual reference condition."""
@@ -991,6 +1068,9 @@ class ConditionMaskProvider(Protocol):
 
 __all__ = [
     "NATIVE_MB_ALGO_VERSION",
+    "DEFAULT_REFS_SPEEDUP_TAU_M",
+    "DEFAULT_REFS_SPEEDUP_TAU_R",
+    "TERMINAL_SIGMA_EPS",
     "MAX_COND_KEEP_TOKENS",
     "MAX_TEXT_KEEP_TOKENS",
     "MAX_STEP_REF_MASK_TOKENS",
@@ -1008,6 +1088,8 @@ __all__ = [
     "rescale_thresholds",
     "project_contiguous_ranges",
     "compute_cond_plan_hash",
+    "resolve_refs_speedup_schedule",
+    "build_refs_speedup_config",
     "ConditionSelectionSchedule",
     "ConditionSelectConfig",
     "CondKeepEntry",

@@ -2927,3 +2927,106 @@ def test_f4c_base_transformer_lora_preflight_family_and_trunk_warnings(
     finally:
         m_fl.close()
         m_ref.close()
+
+
+def test_h3_ref2v_lora_trunk_preflight_parity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """U16 + M6: ref2v_ LoRA trunk preflight alignment (filename precedence over copy-pasted fl2va base_model)."""
+    from quantfunc.core import lora as lora_mod
+
+    lib = FakeQFLib()
+    raw = struct.pack("<4f", 1.0, 2.0, 3.0, 4.0)
+    lora_tensors = {
+        "transformer_blocks.0.attn.to_q.lora_A.weight": ([2, 2], "F32", raw),
+        "transformer_blocks.0.attn.to_q.lora_B.weight": ([2, 2], "F32", raw),
+    }
+
+    ckpt_fl2va = _write_safetensors(
+        tmp_path / "minimax-h3-fl2va-bf16.safetensors", {"dummy.weight": ([2], "F32", raw[:8])}
+    )
+    ckpt_ref2va = _write_safetensors(
+        tmp_path / "minimax-h3-ref2va-r128-4step.safetensors", {"dummy.weight": ([2], "F32", raw[:8])}
+    )
+
+    # (a) Real LightX2V ref2v_ filename carrying copy-pasted upstream fl2va base_model metadata
+    lora_ref2v_copy_meta = _write_safetensors(
+        tmp_path / "minimax_h3_ref2v_turbo_4step_v1.0_768p_comfyui_bf16.safetensors",
+        lora_tensors,
+        metadata={"base_model": "MiniMaxAI/MiniMax-H3-fl2va"},
+    )
+    # (b) Clean ref2v_ filename without misleading metadata
+    lora_ref2v_clean = _write_safetensors(
+        tmp_path / "minimax_h3_ref2v_custom.safetensors",
+        lora_tensors,
+        metadata={},
+    )
+    # (c) Neutral filename falls back to metadata trunk identification
+    lora_neutral_fl2va = _write_safetensors(
+        tmp_path / "custom_style_adapter.safetensors",
+        lora_tensors,
+        metadata={"base_model": "MiniMaxAI/MiniMax-H3-fl2va"},
+    )
+    # (d) Ambiguous filename containing both fl2va and ref2va must not false-positive
+    lora_ambiguous = _write_safetensors(
+        tmp_path / "minimax_h3_fl2va_ref2va_hybrid.safetensors",
+        lora_tensors,
+        metadata={"base_model": "MiniMaxAI/MiniMax-H3-fl2va"},
+    )
+
+    m_fl = QuantFuncMiniMaxH3Transformer3DModel.from_pretrained(ckpt_fl2va, lib=lib, torch_dtype=torch.float32)
+    m_ref = QuantFuncMiniMaxH3Transformer3DModel.from_pretrained(ckpt_ref2va, lib=lib, torch_dtype=torch.float32)
+    try:
+        # (a) ref2v_ with fl2va metadata: 0 warnings on ref2va base, 1 trunk mismatch warning on fl2va base
+        assert m_ref.preflight_lora(lora_ref2v_copy_meta) == []
+        warns_fl = m_fl.preflight_lora(lora_ref2v_copy_meta)
+        assert len(warns_fl) == 1 and "trunk mismatch" in warns_fl[0]
+
+        # (b) Clean ref2v_ symmetric behavior
+        assert m_ref.preflight_lora(lora_ref2v_clean) == []
+        warns_fl_clean = m_fl.preflight_lora(lora_ref2v_clean)
+        assert len(warns_fl_clean) == 1 and "trunk mismatch" in warns_fl_clean[0]
+
+        # (c) Neutral filename falls back to metadata
+        assert m_fl.preflight_lora(lora_neutral_fl2va) == []
+        warns_ref_neutral = m_ref.preflight_lora(lora_neutral_fl2va)
+        assert len(warns_ref_neutral) == 1 and "trunk mismatch" in warns_ref_neutral[0]
+
+        # (d) Ambiguous filename containing both sides yields 0 false positives
+        assert m_fl.preflight_lora(lora_ambiguous) == []
+        assert m_ref.preflight_lora(lora_ambiguous) == []
+
+        # Mutation M6: stripping filename-precedence rule (evaluating trunk_fields directly) drops fl2va warning to 0 -> RED
+        mut_policy = m_fl._lora_manager._compatibility_policy
+        assert mut_policy is not None
+        rule0 = mut_policy.trunk_rules[0]
+        trunk_fields = f"{'MiniMaxAI/MiniMax-H3-fl2va'} {lora_ref2v_copy_meta.name}".lower()
+        naive_match = any(tok.lower() in trunk_fields for tok in rule0.lora_tokens)
+        naive_excluded = any(tok.lower() in trunk_fields for tok in rule0.exclude_lora_tokens)
+        assert naive_match and naive_excluded, "Both sides match trunk_fields without filename precedence"
+        # Removing "ref2v_" from rule0.lora_tokens also turns the fl2va mismatch warning to 0
+        no_ref2v_rules = tuple(
+            lora_mod.LoRATrunkMismatchRule(
+                lora_tokens=tuple(t for t in r.lora_tokens if t != "ref2v_"),
+                exclude_lora_tokens=tuple(t for t in r.exclude_lora_tokens if t != "ref2v_"),
+                base_tokens=r.base_tokens,
+                exclude_base_tokens=r.exclude_base_tokens,
+                warning_detail=r.warning_detail,
+            )
+            for r in mut_policy.trunk_rules
+        )
+        mut_pol_no_tok = lora_mod.LoRACompatibilityPolicy(
+            model_family=mut_policy.model_family,
+            model_name=mut_policy.model_name,
+            family_aliases=mut_policy.family_aliases,
+            family_exclude_aliases=mut_policy.family_exclude_aliases,
+            trunk_meta_keys=mut_policy.trunk_meta_keys,
+            trunk_target_family=mut_policy.trunk_target_family,
+            trunk_family_match_tokens=mut_policy.trunk_family_match_tokens,
+            trunk_rules=no_ref2v_rules,
+        )
+        assert lora_mod.preflight_lora_compatibility(lora_ref2v_copy_meta, policy=mut_pol_no_tok) == []
+    finally:
+        m_fl.close()
+        m_ref.close()

@@ -1398,7 +1398,7 @@ def _check_public_opsec_ip_hygiene_with_policy(
         else:
             skill_text = skill_path.read_text(encoding="utf-8")
             for req in (
-                "0.1.6",
+                "0.1.7",
                 "QuantFunc INT4",
                 "convert-checkpoint",
                 "QF_AUTO_UPDATE=0",
@@ -1631,10 +1631,25 @@ for mod in BLOCKED:
 
 import quantfunc
 
-assert quantfunc.__version__ == "0.1.6"
+assert quantfunc.__version__ == "0.1.7"
 assert quantfunc.SPARSE_PROFILES == ("off", "balanced", "quality", "fast")
 for mod in BLOCKED:
     assert sys.modules.get(mod) is None, f"Optional dependency eagerly imported: {mod}"
+
+cfg_img = quantfunc.build_refs_speedup_config()
+assert (cfg_img.tau_m, cfg_img.tau_r, cfg_img.image_tau_r, cfg_img.schedule_mode, cfg_img.dense_tail_steps) == (
+    5.0,
+    1.5,
+    1.5,
+    "static",
+    0,
+)
+sched_4 = quantfunc.resolve_refs_speedup_schedule(4)
+assert (sched_4.mode, sched_4.dense_tail_steps) == ("prefix_sparse_tail_full", 1)
+sched_s1 = quantfunc.resolve_refs_speedup_schedule(1, is_terminal_stage=False)
+assert (sched_s1.mode, sched_s1.dense_tail_steps) == ("static", 0)
+assert callable(quantfunc.set_load_progress_callback)
+assert callable(quantfunc.has_load_progress_callback_api)
 
 sol = quantfunc.SolConfig(enabled=True, min_sequence_length=4096)
 assert sol.min_sequence_length == 4096
@@ -1875,6 +1890,24 @@ def test_mutation_m6_static_gates(tmp_path: Path) -> None:
     )
     reg_path.write_text(orig_reg, encoding="utf-8")
 
+    # (7) M7: Inject model name leak into quantfunc/core/cond_select.py and forbidden token into CHANGELOG.md
+    cs_path = copy_root / "quantfunc" / "core" / "cond_select.py"
+    orig_cs = cs_path.read_text(encoding="utf-8")
+    cs_path.write_text(orig_cs + '\n_LEAK = "minimax_h3"\n', encoding="utf-8")
+    cs_leak_errs = check_layering_dag(copy_root)
+    assert any("Model-name leak" in e and "cond_select.py" in e for e in cs_leak_errs), (
+        f"Expected cond_select.py model-name leak, got {cs_leak_errs}"
+    )
+    cs_path.write_text(orig_cs, encoding="utf-8")
+
+    changelog_copy = copy_root / "CHANGELOG.md"
+    shutil.copy2(REPO_ROOT / "CHANGELOG.md", changelog_copy)
+    orig_cl = changelog_copy.read_text(encoding="utf-8")
+    changelog_copy.write_text(orig_cl + f"\n{_dec('6173796d5f77346138')}\n", encoding="utf-8")
+    cl_errs = check_public_opsec_ip_hygiene(copy_root)
+    assert any("CHANGELOG.md" in e for e in cl_errs), f"Expected CHANGELOG.md OpSec violation, got {cl_errs}"
+    changelog_copy.unlink()
+
 
 # ── Row 44-46 & Mutation M12: Version/Packaging Parity & Docs/Skill Hygiene ─
 
@@ -1882,7 +1915,7 @@ def test_mutation_m6_static_gates(tmp_path: Path) -> None:
 def test_version_and_packaging_metadata_parity() -> None:
     import quantfunc
 
-    assert quantfunc.__version__ == "0.1.6"
+    assert quantfunc.__version__ == "0.1.7"
 
     pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
     if sys.version_info >= (3, 11):
@@ -1890,7 +1923,7 @@ def test_version_and_packaging_metadata_parity() -> None:
 
         meta = tomllib.loads(pyproject_text)
         project = meta["project"]
-        assert project["version"] == "0.1.6"
+        assert project["version"] == "0.1.7"
         assert "Programming Language :: Python :: 3.13" in project["classifiers"]
         opt = project["optional-dependencies"]
         for extra in ("serve", "video", "all"):
@@ -1898,23 +1931,23 @@ def test_version_and_packaging_metadata_parity() -> None:
         assert set(opt["serve"]).issubset(set(opt["all"]))
         assert set(opt["video"]).issubset(set(opt["all"]))
     else:
-        assert 'version = "0.1.6"' in pyproject_text
+        assert 'version = "0.1.7"' in pyproject_text
         assert "Programming Language :: Python :: 3.13" in pyproject_text
         for extra in ("serve =", "video =", "all ="):
             assert extra in pyproject_text
 
     req_text = (REPO_ROOT / "requirements.txt").read_text(encoding="utf-8")
-    assert "0.1.6" in req_text
+    assert "0.1.7" in req_text
     assert "0.1.2" not in req_text
     assert "0.1.03" not in req_text
 
     for doc_name in ("README.md", "README_zh.md"):
         doc_text = (REPO_ROOT / doc_name).read_text(encoding="utf-8")
-        assert "0.1.6" in doc_text
+        assert "0.1.7" in doc_text
         assert "0.1.03" not in doc_text
 
     skill_text = (REPO_ROOT / "skills" / "quantfunc" / "SKILL.md").read_text(encoding="utf-8")
-    assert "0.1.6" in skill_text
+    assert "0.1.7" in skill_text
 
     http_src = (REPO_ROOT / "quantfunc" / "pipelines" / "http_server.py").read_text(encoding="utf-8")
     assert '"0.1.2"' not in http_src
@@ -1924,6 +1957,13 @@ def test_version_and_packaging_metadata_parity() -> None:
     # Verify every registered top-level lazy export resolves cleanly
     for sym in sorted(_extract_top_level_exports(REPO_ROOT)):
         assert getattr(quantfunc, sym) is not None
+
+    import quantfunc.native as qf_native
+
+    assert callable(qf_native.set_load_progress_callback)
+    assert callable(qf_native.has_load_progress_callback_api)
+    assert quantfunc.set_load_progress_callback is qf_native.set_load_progress_callback
+    assert quantfunc.has_load_progress_callback_api is qf_native.has_load_progress_callback_api
 
 
 def test_docs_and_skill_hygiene_and_scope(tmp_path: Path) -> None:
@@ -2023,10 +2063,10 @@ def test_public_opsec_ip_hygiene() -> None:
     errors = check_public_opsec_ip_hygiene(REPO_ROOT)
     assert errors == [], "\n".join(errors)
 
-    # B02: SKILL.md (0.1.6) positive contract preserved
+    # B02: SKILL.md (0.1.7) positive contract preserved
     skill_text = (REPO_ROOT / "skills" / "quantfunc" / "SKILL.md").read_text(encoding="utf-8")
     for tok in (
-        "0.1.6",
+        "0.1.7",
         "QuantFunc INT4",
         "convert-checkpoint",
         "QF_AUTO_UPDATE=0",

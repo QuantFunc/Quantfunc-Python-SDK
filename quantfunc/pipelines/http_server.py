@@ -40,6 +40,8 @@ _OVERRIDE_KEYS: frozenset[str] = frozenset(
         "step_cache",
         "stepcache",
         "sol",
+        "refs_speedup",
+        "condition_select",
         "attention_backend",
         "loras",
         "default_steps",
@@ -112,6 +114,9 @@ _FORBIDDEN_EXTRA_KWARGS: frozenset[str] = (
             "mask_image",
             "ref_images",
             "control_image",
+            "ref_pixels",
+            "ref_keep_masks",
+            "condition_keep_plan",
         }
     )
     | _MEDIA_KEYS
@@ -192,6 +197,8 @@ def _get_generate_request_cls() -> Any:
         step_cache: Any = None
         stepcache: Any = None
         sol: Any = None
+        refs_speedup: Any = None
+        condition_select: Any = None
         attention_backend: Any = None
         loras: Any = None
         default_steps: Any = None

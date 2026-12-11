@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import torch
 
-from quantfunc.core.cond_select import ConditionKeepPlan
+from quantfunc.core.cond_select import ConditionKeepPlan, ConditionSelectConfig
 from quantfunc.core.config import WIRE_QUALITY_RATIO_KEY
 from quantfunc.core.registry import register_model
 from quantfunc.models.base import (
@@ -267,6 +267,7 @@ class QuantFuncQwenImage21Transformer2DModel(QuantFuncBaseTransformer):
         ref_keep_masks: Sequence[Any] | None = None,
         ref_pixels: Sequence[Any] | None = None,
         condition_keep_plan: ConditionKeepPlan | None = None,
+        condition_select: ConditionSelectConfig | Mapping[str, Any] | None = None,
         return_dict: bool = True,
         **kwargs: Any,
     ) -> Transformer2DModelOutput | tuple[torch.Tensor]:
@@ -310,6 +311,7 @@ class QuantFuncQwenImage21Transformer2DModel(QuantFuncBaseTransformer):
             ref_keep_masks=ref_keep_masks,
             ref_pixels=ref_pixels,
             condition_keep_plan=condition_keep_plan,
+            condition_select=condition_select,
         )
 
         sigmas = self._extract_batch_sigmas(timestep, batch)

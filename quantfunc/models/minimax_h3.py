@@ -172,7 +172,12 @@ def _tensor_cache_identity(t: torch.Tensor) -> tuple[Any, ...]:
 
 def _spec_source_cache_key(spec: Mapping[str, Any]) -> tuple[Any, ...]:
     kf_key = tuple(
-        (int(e["frame_index"]), _tensor_cache_identity(e["latent"]), e.get("keep_mask_b64"))
+        (
+            int(e["frame_index"]),
+            _tensor_cache_identity(e["latent"]),
+            e.get("keep_mask_b64"),
+            bool(e.get("_auto_keep_mask", False)),
+        )
         for e in spec.get("keyframes", ())
     )
     ref_key = tuple(
@@ -181,10 +186,20 @@ def _spec_source_cache_key(spec: Mapping[str, Any]) -> tuple[Any, ...]:
             _tensor_cache_identity(e["latent"]) if "latent" in e else None,
             _tensor_cache_identity(e["audio_latent"]) if "audio_latent" in e else None,
             e.get("keep_mask_b64"),
+            bool(e.get("_auto_keep_mask", False)),
         )
         for e in spec.get("refs", ())
     )
     return (kf_key, ref_key)
+
+
+def _spec_auto_mask_flags(spec: Mapping[str, Any] | None) -> tuple[tuple[bool, ...], tuple[bool, ...]]:
+    if not spec:
+        return (), ()
+    return (
+        tuple(bool(e.get("_auto_keep_mask", False)) for e in spec.get("keyframes", ())),
+        tuple(bool(e.get("_auto_keep_mask", False)) for e in spec.get("refs", ()) if e.get("kind") != "audio"),
+    )
 
 
 @register_model(
@@ -198,6 +213,7 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
 
     model_arch: str = "minimax_h3"
     _supports_condition_select: bool = True
+    _refs_speedup_adaptive_schedule: bool = True
 
     def __init__(
         self,
@@ -436,15 +452,7 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
         stereo = self._audio_stereo_channels()
         pt, ph, pw = self._patch_sizes()
 
-        eff_cfg: ConditionSelectConfig | None = None
-        if condition_select is not None:
-            eff_cfg = (
-                ConditionSelectConfig.from_dict(condition_select)
-                if isinstance(condition_select, Mapping)
-                else condition_select
-            )
-        elif self._condition_select_config is not None:
-            eff_cfg = self._condition_select_config
+        eff_cfg, is_auto = self._resolve_effective_condition_select(condition_select)
 
         eff_plan = condition_keep_plan if condition_keep_plan is not None else self._active_condition_keep_plan
         plan_by_idx = {e.cond_index: e for e in eff_plan.entries} if eff_plan is not None else {}
@@ -634,10 +642,10 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
         if pixel_tasks and eff_cfg is not None and eff_cfg.enabled:
             computed_plan = compute_condition_masks_parallel(pixel_tasks, config=eff_cfg)
             for (kind_tag, pos, vis_slot), ent in zip(pixel_targets, computed_plan.entries, strict=True):
-                if kind_tag == "kf":
-                    validated_kf[pos]["keep_mask_b64"] = ent.keep_mask_b64
-                else:
-                    validated_refs[pos]["keep_mask_b64"] = ent.keep_mask_b64
+                target_rec = validated_kf[pos] if kind_tag == "kf" else validated_refs[pos]
+                target_rec["keep_mask_b64"] = ent.keep_mask_b64
+                if is_auto:
+                    target_rec["_auto_keep_mask"] = True
                 vlm_masks[vis_slot] = ent.vlm_keep_mask
 
         vision_ranges = _derive_text_vision_row_ranges(text_token_tags)
@@ -660,6 +668,8 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
         if has_any_mask:
             if eff_plan is not None:
                 eff_schedule = eff_plan.schedule.to_wire_dict()
+            elif is_auto:
+                eff_schedule = None
             elif eff_cfg is not None and eff_cfg.enabled:
                 eff_schedule = eff_cfg.resolved_schedule.to_wire_dict()
             else:
@@ -679,7 +689,10 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
         return spec_out
 
     def _validate_av_condition_mapping(
-        self, raw: Mapping[str, Any] | None
+        self,
+        raw: Mapping[str, Any] | None,
+        *,
+        condition_select: ConditionSelectConfig | Mapping[str, Any] | None = None,
     ) -> tuple[dict[str, Any] | None, float | None]:
         if raw is None:
             return None, None
@@ -687,19 +700,22 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
             raise ValueError(f"MiniMax-H3 av_conditions entry must be a mapping or None, got {type(raw).__name__}")
         raw_aug = raw.get("audio_cond_noise_aug")
         aug = _validate_audio_cond_noise_aug(raw_aug) if raw_aug is not None else None
+        eff_cs = condition_select if condition_select is not None else raw.get("condition_select")
         spec = self._validate_av_condition_spec(
             keyframes=raw.get("keyframes"),
             refs=raw.get("refs"),
             text_token_tags=raw.get("text_token_tags"),
             text_keep_plan=raw.get("text_keep_plan"),
             condition_keep_plan=raw.get("condition_keep_plan"),
-            condition_select=raw.get("condition_select"),
+            condition_select=eff_cs,
         )
         return spec, aug
 
     def _freeze_av_branch_specs(
         self,
         branches: Sequence[Mapping[str, Any] | None],
+        *,
+        condition_select: ConditionSelectConfig | Mapping[str, Any] | None = None,
     ) -> tuple[dict[str, Any] | None, list[dict[str, Any] | None], list[bool], bool, float | None]:
         if not branches:
             raise ValueError("MiniMax-H3 av_conditions branch list must be non-empty")
@@ -713,7 +729,7 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
         seen_audio_split = False
 
         for entry in branches:
-            spec, aug = self._validate_av_condition_mapping(entry)
+            spec, aug = self._validate_av_condition_mapping(entry, condition_select=condition_select)
             validated_specs.append(spec)
             branch_augs.append(aug)
             vis_sig, full_sig, has_aud = _av_condition_sigs(spec)
@@ -853,16 +869,22 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
         self,
         device: torch.device,
         spec: Mapping[str, Any] | None = ...,  # type: ignore[assignment]
+        *,
+        include_auto_masks: bool = True,
     ) -> tuple[list[dict[str, Any]], list[list[int]]]:
         eff_spec = self._av_conditions if spec is ... else spec
         if not eff_spec:
             return [], []
 
         is_explicit = spec is not ...
+        has_auto_masks = any(
+            bool(e.get("_auto_keep_mask", False)) for e in (*eff_spec.get("keyframes", ()), *eff_spec.get("refs", ()))
+        )
+        inc_auto = bool(include_auto_masks) and has_auto_masks
         cache_key: tuple[Any, ...] = (
-            (str(device), "explicit", _spec_source_cache_key(eff_spec))
+            (str(device), "explicit", inc_auto, _spec_source_cache_key(eff_spec))
             if is_explicit
-            else (str(device), self._av_cond_version)
+            else (str(device), self._av_cond_version, inc_auto)
         )
         cached = self._av_cond_device_cache.get(cache_key)
         if cached is None:
@@ -880,7 +902,7 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
                     "latent_dims": [int(d) for d in lat.shape],
                     "latent_dtype": int(_torch_dtype_to_qf(lat.dtype)),
                 }
-                if "keep_mask_b64" in entry:
+                if "keep_mask_b64" in entry and (inc_auto or not entry.get("_auto_keep_mask")):
                     kf_rec["keep_mask_b64"] = entry["keep_mask_b64"]
                 conds.append(kf_rec)
 
@@ -894,7 +916,11 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
                     rec["latent_ptr"] = hex(lat.data_ptr())
                     rec["latent_dims"] = [int(d) for d in lat.shape]
                     rec["latent_dtype"] = int(_torch_dtype_to_qf(lat.dtype))
-                if "keep_mask_b64" in entry and entry["kind"] != "audio":
+                if (
+                    "keep_mask_b64" in entry
+                    and entry["kind"] != "audio"
+                    and (inc_auto or not entry.get("_auto_keep_mask"))
+                ):
                     rec["keep_mask_b64"] = entry["keep_mask_b64"]
                 if "audio_latent" in entry:
                     src_alat = entry["audio_latent"]
@@ -1198,6 +1224,7 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
         av_sigma_shift_audio: float | None = None,
         audio_scale: float = 1.0,
         av_conditions: Mapping[str, Any] | Sequence[Mapping[str, Any] | None] | None = None,
+        condition_select: ConditionSelectConfig | Mapping[str, Any] | None = None,
         audio_reference_active: bool | int | Sequence[bool | int] | None = None,
         audio_cond_noise_aug: float | torch.Tensor | None = None,
         denoise_mask: Any = None,
@@ -1256,10 +1283,12 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
                         f"MiniMax-H3 av_conditions branch count ({len(av_conditions)}) must match batch ({batch})"
                     )
                 template_cond, _, per_batch_has_audio, audio_split_detected, branch_aug = (
-                    self._freeze_av_branch_specs(av_conditions)
+                    self._freeze_av_branch_specs(av_conditions, condition_select=condition_select)
                 )
             else:
-                single_spec, branch_aug = self._validate_av_condition_mapping(av_conditions)
+                single_spec, branch_aug = self._validate_av_condition_mapping(
+                    av_conditions, condition_select=condition_select
+                )
                 vis_sig, full_sig, has_aud = _av_condition_sigs(single_spec)
                 if session_open:
                     if self._bound_av_visual_sig is not None and vis_sig != self._bound_av_visual_sig:
@@ -1287,7 +1316,14 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
                     per_batch_has_audio = [has_aud] * batch
                 else:
                     bound_vis_sig, bound_full_sig, bound_has_aud = _av_condition_sigs(self._av_conditions)
-                    if self._av_conditions is not None and vis_sig == bound_vis_sig:
+                    can_reuse_bound = (
+                        self._av_conditions is not None
+                        and vis_sig == bound_vis_sig
+                        and condition_select is None
+                        and _spec_auto_mask_flags(single_spec) == _spec_auto_mask_flags(self._av_conditions)
+                    )
+                    if can_reuse_bound:
+                        assert self._av_conditions is not None
                         if bound_has_aud and not has_aud:
                             template_cond = self._av_conditions
                             spec_is_bound = True
@@ -1415,23 +1451,33 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
             torch.empty(aud_gen.shape, dtype=torch.float32, device=dev) if aud_gen is not None else None
         )
 
+        fwd_cfg, fwd_is_auto = self._resolve_effective_condition_select(condition_select)
+        include_auto_masks = bool(fwd_cfg is not None and fwd_cfg.enabled and fwd_is_auto)
         if spec_is_bound:
-            cond_list, vision_ranges = self._serialize_av_conditions(dev)
+            cond_list, vision_ranges = self._serialize_av_conditions(
+                dev, include_auto_masks=include_auto_masks
+            )
             eff_spec_meta = self._av_conditions or {}
         else:
-            cond_list, vision_ranges = self._serialize_av_conditions(dev, template_cond)
+            cond_list, vision_ranges = self._serialize_av_conditions(
+                dev, template_cond, include_auto_masks=include_auto_masks
+            )
             eff_spec_meta = template_cond or {}
         spec_tkp = eff_spec_meta.get("text_keep_plan")
         spec_cps = eff_spec_meta.get("cond_select_schedule")
         if spec_tkp is None and self._active_condition_keep_plan is not None:
             spec_tkp = self._active_condition_keep_plan.text_keep_plan_wire_dict()
-        if spec_cps is None and (
-            any("keep_mask_b64" in c for c in cond_list) or spec_tkp is not None
-        ):
-            spec_cps = self._active_cond_select_schedule_wire() or {
-                "mode": "static",
-                "dense_tail_steps": 0,
-            }
+        has_wire_select = any("keep_mask_b64" in c for c in cond_list) or spec_tkp is not None
+        if has_wire_select:
+            if condition_select is not None and fwd_cfg is not None and fwd_cfg.enabled:
+                spec_cps = self._active_cond_select_schedule_wire(condition_select=condition_select)
+            elif spec_cps is None:
+                spec_cps = self._active_cond_select_schedule_wire(condition_select=condition_select) or {
+                    "mode": "static",
+                    "dense_tail_steps": 0,
+                }
+        else:
+            spec_cps = None
         cond_sig = (
             tuple(
                 (

@@ -5,6 +5,40 @@ All notable changes to **QuantFunc Python SDK** are documented in this file.
 
 ---
 
+## [0.1.7] - 2026-12-11 (Engine 0.0.26)
+
+> Release tag: `v0.1.07-engine-0.0.26` · Package version: `0.1.7` · Engine: `0.0.26`
+
+### English
+
+- **One-Switch Reference Token Speedup (`refs_speedup`) & Condition Selection (`ConditionSelectConfig`):**
+  - Added one-switch `refs_speedup=True` across `from_pretrained`, `set_refs_speedup()`, all 4 supported pipeline loaders (`MiniMax-H3`, `MiniMax-H3-Image`, `Qwen-Image-2.1`, `MOSS-Image`), `RuntimeOverrides` / `request_scope` / `ServingPipeline` / `POST /v1/generate`, and CLI (`quantfunc render --refs-speedup` & `quantfunc serve --refs-speedup`), with strict fail-closed validation on unsupported architectures (`Krea-2`, `LTX-2.5`).
+  - Added pure-stdlib L1 helpers `build_refs_speedup_config(...)` and `resolve_refs_speedup_schedule(...)` with automatic adaptive dense-tail scheduling for MiniMax-H3 (including two-stage `make_minimax_h3_two_stage_stages` Stage 1 non-terminal and Stage 2 terminal schedules) and strict zero-merge precedence whenever an explicit `condition_select` is configured.
+  - Added GPU-accelerated `native_mb` condition mask scoring (`NativeMacroblockProvider`, `CustomMaskProvider`, `compute_condition_masks_parallel`) with bounded LRU caching, parallel VAE-encode overlap, and `set_ref_pixels(...)` / MOSS-Image reference pixel normalization; text-only and disabled runs emit zero selection keys for full `Engine 0.0.25` backward compatibility while active selection enforces `Engine >= 0.0.26` fail-closed.
+  - Updated MiniMax-H3 two-stage CLI split defaults (`--steps <= 5` defaults to `split_step = 1` for 4-step `1+3` workflows; `6..10` keeps `3`) and added `--split-step INT` override.
+- **Load Progress Callback (`set_load_progress_callback`):**
+  - Exported `set_load_progress_callback` and `has_load_progress_callback_api` from `quantfunc` and `quantfunc.native` for real-time checkpoint load progress reporting (backward compatible with older engines).
+- **Scoped LoRAs, High-Rank Support & `ref2v_` Preflight Alignment:**
+  - Added dual-bucket LoRA scope support (`LoRAEntry.scope`, `Engine >= 0.0.26` fail-closed when non-`auto`), strict `lora_alpha` metadata parsing, high-rank LoRA support (`rank > 512`), and filename-precedence `ref2v_` trunk mismatch detection in `preflight_lora`.
+- **Native 4-Bit & Multi-Platform Compatibility:**
+  - Aligned with `Engine 0.0.26` native 4-bit and quantized runtime enhancements across `SM75` / `SM86` / `SM89` / `SM120` (Linux & Windows, CUDA 12/13).
+
+### 简体中文
+
+- **一键参考图加速（`refs_speedup`）与条件 Token 选择（`ConditionSelectConfig`）：**
+  - 在 `from_pretrained`、`set_refs_speedup()`、4 个支持模型管线加载器（`MiniMax-H3`、`MiniMax-H3-Image`、`Qwen-Image-2.1`、`MOSS-Image`）、`RuntimeOverrides` / `request_scope` / `ServingPipeline` / `POST /v1/generate` 以及 CLI（`quantfunc render --refs-speedup` 与 `quantfunc serve --refs-speedup`）全面新增一键 `refs_speedup=True` 开关，并在不支持的架构（`Krea-2`、`LTX-2.5`）上严格 fail-closed 拒收。
+  - 新增纯标准库 L1 工具 `build_refs_speedup_config(...)` 与 `resolve_refs_speedup_schedule(...)`，为 MiniMax-H3 自动适配单阶段与两阶段（`make_minimax_h3_two_stage_stages` Stage 1 非终态 / Stage 2 终态）密集尾部调度；当用户显式传入 `condition_select` 时严格按显式配置优先且零合并隔离。
+  - 支持 GPU 加速的 `native_mb` 参考条件打分（`NativeMacroblockProvider`、`CustomMaskProvider`、`compute_condition_masks_parallel`）、有界 LRU 缓存、与 VAE 编码并行重叠，以及 `set_ref_pixels(...)` / MOSS-Image 参考像素自动归一化；纯文本或关闭态零额外协议字段，保持兼容 `Engine 0.0.25`，启用时严格校验 `Engine >= 0.0.26`。
+  - 调整 MiniMax-H3 两阶段 CLI 默认切分点（`--steps <= 5` 默认 `split_step = 1`，适配 4 步 `1+3`；`6..10` 保持 `3`）并新增 `--split-step INT` 参数。
+- **权重加载进度回调（`set_load_progress_callback`）：**
+  - 在 `quantfunc` 与 `quantfunc.native` 导出 `set_load_progress_callback` 与 `has_load_progress_callback_api`，支持实时上报模型加载进度并向后兼容旧版引擎。
+- **分域 LoRA、高秩支持与 `ref2v_` 预检对齐：**
+  - 新增分域 LoRA 作用域支持（`LoRAEntry.scope`，显式作用域要求 `Engine >= 0.0.26`）、严格 `lora_alpha` 元数据解析、高秩 LoRA 支持（`rank > 512`），以及 `preflight_lora` 文件名优先的 `ref2v_` 主干冲突识别。
+- **原生 4-bit 与全平台引擎对齐：**
+  - 完整对齐 `Engine 0.0.26` 在 `SM75` / `SM86` / `SM89` / `SM120`（Linux & Windows，CUDA 12/13）上的原生 4-bit 与量化加速能力。
+
+---
+
 ## [0.1.6] - 2026-12-09 (Engine 0.0.25)
 
 ### Added · 新增

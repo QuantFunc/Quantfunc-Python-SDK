@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import math
 import os
@@ -21,6 +22,7 @@ from quantfunc.models.minimax_h3 import (
 )
 from quantfunc.pipelines._common import (
     align_size,
+    apply_loader_cond_select_options,
     finalize_pipeline_load,
     import_diffusers_class,
     infer_module_device_dtype,
@@ -591,6 +593,19 @@ def _apply_h3_post_decode_cas(output: Any, *, strength: float, chunk_frames: int
     return output
 
 
+def _stage_refs_speedup_scope(
+    pipe: Any,
+    *,
+    num_steps: int,
+    is_terminal_stage: bool,
+) -> contextlib.AbstractContextManager[Any]:
+    xfm = getattr(pipe, "transformer", None)
+    ctx_fn = getattr(xfm, "refs_speedup_stage_context", None) if xfm is not None else None
+    if callable(ctx_fn):
+        return ctx_fn(num_steps, is_terminal_stage=is_terminal_stage)
+    return contextlib.nullcontext()
+
+
 def make_minimax_h3_two_stage_stages(
     *,
     variant: Literal["fl2va", "ref2va"] = "fl2va",
@@ -684,6 +699,8 @@ def make_minimax_h3_two_stage_stages(
         )
 
     stage1_sigmas, stage2_sigmas = split_sigmas(full_sigmas, split_step)
+    stage1_steps = len(stage1_sigmas) - 1
+    stage2_steps = len(stage2_sigmas) - 1
 
     eff_upscaler: LatentUpscaler
     if upscaler is None:
@@ -727,7 +744,8 @@ def make_minimax_h3_two_stage_stages(
         call_kwargs: dict[str, Any],
     ) -> Any:
         del stage, bundle
-        raw = _invoke_modular_stage(pipe, call_kwargs, want_latents_only=True)
+        with _stage_refs_speedup_scope(pipe, num_steps=stage1_steps, is_terminal_stage=False):
+            raw = _invoke_modular_stage(pipe, call_kwargs, want_latents_only=True)
         if isinstance(raw, Mapping) and "latents" in raw:
             return SimpleNamespace(frames=raw["latents"], audio=raw.get("audio_latents"))
         return raw
@@ -739,11 +757,12 @@ def make_minimax_h3_two_stage_stages(
         call_kwargs: dict[str, Any],
     ) -> Any:
         del stage, bundle
-        return _invoke_modular_stage(
-            pipe,
-            call_kwargs,
-            want_latents_only=(output_type == "latent"),
-        )
+        with _stage_refs_speedup_scope(pipe, num_steps=stage2_steps, is_terminal_stage=True):
+            return _invoke_modular_stage(
+                pipe,
+                call_kwargs,
+                want_latents_only=(output_type == "latent"),
+            )
 
     def _default_stage2_conditioning(
         pipe: Any,
@@ -751,12 +770,13 @@ def make_minimax_h3_two_stage_stages(
         bundle: LatentBundle | None,
         call_kwargs: dict[str, Any],
     ) -> dict[str, Any]:
-        updated = reuse_h3_stage2_conditioning(call_kwargs)
-        if stage2_conditioning_builder is not None:
-            custom = stage2_conditioning_builder(pipe, stage, bundle, updated)
-            if isinstance(custom, dict):
-                return custom
-        return updated
+        with _stage_refs_speedup_scope(pipe, num_steps=stage2_steps, is_terminal_stage=True):
+            updated = reuse_h3_stage2_conditioning(call_kwargs)
+            if stage2_conditioning_builder is not None:
+                custom = stage2_conditioning_builder(pipe, stage, bundle, updated)
+                if isinstance(custom, dict):
+                    return custom
+            return updated
 
     post_decode_cb: Callable[[Any, StageSpec], Any] | None = None
     if output_type != "latent":
@@ -823,6 +843,8 @@ def load_minimax_h3_pipeline(
     offload_mode: str | None = None,
     attach_hooks: bool = True,
     scheduler: str | None = "res_multistep",
+    refs_speedup: bool = False,
+    condition_select: ConditionSelectConfig | Mapping[str, Any] | None = None,
     pipeline_cls: Any | None = None,
     **kwargs: Any,
 ) -> Any:
@@ -833,6 +855,8 @@ def load_minimax_h3_pipeline(
     ``QuantFuncMiniMaxH3VideoVAE.from_pretrained()``, or pass an already
     constructed VAE via ``vae=...``. Providing both raises ``ValueError``.
     """
+    if not isinstance(refs_speedup, bool):
+        raise ValueError(f"refs_speedup must be bool, got {refs_speedup!r}")
     _validate_h3_vae_args(kwargs.get("vae"), vae_path)
 
     cls = pipeline_cls or import_diffusers_class(
@@ -868,8 +892,16 @@ def load_minimax_h3_pipeline(
                 transformer_path or model_id_or_path,
                 torch_dtype=torch_dtype,
                 attention_backend=attention_backend,
+                refs_speedup=refs_speedup,
+                condition_select=condition_select,
             )
             created_transformer = transformer
+        else:
+            apply_loader_cond_select_options(
+                transformer,
+                refs_speedup=refs_speedup,
+                condition_select=condition_select,
+            )
 
         if torch_dtype is not None:
             pipe_kwargs["torch_dtype"] = torch_dtype

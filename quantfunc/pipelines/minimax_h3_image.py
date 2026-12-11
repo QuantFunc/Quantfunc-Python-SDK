@@ -7,7 +7,7 @@ import dataclasses
 import logging
 import math
 import os
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from typing import Any, Literal
@@ -19,6 +19,7 @@ from quantfunc.core.cond_select_providers import resolve_mask_provider, submit_c
 from quantfunc.models.minimax_h3_image import QuantFuncMiniMaxH3ImageTransformer2DModel
 from quantfunc.pipelines._common import (
     align_size,
+    apply_loader_cond_select_options,
     finalize_pipeline_load,
     infer_module_device_dtype,
     resolve_pipeline_execution_device,
@@ -61,6 +62,13 @@ def build_h3_image_sigmas(
             return interpolate_anchor_sigmas(num_steps, pdd_sigmas, shift=1.0)
 
     return build_linear_sigmas(num_steps, shift=1.0)
+
+
+def _resolve_h3_image_cond_select(transformer: Any) -> ConditionSelectConfig | None:
+    eff_fn = getattr(transformer, "effective_condition_select", None)
+    if callable(eff_fn):
+        return eff_fn()
+    return getattr(transformer, "condition_select", None)
 
 
 def _is_pil_image(obj: Any) -> bool:
@@ -346,7 +354,7 @@ class QuantFuncMiniMaxH3ImagePipeline:
         ref_mult_h = spatial_scale * ph
         in_ch = self.transformer._video_in_channels()
 
-        cp_cfg: ConditionSelectConfig | None = getattr(self.transformer, "condition_select", None)
+        cp_cfg: ConditionSelectConfig | None = _resolve_h3_image_cond_select(self.transformer)
         select_active = cp_cfg is not None and bool(cp_cfg.enabled)
 
         refs: list[dict[str, Any]] = []
@@ -629,7 +637,7 @@ class QuantFuncMiniMaxH3ImagePipeline:
         try:
             self.transformer.set_sample_sigmas(full_sigmas)
             if ref_conds or eff_tags is not None:
-                cp_cfg = getattr(self.transformer, "condition_select", None)
+                cp_cfg = _resolve_h3_image_cond_select(self.transformer)
                 tkp: dict[str, Any] | None = None
                 cs_override: ConditionSelectConfig | None = None
                 if cp_cfg is not None and cp_cfg.enabled and cp_cfg.select_vlm_vision:
@@ -709,10 +717,14 @@ def load_minimax_h3_image_pipeline(
     offload_mode: str | None = None,
     attach_hooks: bool = True,
     scheduler: str | None = "euler",
+    refs_speedup: bool = False,
+    condition_select: ConditionSelectConfig | Mapping[str, Any] | None = None,
     pipeline_cls: Any | None = None,
     **kwargs: Any,
 ) -> QuantFuncMiniMaxH3ImagePipeline | Any:
     """Load a MiniMax-H3-Image pipeline with a QuantFunc transformer and optional QuantFunc VAE."""
+    if not isinstance(refs_speedup, bool):
+        raise ValueError(f"refs_speedup must be bool, got {refs_speedup!r}")
     eff_scheduler = "keep" if scheduler is None else scheduler
     if not isinstance(eff_scheduler, str) or eff_scheduler not in _VALID_H3_IMAGE_SCHEDULERS:
         raise ValueError(
@@ -741,9 +753,17 @@ def load_minimax_h3_image_pipeline(
                 transformer_path or model_id_or_path,
                 torch_dtype=torch_dtype,
                 attention_backend=attention_backend,
+                refs_speedup=refs_speedup,
+                condition_select=condition_select,
                 **xfm_extra,
             )
             created_transformer = transformer
+        else:
+            apply_loader_cond_select_options(
+                transformer,
+                refs_speedup=refs_speedup,
+                condition_select=condition_select,
+            )
 
         if vae_path is not None:
             from quantfunc.models.minimax_h3_vae import QuantFuncMiniMaxH3VideoVAE

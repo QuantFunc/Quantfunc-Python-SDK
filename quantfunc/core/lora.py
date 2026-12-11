@@ -542,12 +542,22 @@ def preflight_lora_compatibility(
         or any(tok.lower() in model_name for tok in policy.trunk_family_match_tokens)
     )
     if trunk_applies:
+        bname_lower = bname.lower()
         trunk_fields = " ".join(
             (*(str(meta.get(k, "")) for k in policy.trunk_meta_keys), bname)
         ).lower()
         for rule in policy.trunk_rules:
-            lora_match = any(tok.lower() in trunk_fields for tok in rule.lora_tokens)
-            lora_excluded = any(tok.lower() in trunk_fields for tok in rule.exclude_lora_tokens)
+            if rule.exclude_lora_tokens:
+                bname_match = any(tok.lower() in bname_lower for tok in rule.lora_tokens)
+                bname_excluded = any(tok.lower() in bname_lower for tok in rule.exclude_lora_tokens)
+                if bname_match != bname_excluded:
+                    lora_match, lora_excluded = bname_match, bname_excluded
+                else:
+                    lora_match = any(tok.lower() in trunk_fields for tok in rule.lora_tokens)
+                    lora_excluded = any(tok.lower() in trunk_fields for tok in rule.exclude_lora_tokens)
+            else:
+                lora_match = any(tok.lower() in trunk_fields for tok in rule.lora_tokens)
+                lora_excluded = False
             base_match = any(tok.lower() in model_name for tok in rule.base_tokens)
             base_excluded = any(tok.lower() in model_name for tok in rule.exclude_base_tokens)
             if lora_match and not lora_excluded and base_match and not base_excluded:

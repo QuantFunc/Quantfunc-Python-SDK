@@ -119,6 +119,27 @@ def infer_module_device_dtype(module: Any) -> tuple[torch.device | None, torch.d
     return dev, dtype
 
 
+def apply_loader_cond_select_options(
+    transformer: Any,
+    *,
+    refs_speedup: bool,
+    condition_select: Any,
+) -> None:
+    """Apply explicit ``refs_speedup`` / ``condition_select`` onto a pre-supplied transformer without clobbering defaults."""
+    if refs_speedup:
+        set_rs = getattr(transformer, "set_refs_speedup", None)
+        if callable(set_rs):
+            set_rs(True)
+        else:
+            transformer.refs_speedup = True
+    if condition_select is not None:
+        set_cs = getattr(transformer, "set_condition_select", None)
+        if callable(set_cs):
+            set_cs(condition_select)
+        else:
+            transformer.condition_select = condition_select
+
+
 def finalize_pipeline_load(
     pipe: Any,
     *,
@@ -161,6 +182,7 @@ def finalize_pipeline_load(
 
 __all__ = [
     "align_size",
+    "apply_loader_cond_select_options",
     "finalize_pipeline_load",
     "import_diffusers_class",
     "infer_module_device_dtype",

@@ -104,6 +104,7 @@ from .loader import (
     describe_engine_version,
     get_log_level,
     has_cancel_callback_api,
+    has_load_progress_callback_api,
     last_err,
     library_identity,
     load_lib,
@@ -112,6 +113,7 @@ from .loader import (
     query_device_caps,
     resolve_effective_engine_version,
     set_cancel_callback,
+    set_load_progress_callback,
     set_log_level,
     set_log_stderr,
 )
@@ -203,6 +205,8 @@ __all__ = [
     "query_device_caps",
     "has_cancel_callback_api",
     "set_cancel_callback",
+    "has_load_progress_callback_api",
+    "set_load_progress_callback",
     # handle
     "MAX_CREATE_JSON_BYTES",
     "MAX_SESSION_JSON_BYTES",

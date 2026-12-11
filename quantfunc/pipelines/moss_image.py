@@ -14,12 +14,14 @@ from typing import Any
 
 import torch
 
+from quantfunc.core.cond_select import ConditionKeepPlan, ConditionSelectConfig
 from quantfunc.models.moss_image import (
     QuantFuncMOSSImageTransformer2DModel,
     _validate_ref_latents_method,
     _validate_rope_options,
 )
 from quantfunc.pipelines._common import (
+    apply_loader_cond_select_options,
     finalize_pipeline_load,
     infer_module_device_dtype,
     resolve_pipeline_execution_device,
@@ -208,6 +210,37 @@ def _extract_vae_decoded_tensor(decoded: Any) -> torch.Tensor:
     if not torch.is_tensor(img) or img.ndim != 4:
         raise RuntimeError(f"MOSS-Image VAE decode() returned invalid 4D image: {type(img).__name__}")
     return img
+
+
+def _normalize_moss_ref_pixels_01(image: Any) -> torch.Tensor:
+    """Normalize a PIL image, path, or 3D/4D RGB tensor into ``[1, 3, H, W]`` float32 in ``[0, 1]``."""
+    if torch.is_tensor(image):
+        was_uint8 = image.dtype == torch.uint8
+        px = image.detach()
+        if px.ndim == 3:
+            px = px.unsqueeze(0)
+        if px.ndim != 4:
+            raise ValueError(f"MOSS-Image reference image tensor must be 3D or 4D, got {tuple(image.shape)}")
+        if int(px.shape[1]) != 3 and int(px.shape[-1]) == 3:
+            px = px.permute(0, 3, 1, 2)
+        if int(px.shape[1]) != 3:
+            raise ValueError(
+                f"MOSS-Image reference image tensor must have 3 RGB channels, got {tuple(image.shape)}"
+            )
+        px = px.float()
+        if was_uint8:
+            px = px / 255.0
+        elif px.numel() > 0:
+            px_min = float(px.min().item())
+            px_max = float(px.max().item())
+            if px_min < 0.0:
+                px = px * 0.5 + 0.5
+            elif px_max > 1.0:
+                px = px / 255.0
+        return px.clamp(0.0, 1.0).contiguous()
+    from quantfunc.pipelines.media import pil_to_tensor
+
+    return pil_to_tensor(image, dtype=torch.float32, normalize="0_1")
 
 
 def encode_moss_image_latent(
@@ -529,6 +562,10 @@ class QuantFuncMOSSImagePipeline:
         control_latents: torch.Tensor | None = None,
         ref_latents: Sequence[torch.Tensor] | torch.Tensor | None = None,
         image: Any | None = None,
+        ref_pixels: Sequence[Any] | None = None,
+        ref_keep_masks: Sequence[Any] | None = None,
+        condition_keep_plan: ConditionKeepPlan | None = None,
+        condition_select: ConditionSelectConfig | Mapping[str, Any] | None = None,
         ref_latents_method: str | None = None,
         edit_format: str | None = None,
         output_type: str = "pil",
@@ -677,6 +714,38 @@ class QuantFuncMOSSImagePipeline:
                     for im in image_list
                 ]
 
+            eff_ref_pixels: Sequence[Any] | None = ref_pixels
+            if eff_ref_pixels is None and image_list:
+                res_fn = getattr(self.transformer, "_resolve_effective_condition_select", None)
+                eff_cs: ConditionSelectConfig | None
+                if callable(res_fn):
+                    eff_cs, _ = res_fn(condition_select)
+                elif condition_select is not None:
+                    eff_cs = (
+                        ConditionSelectConfig.from_dict(condition_select)
+                        if isinstance(condition_select, Mapping)
+                        else condition_select
+                    )
+                else:
+                    eff_cs_fn = getattr(self.transformer, "effective_condition_select", None)
+                    eff_cs = (
+                        eff_cs_fn()
+                        if callable(eff_cs_fn)
+                        else getattr(self.transformer, "condition_select", None)
+                    )
+                if eff_cs is not None and bool(eff_cs.enabled):
+                    eff_ref_pixels = [_normalize_moss_ref_pixels_01(im) for im in image_list]
+
+            cond_select_kw: dict[str, Any] = {}
+            if eff_ref_pixels is not None:
+                cond_select_kw["ref_pixels"] = eff_ref_pixels
+            if ref_keep_masks is not None:
+                cond_select_kw["ref_keep_masks"] = ref_keep_masks
+            if condition_keep_plan is not None:
+                cond_select_kw["condition_keep_plan"] = condition_keep_plan
+            if condition_select is not None:
+                cond_select_kw["condition_select"] = condition_select
+
             ctrl_lat = concat_latent_image if concat_latent_image is not None else control_latents
             sched = self._prepare_scheduler(eff_sigmas, exec_dev)
             timesteps = getattr(sched, "timesteps", None)
@@ -705,6 +774,7 @@ class QuantFuncMOSSImagePipeline:
                         ref_latents=eff_refs,
                         ref_latents_method=eff_ref_method,
                         return_dict=False,
+                        **cond_select_kw,
                     )[0]
 
                     if do_cfg and neg_embeds is not None:
@@ -718,6 +788,7 @@ class QuantFuncMOSSImagePipeline:
                             ref_latents=eff_refs,
                             ref_latents_method=eff_ref_method,
                             return_dict=False,
+                            **cond_select_kw,
                         )[0]
                         pred = pred_uncond + cfg_scale * (pred_cond - pred_uncond)
                     else:
@@ -813,6 +884,8 @@ def load_moss_image_pipeline(
     shift: float = MOSS_IMAGE_DEFAULT_SHIFT,
     default_ref_latents_method: str | None = None,
     default_rope_options: Mapping[str, float] | None = None,
+    refs_speedup: bool = False,
+    condition_select: ConditionSelectConfig | Mapping[str, Any] | None = None,
     transformer: QuantFuncMOSSImageTransformer2DModel | None = None,
     vae: Any | None = None,
     text_encoder: Any | None = None,
@@ -821,6 +894,8 @@ def load_moss_image_pipeline(
     **kwargs: Any,
 ) -> Any:
     """Load a MOSS-Image pipeline backed by ``QuantFuncMOSSImageTransformer2DModel``."""
+    if not isinstance(refs_speedup, bool):
+        raise ValueError(f"refs_speedup must be bool, got {refs_speedup!r}")
     eff_scheduler = "keep" if scheduler is None else scheduler
     if not isinstance(eff_scheduler, str) or eff_scheduler not in _VALID_MOSS_SCHEDULERS:
         raise ValueError(
@@ -838,6 +913,8 @@ def load_moss_image_pipeline(
             attention_backend=attention_backend,
             default_ref_latents_method=default_ref_latents_method,
             default_rope_options=default_rope_options,
+            refs_speedup=refs_speedup,
+            condition_select=condition_select,
             **xfm_kwargs,
         )
     else:
@@ -845,6 +922,11 @@ def load_moss_image_pipeline(
             transformer.set_ref_latents_method(default_ref_latents_method, persistent=True)
         if default_rope_options is not None:
             transformer.set_rope_options(default_rope_options, persistent=True)
+        apply_loader_cond_select_options(
+            transformer,
+            refs_speedup=refs_speedup,
+            condition_select=condition_select,
+        )
 
     if pipeline_cls is not None:
         if hasattr(pipeline_cls, "from_pretrained") and model_id_or_path is not None:

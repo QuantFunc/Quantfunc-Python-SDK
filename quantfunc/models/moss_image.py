@@ -12,7 +12,7 @@ from typing import Any
 import torch
 
 from quantfunc.core.checkpoint import PresetMetadata, sniff_safetensors_header
-from quantfunc.core.cond_select import ConditionKeepPlan
+from quantfunc.core.cond_select import ConditionKeepPlan, ConditionSelectConfig
 from quantfunc.core.config import DEFAULT_MAX_CONTEXT_SEQ
 from quantfunc.core.registry import register_model
 from quantfunc.core.session import SamplingSession
@@ -756,6 +756,7 @@ class QuantFuncMOSSImageTransformer2DModel(QuantFuncBaseTransformer):
         ref_keep_masks: Sequence[Any] | None = None,
         ref_pixels: Sequence[Any] | None = None,
         condition_keep_plan: ConditionKeepPlan | None = None,
+        condition_select: ConditionSelectConfig | Mapping[str, Any] | None = None,
         context_attention_bias: torch.Tensor | None = None,
         encoder_attention_mask: torch.Tensor | None = None,
         return_dict: bool = True,
@@ -895,6 +896,7 @@ class QuantFuncMOSSImageTransformer2DModel(QuantFuncBaseTransformer):
             ref_keep_masks=ref_keep_masks,
             ref_pixels=ref_pixels,
             condition_keep_plan=condition_keep_plan,
+            condition_select=condition_select,
         )
         biases_per_sample = _normalize_step_bias_tensor(
             context_attention_bias,

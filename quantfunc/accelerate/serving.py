@@ -44,6 +44,7 @@ _KNOWN_OVERRIDE_KEYS: frozenset[str] = frozenset(
         "step_cache",
         "stepcache",
         "sol",
+        "refs_speedup",
         "condition_select",
         "attention_backend",
         "loras",
@@ -137,6 +138,27 @@ def _merge_sampler_override(parsed: RuntimeOverrides, sampler: str | None) -> Ru
         )
     if parsed.sampler is UNSET:
         return dataclasses.replace(parsed, sampler=sampler)
+    return parsed
+
+
+def _validate_refs_speedup(refs_speedup: Any) -> Any:
+    if refs_speedup is UNSET:
+        return UNSET
+    if not isinstance(refs_speedup, bool):
+        raise ValueError(f"refs_speedup must be bool, got {refs_speedup!r}")
+    return refs_speedup
+
+
+def _merge_refs_speedup_override(parsed: RuntimeOverrides, refs_speedup: Any) -> RuntimeOverrides:
+    if refs_speedup is UNSET:
+        return parsed
+    if parsed.refs_speedup is not UNSET and parsed.refs_speedup != refs_speedup:
+        raise ValueError(
+            f"Conflicting refs_speedup values: refs_speedup={refs_speedup!r} "
+            f"vs overrides.refs_speedup={parsed.refs_speedup!r}"
+        )
+    if parsed.refs_speedup is UNSET:
+        return dataclasses.replace(parsed, refs_speedup=refs_speedup)
     return parsed
 
 
@@ -424,6 +446,18 @@ def apply_runtime_overrides(
                 else:
                     transformer.sol_config = parsed.sol
 
+            if parsed.refs_speedup is not UNSET:
+                prev_rs = getattr(transformer, "refs_speedup", _MISSING)
+                if prev_rs is _MISSING:
+                    prev_rs = getattr(transformer, "_refs_speedup", False)
+                if callable(getattr(transformer, "set_refs_speedup", None)):
+                    transformer.set_refs_speedup(bool(parsed.refs_speedup))
+                else:
+                    transformer.refs_speedup = bool(parsed.refs_speedup)
+                rec = ("refs_speedup", bool(prev_rs))
+                saved.append(rec)
+                rollback_saved.append(rec)
+
             if parsed.condition_select is not UNSET:
                 prev_cp = getattr(transformer, "condition_select", _MISSING)
                 if prev_cp is _MISSING:
@@ -532,6 +566,11 @@ def restore_runtime_overrides(
                         transformer.set_sol(prev)
                     else:
                         transformer.sol_config = prev
+                elif key == "refs_speedup":
+                    if callable(getattr(transformer, "set_refs_speedup", None)):
+                        transformer.set_refs_speedup(bool(prev))
+                    else:
+                        transformer.refs_speedup = bool(prev)
                 elif key == "condition_select":
                     if callable(getattr(transformer, "set_condition_select", None)):
                         transformer.set_condition_select(prev)
@@ -641,6 +680,7 @@ def request_scope(
     allowed_lora_roots: Sequence[str | os.PathLike[str]] | None = None,
     strict_lora_registry: bool | None = None,
     sampler: str | None = None,
+    refs_speedup: bool | Any = UNSET,
     ref_audio: Any = UNSET,
     av_conditions: Mapping[str, Any] | None | Any = UNSET,
     clear_conditions_on_exit: bool = True,
@@ -660,6 +700,8 @@ def request_scope(
     parsed_overrides = RuntimeOverrides.from_any(overrides)
     eff_sampler = _validate_sampler(sampler)
     parsed_overrides = _merge_sampler_override(parsed_overrides, eff_sampler)
+    eff_refs_speedup = _validate_refs_speedup(refs_speedup)
+    parsed_overrides = _merge_refs_speedup_override(parsed_overrides, eff_refs_speedup)
 
     norm_default_loras: Any = UNSET
     if default_loras is not UNSET:

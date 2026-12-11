@@ -53,6 +53,7 @@ _CANONICAL_FIELDS: frozenset[str] = frozenset(
         "block_cache",
         "step_cache",
         "sol",
+        "refs_speedup",
         "condition_select",
         "attention_backend",
         "loras",
@@ -81,6 +82,7 @@ class RuntimeOverrides:
     block_cache: float | _UnsetType = UNSET
     step_cache: float | _UnsetType = UNSET
     sol: SolConfig | str | None | _UnsetType = UNSET
+    refs_speedup: bool | _UnsetType = UNSET
     condition_select: ConditionSelectConfig | Mapping[str, Any] | None | _UnsetType = UNSET
     attention_backend: str | _UnsetType = UNSET
     loras: tuple[LoRAEntry, ...] | _UnsetType = UNSET
@@ -92,6 +94,12 @@ class RuntimeOverrides:
             if not isinstance(self.quality_enhance, bool):
                 raise ValueError(
                     f"RuntimeOverrides.quality_enhance must be bool, got {self.quality_enhance!r}"
+                )
+
+        if self.refs_speedup is not UNSET:
+            if not isinstance(self.refs_speedup, bool):
+                raise ValueError(
+                    f"RuntimeOverrides.refs_speedup must be bool, got {self.refs_speedup!r}"
                 )
 
         if self.block_cache is not UNSET:
@@ -220,6 +228,7 @@ class RuntimeOverrides:
             and self.block_cache is UNSET
             and self.step_cache is UNSET
             and self.sol is UNSET
+            and self.refs_speedup is UNSET
             and self.condition_select is UNSET
             and self.attention_backend is UNSET
             and self.loras is UNSET
@@ -238,6 +247,8 @@ class RuntimeOverrides:
             out["step_cache"] = float(self.step_cache)
         if self.sol is not UNSET:
             out["sol"] = None if self.sol is None else self.sol.to_dict()
+        if self.refs_speedup is not UNSET:
+            out["refs_speedup"] = bool(self.refs_speedup)
         if self.condition_select is not UNSET:
             out["condition_select"] = (
                 None if self.condition_select is None else self.condition_select.to_dict()

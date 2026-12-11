@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 import torch
 
+from quantfunc.core.cond_select import ConditionSelectConfig
 from quantfunc.models.qwenimage21 import QuantFuncQwenImage21Transformer2DModel
-from quantfunc.pipelines._common import finalize_pipeline_load, import_diffusers_class
+from quantfunc.pipelines._common import (
+    apply_loader_cond_select_options,
+    finalize_pipeline_load,
+    import_diffusers_class,
+)
 
 _PRE_NORM_PROBE_PATHS: tuple[tuple[str, ...], ...] = (
     ("model", "language_model", "norm"),
@@ -77,10 +83,14 @@ def load_qwenimage21_pipeline(
     attach_hooks: bool = True,
     variant: str = "t2i",
     scheduler: str | None = "res_multistep",
+    refs_speedup: bool = False,
+    condition_select: ConditionSelectConfig | Mapping[str, Any] | None = None,
     pipeline_cls: Any | None = None,
     **kwargs: Any,
 ) -> Any:
     """Load a Qwen-Image-2.1 T2I or Edit pipeline with a QuantFunc transformer."""
+    if not isinstance(refs_speedup, bool):
+        raise ValueError(f"refs_speedup must be bool, got {refs_speedup!r}")
     if variant not in ("t2i", "edit"):
         raise ValueError(f"Unsupported Qwen-Image-2.1 variant {variant!r}; expected 't2i' or 'edit'.")
 
@@ -107,6 +117,14 @@ def load_qwenimage21_pipeline(
             transformer_path or model_id_or_path,
             torch_dtype=torch_dtype,
             attention_backend=attention_backend,
+            refs_speedup=refs_speedup,
+            condition_select=condition_select,
+        )
+    else:
+        apply_loader_cond_select_options(
+            transformer,
+            refs_speedup=refs_speedup,
+            condition_select=condition_select,
         )
 
     pipe_kwargs: dict[str, Any] = dict(kwargs)

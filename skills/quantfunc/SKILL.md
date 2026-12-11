@@ -1,9 +1,9 @@
 ---
 name: quantfunc
-description: "Use QuantFunc Python SDK (v0.1.6 · Engine 0.0.25) for accelerated CUDA inference, two-stage workflows, LoRA hot-swapping & block-streaming offload, cooperative cancellation, ConvRot INT8 checkpoint conversion, native C++ H3 Video/Image VAE, audio-video MP4 export, and HTTP serving across MiniMax-H3, MiniMax-H3-Image, MOSS-Image, LTX-2.5, Krea-2, and Qwen-Image-2.1 on SM75/SM86/SM89/SM120 GPUs."
+description: "Use QuantFunc Python SDK (v0.1.7 · Engine 0.0.26) for accelerated CUDA inference, one-switch refs_speedup condition selection, two-stage workflows, scoped LoRA hot-swapping & block-streaming offload, cooperative cancellation, load progress callbacks, ConvRot INT8 checkpoint conversion, native C++ H3 Video/Image VAE, audio-video MP4 export, and HTTP serving across MiniMax-H3, MiniMax-H3-Image, MOSS-Image, LTX-2.5, Krea-2, and Qwen-Image-2.1 on SM75/SM86/SM89/SM120 GPUs."
 ---
 
-# QuantFunc Python SDK (`v0.1.6` · `Engine 0.0.25`)
+# QuantFunc Python SDK (`v0.1.7` · `Engine 0.0.26`)
 
 Layered (`L0 -> L4`) drop-in acceleration runtime for PyTorch and Diffusers across consumer & prosumer NVIDIA GPUs (**SM75, SM86, SM89, SM120**, 6 GB+ VRAM, Linux & Windows, CUDA 12/13).
 
@@ -14,11 +14,11 @@ Layered (`L0 -> L4`) drop-in acceleration runtime for PyTorch and Diffusers acro
 ```bash
 pip install "quantfunc[all] @ git+https://github.com/QuantFunc/Quantfunc-Python-SDK.git"
 # Optional targeted extras: [diffusers], [transformers], [hf], [modelscope], [video], [serve], [vae-fast]
-quantfunc install-engine   # SHA-256-verified Engine 0.0.25 binary into ~/.cache/quantfunc/engine (Windows: %LOCALAPPDATA%\quantfunc\engine)
+quantfunc install-engine   # SHA-256-verified Engine 0.0.26 binary into ~/.cache/quantfunc/engine (Windows: %LOCALAPPDATA%\quantfunc\engine)
 quantfunc doctor --json    # inspect SDK version, GPU/engine status, auth, optional deps
 ```
 
-- **Engine Cache & Auto-Installer (`quantfunc/native/installer.py`):** Installs strictly into a user-writable cache (never `site-packages`): `~/.cache/quantfunc/engine/` (or `$XDG_CACHE_HOME/quantfunc/engine/`) on Linux and `%LOCALAPPDATA%\quantfunc\engine\` on Windows (overridable via `QF_ENGINE_DIR`). Selects `0.0.25` via `version.json` `sdk`/`sdk-12` compatibility keys (`0.0.08`), verifies SHA-256 integrity, and validates PyTorch CUDA major version (12 or 13) alignment.
+- **Engine Cache & Auto-Installer (`quantfunc/native/installer.py`):** Installs strictly into a user-writable cache (never `site-packages`): `~/.cache/quantfunc/engine/` (or `$XDG_CACHE_HOME/quantfunc/engine/`) on Linux and `%LOCALAPPDATA%\quantfunc\engine\` on Windows (overridable via `QF_ENGINE_DIR`). Selects `0.0.26` via `version.json` `sdk`/`sdk-12` compatibility keys (`0.0.08`), verifies SHA-256 integrity, and validates PyTorch CUDA major version (12 or 13) alignment.
 - **Official Checkpoints (`INT8 ConvRot`, `A8W4 ConvRot`, `SM120 NVFP4`):** Run **100% offline with zero API key**. Auto-detected by `AutoQuantFuncTransformer.from_pretrained(...)` and model loaders.
 - **`QuantFunc INT4` Checkpoints:** Cache model metadata once on first load via `https://service.quantfunc.com`, then run **100% offline** with zero heartbeats. Configure via `QUANTFUNC_API_KEY` or `quantfunc auth set-key --stdin`; remove disk keys cleanly with `quantfunc auth clear-key [--keyfile] [--json]` (or `clear_api_key()`).
 - **Air-Gapped Machines:** Disable engine update checks with `QF_AUTO_UPDATE=0`, `QF_NATIVE_SO_PATH`, or `auto_install=False`. Full network details: [`docs/NETWORK.md`](../../docs/NETWORK.md).
@@ -31,8 +31,8 @@ quantfunc doctor --json    # inspect SDK version, GPU/engine status, auth, optio
 
 | Layer | Subpackages | Scope & Key Exports |
 |---|---|---|
-| **L0** | `quantfunc.native` | Frozen 25-sym C-API + optional 11-sym `qf_vae_*` (`has_native_vae_api`), cooperative cancel (`CancelledError`, `QF_ERR_CANCELLED`, `set_cancel_callback` / `qf_set_cancel_cb`), sync host OOM reclaim (`qf_set_host_oom_reclaim_cb`), HTTPS/SHA-256 installer, `QFEngineHandle` |
-| **L1** | `quantfunc.core` | Model-agnostic (`torch`-free `sol.py`/`overrides.py`, optional-torch `checkpoint_convert.py`): `SolConfig`, `EngineConfig`, `normalize_attention_backend`, `clear_api_key`, `convert_lora_file`, `preflight_lora_compatibility`, `build_conversion_plan`, `quant_ops.py` |
+| **L0** | `quantfunc.native` | Frozen 25-sym C-API + optional 11-sym `qf_vae_*` (`has_native_vae_api`), cooperative cancel (`CancelledError`, `QF_ERR_CANCELLED`, `set_cancel_callback` / `qf_set_cancel_cb`), load progress (`set_load_progress_callback`, `has_load_progress_callback_api`), sync host OOM reclaim (`qf_set_host_oom_reclaim_cb`), HTTPS/SHA-256 installer, `QFEngineHandle` |
+| **L1** | `quantfunc.core` | Model-agnostic (`torch`-free `sol.py`/`overrides.py`/`cond_select.py`, optional-torch `checkpoint_convert.py`): `SolConfig`, `ConditionSelectConfig`, `build_refs_speedup_config`, `resolve_refs_speedup_schedule`, `EngineConfig`, `normalize_attention_backend`, `clear_api_key`, `convert_lora_file`, `preflight_lora_compatibility`, `build_conversion_plan`, `quant_ops.py` |
 | **L2** | `quantfunc.models` | `QuantFuncBaseTransformer`, `AutoQuantFuncTransformer`, all 6 model wrappers, `QuantFuncMiniMaxH3VideoVAE` (native 4-SM accelerated video & image VAE with automatic PyTorch fallback) |
 | **L3a** | `quantfunc.accelerate` | `attach_session_hooks`, `pipe_session`, `apply_cache_on_pipe`, `apply_sol_on_pipe`, `enable_offload`, `request_scope` |
 | **L3b** | `quantfunc.sampling` | Model-agnostic sampling: `FlowMatchResMultistepScheduler`, `FlowMatchLCMScheduler`, `use_lcm_scheduler`, `InterpolateLatentUpscaler` (incl. `bislerp`), `apply_image_cas` (post-decode sharpening), `interpolate_anchor_sigmas`, `MultiStageRunner`, `StageSpec` |
@@ -92,6 +92,10 @@ quantfunc doctor --json    # inspect SDK version, GPU/engine status, auth, optio
 
 ## 4. Sparse Profiles, Attention Backends, LoRAs, Low-VRAM & Cancellation
 
+- **Condition Token Selection & One-Switch `refs_speedup` (`Engine >= 0.0.26`):**
+  - Pass `refs_speedup=True` (or `transformer.set_refs_speedup(True)`, or CLI `--refs-speedup`) across `MiniMax-H3`, `MiniMax-H3-Image`, `Qwen-Image-2.1`, and `MOSS-Image` (fail-closed `UnsupportedError` on `Krea-2` / `LTX-2.5`).
+  - Explicit `ConditionSelectConfig` (`condition_select=...`) strictly overrides `refs_speedup` with zero mask merging; `MiniMax-H3` automatically resolves adaptive dense-tail schedules (including two-stage Stage 1 non-terminal `static/0` and Stage 2 terminal `dts=1|2`, with CLI `--split-step` defaulting to `1` for `<= 5` steps and `3` for `6..10` steps).
+  - Text-only or disabled runs emit zero selection keys and stay compatible with `Engine 0.0.25`.
 - **Sparse Attention (`SolConfig.from_profile`):** `"off"` | `"balanced"` | `"quality"` | `"fast"`.
   - Defaults use `first_steps_dense=1`; `"fast"` sets `last_steps_dense=0`, while `"balanced"`/`"quality"` set `last_steps_dense=1`; short schedules (`<= 6` steps) automatically set `plan_interval=1` unless overridden.
   - `--sol-tau` / `SolConfig.from_legacy` are deprecated.
@@ -101,8 +105,9 @@ quantfunc doctor --json    # inspect SDK version, GPU/engine status, auth, optio
   - Preflight & Runtime (`1.8 ms`): `transformer.preflight_lora("style.safetensors")` checks family/trunk compatibility without crashing; `transformer.set_loras([("style.safetensors", 0.8)])` / `transformer.unload_loras()`.
 - **Universal 6 GB+ Streaming & LoRA Block-Streaming Offload (`Engine 0.0.25`):**
   - `enable_offload(pipe, mode="low_vram")` + synchronous `qf_set_host_oom_reclaim_cb` (`torch.cuda.empty_cache()` outside allocator locks) + automatic block-streaming LoRA offload for attached LoRAs on low-VRAM / constrained-budget GPUs (`max_abs=0.0` vs fused weights), preventing OOM across all 6 model families (`MiniMax-H3 INT8 + LoRA + native video VAE 124f` verified zero-OOM at `5.5 GiB` free VRAM on T4/A10G with `resident_after_unload_bytes=0`, plus `11/11` E2E on physical RTX 5060 Ti 8 GiB).
-- **Cooperative Cancellation (`CancelledError` / `qf_set_cancel_cb`):**
-  - Register a callback via `quantfunc.native.set_cancel_callback(lib, lambda: should_stop)` (check availability via `has_cancel_callback_api(lib)`). Returning truthy/non-zero aborts active native C++ execution cleanly (`~0.27 s` abort latency at `768p`) with `quantfunc.CancelledError` (`QF_ERR_CANCELLED`), while remaining 100% backward-compatible on older engines (`returns False`).
+- **Cooperative Cancellation & Load Progress (`CancelledError` / `set_load_progress_callback`):**
+  - Register a callback via `quantfunc.native.set_cancel_callback(lib, fn)` (check availability via `has_cancel_callback_api(lib)`). Returning truthy/non-zero aborts active native C++ execution cleanly (`~0.27 s` abort latency at `768p`) with `quantfunc.CancelledError` (`QF_ERR_CANCELLED`), while remaining 100% backward-compatible on older engines (`returns False`).
+  - Register a progress callback via `quantfunc.set_load_progress_callback(lib, fn)` (check via `has_load_progress_callback_api(lib)`) to track native checkpoint loading stages on `Engine >= 0.0.26`.
 
 ---
 
@@ -127,7 +132,7 @@ quantfunc estimate-vram model.safetensors --arch minimax_h3 --json
 # Single-shot rendering (all 6 models, native H3 VAE, two-stage, neural upscaler, AV MP4, PNG)
 quantfunc render --model minimax_h3 --model-id MiniMaxAI/MiniMax-H3 \
   --transformer-path h3.safetensors --vae-path h3vae.safetensors --prompt "..." --output out.mp4 \
-  --resolution 768p --aspect-ratio 16:9 --two-stage \
+  --resolution 768p --aspect-ratio 16:9 --two-stage [--split-step 1] [--refs-speedup] \
   --upscaler neural --upscaler-sharpness 3 --two-stage-sharp \
   --sampler lcm --sol-profile fast --attention-backend int8
 
@@ -145,7 +150,7 @@ quantfunc render --model moss_image --model-id fnlp/MOSS-Image \
 # Security: omit --lora-dir -> fail-closed LoRA sandbox (HTTP 403 on host paths)
 quantfunc serve --model krea2 --model-id krea/krea-2 \
   --transformer-path krea2.safetensors --host 127.0.0.1 --port 8000 \
-  [--lora-dir /srv/loras] [--strict-lora-registry] [--stdlib]
+  [--refs-speedup] [--lora-dir /srv/loras] [--strict-lora-registry] [--stdlib]
 ```
 
 ---
