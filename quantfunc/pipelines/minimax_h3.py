@@ -13,21 +13,44 @@ from typing import Any, Literal
 
 import torch
 
-from quantfunc.core.cond_select import ConditionKeepPlan, ConditionSelectConfig
-from quantfunc.core.cond_select_providers import resolve_mask_provider, submit_condition_masks
+from quantfunc.core.cond_select import AudioSelectConfig, ConditionKeepPlan, ConditionSelectConfig
+from quantfunc.core.cond_select_providers import (
+    resolve_audio_mask_provider,
+    resolve_mask_provider,
+    submit_audio_condition_masks,
+    submit_condition_masks,
+)
+from quantfunc.enhance import (
+    CallbackRefineBackend,
+    FaceRefineConfig,
+    RegionRefineConfig,
+    RegionTrackBundle,
+    SdkRefineBackend,
+    progressive_handoff_av,
+    solve_progressive_sigmas,
+)
 from quantfunc.models.base import _build_vlm_text_keep_plan
 from quantfunc.models.minimax_h3 import (
     QuantFuncMiniMaxH3Transformer3DModel,
     _derive_text_vision_row_ranges,
 )
 from quantfunc.pipelines._common import (
+    _callable_accepts_kwarg,
+    _callable_accepts_named_kwarg,
+    align_canvas_up,
     align_size,
     apply_loader_cond_select_options,
+    apply_optional_face_refine,
+    attach_pipeline_face_refine,
     finalize_pipeline_load,
     import_diffusers_class,
     infer_module_device_dtype,
+    resolve_pipeline_execution_device,
+    resolve_refine_prompt_context,
+    run_dense_euler_crop_loop,
+    validate_face_refine_args,
 )
-from quantfunc.pipelines.h3_upscaler import MiniMaxH3NeuralLatentUpscaler
+from quantfunc.pipelines.h3_upscaler import SHARPNESS_DEFAULT, MiniMaxH3NeuralLatentUpscaler
 from quantfunc.sampling.bundle import LatentBundle
 from quantfunc.sampling.postprocess import apply_image_cas, resolve_cas_strength
 from quantfunc.sampling.runner import StageSpec
@@ -42,11 +65,14 @@ from quantfunc.sampling.upscalers import (
     video_only_upscaler,
 )
 
-H3_FLEX_STEP_CHOICES: tuple[int, ...] = (6, 7, 8, 9, 10)
+H3_FLEX_STEP_CHOICES: tuple[int, ...] = (4, 6, 7, 8, 9, 10)
 H3_FLEX_SCHEDULES: dict[str, tuple[float, ...]] = {
     "standard": (1.0, 0.75, 0.5, 0.25, 0.1, 0.04, 0.0),
     "two_stage_sharp": (1.0, 0.80, 0.60, 0.42, 0.15, 0.03, 0.0),
+    "curved_4step": (1.0, 0.72, 0.38, 0.12, 0.0),
 }
+H3_DEFAULT_VIDEO_SHIFT: float = 12.0
+H3_DEFAULT_AUDIO_SHIFT: float = 3.0
 
 _DEFAULT_STALE_SPATIAL_KEYS: frozenset[str] = frozenset(
     {
@@ -100,6 +126,439 @@ def build_h3_flex_sigmas(
         )
 
     return interpolate_anchor_sigmas(num_steps, H3_FLEX_SCHEDULES[schedule], shift=shift)
+
+
+def build_h3_progressive_sigmas(
+    steps: int = 4,
+    *,
+    curve: str = "curved_4step",
+    shift_video: float = H3_DEFAULT_VIDEO_SHIFT,
+    shift_audio: float = H3_DEFAULT_AUDIO_SHIFT,
+    lib: Any = None,
+) -> tuple[Any, Any]:
+    """Solve coupled MiniMax-H3 video/audio progressive sigmas via native ``qf_enhance_progressive_step``."""
+    return solve_progressive_sigmas(
+        num_steps=int(steps),
+        curve_preset=curve,
+        shift_video=float(shift_video),
+        shift_audio=float(shift_audio),
+        lib=lib,
+    )
+
+
+def handoff_h3_progressive_av(
+    video_x0_high: Any,
+    video_noise_high: Any,
+    *,
+    sigma_km1: float,
+    sigma_k: float,
+    noise_scale: float = 1.0,
+    audio_x_km1: Any = None,
+    audio_x0_km1: Any = None,
+    shift_video: float = H3_DEFAULT_VIDEO_SHIFT,
+    shift_audio: float = H3_DEFAULT_AUDIO_SHIFT,
+    audio_scale: float | None = None,
+    lib: Any = None,
+) -> tuple[Any, Any | None]:
+    """Perform zero-restart MiniMax-H3 AV progressive handoff with default ``audio_scale = shift_video / shift_audio``."""
+    if shift_audio <= 0.0 or shift_video <= 0.0:
+        raise ValueError(f"shift_video and shift_audio must be > 0, got {(shift_video, shift_audio)!r}")
+    eff_audio_scale = (float(shift_video) / float(shift_audio)) if audio_scale is None else float(audio_scale)
+    return progressive_handoff_av(
+        video_x0_high,
+        video_noise_high,
+        sigma_km1=float(sigma_km1),
+        sigma_k=float(sigma_k),
+        noise_scale=float(noise_scale),
+        audio_x_km1=audio_x_km1,
+        audio_x0_km1=audio_x0_km1,
+        audio_scale=eff_audio_scale,
+        lib=lib,
+    )
+
+
+def _extract_h3_image_refs(
+    minimax_refs: Sequence[Mapping[str, Any]] | None,
+    av_conditions: Mapping[str, Any] | Sequence[Mapping[str, Any] | None] | None,
+) -> list[dict[str, Any]]:
+    raw_refs: list[Mapping[str, Any]] = []
+    if minimax_refs:
+        raw_refs.extend(r for r in minimax_refs if isinstance(r, Mapping))
+    elif av_conditions is not None:
+        if isinstance(av_conditions, Mapping):
+            cond_refs = av_conditions.get("refs")
+            if isinstance(cond_refs, Sequence) and not isinstance(cond_refs, str | bytes):
+                raw_refs.extend(r for r in cond_refs if isinstance(r, Mapping))
+        elif isinstance(av_conditions, Sequence) and not isinstance(av_conditions, str | bytes):
+            for branch in av_conditions:
+                if isinstance(branch, Mapping) and isinstance(branch.get("refs"), Sequence):
+                    raw_refs.extend(r for r in branch["refs"] if isinstance(r, Mapping))
+                    break
+    return [dict(r) for r in raw_refs if str(r.get("kind", "")).lower() == "image"]
+
+
+def _resolve_h3_audio_spec(xfm: Any) -> tuple[int, int]:
+    """Resolve ``(audio_in_channels, stereo_channels)`` for MiniMax-H3 AV transformers."""
+    aud_ch = 0
+    ch_fn = getattr(xfm, "_audio_in_channels", None)
+    if callable(ch_fn):
+        try:
+            aud_ch = int(ch_fn())
+        except Exception:  # noqa: BLE001
+            aud_ch = 0
+    xfm_cfg = getattr(xfm, "config", None)
+    if aud_ch <= 0:
+        raw_ch: Any = None
+        if isinstance(xfm_cfg, Mapping):
+            raw_ch = xfm_cfg.get("audio_in_channels") or xfm_cfg.get("audio_latents_dim")
+        elif xfm_cfg is not None:
+            raw_ch = getattr(xfm_cfg, "audio_in_channels", None) or getattr(xfm_cfg, "audio_latents_dim", None)
+        if raw_ch is None:
+            raw_ch = getattr(xfm, "audio_in_channels", 0)
+        aud_ch = int(raw_ch or 0)
+
+    stereo = 0
+    st_fn = getattr(xfm, "_audio_stereo_channels", None)
+    if callable(st_fn):
+        try:
+            stereo = int(st_fn())
+        except Exception:  # noqa: BLE001
+            stereo = 0
+    if stereo <= 0:
+        raw_st: Any = None
+        if isinstance(xfm_cfg, Mapping):
+            raw_st = xfm_cfg.get("audio_channels")
+        elif xfm_cfg is not None:
+            raw_st = getattr(xfm_cfg, "audio_channels", None)
+        if raw_st is None:
+            raw_st = getattr(xfm, "audio_channels", None)
+        stereo = int(raw_st) if raw_st is not None and int(raw_st) > 0 else 2
+    return aud_ch, max(1, stereo)
+
+
+def _encode_h3_pixels_01_to_vae_input(vae: Any, px_01: torch.Tensor) -> torch.Tensor:
+    """Convert ``[0, 1]`` FP32 RGB pixels into the pixel domain expected by ``vae.encode()``."""
+    if _uses_imagenet_pixel_norm(vae):
+        norm_fn = getattr(vae, "normalize_pixels", None)
+        if callable(norm_fn):
+            return norm_fn(px_01)
+        from quantfunc.models.minimax_h3_vae import IMAGENET_MEAN, IMAGENET_STD
+
+        view = (1, 3) + (1,) * (px_01.ndim - 2)
+        im_mean = torch.tensor(IMAGENET_MEAN, dtype=torch.float32, device=px_01.device).view(view)
+        im_std = torch.tensor(IMAGENET_STD, dtype=torch.float32, device=px_01.device).view(view)
+        return (px_01.float() - im_mean) / im_std
+    return px_01.float() * 2.0 - 1.0
+
+
+def _decode_h3_latent_to_01(vae: Any, latents: torch.Tensor) -> torch.Tensor:
+    """Decode normalized MiniMax-H3 latents into FP32 ``[0, 1]`` RGB pixels honoring ``pixel_norm_type``."""
+    use_imagenet = _uses_imagenet_pixel_norm(vae)
+    is_native_vae = getattr(vae, "_native_handle", None) is not None
+    if is_native_vae:
+        z = latents
+    else:
+        vae_dev, vae_dtype = infer_module_device_dtype(vae)
+        z = latents
+        if vae_dev is not None:
+            z = z.to(device=vae_dev)
+        if vae_dtype is not None:
+            z = z.to(dtype=vae_dtype)
+
+    with torch.no_grad():
+        if use_imagenet and callable(getattr(vae, "decode_normalized_latents_to_pixels", None)):
+            return vae.decode_normalized_latents_to_pixels(z, clamp=True).detach().float()
+
+        denorm_lat_fn = getattr(vae, "denormalize_latents", None)
+        if callable(denorm_lat_fn):
+            z = denorm_lat_fn(z)
+        else:
+            cfg_obj = getattr(vae, "config", None)
+            mean_raw = getattr(vae, "latents_mean", None)
+            if mean_raw is None and cfg_obj is not None:
+                mean_raw = getattr(cfg_obj, "latents_mean", None)
+            std_raw = getattr(vae, "latents_std", None)
+            if std_raw is None and cfg_obj is not None:
+                std_raw = getattr(cfg_obj, "latents_std", None)
+            if mean_raw is not None and std_raw is not None and z.ndim in (4, 5):
+                ch = int(z.shape[1])
+                view = (1, ch) + (1,) * (z.ndim - 2)
+                mean = _coerce_channel_stat_vector(mean_raw, ch, "latents_mean", require_positive=False).view(view).to(device=z.device, dtype=z.dtype)
+                std = _coerce_channel_stat_vector(std_raw, ch, "latents_std", require_positive=True).view(view).to(device=z.device, dtype=z.dtype)
+                z = z * std + mean
+            else:
+                sc = getattr(cfg_obj, "scaling_factor", getattr(vae, "scaling_factor", None)) if cfg_obj is not None else getattr(vae, "scaling_factor", None)
+                sf = getattr(cfg_obj, "shift_factor", getattr(vae, "shift_factor", None)) if cfg_obj is not None else getattr(vae, "shift_factor", None)
+                if sc is not None and float(sc) != 1.0:
+                    z = z / float(sc)
+                if sf is not None and float(sf) != 0.0:
+                    z = z + float(sf)
+
+        dec = vae.decode(z)
+        vid = dec.sample if hasattr(dec, "sample") else (dec[0] if isinstance(dec, tuple) else dec)
+        if use_imagenet:
+            denorm_px_fn = getattr(vae, "denormalize_pixels", None)
+            if callable(denorm_px_fn):
+                return denorm_px_fn(vid.detach().float(), clamp=True)
+            from quantfunc.models.minimax_h3_vae import IMAGENET_MEAN, IMAGENET_STD
+
+            view = (1, 3) + (1,) * (vid.ndim - 2)
+            im_mean = torch.tensor(IMAGENET_MEAN, dtype=torch.float32, device=vid.device).view(view)
+            im_std = torch.tensor(IMAGENET_STD, dtype=torch.float32, device=vid.device).view(view)
+            return (vid.detach().float() * im_std + im_mean).clamp(0.0, 1.0)
+        return (vid.detach().float() * 0.5 + 0.5).clamp(0.0, 1.0)
+
+
+def build_minimax_h3_refine_backend(
+    pipe: Any,
+    *,
+    prompt: Any = None,
+    negative_prompt: Any = None,
+    prompt_embeds: torch.Tensor | None = None,
+    negative_prompt_embeds: torch.Tensor | None = None,
+    minimax_refs: Sequence[Mapping[str, Any]] | None = None,
+    av_conditions: Mapping[str, Any] | Sequence[Mapping[str, Any] | None] | None = None,
+    shift: float = H3_DEFAULT_VIDEO_SHIFT,
+    **extra: Any,
+) -> SdkRefineBackend:
+    """Build a model-family ``SdkRefineBackend`` for MiniMax-H3 AV pipelines.
+
+    - Aligns crop canvas upward to 32px and frame counts to ``17k + 5`` (temporal spec ``(17, 5, 5)``).
+    - Honors ``vae.pixel_norm_type`` (ImageNet normalization vs ``[-1, 1]``).
+    - Forces dense attention/cache isolation and ``data_direction=False`` during crop sampling.
+    - Synthesizes a compliant ``[B, N_aud, audio_ch]`` silent placeholder audio latent and discards it after sampling.
+    - Supports per-track 5D ``anchor_crop`` injection via ``av_conditions`` (mirroring across CFG branches) and isolates stale full-frame keyframes.
+    """
+    vae = getattr(pipe, "vae", None)
+    xfm = getattr(pipe, "transformer", None)
+    if vae is None or xfm is None:
+        raise ValueError("MiniMax-H3 refine backend requires pipe.vae and pipe.transformer.")
+
+    resolved_ctx = resolve_refine_prompt_context(
+        pipe,
+        prompt=prompt,
+        negative_prompt=negative_prompt,
+        prompt_embeds=prompt_embeds,
+        negative_prompt_embeds=negative_prompt_embeds,
+        do_cfg=bool(extra.get("do_cfg", False)),
+        skip_encode=bool(extra.get("_skip_prompt_encode", False)),
+    )
+    eff_prompt_embeds = resolved_ctx["prompt_embeds"]
+    eff_neg_embeds = resolved_ctx["negative_prompt_embeds"]
+    image_refs = _extract_h3_image_refs(minimax_refs, av_conditions)
+
+    def _align_canvas(canvas_size: int, num_frames: int) -> tuple[int, int, int]:
+        hw = align_canvas_up(canvas_size, 32)
+        n = max(int(num_frames), 1)
+        pad_n = 5 if n <= 5 else 5 + ((n - 5 + 16) // 17) * 17
+        return hw, hw, pad_n
+
+    def _encode_crops(crops_nhwc_f32: Any) -> torch.Tensor:
+        import numpy as np  # noqa: PLC0415
+
+        arr = np.ascontiguousarray(crops_nhwc_f32, dtype=np.float32)
+        if not arr.flags.writeable:
+            arr = arr.copy()
+        vid_01 = torch.from_numpy(arr).permute(3, 0, 1, 2).unsqueeze(0)
+        vid = _encode_h3_pixels_01_to_vae_input(vae, vid_01)
+        vae_dev, vae_dtype = infer_module_device_dtype(vae)
+        if vae_dev is not None:
+            vid = vid.to(device=vae_dev)
+        if vae_dtype is not None:
+            vid = vid.to(dtype=vae_dtype)
+        with torch.no_grad():
+            enc = vae.encode(vid)
+            if hasattr(enc, "latent_dist"):
+                lat = enc.latent_dist.mode() if callable(getattr(enc.latent_dist, "mode", None)) else enc.latent_dist.sample()
+            elif hasattr(enc, "latents"):
+                lat = enc.latents
+            elif isinstance(enc, tuple):
+                lat = enc[0]
+            else:
+                lat = enc
+            norm_lat_fn = getattr(vae, "normalize_latents", None)
+            if callable(norm_lat_fn):
+                lat = norm_lat_fn(lat)
+            else:
+                cfg_obj = getattr(vae, "config", None)
+                mean_raw = getattr(vae, "latents_mean", None)
+                if mean_raw is None and cfg_obj is not None:
+                    mean_raw = getattr(cfg_obj, "latents_mean", None)
+                std_raw = getattr(vae, "latents_std", None)
+                if std_raw is None and cfg_obj is not None:
+                    std_raw = getattr(cfg_obj, "latents_std", None)
+                if mean_raw is not None and std_raw is not None and lat.ndim == 5:
+                    ch = int(lat.shape[1])
+                    mean = _coerce_channel_stat_vector(mean_raw, ch, "latents_mean", require_positive=False).view(1, ch, 1, 1, 1).to(device=lat.device, dtype=lat.dtype)
+                    std = _coerce_channel_stat_vector(std_raw, ch, "latents_std", require_positive=True).view(1, ch, 1, 1, 1).to(device=lat.device, dtype=lat.dtype)
+                    lat = (lat - mean) / std
+            return lat
+
+    _anchor_lat_cache: list[tuple[Any, Any, torch.Tensor]] = []
+
+    def _sample_crops(
+        latent: torch.Tensor,
+        *,
+        steps: int,
+        denoise: float,
+        seed: int,
+        cfg: float,
+        anchor_crop: Any = None,
+        latent_frame_offset: int = 0,
+    ) -> torch.Tensor:
+        dev = resolve_pipeline_execution_device(xfm, latents=latent, prompt_embeds=eff_prompt_embeds)
+        act_dtype = xfm.dtype if getattr(xfm, "dtype", None) in (torch.float16, torch.bfloat16, torch.float32) else latent.dtype
+        lat = latent.to(device=dev, dtype=act_dtype)
+        pos_ctx = eff_prompt_embeds.to(device=dev, dtype=act_dtype) if torch.is_tensor(eff_prompt_embeds) else None
+        neg_ctx = eff_neg_embeds.to(device=dev, dtype=act_dtype) if torch.is_tensor(eff_neg_embeds) else None
+        do_cfg = float(cfg) > 1.0 and neg_ctx is not None
+
+        if anchor_crop is not None:
+            if (
+                _anchor_lat_cache
+                and _anchor_lat_cache[0][0] is anchor_crop
+                and not getattr(getattr(anchor_crop, "flags", None), "writeable", True)
+            ):
+                a_lat = _anchor_lat_cache[0][2].to(device=dev, dtype=act_dtype)
+            else:
+                import numpy as np  # noqa: PLC0415
+
+                a_arr = np.ascontiguousarray(anchor_crop, dtype=np.float32)
+                if a_arr.ndim == 3:
+                    a_arr = a_arr[None, ...]
+                a_key = np.ascontiguousarray(a_arr[:1], dtype=np.float32)
+                if (
+                    _anchor_lat_cache
+                    and _anchor_lat_cache[0][1].shape == a_key.shape
+                    and bool(np.array_equal(_anchor_lat_cache[0][1], a_key))
+                ):
+                    a_lat = _anchor_lat_cache[0][2].to(device=dev, dtype=act_dtype)
+                else:
+                    a_lat = _encode_crops(a_key).to(device=dev, dtype=act_dtype)
+                    if a_lat.ndim == 4:
+                        a_lat = a_lat.unsqueeze(2)
+                    elif a_lat.ndim == 5 and int(a_lat.shape[2]) > 1:
+                        a_lat = a_lat[:, :, :1]
+                    _anchor_lat_cache[:] = [(anchor_crop, a_key.copy(), a_lat.detach())]
+            eff_refs: list[dict[str, Any]] = [{"kind": "image", "latent": a_lat}]
+        else:
+            _anchor_lat_cache.clear()
+            eff_refs = list(image_refs)
+
+        # Compliant [B, N_aud, audio_ch] silent placeholder audio latent (channel last, divisible by stereo).
+        audio_ch, stereo = _resolve_h3_audio_spec(xfm)
+        placeholder_audio: torch.Tensor | None = None
+        if audio_ch > 0:
+            lat_t = int(lat.shape[2]) if lat.ndim == 5 else 1
+            n_aud = max(1, lat_t) * stereo
+            placeholder_audio = torch.zeros((int(lat.shape[0]), n_aud, audio_ch), device=dev, dtype=act_dtype)
+
+        accepts_data_dir = _callable_accepts_kwarg(xfm, "data_direction")
+        accepts_av_cond = _callable_accepts_kwarg(xfm, "av_conditions")
+        accepts_legacy_refs = (not accepts_av_cond) and _callable_accepts_named_kwarg(xfm, "minimax_refs")
+
+        def _invoke(x_cur: torch.Tensor, sigma: float, ctx: torch.Tensor | None, is_neg: bool) -> torch.Tensor:
+            kw: dict[str, Any] = {
+                "timestep": torch.tensor([sigma], device=dev, dtype=torch.float32),
+                "return_dict": True,
+            }
+            if accepts_data_dir:
+                kw["data_direction"] = False
+            if ctx is not None:
+                kw["encoder_hidden_states"] = ctx
+            if placeholder_audio is not None:
+                kw["audio_hidden_states"] = placeholder_audio
+            if eff_refs and (not is_neg or do_cfg):
+                if accepts_av_cond:
+                    kw["av_conditions"] = {"refs": eff_refs}
+                elif accepts_legacy_refs:
+                    kw["minimax_refs"] = eff_refs
+            try:
+                out = xfm(x_cur, **kw)
+            except TypeError:
+                kw.pop("av_conditions", None)
+                kw.pop("minimax_refs", None)
+                try:
+                    out = xfm(x_cur, **kw)
+                except TypeError:
+                    kw.pop("audio_hidden_states", None)
+                    kw.pop("data_direction", None)
+                    out = xfm(x_cur, **kw)
+            if hasattr(out, "sample"):
+                return out.sample
+            if isinstance(out, tuple):
+                return out[0]
+            return out
+
+        def _predict(x_cur: torch.Tensor, sigma: float, _idx: int, _total: int) -> torch.Tensor:
+            if do_cfg:
+                pos_v = _invoke(x_cur, sigma, pos_ctx, False)
+                neg_v = _invoke(x_cur, sigma, neg_ctx, True)
+                return neg_v + float(cfg) * (pos_v - neg_v)
+            return _invoke(x_cur, sigma, pos_ctx, False)
+
+        # Always clear pre-bound full-frame keyframes/refs before per-track sampling and restore in finally.
+        saved_bound_av: tuple[Any, Any, list[bool], bool, float] | None = None
+        if (
+            getattr(xfm, "_av_conditions", None) is not None
+            and callable(getattr(xfm, "clear_av_conditions", None))
+        ):
+            saved_bound_av = (
+                getattr(xfm, "_av_conditions", None),
+                getattr(xfm, "_av_cond_branches", None),
+                list(getattr(xfm, "_av_branch_has_audio", ())),
+                bool(getattr(xfm, "_av_seen_audio_split", False)),
+                float(getattr(xfm, "_audio_cond_noise_aug", 1.0)),
+            )
+            xfm.clear_av_conditions()
+
+        try:
+            return run_dense_euler_crop_loop(
+                lat,
+                predict_velocity=_predict,
+                steps=steps,
+                denoise=denoise,
+                seed=seed,
+                shift=shift,
+                transformers=(xfm,),
+                latent_frame_offset=int(latent_frame_offset),
+            )
+        finally:
+            if saved_bound_av is not None:
+                xfm._av_conditions = saved_bound_av[0]
+                xfm._av_cond_branches = saved_bound_av[1]
+                xfm._av_branch_has_audio = saved_bound_av[2]
+                xfm._av_seen_audio_split = saved_bound_av[3]
+                xfm._audio_cond_noise_aug = saved_bound_av[4]
+                if hasattr(xfm, "_av_cond_version"):
+                    xfm._av_cond_version += 1
+                cache = getattr(xfm, "_av_cond_device_cache", None)
+                if isinstance(cache, dict):
+                    cache.clear()
+
+    def _decode_crops(refined_latent: torch.Tensor, num_frames: int) -> Any:
+        import numpy as np  # noqa: PLC0415
+
+        vid_01 = _decode_h3_latent_to_01(vae, refined_latent)
+        if vid_01.ndim == 5:
+            vid_01 = vid_01[0].permute(1, 2, 3, 0)
+        elif vid_01.ndim == 4:
+            vid_01 = vid_01.permute(0, 2, 3, 1)
+        arr = np.ascontiguousarray(vid_01.cpu().numpy(), dtype=np.float32)
+        return arr[: int(num_frames)]
+
+    return CallbackRefineBackend(
+        align_canvas=_align_canvas,
+        encode_crops=_encode_crops,
+        sample_crops=_sample_crops,
+        decode_crops=_decode_crops,
+        temporal_chunk_spec=(17, 5, 5),
+        spatial_compression=16,
+        clear_anchor_cache=_anchor_lat_cache.clear,
+    )
+
+
+_build_refine_backend = build_minimax_h3_refine_backend
 
 
 def _coerce_channel_stat_vector(
@@ -330,13 +789,15 @@ def encode_h3_conditions_with_select(
     device: torch.device | str | None = None,
     dtype: torch.dtype | None = None,
     provider: Any | None = None,
+    audio_provider: Any | None = None,
 ) -> tuple[list[dict[str, Any]], ConditionKeepPlan | None]:
-    """Encode MiniMax-H3 visual conditions while overlapping CPU condition mask calculation with VAE encode.
+    """Encode MiniMax-H3 visual/audio conditions while overlapping host mask calculation with VAE encode.
 
     When ``config`` is ``None`` or ``config.enabled`` is ``False``, encodes latents with zero
-    selection overhead and returns ``(conds, None)``. When enabled, submits mask jobs to a bounded
-    ``ThreadPoolExecutor`` before invoking ``vae.encode()`` so CPU mask computation overlaps with
-    GPU VAE encoding.
+    selection overhead and returns ``(conds, None)``. When enabled, submits visual and audio mask
+    jobs onto a bounded ``ThreadPoolExecutor`` before invoking ``vae.encode()`` so host mask
+    computation overlaps with GPU encoding. For ``kind == 'video_audio'``, both visual and audio
+    scoring jobs are submitted in parallel and backfilled onto the same ``cond_index``.
     """
     pt, ph, pw = (int(patch_size[0]), int(patch_size[1]), int(patch_size[2]))
     conds_out: list[dict[str, Any]] = []
@@ -344,8 +805,20 @@ def encode_h3_conditions_with_select(
         return conds_out, None
 
     select_active = config is not None and bool(config.enabled)
+    aud_cfg = (
+        config.audio
+        if (select_active and config is not None and isinstance(config.audio, AudioSelectConfig))
+        else None
+    )
+    audio_select_active = bool(select_active and aud_cfg is not None and aud_cfg.enabled)
+
     mask_tasks: list[dict[str, Any]] = []
     task_to_cond_idx: list[int] = []
+    task_to_vis_slot: list[int] = []
+
+    audio_mask_tasks: list[dict[str, Any]] = []
+    audio_task_to_cond_idx: list[int] = []
+    audio_task_to_slot: list[int] = []
 
     def _infer_orig_grid(item: Mapping[str, Any]) -> tuple[int, int, int]:
         if "orig_grid" in item and item["orig_grid"] is not None:
@@ -363,49 +836,100 @@ def encode_h3_conditions_with_select(
             t_lat = 1
         return (max(1, t_lat // pt), max(1, lat_h // ph), max(1, lat_w // pw))
 
+    def _infer_audio_orig_frames(item: Mapping[str, Any]) -> int | None:
+        for key in ("audio_orig_frames", "orig_audio_frames", "audio_latent_t"):
+            val = item.get(key)
+            if val is not None:
+                return int(val)
+        alat = item.get("audio_latent")
+        if torch.is_tensor(alat) and alat.ndim == 4:
+            return int(alat.shape[3])
+        return None
+
     vis_slot_counter = 0
-    task_to_vis_slot: list[int] = []
+    audio_slot_counter = 0
     if select_active:
         assert config is not None
         for idx, item in enumerate(items):
             kind = str(item.get("kind", "image"))
-            if kind == "audio":
-                continue
-            cur_vis_slot = vis_slot_counter
-            vis_slot_counter += 1
-            has_px = item.get("pixels") is not None or item.get("image") is not None
-            has_mask = item.get("mask") is not None or (
-                config.provider == "custom_mask" and config.custom_masks is not None
-            )
-            if not (has_px or has_mask):
-                continue
-            orig_grid = _infer_orig_grid(item)
-            is_vid = kind in ("video", "video_audio")
-            task: dict[str, Any] = {
-                "cond_index": idx,
-                "orig_grid": orig_grid,
-                "is_video": is_vid,
-            }
-            if item.get("pixels") is not None:
-                task["pixels"] = item["pixels"]
-            elif item.get("image") is not None:
-                task["pixels"] = item["image"]
-            if item.get("mask") is not None:
-                task["mask"] = item["mask"]
-            if is_vid:
-                task["temporal_grid"] = item.get("temporal_grid", temporal_grid)
-            mask_tasks.append(task)
-            task_to_cond_idx.append(idx)
-            task_to_vis_slot.append(cur_vis_slot)
+            if kind != "audio":
+                cur_vis_slot = vis_slot_counter
+                vis_slot_counter += 1
+                has_px = item.get("pixels") is not None or item.get("image") is not None
+                has_mask = item.get("mask") is not None or (
+                    config.provider == "custom_mask" and config.custom_masks is not None
+                )
+                if has_px or has_mask:
+                    orig_grid = _infer_orig_grid(item)
+                    is_vid = kind in ("video", "video_audio")
+                    task: dict[str, Any] = {
+                        "cond_index": idx,
+                        "orig_grid": orig_grid,
+                        "is_video": is_vid,
+                    }
+                    if item.get("pixels") is not None:
+                        task["pixels"] = item["pixels"]
+                    elif item.get("image") is not None:
+                        task["pixels"] = item["image"]
+                    if item.get("mask") is not None:
+                        task["mask"] = item["mask"]
+                    if is_vid:
+                        task["temporal_grid"] = item.get("temporal_grid", temporal_grid)
+                    mask_tasks.append(task)
+                    task_to_cond_idx.append(idx)
+                    task_to_vis_slot.append(cur_vis_slot)
+
+            if kind in ("audio", "video_audio"):
+                cur_audio_slot = audio_slot_counter
+                audio_slot_counter += 1
+                if audio_select_active and aud_cfg is not None:
+                    wf = item.get("audio_waveform", item.get("waveform"))
+                    sr = item.get("audio_sample_rate", item.get("sample_rate"))
+                    aud_obj = item.get("audio")
+                    if isinstance(aud_obj, Mapping):
+                        if wf is None:
+                            wf = aud_obj.get("waveform")
+                        if sr is None:
+                            sr = aud_obj.get("sample_rate")
+                    aud_mask = item.get("audio_keep_mask", item.get("audio_mask"))
+                    has_aud_wf = wf is not None and sr is not None
+                    has_aud_mask = aud_mask is not None or (
+                        config.provider == "custom_mask" and aud_cfg.custom_masks is not None
+                    )
+                    orig_frames = _infer_audio_orig_frames(item)
+                    if orig_frames is not None and (has_aud_wf or has_aud_mask):
+                        a_task: dict[str, Any] = {
+                            "cond_index": idx,
+                            "orig_frames": orig_frames,
+                            "audio_slot": cur_audio_slot,
+                        }
+                        if has_aud_wf:
+                            a_task["waveform"] = wf
+                            a_task["sample_rate"] = sr
+                        if aud_mask is not None:
+                            a_task["mask"] = aud_mask
+                        audio_mask_tasks.append(a_task)
+                        audio_task_to_cond_idx.append(idx)
+                        audio_task_to_slot.append(cur_audio_slot)
 
     eff_provider = (
         provider
         if provider is not None
-        else (resolve_mask_provider(config) if select_active and config is not None else None)
+        else (resolve_mask_provider(config) if select_active and config is not None and mask_tasks else None)
     )
+    eff_audio_provider = (
+        audio_provider
+        if audio_provider is not None
+        else (
+            resolve_audio_mask_provider(config)
+            if audio_select_active and config is not None and audio_mask_tasks
+            else None
+        )
+    )
+    total_tasks = len(mask_tasks) + len(audio_mask_tasks)
     workers = (
-        min(len(mask_tasks), max(1, min(2, int(config.max_workers))))
-        if (select_active and config is not None and mask_tasks)
+        min(total_tasks, max(1, min(4, int(config.max_workers) * (2 if (mask_tasks and audio_mask_tasks) else 1))))
+        if (select_active and config is not None and total_tasks > 0)
         else 0
     )
 
@@ -418,6 +942,8 @@ def encode_h3_conditions_with_select(
                 rec["frame_index"] = int(item["frame_index"])
             if "audio_latent" in item and item["audio_latent"] is not None:
                 rec["audio_latent"] = item["audio_latent"]
+            elif kind in ("audio", "video_audio") and callable(item.get("audio_encode_fn")):
+                rec["audio_latent"] = item["audio_encode_fn"]()
             if "latent" in item and item["latent"] is not None:
                 rec["latent"] = item["latent"]
             elif kind != "audio":
@@ -439,25 +965,42 @@ def encode_h3_conditions_with_select(
             encoded_list.append(rec)
         return encoded_list
 
-    if not select_active or not mask_tasks:
+    if not select_active or total_tasks == 0:
         return _encode_all(), None
 
     assert config is not None
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = submit_condition_masks(pool, mask_tasks, config=config, provider=eff_provider)
+        vis_futures = (
+            submit_condition_masks(pool, mask_tasks, config=config, provider=eff_provider)
+            if mask_tasks
+            else []
+        )
+        aud_futures = (
+            submit_audio_condition_masks(pool, audio_mask_tasks, config=config, provider=eff_audio_provider)
+            if audio_mask_tasks
+            else []
+        )
         conds_out = _encode_all()
         entries = tuple(
             dataclasses.replace(f.result(), vis_slot=vslot)
-            for f, vslot in zip(futures, task_to_vis_slot, strict=True)
+            for f, vslot in zip(vis_futures, task_to_vis_slot, strict=True)
+        )
+        audio_entries = tuple(
+            dataclasses.replace(f.result(), audio_slot=aslot)
+            for f, aslot in zip(aud_futures, audio_task_to_slot, strict=True)
         )
 
+    plan_provider = eff_provider.name if eff_provider is not None else config.provider
     plan = ConditionKeepPlan(
-        provider=eff_provider.name if eff_provider is not None else config.provider,
+        provider=plan_provider,
         entries=entries,
+        audio_entries=audio_entries,
         schedule=config.resolved_schedule,
     )
     for idx_pos, ent in zip(task_to_cond_idx, entries, strict=True):
         conds_out[idx_pos]["keep_mask_b64"] = ent.keep_mask_b64
+    for idx_pos, aent in zip(audio_task_to_cond_idx, audio_entries, strict=True):
+        conds_out[idx_pos]["audio_keep_mask_b64"] = aent.audio_keep_mask_b64
     return conds_out, plan
 
 
@@ -627,15 +1170,25 @@ def make_minimax_h3_two_stage_stages(
     canvas_multiple: int = 32,
     upscaler: Literal["interp", "neural"] | LatentUpscaler | None = None,
     upscaler_model_path: str | os.PathLike[str] | None = None,
-    upscaler_sharpness: int = 3,
+    upscaler_sharpness: int = SHARPNESS_DEFAULT,
     cas_strength: float | None = None,
     cas_chunk_frames: int = 2,
+    face_refine: FaceRefineConfig | RegionRefineConfig | None = None,
+    region_track: RegionTrackBundle | Mapping[str, Any] | None = None,
+    ref_images: Any = None,
+    enhance_lib: Any = None,
     stage2_conditioning_builder: Callable[
         [Any, StageSpec, LatentBundle | None, dict[str, Any]], dict[str, Any] | None
     ]
     | None = None,
 ) -> list[StageSpec]:
-    """Create a 2-stage MiniMax-H3 AV schedule with Flex/linear sigmas, video-only upscaling, and CAS."""
+    """Create a 2-stage MiniMax-H3 AV schedule with Flex/linear sigmas, video-only upscaling, CAS, and optional face refine."""
+    _, active_refine_cfg = validate_face_refine_args(
+        face_refine,
+        region_track,
+        output_type=output_type,
+        label="make_minimax_h3_two_stage_stages",
+    )
     if variant not in ("fl2va", "ref2va"):
         raise ValueError(f"variant must be 'fl2va' or 'ref2va', got {variant!r}.")
 
@@ -750,6 +1303,8 @@ def make_minimax_h3_two_stage_stages(
             return SimpleNamespace(frames=raw["latents"], audio=raw.get("audio_latents"))
         return raw
 
+    stage2_refine_ctx: dict[str, Any] = {}
+
     def _stage2_adapter(
         pipe: Any,
         stage: StageSpec,
@@ -757,6 +1312,8 @@ def make_minimax_h3_two_stage_stages(
         call_kwargs: dict[str, Any],
     ) -> Any:
         del stage, bundle
+        stage2_refine_ctx["pipe"] = pipe
+        stage2_refine_ctx["call_kwargs"] = call_kwargs
         with _stage_refs_speedup_scope(pipe, num_steps=stage2_steps, is_terminal_stage=True):
             return _invoke_modular_stage(
                 pipe,
@@ -782,11 +1339,45 @@ def make_minimax_h3_two_stage_stages(
     if output_type != "latent":
         def _stage2_post_decode(output: Any, stage: StageSpec) -> Any:
             del stage
-            return _apply_h3_post_decode_cas(
+            out = _apply_h3_post_decode_cas(
                 output,
                 strength=cas_strength_f,
                 chunk_frames=cas_chunk_frames,
             )
+            if active_refine_cfg is not None:
+                pipe_ref = stage2_refine_ctx.get("pipe")
+                kw_ref = stage2_refine_ctx.get("call_kwargs") or {}
+                backend_factory = (
+                    (
+                        lambda: build_minimax_h3_refine_backend(
+                            pipe_ref,
+                            prompt=kw_ref.get("prompt"),
+                            negative_prompt=kw_ref.get("negative_prompt"),
+                            prompt_embeds=kw_ref.get("prompt_embeds"),
+                            negative_prompt_embeds=kw_ref.get("negative_prompt_embeds"),
+                            minimax_refs=kw_ref.get("minimax_refs"),
+                            av_conditions=kw_ref.get("av_conditions"),
+                            shift=shift,
+                            do_cfg=(float(active_refine_cfg.cfg) > 1.0),
+                            _skip_prompt_encode=(
+                                active_refine_cfg.steps <= 0 or active_refine_cfg.denoise <= 0.0
+                            ),
+                        )
+                    )
+                    if pipe_ref is not None
+                    else None
+                )
+                out = apply_optional_face_refine(
+                    out,
+                    face_refine=face_refine,
+                    region_track=region_track,
+                    ref_images=ref_images if ref_images is not None else kw_ref.get("ref_images"),
+                    backend_factory=backend_factory,
+                    lib=enhance_lib,
+                    is_video=True,
+                    label="MiniMaxH3TwoStage",
+                )
+            return out
 
         post_decode_cb = _stage2_post_decode
 
@@ -907,11 +1498,17 @@ def load_minimax_h3_pipeline(
             pipe_kwargs["torch_dtype"] = torch_dtype
         pipe = cls.from_pretrained(model_id_or_path, transformer=transformer, **pipe_kwargs)
 
-        return finalize_pipeline_load(
+        pipe = finalize_pipeline_load(
             pipe,
             attach_hooks=attach_hooks,
             offload=offload_mode,
             scheduler=scheduler,
+        )
+        return attach_pipeline_face_refine(
+            pipe,
+            build_minimax_h3_refine_backend,
+            is_video=True,
+            label="MiniMaxH3Pipeline",
         )
     except BaseException:
         for obj in (created_vae, created_transformer):

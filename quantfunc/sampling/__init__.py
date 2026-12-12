@@ -14,6 +14,7 @@ from quantfunc.sampling.res_multistep import (
 from quantfunc.sampling.runner import MultiStageRunner, StageResult, StageSpec, run_stages
 from quantfunc.sampling.sigmas import (
     build_linear_sigmas,
+    build_logit_normal_sigmas,
     denoise_sigmas,
     interpolate_anchor_sigmas,
     split_sigmas,
@@ -36,6 +37,7 @@ __all__ = [
     "StageSpec",
     "apply_image_cas",
     "build_linear_sigmas",
+    "build_logit_normal_sigmas",
     "bypass_explicit_sigma_shift",
     "denoise_sigmas",
     "interpolate_anchor_sigmas",

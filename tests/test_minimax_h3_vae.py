@@ -528,7 +528,7 @@ def test_trust_boundary_rejects_all_malformed(tmp_path: Path) -> None:
             checkpoint.sniff_safetensors_header(bad_json)
 
     # Deeply nested JSON -> RecursionError normalized to ValueError across checkpoint, quant_ops, vae
-    deep_json = b"[" * 2000 + b"]" * 2000
+    deep_json = b"[" * 10000 + b"]" * 10000
     deep_st = _write_raw_safetensors(tmp_path / "deep.safetensors", None, raw_header_bytes=deep_json)
     with pytest.raises(ValueError, match="Malformed safetensors header JSON"):
         checkpoint.sniff_safetensors_header(deep_st)

@@ -1,0 +1,902 @@
+"""FLUX.3 Image (5.6B Base & Distilled flow-map) native pipeline, Flux2 128ch VAE adapter, and sigmas."""
+
+from __future__ import annotations
+
+import inspect
+import logging
+import math
+import os
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import torch
+
+from quantfunc.core.cond_select import ConditionKeepPlan, ConditionSelectConfig
+from quantfunc.core.sol import SolConfig
+from quantfunc.enhance import (
+    FaceRefineConfig,
+    RegionRefineConfig,
+    RegionTrackBundle,
+    SdkRefineBackend,
+)
+from quantfunc.models.flux3 import (
+    QuantFuncFlux3Transformer2DModel,
+    load_flux3_preset_doc,
+)
+from quantfunc.pipelines._common import (
+    _callable_accepts_kwarg,
+    apply_loader_accel_options,
+    apply_loader_cond_select_options,
+    apply_optional_face_refine,
+    attach_pipeline_face_refine,
+    close_pipeline_components,
+    encode_prompt_with_text_encoder,
+    finalize_pipeline_load,
+    infer_module_device_dtype,
+    invoke_pipeline_face_refine,
+    load_optional_text_components,
+    load_optional_vae,
+    make_2d_serial_refine_backend,
+    normalize_anchor_latent_4d,
+    normalize_pixels_to_neg1_1,
+    patchify_flux2_latents,
+    resolve_pipeline_execution_device,
+    resolve_refine_prompt_context,
+    tensor_to_pil_list,
+    unpatchify_flux2_latents,
+    vae_bn_stats,
+    validate_face_refine_args,
+    validate_loader_accel_options,
+)
+from quantfunc.sampling.res_multistep import (
+    FlowMatchResMultistepScheduler,
+    bypass_explicit_sigma_shift,
+)
+from quantfunc.sampling.sigmas import build_linear_sigmas
+
+logger = logging.getLogger(__name__)
+
+_PRESET_DOC = load_flux3_preset_doc()
+_SAMPLING = _PRESET_DOC["sampling_settings"]
+
+FLUX3_DEFAULT_MU: float = float(_SAMPLING["mu"])
+FLUX3_BASE_DEFAULT_STEPS: int = int(_SAMPLING["base_steps"])
+FLUX3_DISTILLED_DEFAULT_STEPS: int = int(_SAMPLING["distilled_steps"])
+FLUX3_DEFAULT_GUIDANCE_SCALE: float = 1.0
+
+_VALID_SCHEDULERS: tuple[str, ...] = ("euler", "res_multistep", "keep")
+_VALID_OUTPUT_TYPES: tuple[str, ...] = ("pil", "pt", "latent", "np")
+
+_TRANSFORMER_LOAD_KWARGS: frozenset[str] = frozenset(
+    {
+        "lib",
+        "handle",
+        "device_id",
+        "config",
+        "preset",
+        "so_path",
+        "auto_install",
+        "vram_budget_mb",
+        "pinned_memory",
+        "cache_dir",
+        "local_files_only",
+        "subfolder",
+        "filename",
+        "api_key",
+        "server_url",
+    }
+)
+
+
+def build_flux3_sigmas(
+    num_steps: int = FLUX3_BASE_DEFAULT_STEPS,
+    *,
+    mu: float = FLUX3_DEFAULT_MU,
+) -> list[float]:
+    """Build FLUX.3 time-shifted sigmas via ``build_linear_sigmas(num_steps, shift=math.exp(mu))``."""
+    if isinstance(num_steps, bool) or not isinstance(num_steps, int) or num_steps <= 0:
+        raise ValueError(f"FLUX.3 num_steps must be a positive int, got {num_steps!r}")
+    if isinstance(mu, bool) or not isinstance(mu, int | float) or not math.isfinite(float(mu)):
+        raise ValueError(f"FLUX.3 mu must be a finite number, got {mu!r}")
+    return build_linear_sigmas(int(num_steps), shift=math.exp(float(mu)))
+
+
+def _vae_base_latent_channels(vae: Any) -> int | None:
+    cfg = getattr(vae, "config", None)
+    if cfg is not None:
+        ch = getattr(cfg, "latent_channels", None)
+        if ch is not None and not isinstance(ch, bool):
+            return int(ch)
+    ch = getattr(vae, "latent_channels", None)
+    if ch is not None and not isinstance(ch, bool):
+        return int(ch)
+    return None
+
+
+def _extract_vae_encoded_tensor(encoded: Any) -> torch.Tensor:
+    if hasattr(encoded, "latent_dist"):
+        dist = encoded.latent_dist
+        lat = dist.mode() if callable(getattr(dist, "mode", None)) else dist.sample()
+    elif hasattr(encoded, "latents"):
+        lat = encoded.latents
+    elif isinstance(encoded, tuple):
+        lat = encoded[0]
+    else:
+        lat = encoded
+    if not torch.is_tensor(lat) or lat.ndim != 4:
+        raise RuntimeError(f"FLUX.3 VAE encode() returned invalid 4D latent: {type(lat).__name__}")
+    return lat
+
+
+def _extract_vae_decoded_tensor(decoded: Any) -> torch.Tensor:
+    if hasattr(decoded, "sample"):
+        img = decoded.sample
+    elif isinstance(decoded, tuple):
+        img = decoded[0]
+    else:
+        img = decoded
+    if not torch.is_tensor(img) or img.ndim != 4:
+        raise RuntimeError(f"FLUX.3 VAE decode() returned invalid 4D image: {type(img).__name__}")
+    return img
+
+
+def _normalize_ref_pixels_01(image: Any) -> torch.Tensor:
+    if torch.is_tensor(image):
+        was_uint8 = image.dtype == torch.uint8
+        px = image.detach()
+        if px.ndim == 3:
+            px = px.unsqueeze(0)
+        if px.ndim != 4:
+            raise ValueError(f"FLUX.3 reference image tensor must be 3D or 4D, got {tuple(image.shape)}")
+        if int(px.shape[1]) != 3 and int(px.shape[-1]) == 3:
+            px = px.permute(0, 3, 1, 2)
+        if int(px.shape[1]) != 3:
+            raise ValueError(f"FLUX.3 reference image tensor must have 3 RGB channels, got {tuple(image.shape)}")
+        px = px.float()
+        if was_uint8:
+            px = px / 255.0
+        elif px.numel() > 0:
+            if float(px.min().item()) < 0.0:
+                px = px * 0.5 + 0.5
+            elif float(px.max().item()) > 1.0:
+                px = px / 255.0
+        return px.clamp(0.0, 1.0).contiguous()
+    from quantfunc.pipelines.media import pil_to_tensor
+
+    return pil_to_tensor(image, dtype=torch.float32, normalize="0_1")
+
+
+def encode_flux3_latent(
+    pipe_or_vae: Any,
+    image: Any,
+    *,
+    device: torch.device | str | None = None,
+    dtype: torch.dtype | None = None,
+    pixel_range: str = "auto",
+) -> torch.Tensor:
+    """Encode an image into a Flux2 128-channel batch-normalized latent for FLUX.3."""
+    vae = getattr(pipe_or_vae, "vae", pipe_or_vae)
+    if vae is None or not callable(getattr(vae, "encode", None)):
+        raise RuntimeError("FLUX.3 image encoding requires a loaded VAE with encode().")
+
+    if torch.is_tensor(image):
+        img = image
+        if img.ndim == 3:
+            img = img.unsqueeze(0)
+        if img.ndim != 4:
+            raise ValueError(f"FLUX.3 image tensor must be 3D or 4D, got {tuple(image.shape)}")
+        if int(img.shape[1]) != 3 and int(img.shape[-1]) == 3:
+            img = img.permute(0, 3, 1, 2).contiguous()
+        img = normalize_pixels_to_neg1_1(img, pixel_range=pixel_range)
+    else:
+        from quantfunc.pipelines.media import pil_to_tensor
+
+        img = pil_to_tensor(image, dtype=torch.float32, normalize="neg1_pos1")
+
+    vae_dev, vae_dtype = infer_module_device_dtype(vae)
+    to_kw: dict[str, Any] = {}
+    if vae_dev is not None:
+        to_kw["device"] = vae_dev
+    if vae_dtype is not None:
+        to_kw["dtype"] = vae_dtype
+    if to_kw:
+        img = img.to(**to_kw)
+
+    with torch.no_grad():
+        lat = _extract_vae_encoded_tensor(vae.encode(img))
+        bn_stats = vae_bn_stats(vae)
+        if bn_stats is not None:
+            rm, rv, eps = bn_stats
+            bn_ch = int(rm.numel())
+            if int(lat.shape[1]) * 4 == bn_ch:
+                lat = patchify_flux2_latents(lat)
+            mean = rm.view(1, bn_ch, 1, 1).to(device=lat.device, dtype=lat.dtype)
+            std = torch.sqrt(rv.view(1, bn_ch, 1, 1).to(device=lat.device, dtype=lat.dtype) + eps)
+            lat = (lat - mean) / std
+        else:
+            base_ch = _vae_base_latent_channels(vae)
+            if base_ch is not None and int(lat.shape[1]) == base_ch and base_ch * 4 == 128:
+                lat = patchify_flux2_latents(lat)
+
+    target_kw: dict[str, Any] = {}
+    if device is not None:
+        target_kw["device"] = torch.device(device)
+    if dtype is not None:
+        target_kw["dtype"] = dtype
+    return lat.to(**target_kw) if target_kw else lat
+
+
+def decode_flux3_latent(pipe_or_vae: Any, latents: torch.Tensor) -> torch.Tensor:
+    """Invert Flux2 128-channel BN normalization, unpatchify 2x2, and decode via Flux2 VAE."""
+    vae = getattr(pipe_or_vae, "vae", pipe_or_vae)
+    if vae is None or not callable(getattr(vae, "decode", None)):
+        raise RuntimeError("FLUX.3 image decoding requires a loaded VAE with decode().")
+
+    vae_dev, vae_dtype = infer_module_device_dtype(vae)
+    z = latents
+    to_kw: dict[str, Any] = {}
+    if vae_dev is not None:
+        to_kw["device"] = vae_dev
+    if vae_dtype is not None:
+        to_kw["dtype"] = vae_dtype
+    if to_kw:
+        z = z.to(**to_kw)
+
+    with torch.no_grad():
+        bn_stats = vae_bn_stats(vae)
+        base_ch = _vae_base_latent_channels(vae)
+        if bn_stats is not None:
+            rm, rv, eps = bn_stats
+            bn_ch = int(rm.numel())
+            mean = rm.view(1, bn_ch, 1, 1).to(device=z.device, dtype=z.dtype)
+            std = torch.sqrt(rv.view(1, bn_ch, 1, 1).to(device=z.device, dtype=z.dtype) + eps)
+            z = z * std + mean
+            if base_ch is None or base_ch * 4 == int(z.shape[1]):
+                z = unpatchify_flux2_latents(z)
+        elif base_ch is not None and base_ch * 4 == int(z.shape[1]):
+            z = unpatchify_flux2_latents(z)
+
+        return _extract_vae_decoded_tensor(vae.decode(z))
+
+
+def build_flux3_refine_backend(
+    pipe: Any,
+    *,
+    prompt: Any = None,
+    negative_prompt: Any = None,
+    prompt_embeds: torch.Tensor | None = None,
+    negative_prompt_embeds: torch.Tensor | None = None,
+    encoder_attention_mask: torch.Tensor | None = None,
+    negative_encoder_attention_mask: torch.Tensor | None = None,
+    **extra: Any,
+) -> SdkRefineBackend:
+    """Build a strict ``B=1`` FLUX.3 ``SdkRefineBackend`` forwarding crop ``sample_sigmas`` for flow-map safety."""
+    xfm = getattr(pipe, "transformer", None)
+    vae = getattr(pipe, "vae", None)
+    if xfm is None or vae is None:
+        raise ValueError("FLUX.3 refine backend requires pipe.transformer and pipe.vae.")
+
+    resolved_ctx = resolve_refine_prompt_context(
+        pipe,
+        prompt=prompt,
+        negative_prompt=negative_prompt,
+        prompt_embeds=prompt_embeds,
+        negative_prompt_embeds=negative_prompt_embeds,
+        encoder_attention_mask=encoder_attention_mask,
+        negative_encoder_attention_mask=negative_encoder_attention_mask,
+        prompt_attention_mask=extra.get("prompt_attention_mask"),
+        negative_prompt_attention_mask=extra.get("negative_prompt_attention_mask"),
+        do_cfg=bool(extra.get("do_cfg", False)),
+        skip_encode=bool(extra.get("_skip_prompt_encode", False)),
+    )
+    eff_prompt_embeds = resolved_ctx["prompt_embeds"]
+    eff_neg_embeds = resolved_ctx["negative_prompt_embeds"]
+    eff_pos_mask = resolved_ctx["encoder_attention_mask"]
+    eff_neg_mask = resolved_ctx["negative_encoder_attention_mask"]
+
+    scale = max(int(xfm._spatial_scale()) if callable(getattr(xfm, "_spatial_scale", None)) else 16, 16)
+    dev = resolve_pipeline_execution_device(xfm, prompt_embeds=eff_prompt_embeds)
+    act_dtype = xfm.dtype if getattr(xfm, "dtype", None) in (torch.float16, torch.bfloat16, torch.float32) else torch.bfloat16
+    pos_ctx = eff_prompt_embeds[:1].to(device=dev, dtype=act_dtype) if torch.is_tensor(eff_prompt_embeds) else None
+    neg_ctx = eff_neg_embeds[:1].to(device=dev, dtype=act_dtype) if torch.is_tensor(eff_neg_embeds) else None
+    pos_mask = eff_pos_mask[:1].to(device=dev) if torch.is_tensor(eff_pos_mask) else None
+    neg_mask = eff_neg_mask[:1].to(device=dev) if torch.is_tensor(eff_neg_mask) else None
+    accepts_sigmas = _callable_accepts_kwarg(xfm, "sample_sigmas")
+    accepts_ref_latents = _callable_accepts_kwarg(xfm, "ref_latents")
+
+    def _encode(frame_01_bchw: torch.Tensor) -> torch.Tensor:
+        return encode_flux3_latent(vae, frame_01_bchw, device=dev, dtype=act_dtype, pixel_range="0_1")
+
+    def _predict(
+        x_cur: torch.Tensor,
+        _orig: torch.Tensor,
+        sigma: float,
+        _idx: int,
+        _total: int,
+        cfg: float,
+        *,
+        sample_sigmas: Sequence[float] | None = None,
+        anchor_latent: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        t_val = torch.tensor([sigma], device=dev, dtype=torch.float32)
+        step_kw: dict[str, Any] = {"timestep": t_val, "return_dict": False}
+        if sample_sigmas is not None and accepts_sigmas:
+            step_kw["sample_sigmas"] = list(sample_sigmas)
+        if accepts_ref_latents:
+            step_kw["ref_latents"] = normalize_anchor_latent_4d(anchor_latent)
+        if cfg > 1.0 and neg_ctx is not None:
+            pos_v = xfm(
+                x_cur,
+                encoder_hidden_states=pos_ctx,
+                encoder_attention_mask=pos_mask,
+                **step_kw,
+            )[0]
+            neg_v = xfm(
+                x_cur,
+                encoder_hidden_states=neg_ctx,
+                encoder_attention_mask=neg_mask,
+                **step_kw,
+            )[0]
+            return neg_v + cfg * (pos_v - neg_v)
+        return xfm(
+            x_cur,
+            encoder_hidden_states=pos_ctx,
+            encoder_attention_mask=pos_mask,
+            **step_kw,
+        )[0]
+
+    def _decode(lat: torch.Tensor) -> torch.Tensor:
+        return (decode_flux3_latent(vae, lat) * 0.5 + 0.5).clamp(0.0, 1.0)
+
+    return make_2d_serial_refine_backend(
+        spatial_multiple=scale,
+        encode_frame=_encode,
+        predict_velocity=_predict,
+        decode_frame=_decode,
+        transformers=(xfm,),
+        spatial_compression=scale,
+    )
+
+
+_build_refine_backend = build_flux3_refine_backend
+
+
+class QuantFuncFlux3Pipeline:
+    """Native FLUX.3 Image (5.6B Base variable-length CFG & Distilled flow-map) pipeline."""
+
+    def __init__(
+        self,
+        *,
+        transformer: QuantFuncFlux3Transformer2DModel,
+        vae: Any | None = None,
+        text_encoder: Any | None = None,
+        tokenizer: Any | None = None,
+        scheduler: Any | None = None,
+    ) -> None:
+        self.transformer = transformer
+        self.vae = vae
+        self.text_encoder = text_encoder
+        self.tokenizer = tokenizer
+        self.scheduler = (
+            scheduler
+            if scheduler is not None
+            else FlowMatchResMultistepScheduler(
+                num_train_timesteps=1000,
+                shift=1.0,
+                sampler_mode="euler",
+            )
+        )
+
+    @property
+    def components(self) -> dict[str, Any]:
+        return {
+            "transformer": self.transformer,
+            "vae": self.vae,
+            "text_encoder": self.text_encoder,
+            "tokenizer": self.tokenizer,
+            "scheduler": self.scheduler,
+        }
+
+    def to(self, *args: Any, **kwargs: Any) -> QuantFuncFlux3Pipeline:
+        self.transformer.to(*args, **kwargs)
+        for comp in (self.vae, self.text_encoder):
+            if comp is not None and callable(getattr(comp, "to", None)):
+                comp.to(*args, **kwargs)
+        return self
+
+    def close(self) -> None:
+        close_pipeline_components(self.transformer, self.vae)
+
+    def _prepare_scheduler(self, sigmas: list[float], device: torch.device) -> Any:
+        sched = self.scheduler
+        num_steps = len(sigmas) - 1
+        set_fn = getattr(sched, "set_timesteps", None)
+        if not callable(set_fn):
+            raise RuntimeError("FLUX.3 pipeline scheduler missing set_timesteps().")
+
+        is_qf_sched = isinstance(sched, FlowMatchResMultistepScheduler)
+        with bypass_explicit_sigma_shift(sched):
+            try:
+                sig = inspect.signature(set_fn)
+                params = sig.parameters
+                has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            except (TypeError, ValueError):
+                params = {}
+                has_varkw = True
+
+            kw: dict[str, Any] = {}
+            if "device" in params or has_varkw:
+                kw["device"] = device
+            if "sigmas" in params or has_varkw:
+                kw["sigmas"] = sigmas if is_qf_sched else sigmas[:-1]
+            set_fn(num_steps, **kw)
+        return sched
+
+    def _encode_prompt(
+        self,
+        prompt: str | Sequence[str],
+        *,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        return encode_prompt_with_text_encoder(
+            self.tokenizer,
+            self.text_encoder,
+            prompt,
+            device=device,
+            dtype=dtype,
+            label="FLUX.3",
+        )
+
+    def _build_refine_backend(
+        self,
+        *,
+        prompt_embeds: torch.Tensor | None = None,
+        negative_prompt_embeds: torch.Tensor | None = None,
+        encoder_attention_mask: torch.Tensor | None = None,
+        negative_encoder_attention_mask: torch.Tensor | None = None,
+        **extra: Any,
+    ) -> SdkRefineBackend:
+        return build_flux3_refine_backend(
+            self,
+            prompt_embeds=prompt_embeds,
+            negative_prompt_embeds=negative_prompt_embeds,
+            encoder_attention_mask=encoder_attention_mask,
+            negative_encoder_attention_mask=negative_encoder_attention_mask,
+            **extra,
+        )
+
+    def apply_face_refine(
+        self,
+        output: Any,
+        *,
+        face_refine: FaceRefineConfig | RegionRefineConfig | None = None,
+        region_track: RegionTrackBundle | Mapping[str, Any] | None = None,
+        ref_images: Any = None,
+        lib: Any = None,
+        **backend_kwargs: Any,
+    ) -> Any:
+        return invoke_pipeline_face_refine(
+            self,
+            output,
+            face_refine=face_refine,
+            region_track=region_track,
+            ref_images=ref_images,
+            lib=lib,
+            is_video=False,
+            label="QuantFuncFlux3Pipeline",
+            **backend_kwargs,
+        )
+
+    def __call__(
+        self,
+        prompt: str | Sequence[str] | None = None,
+        *,
+        negative_prompt: str | Sequence[str] | None = None,
+        prompt_embeds: torch.Tensor | None = None,
+        negative_prompt_embeds: torch.Tensor | None = None,
+        encoder_attention_mask: torch.Tensor | None = None,
+        negative_encoder_attention_mask: torch.Tensor | None = None,
+        width: int = 1024,
+        height: int = 1024,
+        num_inference_steps: int | None = None,
+        mu: float = FLUX3_DEFAULT_MU,
+        guidance_scale: float = FLUX3_DEFAULT_GUIDANCE_SCALE,
+        sigmas: Sequence[float] | None = None,
+        latents: torch.Tensor | None = None,
+        generator: torch.Generator | Sequence[torch.Generator] | None = None,
+        ref_latents: Sequence[torch.Tensor] | torch.Tensor | None = None,
+        ref_latents_method: str | None = None,
+        image: Any | None = None,
+        ref_pixels: Sequence[Any] | None = None,
+        ref_keep_masks: Sequence[Any] | None = None,
+        condition_keep_plan: ConditionKeepPlan | None = None,
+        condition_select: ConditionSelectConfig | Mapping[str, Any] | None = None,
+        output_type: str = "pil",
+        return_dict: bool = True,
+        callback_on_step_end: Callable[..., Any] | None = None,
+        face_refine: FaceRefineConfig | RegionRefineConfig | None = None,
+        region_track: RegionTrackBundle | Mapping[str, Any] | None = None,
+        ref_images: Any = None,
+    ) -> Any:
+        if not isinstance(output_type, str) or output_type not in _VALID_OUTPUT_TYPES:
+            raise ValueError(
+                f"Unsupported FLUX.3 output_type {output_type!r}; expected one of {_VALID_OUTPUT_TYPES}"
+            )
+        _, active_refine_cfg = validate_face_refine_args(
+            face_refine,
+            region_track,
+            output_type=output_type,
+            label="QuantFuncFlux3Pipeline",
+        )
+        for dim_name, dim_val in (("width", width), ("height", height)):
+            if isinstance(dim_val, bool) or not isinstance(dim_val, int) or dim_val <= 0:
+                raise ValueError(f"FLUX.3 {dim_name} must be a positive int, got {dim_val!r}")
+        scale = self.transformer._spatial_scale()
+        if (width % scale) != 0 or (height % scale) != 0:
+            raise ValueError(
+                f"FLUX.3 width/height {(width, height)} must be multiples of spatial scale {scale}"
+            )
+        if image is not None and ref_latents is not None:
+            raise ValueError("Specify at most one of `image` or `ref_latents`, not both")
+
+        eff_steps = (
+            int(num_inference_steps)
+            if num_inference_steps is not None
+            else (FLUX3_DISTILLED_DEFAULT_STEPS if self.transformer.flow_map else FLUX3_BASE_DEFAULT_STEPS)
+        )
+        if sigmas is not None:
+            if isinstance(sigmas, str | bytes | bytearray) or not isinstance(sigmas, Sequence):
+                raise ValueError(f"FLUX.3 sigmas must be a Sequence[float], got {type(sigmas).__name__}")
+            eff_sigmas = [float(s) for s in sigmas]
+            if len(eff_sigmas) < 2 or eff_sigmas[-1] != 0.0 or eff_sigmas[0] <= 0.0:
+                raise ValueError("FLUX.3 explicit sigmas must have >= 2 positive-start entries ending with 0.0")
+        else:
+            eff_sigmas = build_flux3_sigmas(num_steps=eff_steps, mu=mu)
+
+        if prompt_embeds is None and (
+            prompt is None or self.tokenizer is None or self.text_encoder is None
+        ):
+            raise ValueError(
+                "FLUX.3 pipeline requires precomputed `prompt_embeds` or `prompt` with loaded `tokenizer` and `text_encoder`."
+            )
+
+        try:
+            t_dtype = getattr(self.transformer, "dtype", torch.bfloat16)
+            if not isinstance(t_dtype, torch.dtype) or not t_dtype.is_floating_point:
+                t_dtype = torch.bfloat16
+
+            exec_dev = resolve_pipeline_execution_device(
+                self.transformer,
+                latents=latents,
+                prompt_embeds=prompt_embeds,
+            )
+            exec_dtype = latents.dtype if torch.is_tensor(latents) else t_dtype
+
+            if prompt_embeds is not None:
+                pos_embeds = prompt_embeds.unsqueeze(0) if prompt_embeds.ndim == 2 else prompt_embeds
+                pos_embeds = pos_embeds.to(device=exec_dev, dtype=exec_dtype)
+            else:
+                assert prompt is not None
+                pos_embeds = self._encode_prompt(prompt, device=exec_dev, dtype=exec_dtype)
+
+            do_cfg = float(guidance_scale) > 1.0 and (
+                negative_prompt_embeds is not None
+                or (negative_prompt is not None and self.tokenizer is not None and self.text_encoder is not None)
+            )
+            neg_embeds: torch.Tensor | None = None
+            if do_cfg:
+                if negative_prompt_embeds is not None:
+                    neg_embeds = (
+                        negative_prompt_embeds.unsqueeze(0)
+                        if negative_prompt_embeds.ndim == 2
+                        else negative_prompt_embeds
+                    )
+                    neg_embeds = neg_embeds.to(device=exec_dev, dtype=exec_dtype)
+                elif negative_prompt is not None:
+                    neg_embeds = self._encode_prompt(negative_prompt, device=exec_dev, dtype=exec_dtype)
+
+            batch = int(pos_embeds.shape[0])
+            lat_h = height // scale
+            lat_w = width // scale
+            latent_ch = self.transformer.latent_channels
+            if latents is None:
+                gen = generator[0] if isinstance(generator, Sequence) else generator
+                gen_dev = gen.device if isinstance(gen, torch.Generator) else exec_dev
+                sample_latents = torch.randn(
+                    (batch, latent_ch, lat_h, lat_w),
+                    generator=gen,
+                    device=gen_dev,
+                    dtype=torch.float32,
+                ).to(device=exec_dev, dtype=exec_dtype)
+            else:
+                if not torch.is_tensor(latents) or latents.ndim != 4:
+                    raise ValueError(f"FLUX.3 latents must be 4D [B, C, H, W], got {type(latents).__name__}")
+                sample_latents = latents.to(device=exec_dev, dtype=exec_dtype)
+
+            image_list: list[Any] = []
+            if image is not None:
+                image_list = (
+                    list(image)
+                    if (isinstance(image, Sequence) and not isinstance(image, str | bytes | bytearray))
+                    else [image]
+                )
+
+            eff_refs: list[torch.Tensor] | None = None
+            if ref_latents is not None:
+                eff_refs = [ref_latents] if torch.is_tensor(ref_latents) else list(ref_latents)
+            elif image_list:
+                eff_refs = [
+                    encode_flux3_latent(self.vae, im, device=exec_dev, dtype=exec_dtype)
+                    for im in image_list
+                ]
+
+            eff_ref_pixels: Sequence[Any] | None = ref_pixels
+            if eff_ref_pixels is None and image_list:
+                eff_cs = self.transformer.effective_condition_select()
+                if condition_select is not None:
+                    eff_cs = (
+                        ConditionSelectConfig.from_dict(condition_select)
+                        if isinstance(condition_select, Mapping)
+                        else condition_select
+                    )
+                if eff_cs is not None and bool(eff_cs.enabled):
+                    eff_ref_pixels = [_normalize_ref_pixels_01(im) for im in image_list]
+
+            common_kw: dict[str, Any] = {
+                "sample_sigmas": eff_sigmas,
+            }
+            if ref_latents_method is not None:
+                common_kw["ref_latents_method"] = ref_latents_method
+            if eff_ref_pixels is not None:
+                common_kw["ref_pixels"] = eff_ref_pixels
+            if ref_keep_masks is not None:
+                common_kw["ref_keep_masks"] = ref_keep_masks
+            if condition_keep_plan is not None:
+                common_kw["condition_keep_plan"] = condition_keep_plan
+            if condition_select is not None:
+                common_kw["condition_select"] = condition_select
+
+            sched = self._prepare_scheduler(eff_sigmas, exec_dev)
+            timesteps = getattr(sched, "timesteps", None)
+
+            with torch.no_grad():
+                for step_idx in range(len(eff_sigmas) - 1):
+                    sigma_val = float(eff_sigmas[step_idx])
+                    t_sched = (
+                        timesteps[step_idx]
+                        if timesteps is not None
+                        else torch.tensor(sigma_val, device=exec_dev, dtype=torch.float32)
+                    )
+                    t_model = (
+                        t_sched
+                        if torch.is_tensor(t_sched)
+                        else torch.tensor(float(t_sched), device=exec_dev, dtype=torch.float32)
+                    )
+                    if batch > 1 and t_model.numel() == 1:
+                        t_model = t_model.reshape(1).expand(batch)
+
+                    if do_cfg and neg_embeds is not None:
+                        # Independent variable-length CFG passes (no zero-padding or cross-length batching).
+                        with self.transformer.cache_context("cond"):
+                            pred_pos = self.transformer(
+                                sample_latents,
+                                encoder_hidden_states=pos_embeds,
+                                timestep=t_model,
+                                encoder_attention_mask=encoder_attention_mask,
+                                ref_latents=eff_refs,
+                                return_dict=False,
+                                **common_kw,
+                            )[0]
+                        with self.transformer.cache_context("uncond"):
+                            pred_neg = self.transformer(
+                                sample_latents,
+                                encoder_hidden_states=neg_embeds,
+                                timestep=t_model,
+                                encoder_attention_mask=negative_encoder_attention_mask,
+                                ref_latents=eff_refs,
+                                return_dict=False,
+                                **common_kw,
+                            )[0]
+                        pred = pred_neg + float(guidance_scale) * (pred_pos - pred_neg)
+                    else:
+                        pred = self.transformer(
+                            sample_latents,
+                            encoder_hidden_states=pos_embeds,
+                            timestep=t_model,
+                            encoder_attention_mask=encoder_attention_mask,
+                            ref_latents=eff_refs,
+                            return_dict=False,
+                            **common_kw,
+                        )[0]
+
+                    sample_latents = sched.step(pred, t_sched, sample_latents, return_dict=False)[0]
+                    if callback_on_step_end is not None:
+                        callback_on_step_end(self, step_idx, t_sched, {"latents": sample_latents})
+
+            if output_type == "latent":
+                output_images: Any = sample_latents
+            else:
+                decoded = decode_flux3_latent(self.vae, sample_latents)
+                if output_type == "pt":
+                    output_images = (decoded * 0.5 + 0.5).clamp(0.0, 1.0)
+                elif output_type == "np":
+                    norm = (decoded * 0.5 + 0.5).clamp(0.0, 1.0)
+                    output_images = norm.permute(0, 2, 3, 1).detach().cpu().float().numpy()
+                else:
+                    output_images = tensor_to_pil_list(decoded * 0.5 + 0.5)
+
+                if active_refine_cfg is not None:
+                    output_images = apply_optional_face_refine(
+                        output_images,
+                        face_refine=face_refine,
+                        region_track=region_track,
+                        ref_images=ref_images,
+                        backend_factory=lambda: self._build_refine_backend(
+                            prompt_embeds=pos_embeds,
+                            negative_prompt_embeds=neg_embeds,
+                            encoder_attention_mask=encoder_attention_mask,
+                            negative_encoder_attention_mask=negative_encoder_attention_mask,
+                        ),
+                        lib=getattr(self, "_enhance_lib", None),
+                        is_video=False,
+                        label="QuantFuncFlux3Pipeline",
+                    )
+
+            if return_dict:
+                return SimpleNamespace(images=output_images)
+            return (output_images,)
+        finally:
+            self.transformer.reset_request_state()
+
+    generate = __call__
+
+
+def load_flux3_pipeline(
+    model_id_or_path: str | os.PathLike[str] | None = None,
+    *,
+    transformer_path: str | os.PathLike[str] | None = None,
+    vae_path: str | os.PathLike[str] | None = None,
+    text_encoder_path: str | os.PathLike[str] | None = None,
+    torch_dtype: torch.dtype | None = None,
+    attention_backend: str = "auto",
+    quality_enhance: bool = False,
+    block_cache: float = 0.0,
+    step_cache: float = 0.0,
+    sol_config: SolConfig | str | None = None,
+    offload_mode: str | None = None,
+    attach_hooks: bool = True,
+    scheduler: str | None = "euler",
+    refs_speedup: bool = False,
+    condition_select: ConditionSelectConfig | Mapping[str, Any] | None = None,
+    transformer: QuantFuncFlux3Transformer2DModel | None = None,
+    vae: Any | None = None,
+    text_encoder: Any | None = None,
+    tokenizer: Any | None = None,
+    pipeline_cls: Any | None = None,
+    **kwargs: Any,
+) -> Any:
+    """Load a FLUX.3 pipeline backed by ``QuantFuncFlux3Transformer2DModel``."""
+    validate_loader_accel_options(
+        step_cache=step_cache,
+        block_cache=block_cache,
+        sol_config=sol_config,
+        quality_enhance=quality_enhance,
+        attention_backend=attention_backend,
+        extra_kwargs=kwargs,
+        loader_name="load_flux3_pipeline()",
+    )
+    if not isinstance(refs_speedup, bool):
+        raise ValueError(f"refs_speedup must be bool, got {refs_speedup!r}")
+    eff_scheduler = "keep" if scheduler is None else scheduler
+    if not isinstance(eff_scheduler, str) or eff_scheduler not in _VALID_SCHEDULERS:
+        raise ValueError(
+            f"Unsupported FLUX.3 scheduler {scheduler!r}; expected one of {_VALID_SCHEDULERS}"
+        )
+
+    xfm_kwargs = {k: kwargs.pop(k) for k in list(kwargs) if k in _TRANSFORMER_LOAD_KWARGS}
+    if transformer is None:
+        src_path = transformer_path or model_id_or_path
+        if src_path is None:
+            raise ValueError("load_flux3_pipeline requires `model_id_or_path` or `transformer_path`")
+        transformer = QuantFuncFlux3Transformer2DModel.from_pretrained(
+            src_path,
+            torch_dtype=torch_dtype,
+            attention_backend=attention_backend,
+            quality_enhance=quality_enhance,
+            block_cache=block_cache,
+            step_cache=step_cache,
+            sol_config=sol_config,
+            refs_speedup=refs_speedup,
+            condition_select=condition_select,
+            **xfm_kwargs,
+        )
+    else:
+        apply_loader_accel_options(
+            transformer,
+            step_cache=step_cache,
+            block_cache=block_cache,
+            sol_config=sol_config,
+            quality_enhance=quality_enhance,
+            attention_backend=attention_backend,
+        )
+        apply_loader_cond_select_options(
+            transformer,
+            refs_speedup=refs_speedup,
+            condition_select=condition_select,
+        )
+
+    if pipeline_cls is not None:
+        if hasattr(pipeline_cls, "from_pretrained") and model_id_or_path is not None:
+            pipe_kw = dict(kwargs)
+            if torch_dtype is not None:
+                pipe_kw["torch_dtype"] = torch_dtype
+            pipe = pipeline_cls.from_pretrained(model_id_or_path, transformer=transformer, **pipe_kw)
+        else:
+            pipe = pipeline_cls(
+                transformer=transformer,
+                vae=vae,
+                text_encoder=text_encoder,
+                tokenizer=tokenizer,
+                **kwargs,
+            )
+    else:
+        if vae is None:
+            if vae_path is not None:
+                vae = load_optional_vae(vae_path, torch_dtype=torch_dtype, prefer_flux2=True, label="FLUX.3 VAE")
+            elif model_id_or_path is not None:
+                cand_vae = Path(os.path.expanduser(os.fspath(model_id_or_path))) / "vae"
+                if cand_vae.is_dir():
+                    vae = load_optional_vae(cand_vae, torch_dtype=torch_dtype, prefer_flux2=True, label="FLUX.3 VAE")
+        if text_encoder is None or tokenizer is None:
+            auto_te, auto_tok = load_optional_text_components(
+                model_id_or_path,
+                text_encoder_path=text_encoder_path,
+                torch_dtype=torch_dtype,
+            )
+            if text_encoder is None:
+                text_encoder = auto_te
+            if tokenizer is None:
+                tokenizer = auto_tok
+        sched_obj = FlowMatchResMultistepScheduler(
+            num_train_timesteps=1000,
+            shift=1.0,
+            sampler_mode=("res_multistep" if eff_scheduler == "res_multistep" else "euler"),
+        )
+        pipe = QuantFuncFlux3Pipeline(
+            transformer=transformer,
+            vae=vae,
+            text_encoder=text_encoder,
+            tokenizer=tokenizer,
+            scheduler=sched_obj,
+        )
+
+    pipe = finalize_pipeline_load(
+        pipe,
+        attach_hooks=attach_hooks,
+        offload=offload_mode,
+        scheduler=eff_scheduler,
+    )
+    if pipeline_cls is not None:
+        pipe = attach_pipeline_face_refine(
+            pipe,
+            build_flux3_refine_backend,
+            is_video=False,
+            label="Flux3Pipeline",
+        )
+    return pipe
+
+
+__all__ = [
+    "FLUX3_BASE_DEFAULT_STEPS",
+    "FLUX3_DEFAULT_GUIDANCE_SCALE",
+    "FLUX3_DEFAULT_MU",
+    "FLUX3_DISTILLED_DEFAULT_STEPS",
+    "QuantFuncFlux3Pipeline",
+    "build_flux3_sigmas",
+    "decode_flux3_latent",
+    "encode_flux3_latent",
+    "load_flux3_pipeline",
+]

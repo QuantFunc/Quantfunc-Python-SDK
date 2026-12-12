@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -44,6 +45,8 @@ class StageSpec:
         [Any, StageSpec, LatentBundle | None, dict[str, Any]], dict[str, Any] | None
     ] | None = None
     post_decode: Callable[[Any, StageSpec], Any] | None = None
+    target_transformer: Any = None
+    transformer_attr: str | None = None
     extra_kwargs: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -115,6 +118,21 @@ def _restore_transformer_overrides(
     saved_records: list[tuple[Any, list[tuple[str, Any]]]],
 ) -> None:
     restore_runtime_overrides(saved_records)
+
+
+def _resolve_stage_transformer(pipe: Any, stage: StageSpec) -> Any:
+    if stage.target_transformer is not None:
+        return stage.target_transformer
+    if isinstance(stage.transformer_attr, str) and stage.transformer_attr:
+        return getattr(pipe, stage.transformer_attr, None)
+    extra = stage.extra_kwargs
+    if isinstance(extra, Mapping):
+        if extra.get("transformer") is not None:
+            return extra["transformer"]
+        attr_name = extra.get("transformer_attr")
+        if isinstance(attr_name, str) and attr_name:
+            return getattr(pipe, attr_name, None)
+    return getattr(pipe, "transformer", None)
 
 
 class MultiStageRunner:
@@ -203,9 +221,21 @@ class MultiStageRunner:
                 if isinstance(updated, dict):
                     call_kwargs = updated
 
+            handoff_cm: Any = contextlib.nullcontext()
+            if idx < last_index:
+                cur_xfm = _resolve_stage_transformer(pipe, stage)
+                next_xfm = _resolve_stage_transformer(pipe, self.stages[idx + 1])
+                if (
+                    cur_xfm is not None
+                    and next_xfm is not None
+                    and cur_xfm is not next_xfm
+                    and callable(getattr(cur_xfm, "peer_handoff_context", None))
+                ):
+                    handoff_cm = cur_xfm.peer_handoff_context(release_on_last_step=True)
+
             saved_overrides = _apply_transformer_overrides(pipe, stage.transformer_overrides)
             try:
-                with pipe_session(pipe):
+                with handoff_cm, pipe_session(pipe):
                     if stage.stage_call_adapter is not None:
                         output = stage.stage_call_adapter(pipe, stage, bundle, call_kwargs)
                     else:

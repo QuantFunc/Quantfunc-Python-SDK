@@ -12,8 +12,28 @@ from typing import Any
 import torch
 
 from quantfunc.accelerate.hooks import _get_hook_state, attach_session_hooks
+from quantfunc.enhance import (
+    CallbackRefineBackend,
+    FaceRefineConfig,
+    RegionRefineConfig,
+    RegionTrackBundle,
+    SdkRefineBackend,
+)
 from quantfunc.models.ltx25 import QuantFuncLTX25Transformer3DModel
-from quantfunc.pipelines._common import finalize_pipeline_load, import_diffusers_class
+from quantfunc.pipelines._common import (
+    _callable_accepts_named_kwarg,
+    align_canvas_up,
+    align_frame_count,
+    apply_optional_face_refine,
+    attach_pipeline_face_refine,
+    finalize_pipeline_load,
+    import_diffusers_class,
+    infer_module_device_dtype,
+    resolve_pipeline_execution_device,
+    resolve_refine_prompt_context,
+    run_dense_euler_crop_loop,
+    validate_face_refine_args,
+)
 from quantfunc.sampling.bundle import LatentBundle
 from quantfunc.sampling.lcm import FlowMatchLCMScheduler
 from quantfunc.sampling.renoise import FlowMatchRenoise
@@ -400,8 +420,12 @@ def make_ltx25_two_stage_stages(
     stage2_quality_enhance: bool = True,
     decode_timestep: float = 0.0,
     output_type: str = "pil",
+    face_refine: FaceRefineConfig | RegionRefineConfig | None = None,
+    region_track: RegionTrackBundle | Mapping[str, Any] | None = None,
+    ref_images: Any = None,
+    enhance_lib: Any = None,
 ) -> list[StageSpec]:
-    """Create a 2-stage LTX-2.5 AV schedule with latent-level frozen audio restore.
+    """Create a 2-stage LTX-2.5 AV schedule with latent-level frozen audio restore and optional face refine.
 
     Passes active sigmas (trailing ``0.0`` stripped) and wraps calibrated-sigma
     stages in ``bypass_explicit_sigma_shift(pipe.scheduler)`` to avoid
@@ -409,6 +433,12 @@ def make_ltx25_two_stage_stages(
     ``diffusers``. Stage 2 always runs with ``output_type="latent"``, restores
     frozen Stage-1 audio before decoding, and decodes video and audio cleanly.
     """
+    _, active_refine_cfg = validate_face_refine_args(
+        face_refine,
+        region_track,
+        output_type=output_type,
+        label="make_ltx25_two_stage_stages",
+    )
     for name, val in (("stage1_steps", stage1_steps), ("stage2_steps", stage2_steps)):
         if val is not None and (isinstance(val, bool) or not isinstance(val, int) or val <= 0):
             raise ValueError(f"{name} must be a positive integer or None, got {val!r}.")
@@ -503,13 +533,38 @@ def make_ltx25_two_stage_stages(
         if requested_output_type == "latent":
             return SimpleNamespace(frames=stage2_video, audio=restored_audio)
 
-        return _decode_ltx25_outputs(
+        decoded = _decode_ltx25_outputs(
             pipe,
             stage2_video,
             restored_audio,
             output_type=requested_output_type,
             decode_timestep=decode_timestep,
         )
+        if active_refine_cfg is not None:
+            decoded = apply_optional_face_refine(
+                decoded,
+                face_refine=face_refine,
+                region_track=region_track,
+                ref_images=ref_images if ref_images is not None else call_kwargs.get("ref_images"),
+                backend_factory=lambda: build_ltx25_refine_backend(
+                    pipe,
+                    prompt=call_kwargs.get("prompt"),
+                    negative_prompt=call_kwargs.get("negative_prompt"),
+                    prompt_embeds=call_kwargs.get("prompt_embeds"),
+                    negative_prompt_embeds=call_kwargs.get("negative_prompt_embeds"),
+                    prompt_attention_mask=call_kwargs.get("prompt_attention_mask"),
+                    negative_prompt_attention_mask=call_kwargs.get("negative_prompt_attention_mask"),
+                    frame_rate=call_kwargs.get("frame_rate"),
+                    do_cfg=(float(active_refine_cfg.cfg) > 1.0),
+                    _skip_prompt_encode=(
+                        active_refine_cfg.steps <= 0 or active_refine_cfg.denoise <= 0.0
+                    ),
+                ),
+                lib=enhance_lib,
+                is_video=True,
+                label="LTX25TwoStage",
+            )
+        return decoded
 
     stage1 = StageSpec(
         name="base",
@@ -585,4 +640,233 @@ def load_ltx25_pipeline(
     )
     if deterministic_scheduler:
         ensure_deterministic_scheduler(pipe)
-    return pipe
+    return attach_pipeline_face_refine(
+        pipe,
+        build_ltx25_refine_backend,
+        is_video=True,
+        label="LTX25Pipeline",
+    )
+
+
+def _resolve_ltx25_audio_packed_channels(xfm: Any) -> int:
+    """Resolve LTX-2.5 packed audio channel width (last dim of ``[B, La, packed_ch]``)."""
+    fn = getattr(xfm, "_audio_packed_channels", None)
+    if callable(fn):
+        try:
+            val = int(fn())
+            if val > 0:
+                return val
+        except Exception:  # noqa: BLE001
+            pass
+    xfm_cfg = getattr(xfm, "config", None)
+    for key in ("audio_in_channels", "audio_out_channels"):
+        raw = (
+            (xfm_cfg.get(key) if isinstance(xfm_cfg, Mapping) else getattr(xfm_cfg, key, None))
+            if xfm_cfg is not None
+            else None
+        )
+        if raw is not None and int(raw) > 0:
+            return int(raw)
+    raw_attr = getattr(xfm, "audio_in_channels", None)
+    if raw_attr is not None and int(raw_attr) > 0:
+        return int(raw_attr)
+    if isinstance(xfm_cfg, Mapping):
+        ch = xfm_cfg.get("audio_latent_channels")
+        mel = xfm_cfg.get("audio_mel_bins")
+    elif xfm_cfg is not None:
+        ch = getattr(xfm_cfg, "audio_latent_channels", None)
+        mel = getattr(xfm_cfg, "audio_mel_bins", None)
+    else:
+        ch = mel = None
+    if ch is not None and mel is not None and int(ch) > 0 and int(mel) > 0:
+        return int(ch) * int(mel)
+    return 0
+
+
+def build_ltx25_refine_backend(
+    pipe: Any,
+    *,
+    prompt: Any = None,
+    negative_prompt: Any = None,
+    prompt_embeds: torch.Tensor | None = None,
+    negative_prompt_embeds: torch.Tensor | None = None,
+    prompt_attention_mask: torch.Tensor | None = None,
+    negative_prompt_attention_mask: torch.Tensor | None = None,
+    frame_rate: float | None = None,
+    **extra: Any,
+) -> SdkRefineBackend:
+    """Build a model-family ``SdkRefineBackend`` for LTX-2.5 AV pipelines.
+
+    - Aligns crop canvas upward to 32px and frame counts to ``8k + 1``.
+    - Forces dense isolation during crop sampling and restores in ``finally``.
+    - Synthesizes compliant ``[B, La, packed_ch]`` silent placeholder audio latents and discards them after sampling.
+    - Preserves ``frame_rate`` / ``fps`` and strips full-frame guidance conditioning keys.
+    """
+    vae = getattr(pipe, "vae", None)
+    xfm = getattr(pipe, "transformer", None)
+    if vae is None or xfm is None:
+        raise ValueError("LTX-2.5 refine backend requires pipe.vae and pipe.transformer.")
+
+    resolved_ctx = resolve_refine_prompt_context(
+        pipe,
+        prompt=prompt,
+        negative_prompt=negative_prompt,
+        prompt_embeds=prompt_embeds,
+        negative_prompt_embeds=negative_prompt_embeds,
+        prompt_attention_mask=prompt_attention_mask,
+        negative_prompt_attention_mask=negative_prompt_attention_mask,
+        do_cfg=bool(extra.get("do_cfg", False)),
+        skip_encode=bool(extra.get("_skip_prompt_encode", False)),
+    )
+    eff_prompt_embeds = resolved_ctx["prompt_embeds"]
+    eff_neg_embeds = resolved_ctx["negative_prompt_embeds"]
+    eff_pos_mask = resolved_ctx["prompt_attention_mask"]
+    eff_neg_mask = resolved_ctx["negative_prompt_attention_mask"]
+
+    def _align_canvas(canvas_size: int, num_frames: int) -> tuple[int, int, int]:
+        hw = align_canvas_up(canvas_size, 32)
+        return hw, hw, align_frame_count(num_frames, 8)
+
+    def _encode_crops(crops_nhwc_f32: Any) -> torch.Tensor:
+        import numpy as np  # noqa: PLC0415
+
+        arr = np.ascontiguousarray(crops_nhwc_f32, dtype=np.float32)
+        vid = torch.from_numpy(arr).permute(3, 0, 1, 2).unsqueeze(0) * 2.0 - 1.0
+        vae_dev, vae_dtype = infer_module_device_dtype(vae)
+        if vae_dev is not None:
+            vid = vid.to(device=vae_dev)
+        if vae_dtype is not None:
+            vid = vid.to(dtype=vae_dtype)
+        with torch.no_grad():
+            enc = vae.encode(vid)
+            if hasattr(enc, "latent_dist"):
+                lat = enc.latent_dist.mode() if callable(getattr(enc.latent_dist, "mode", None)) else enc.latent_dist.sample()
+            elif hasattr(enc, "latents"):
+                lat = enc.latents
+            elif isinstance(enc, tuple):
+                lat = enc[0]
+            else:
+                lat = enc
+            mean = getattr(vae, "latents_mean", None)
+            std = getattr(vae, "latents_std", None)
+            if torch.is_tensor(mean) and torch.is_tensor(std) and lat.ndim == 5:
+                ch = int(lat.shape[1])
+                lat = (lat - mean.view(1, ch, 1, 1, 1).to(device=lat.device, dtype=lat.dtype)) / std.view(
+                    1, ch, 1, 1, 1
+                ).to(device=lat.device, dtype=lat.dtype)
+            return lat
+
+    def _sample_crops(
+        latent: torch.Tensor,
+        *,
+        steps: int,
+        denoise: float,
+        seed: int,
+        cfg: float,
+        anchor_crop: Any = None,
+        latent_frame_offset: int = 0,
+    ) -> torch.Tensor:
+        _ = anchor_crop
+        dev = resolve_pipeline_execution_device(xfm, latents=latent, prompt_embeds=eff_prompt_embeds)
+        act_dtype = xfm.dtype if getattr(xfm, "dtype", None) in (torch.float16, torch.bfloat16, torch.float32) else latent.dtype
+        lat = latent.to(device=dev, dtype=act_dtype)
+        pos_ctx = eff_prompt_embeds.to(device=dev, dtype=act_dtype) if torch.is_tensor(eff_prompt_embeds) else None
+        neg_ctx = eff_neg_embeds.to(device=dev, dtype=act_dtype) if torch.is_tensor(eff_neg_embeds) else None
+        pos_mask = eff_pos_mask.to(device=dev) if torch.is_tensor(eff_pos_mask) else None
+        neg_mask = eff_neg_mask.to(device=dev) if torch.is_tensor(eff_neg_mask) else None
+        do_cfg = float(cfg) > 1.0 and neg_ctx is not None
+
+        packed_ch = _resolve_ltx25_audio_packed_channels(xfm)
+        placeholder_audio: torch.Tensor | None = None
+        if packed_ch > 0:
+            lat_t = int(lat.shape[2]) if lat.ndim == 5 else 1
+            placeholder_audio = torch.zeros((int(lat.shape[0]), max(1, lat_t), packed_ch), device=dev, dtype=act_dtype)
+
+        accepts_fps = _callable_accepts_named_kwarg(xfm, "fps")
+
+        def _invoke(x_cur: torch.Tensor, sigma: float, ctx: torch.Tensor | None, mask: torch.Tensor | None) -> torch.Tensor:
+            kw: dict[str, Any] = {
+                "timestep": torch.tensor([sigma], device=dev, dtype=torch.float32),
+                "return_dict": True,
+            }
+            if ctx is not None:
+                kw["encoder_hidden_states"] = ctx
+            if mask is not None:
+                kw["encoder_attention_mask"] = mask
+            if frame_rate is not None:
+                kw["frame_rate"] = float(frame_rate)
+                if accepts_fps:
+                    kw["fps"] = float(frame_rate)
+            if placeholder_audio is not None:
+                kw["audio_hidden_states"] = placeholder_audio
+            try:
+                out = xfm(x_cur, **kw)
+            except TypeError:
+                kw.pop("frame_rate", None)
+                kw.pop("fps", None)
+                try:
+                    out = xfm(x_cur, **kw)
+                except TypeError:
+                    kw.pop("audio_hidden_states", None)
+                    kw.pop("encoder_attention_mask", None)
+                    out = xfm(x_cur, **kw)
+            if hasattr(out, "sample"):
+                return out.sample
+            if isinstance(out, tuple):
+                return out[0]
+            return out
+
+        def _predict(x_cur: torch.Tensor, sigma: float, _idx: int, _total: int) -> torch.Tensor:
+            if do_cfg:
+                pos_v = _invoke(x_cur, sigma, pos_ctx, pos_mask)
+                neg_v = _invoke(x_cur, sigma, neg_ctx, neg_mask)
+                return neg_v + float(cfg) * (pos_v - neg_v)
+            return _invoke(x_cur, sigma, pos_ctx, pos_mask)
+
+        return run_dense_euler_crop_loop(
+            lat,
+            predict_velocity=_predict,
+            steps=steps,
+            denoise=denoise,
+            seed=seed,
+            transformers=(xfm,),
+            latent_frame_offset=int(latent_frame_offset),
+        )
+
+    def _decode_crops(refined_latent: torch.Tensor, num_frames: int) -> Any:
+        import numpy as np  # noqa: PLC0415
+
+        vae_dev, vae_dtype = infer_module_device_dtype(vae)
+        z = refined_latent
+        if vae_dev is not None:
+            z = z.to(device=vae_dev)
+        if vae_dtype is not None:
+            z = z.to(dtype=vae_dtype)
+        with torch.no_grad():
+            mean = getattr(vae, "latents_mean", None)
+            std = getattr(vae, "latents_std", None)
+            if torch.is_tensor(mean) and torch.is_tensor(std) and z.ndim == 5:
+                ch = int(z.shape[1])
+                z = z * std.view(1, ch, 1, 1, 1).to(device=z.device, dtype=z.dtype) + mean.view(
+                    1, ch, 1, 1, 1
+                ).to(device=z.device, dtype=z.dtype)
+            dec = vae.decode(z)
+            vid = dec.sample if hasattr(dec, "sample") else (dec[0] if isinstance(dec, tuple) else dec)
+        vid_01 = (vid.detach().float() * 0.5 + 0.5).clamp(0.0, 1.0)
+        if vid_01.ndim == 5:
+            vid_01 = vid_01[0].permute(1, 2, 3, 0)
+        elif vid_01.ndim == 4:
+            vid_01 = vid_01.permute(0, 2, 3, 1)
+        return np.ascontiguousarray(vid_01.cpu().numpy(), dtype=np.float32)[: int(num_frames)]
+
+    return CallbackRefineBackend(
+        align_canvas=_align_canvas,
+        encode_crops=_encode_crops,
+        sample_crops=_sample_crops,
+        decode_crops=_decode_crops,
+        temporal_chunk_spec=(8, 1, 1),
+        spatial_compression=32,
+    )
+
+
+_build_refine_backend = build_ltx25_refine_backend

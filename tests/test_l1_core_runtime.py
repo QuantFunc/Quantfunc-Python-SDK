@@ -539,9 +539,23 @@ def test_session_cursor_indexing_empty_sigmas_and_schedule_scale(fake_qf_lib: Fa
 
 
 def test_registry_5th_model_and_presets(tmp_path: Path) -> None:
-    # All 6 bundled presets load cleanly including frame_grid, default_fps & modality fields
+    # All 13 bundled presets load cleanly including frame_grid, default_fps & modality fields
     arches = checkpoint.list_bundled_presets()
-    assert set(arches) == {"krea2", "qwenimage21", "ltx25", "minimax_h3", "minimax_h3_image", "moss_image"}
+    assert set(arches) == {
+        "krea2",
+        "qwenimage21",
+        "ltx25",
+        "minimax_h3",
+        "minimax_h3_image",
+        "moss_image",
+        "flux2",
+        "flux3",
+        "qwen_image",
+        "wan",
+        "ideogram46",
+        "zimage",
+        "fibo2",
+    }
 
     h3 = checkpoint.PresetMetadata.from_arch("minimax_h3")
     assert h3.spatial_compression == 16
@@ -1326,13 +1340,21 @@ def test_producer_stream_mode_default_and_legacy_sentinel(
     from quantfunc.models import QuantFuncKrea2Transformer2DModel
     from quantfunc.native.handle import CREATE_CONFIG_ALLOWLIST
 
-    # 1. EngineConfig default is "torch_current" and to_create_dict() stays strictly within 12-key allowlist
+    # 1. EngineConfig default is "torch_current" and to_create_dict() stays strictly within 13-key allowlist
     ec_default = config.EngineConfig()
     assert ec_default.producer_stream_mode == "torch_current"
+    assert ec_default.keep_host_backup is None
     cd_default = ec_default.to_create_dict()
     assert set(cd_default.keys()).issubset(CREATE_CONFIG_ALLOWLIST)
     assert "producer_stream_mode" not in cd_default
-    assert len(CREATE_CONFIG_ALLOWLIST) == 12
+    assert "keep_host_backup" not in cd_default
+    assert len(CREATE_CONFIG_ALLOWLIST) == 13
+    for policy in ("auto", "off", "on"):
+        cd_khb = config.EngineConfig(keep_host_backup=policy).to_create_dict()
+        assert cd_khb["keep_host_backup"] == policy
+        assert set(cd_khb.keys()).issubset(CREATE_CONFIG_ALLOWLIST)
+    with pytest.raises(ValueError, match="keep_host_backup"):
+        config.EngineConfig(keep_host_backup="invalid_policy")
 
     # 2. Explicit "sync" contract preserved; invalid producer_stream_mode rejected
     ec_sync = config.EngineConfig(producer_stream_mode="sync")
@@ -1906,6 +1928,13 @@ def test_official_comfy_quant_file_hints_and_negatives() -> None:
         ("moss_image_int8_convrot.safetensors", "moss_image"),
         ("MOSS-Image-Preview-nvfp4.safetensors", "moss_image"),
         ("moss_img_quantfunc.safetensors", "moss_image"),
+        ("flux-2-klein-base-4b-nvfp4.safetensors", "flux2"),
+        ("flux3-dev-int8-convrot.safetensors", "flux3"),
+        ("qwen_image_edit_int8_convrot.safetensors", "qwen_image"),
+        ("wan2.2_t2v_high_noise_14B_int8_convrot.safetensors", "wan"),
+        ("ideogram-4.6-int8-convrot.safetensors", "ideogram46"),
+        ("z_image_turbo_int8_convrot.safetensors", "zimage"),
+        ("fibo2_int8_convrot.safetensors", "fibo2"),
     ]
     for fname, expected in positives:
         hits = [
@@ -1923,12 +1952,15 @@ def test_official_comfy_quant_file_hints_and_negatives() -> None:
         "gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors",
         "ltx-2.5-connectors-comfy-int8-convrot.safetensors",
         "minimax_h3_fl2v_turbo_4step_v1.1_768p_comfyui_bf16.safetensors",
-        "flux-2-klein-base-4b-nvfp4.safetensors",
         "minimax_h3_image_vae_int8_convrot.safetensors",
         "minimax_h3_image_text_encoder_nvfp4.safetensors",
         "moss_image_vae_int8_convrot.safetensors",
         "qwen35_moss_image_text_encoder_nvfp4.safetensors",
         "moss_image_clip_nvfp4.safetensors",
+        "ideogram46_my_style_lora.safetensors",
+        "qwen_image_edit_lora.safetensors",
+        "wan2.2_lightning_lora.safetensors",
+        "z_image_turbo_lora.safetensors",
     ]
     for fname in negatives:
         hits = [
@@ -1968,24 +2000,53 @@ def test_sol_total_steps_tail_clamp_and_short_schedule(monkeypatch: pytest.Monke
             assert wire["last_steps_dense"] == expected_last
             if eff_steps is not None and eff_steps <= 6:
                 assert wire["plan_interval"] == 1
+                assert wire["budget_edge_steps"] == 0
             else:
                 assert "plan_interval" not in wire
+                assert "budget_edge_steps" not in wire
 
-    # Specific key boundary assertions (steps in {3, 4, 5} restore last_steps_dense == 1)
+    # Specific key boundary assertions (steps <= 6 emit budget_edge_steps=0 for balanced/quality/fast)
     for tiny_s in (1, 2):
         w_tiny = sol.SolConfig.from_profile("balanced").to_native(total_steps=tiny_s)
-        assert w_tiny is not None and w_tiny["last_steps_dense"] == 0 and w_tiny["plan_interval"] == 1
-    for short_s in (3, 4, 5):
+        assert (
+            w_tiny is not None
+            and w_tiny["last_steps_dense"] == 0
+            and w_tiny["plan_interval"] == 1
+            and w_tiny["budget_edge_steps"] == 0
+        )
+    for short_s in (3, 4, 5, 6):
         w_bal = sol.SolConfig.from_profile("balanced").to_native(total_steps=short_s)
         w_qual = sol.SolConfig.from_profile("quality").to_native(total_steps=short_s)
         w_fast = sol.SolConfig.from_profile("fast").to_native(total_steps=short_s)
-        assert w_bal is not None and w_bal["last_steps_dense"] == 1 and w_bal["plan_interval"] == 1
-        assert w_qual is not None and w_qual["last_steps_dense"] == 1 and w_qual["plan_interval"] == 1
-        assert w_fast is not None and w_fast["last_steps_dense"] == 0 and w_fast["plan_interval"] == 1
+        assert (
+            w_bal is not None
+            and w_bal["last_steps_dense"] == 1
+            and w_bal["plan_interval"] == 1
+            and w_bal["budget_edge_steps"] == 0
+        )
+        assert (
+            w_qual is not None
+            and w_qual["last_steps_dense"] == 1
+            and w_qual["plan_interval"] == 1
+            and w_qual["budget_edge_steps"] == 0
+        )
+        assert (
+            w_fast is not None
+            and w_fast["last_steps_dense"] == 0
+            and w_fast["plan_interval"] == 1
+            and w_fast["budget_edge_steps"] == 0
+        )
+    for long_s in (None, 0, 7, 8, 20):
+        for prof in ("fast", "balanced", "quality"):
+            w_long = sol.SolConfig.from_profile(prof).to_native(total_steps=long_s)
+            assert w_long is not None and "budget_edge_steps" not in w_long
+    for prof in ("fast", "balanced", "quality"):
+        with pytest.raises(ValueError, match="total_steps must be >= 0"):
+            sol.SolConfig.from_profile(prof).to_native(total_steps=-1)
     w6 = sol.SolConfig.from_profile("balanced").to_native(total_steps=6)
-    assert w6 is not None and w6["last_steps_dense"] == 1 and w6["plan_interval"] == 1
+    assert w6 is not None and w6["last_steps_dense"] == 1 and w6["plan_interval"] == 1 and w6["budget_edge_steps"] == 0
     w7 = sol.SolConfig.from_profile("balanced").to_native(total_steps=7)
-    assert w7 is not None and w7["last_steps_dense"] == 1 and "plan_interval" not in w7
+    assert w7 is not None and w7["last_steps_dense"] == 1 and "plan_interval" not in w7 and "budget_edge_steps" not in w7
 
     # Explicit plan_interval is never overwritten on short schedules
     explicit_pi = sol.SolConfig.from_profile("balanced", plan_interval=2).to_native(total_steps=4)
@@ -2011,12 +2072,13 @@ def test_sol_total_steps_tail_clamp_and_short_schedule(monkeypatch: pytest.Monke
     none_first = sol.SolConfig.from_profile("balanced", first_steps_dense=None, last_steps_dense=2)
     assert none_first.to_native(total_steps=5)["last_steps_dense"] == 2  # type: ignore[index]
 
-    # Non-profile SolConfig does NOT clamp tail, but still adds plan_interval=1 on steps <= 6
+    # Non-profile SolConfig does NOT clamp tail and omits budget_edge_steps, while adding plan_interval=1 on steps <= 6
     non_prof = sol.SolConfig(enabled=True, window_enabled=False, last_steps_dense=2)
     np_wire = non_prof.to_native(total_steps=5)
     assert np_wire is not None
     assert np_wire["last_steps_dense"] == 2
     assert np_wire["plan_interval"] == 1
+    assert "budget_edge_steps" not in np_wire
 
     # Mutation M8 (core): reverting fast last_steps_dense to 1 or disabling short-schedule plan_interval turns assertions red
     fast_mut = sol.SolConfig.from_profile("fast", last_steps_dense=1)
@@ -2053,6 +2115,21 @@ def test_sol_total_steps_tail_clamp_and_short_schedule(monkeypatch: pytest.Monke
     mut_3 = mut_fn(sol.SolConfig.from_profile("balanced"), total_steps=3)
     with pytest.raises(AssertionError):
         assert mut_3["last_steps_dense"] == 1
+
+    # Mutation M18: restricting budget_edge_steps=0 back to fast-only breaks 4-step balanced/quality assertions
+    assert "self.profile is not None and steps is not None and steps <= _SHORT_SCHEDULE_MAX_STEPS" in sol_src
+    mut_m18_src = sol_src.replace(
+        "if self.profile is not None and steps is not None and steps <= _SHORT_SCHEDULE_MAX_STEPS:",
+        'if self.profile == "fast" and steps is not None and steps <= _SHORT_SCHEDULE_MAX_STEPS:',
+        1,
+    )
+    ns_m18: dict[str, Any] = dict(ns)
+    exec("import math\n" + mut_m18_src.lstrip(), ns_m18)
+    mut_m18_fn = ns_m18["to_native"]
+    for prof_m18 in ("balanced", "quality"):
+        mut_4 = mut_m18_fn(sol.SolConfig.from_profile(prof_m18), total_steps=4)
+        with pytest.raises(AssertionError):
+            assert mut_4.get("budget_edge_steps") == 0
 
 
 def test_sol_total_steps_rejects_invalid() -> None:
@@ -2505,7 +2582,7 @@ def test_f4c_lora_safe_header_preflight_bounds_and_malformed_guards(
 
 def test_registry_6_presets_exclude_hints_and_meta_safety(tmp_path: Path) -> None:
     arches = checkpoint.list_bundled_presets()
-    assert len(arches) == 6
+    assert len(arches) == 13
     assert set(arches) == {
         "krea2",
         "ltx25",
@@ -2513,7 +2590,37 @@ def test_registry_6_presets_exclude_hints_and_meta_safety(tmp_path: Path) -> Non
         "minimax_h3_image",
         "moss_image",
         "qwenimage21",
+        "flux2",
+        "flux3",
+        "qwen_image",
+        "wan",
+        "ideogram46",
+        "zimage",
+        "fibo2",
     }
+
+    # Verify v0.0.27 all_tensor_hints / require_header_check / detect_priority semantics
+    p_flux2 = checkpoint.PresetMetadata.from_arch("flux2")
+    p_flux3 = checkpoint.PresetMetadata.from_arch("flux3")
+    p_fibo2 = checkpoint.PresetMetadata.from_arch("fibo2")
+    p_zimg = checkpoint.PresetMetadata.from_arch("zimage")
+    assert p_flux3.detect_priority > p_flux2.detect_priority
+    assert p_fibo2.detect_priority >= p_zimg.detect_priority
+    assert p_zimg.ref_patch_size == 2
+    assert p_flux2.all_tensor_hints and p_flux3.all_tensor_hints
+
+    # require_header_check blocks filename & metadata bypass when safetensors header lacks required hints
+    spoof_dir = tmp_path / "spoof_ideogram40"
+    spoof_dir.mkdir()
+    spoof_file = _write_synthetic_safetensors(
+        spoof_dir / "ideogram-4.6-int8-convrot.safetensors",
+        {"legacy_unrelated.weight": ("BF16", [4], b"\x00" * 8)},
+        metadata={"model_arch": "ideogram46", "source_config": json.dumps({"_class_name": "Ideogram46Transformer2DModel"})},
+    )
+    with pytest.raises(ValueError, match="failed verification"):
+        registry.detect_model_arch(spoof_file)
+    with pytest.raises(ValueError, match="failed verification"):
+        registry.detect_model_arch(spoof_dir)
 
     p_h3 = checkpoint.PresetMetadata.from_arch("minimax_h3")
     p_h3i = checkpoint.PresetMetadata.from_arch("minimax_h3_image")

@@ -15,16 +15,34 @@ from typing import Any
 import torch
 
 from quantfunc.core.cond_select import ConditionKeepPlan, ConditionSelectConfig
+from quantfunc.core.sol import SolConfig
+from quantfunc.enhance import (
+    FaceRefineConfig,
+    RegionRefineConfig,
+    RegionTrackBundle,
+    SdkRefineBackend,
+)
 from quantfunc.models.moss_image import (
     QuantFuncMOSSImageTransformer2DModel,
     _validate_ref_latents_method,
     _validate_rope_options,
 )
 from quantfunc.pipelines._common import (
+    _callable_accepts_kwarg,
+    apply_loader_accel_options,
     apply_loader_cond_select_options,
+    apply_optional_face_refine,
+    attach_pipeline_face_refine,
     finalize_pipeline_load,
     infer_module_device_dtype,
+    invoke_pipeline_face_refine,
+    make_2d_serial_refine_backend,
+    normalize_anchor_latent_4d,
+    normalize_pixels_to_neg1_1,
     resolve_pipeline_execution_device,
+    resolve_refine_prompt_context,
+    validate_face_refine_args,
+    validate_loader_accel_options,
 )
 from quantfunc.sampling.res_multistep import (
     FlowMatchResMultistepScheduler,
@@ -250,6 +268,7 @@ def encode_moss_image_latent(
     latent_channels: int | None = None,
     device: torch.device | str | None = None,
     dtype: torch.dtype | None = None,
+    pixel_range: str = "auto",
 ) -> torch.Tensor:
     """Encode an image or tensor into a normalized 128-channel 16x MOSS-Image latent."""
     vae = getattr(pipe_or_vae, "vae", pipe_or_vae)
@@ -264,9 +283,7 @@ def encode_moss_image_latent(
             raise ValueError(f"MOSS-Image reference image tensor must be 3D or 4D, got {tuple(image.shape)}")
         if int(img.shape[1]) != 3 and int(img.shape[-1]) == 3:
             img = img.permute(0, 3, 1, 2).contiguous()
-        img = img.float()
-        if float(img.min().item()) >= 0.0 and float(img.max().item()) <= 1.0:
-            img = img * 2.0 - 1.0
+        img = normalize_pixels_to_neg1_1(img, pixel_range=pixel_range)
     else:
         from quantfunc.pipelines.media import pil_to_tensor
 
@@ -571,12 +588,21 @@ class QuantFuncMOSSImagePipeline:
         output_type: str = "pil",
         return_dict: bool = True,
         callback_on_step_end: Callable[..., Any] | None = None,
+        face_refine: FaceRefineConfig | RegionRefineConfig | None = None,
+        region_track: RegionTrackBundle | Mapping[str, Any] | None = None,
+        ref_images: Any = None,
     ) -> Any:
         # Eager validation before allocating or running native sessions.
         if not isinstance(output_type, str) or output_type not in _VALID_OUTPUT_TYPES:
             raise ValueError(
                 f"Unsupported MOSS-Image output_type {output_type!r}; expected one of {_VALID_OUTPUT_TYPES}"
             )
+        _, active_refine_cfg = validate_face_refine_args(
+            face_refine,
+            region_track,
+            output_type=output_type,
+            label="QuantFuncMOSSImagePipeline",
+        )
         for dim_name, dim_val in (("width", width), ("height", height)):
             if isinstance(dim_val, bool) or not isinstance(dim_val, int) or dim_val <= 0:
                 raise ValueError(f"MOSS-Image {dim_name} must be a positive int, got {dim_val!r}")
@@ -764,35 +790,47 @@ class QuantFuncMOSSImagePipeline:
                     if batch > 1 and t_model.numel() == 1:
                         t_model = t_model.reshape(1).expand(batch)
 
-                    pred_cond = self.transformer(
-                        sample_latents,
-                        encoder_hidden_states=pos_embeds,
-                        timestep=t_model,
-                        rope_options=rope_options,
-                        context_attention_bias=context_attention_bias,
-                        concat_latent_image=ctrl_lat,
-                        ref_latents=eff_refs,
-                        ref_latents_method=eff_ref_method,
-                        return_dict=False,
-                        **cond_select_kw,
-                    )[0]
-
                     if do_cfg and neg_embeds is not None:
-                        pred_uncond = self.transformer(
+                        with self.transformer.cache_context("cond"):
+                            pred_cond = self.transformer(
+                                sample_latents,
+                                encoder_hidden_states=pos_embeds,
+                                timestep=t_model,
+                                rope_options=rope_options,
+                                context_attention_bias=context_attention_bias,
+                                concat_latent_image=ctrl_lat,
+                                ref_latents=eff_refs,
+                                ref_latents_method=eff_ref_method,
+                                return_dict=False,
+                                **cond_select_kw,
+                            )[0]
+                        with self.transformer.cache_context("uncond"):
+                            pred_uncond = self.transformer(
+                                sample_latents,
+                                encoder_hidden_states=neg_embeds,
+                                timestep=t_model,
+                                rope_options=rope_options,
+                                context_attention_bias=negative_context_attention_bias,
+                                concat_latent_image=ctrl_lat,
+                                ref_latents=eff_refs,
+                                ref_latents_method=eff_ref_method,
+                                return_dict=False,
+                                **cond_select_kw,
+                            )[0]
+                        pred = pred_uncond + cfg_scale * (pred_cond - pred_uncond)
+                    else:
+                        pred = self.transformer(
                             sample_latents,
-                            encoder_hidden_states=neg_embeds,
+                            encoder_hidden_states=pos_embeds,
                             timestep=t_model,
                             rope_options=rope_options,
-                            context_attention_bias=negative_context_attention_bias,
+                            context_attention_bias=context_attention_bias,
                             concat_latent_image=ctrl_lat,
                             ref_latents=eff_refs,
                             ref_latents_method=eff_ref_method,
                             return_dict=False,
                             **cond_select_kw,
                         )[0]
-                        pred = pred_uncond + cfg_scale * (pred_cond - pred_uncond)
-                    else:
-                        pred = pred_cond
 
                     sample_latents = sched.step(pred, t_sched, sample_latents, return_dict=False)[0]
                     if callback_on_step_end is not None:
@@ -810,11 +848,187 @@ class QuantFuncMOSSImagePipeline:
                 else:
                     output_images = _tensor_to_pil_list(decoded * 0.5 + 0.5)
 
+                if active_refine_cfg is not None:
+                    output_images = apply_optional_face_refine(
+                        output_images,
+                        face_refine=face_refine,
+                        region_track=region_track,
+                        ref_images=ref_images,
+                        backend_factory=lambda: self._build_refine_backend(
+                            prompt_embeds=pos_embeds,
+                            negative_prompt_embeds=neg_embeds,
+                            context_attention_bias=context_attention_bias,
+                            negative_context_attention_bias=negative_context_attention_bias,
+                            shift=shift,
+                        ),
+                        lib=getattr(self, "_enhance_lib", None),
+                        is_video=False,
+                        label="QuantFuncMOSSImagePipeline",
+                    )
+
             if return_dict:
                 return SimpleNamespace(images=output_images)
             return (output_images,)
         finally:
             self.transformer.reset_request_state()
+
+    def _build_refine_backend(
+        self,
+        *,
+        prompt_embeds: torch.Tensor | None = None,
+        negative_prompt_embeds: torch.Tensor | None = None,
+        context_attention_bias: torch.Tensor | None = None,
+        negative_context_attention_bias: torch.Tensor | None = None,
+        shift: float = MOSS_IMAGE_DEFAULT_SHIFT,
+        **extra: Any,
+    ) -> SdkRefineBackend:
+        return build_moss_image_refine_backend(
+            self,
+            prompt_embeds=prompt_embeds,
+            negative_prompt_embeds=negative_prompt_embeds,
+            context_attention_bias=context_attention_bias,
+            negative_context_attention_bias=negative_context_attention_bias,
+            shift=shift,
+            **extra,
+        )
+
+    def apply_face_refine(
+        self,
+        output: Any,
+        *,
+        face_refine: FaceRefineConfig | RegionRefineConfig | None = None,
+        region_track: RegionTrackBundle | Mapping[str, Any] | None = None,
+        ref_images: Any = None,
+        lib: Any = None,
+        **backend_kwargs: Any,
+    ) -> Any:
+        return invoke_pipeline_face_refine(
+            self,
+            output,
+            face_refine=face_refine,
+            region_track=region_track,
+            ref_images=ref_images,
+            lib=lib,
+            is_video=False,
+            label="QuantFuncMOSSImagePipeline",
+            **backend_kwargs,
+        )
+
+    generate = __call__
+
+
+def build_moss_image_refine_backend(
+    pipe: Any,
+    *,
+    prompt: Any = None,
+    negative_prompt: Any = None,
+    prompt_embeds: torch.Tensor | None = None,
+    negative_prompt_embeds: torch.Tensor | None = None,
+    context_attention_bias: torch.Tensor | None = None,
+    negative_context_attention_bias: torch.Tensor | None = None,
+    shift: float = MOSS_IMAGE_DEFAULT_SHIFT,
+    **extra: Any,
+) -> SdkRefineBackend:
+    """Build a strict ``B=1`` MOSS-Image ``SdkRefineBackend`` (injects crop ``concat_latent_image`` on edit weights)."""
+    xfm = getattr(pipe, "transformer", None)
+    vae = getattr(pipe, "vae", None)
+    if xfm is None or vae is None:
+        raise ValueError("MOSS-Image refine backend requires pipe.transformer and pipe.vae.")
+
+    resolved_ctx = resolve_refine_prompt_context(
+        pipe,
+        prompt=prompt,
+        negative_prompt=negative_prompt,
+        prompt_embeds=prompt_embeds,
+        negative_prompt_embeds=negative_prompt_embeds,
+        do_cfg=bool(extra.get("do_cfg", False)),
+        skip_encode=bool(extra.get("_skip_prompt_encode", False)),
+    )
+    eff_prompt_embeds = resolved_ctx["prompt_embeds"]
+    eff_neg_embeds = resolved_ctx["negative_prompt_embeds"]
+
+    scale = max(int(xfm._spatial_scale()) if callable(getattr(xfm, "_spatial_scale", None)) else 16, 16)
+    dev = resolve_pipeline_execution_device(xfm, prompt_embeds=eff_prompt_embeds)
+    act_dtype = xfm.dtype if getattr(xfm, "dtype", None) in (torch.float16, torch.bfloat16, torch.float32) else torch.bfloat16
+    pos_ctx = eff_prompt_embeds[:1].to(device=dev, dtype=act_dtype) if torch.is_tensor(eff_prompt_embeds) else None
+    neg_ctx = eff_neg_embeds[:1].to(device=dev, dtype=act_dtype) if torch.is_tensor(eff_neg_embeds) else None
+    accepts_ref_latents = _callable_accepts_kwarg(xfm, "ref_latents")
+
+    def _encode(frame_01_bchw: torch.Tensor) -> torch.Tensor:
+        return encode_moss_image_latent(vae, frame_01_bchw, device=dev, dtype=act_dtype, pixel_range="0_1")
+
+    def _predict(
+        x_cur: torch.Tensor,
+        orig_lat: torch.Tensor,
+        sigma: float,
+        _idx: int,
+        _total: int,
+        cfg: float,
+        *,
+        anchor_latent: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        t_val = torch.tensor([sigma], device=dev, dtype=torch.float32)
+        lat_ch = int(getattr(xfm, "latent_channels", getattr(xfm, "_latent_channels_val", int(orig_lat.shape[1]))))
+        in_ch = int(getattr(xfm, "in_channels", getattr(xfm, "_in_channels_val", lat_ch)))
+        crop_concat: torch.Tensor | None = None
+        if in_ch > lat_ch:
+            extra_ch = in_ch - lat_ch
+            if int(orig_lat.shape[1]) == extra_ch:
+                crop_concat = orig_lat
+            elif int(orig_lat.shape[1]) > extra_ch:
+                crop_concat = orig_lat[:, :extra_ch]
+            else:
+                reps = (extra_ch + int(orig_lat.shape[1]) - 1) // int(orig_lat.shape[1])
+                crop_concat = orig_lat.repeat(1, reps, 1, 1)[:, :extra_ch]
+        # Explicit ref_latents=[] when anchor_latent is None overrides xfm._active_ref_latents (prevents cross-track bleed).
+        ref_kw: dict[str, Any] = (
+            {"ref_latents": normalize_anchor_latent_4d(anchor_latent)} if accepts_ref_latents else {}
+        )
+        if cfg > 1.0 and neg_ctx is not None:
+            pos_v = xfm(
+                x_cur,
+                encoder_hidden_states=pos_ctx,
+                timestep=t_val,
+                context_attention_bias=context_attention_bias,
+                concat_latent_image=crop_concat,
+                return_dict=False,
+                **ref_kw,
+            )[0]
+            neg_v = xfm(
+                x_cur,
+                encoder_hidden_states=neg_ctx,
+                timestep=t_val,
+                context_attention_bias=negative_context_attention_bias,
+                concat_latent_image=crop_concat,
+                return_dict=False,
+                **ref_kw,
+            )[0]
+            return neg_v + cfg * (pos_v - neg_v)
+        return xfm(
+            x_cur,
+            encoder_hidden_states=pos_ctx,
+            timestep=t_val,
+            context_attention_bias=context_attention_bias,
+            concat_latent_image=crop_concat,
+            return_dict=False,
+            **ref_kw,
+        )[0]
+
+    def _decode(lat: torch.Tensor) -> torch.Tensor:
+        return (decode_moss_image_latent(vae, lat) * 0.5 + 0.5).clamp(0.0, 1.0)
+
+    return make_2d_serial_refine_backend(
+        spatial_multiple=scale,
+        encode_frame=_encode,
+        predict_velocity=_predict,
+        decode_frame=_decode,
+        transformers=(xfm,),
+        shift=shift,
+        spatial_compression=scale,
+    )
+
+
+_build_refine_backend = build_moss_image_refine_backend
 
 
 def _load_optional_vae(vae_path: str | os.PathLike[str] | None, *, torch_dtype: torch.dtype | None) -> Any | None:
@@ -878,6 +1092,10 @@ def load_moss_image_pipeline(
     text_encoder_path: str | os.PathLike[str] | None = None,
     torch_dtype: torch.dtype | None = None,
     attention_backend: str = "auto",
+    quality_enhance: bool = False,
+    block_cache: float = 0.0,
+    step_cache: float = 0.0,
+    sol_config: SolConfig | str | None = None,
     offload_mode: str | None = None,
     attach_hooks: bool = True,
     scheduler: str | None = "res_multistep",
@@ -894,6 +1112,15 @@ def load_moss_image_pipeline(
     **kwargs: Any,
 ) -> Any:
     """Load a MOSS-Image pipeline backed by ``QuantFuncMOSSImageTransformer2DModel``."""
+    validate_loader_accel_options(
+        step_cache=step_cache,
+        block_cache=block_cache,
+        sol_config=sol_config,
+        quality_enhance=quality_enhance,
+        attention_backend=attention_backend,
+        extra_kwargs=kwargs,
+        loader_name="load_moss_image_pipeline()",
+    )
     if not isinstance(refs_speedup, bool):
         raise ValueError(f"refs_speedup must be bool, got {refs_speedup!r}")
     eff_scheduler = "keep" if scheduler is None else scheduler
@@ -911,6 +1138,10 @@ def load_moss_image_pipeline(
             src_path,
             torch_dtype=torch_dtype,
             attention_backend=attention_backend,
+            quality_enhance=quality_enhance,
+            block_cache=block_cache,
+            step_cache=step_cache,
+            sol_config=sol_config,
             default_ref_latents_method=default_ref_latents_method,
             default_rope_options=default_rope_options,
             refs_speedup=refs_speedup,
@@ -922,6 +1153,14 @@ def load_moss_image_pipeline(
             transformer.set_ref_latents_method(default_ref_latents_method, persistent=True)
         if default_rope_options is not None:
             transformer.set_rope_options(default_rope_options, persistent=True)
+        apply_loader_accel_options(
+            transformer,
+            step_cache=step_cache,
+            block_cache=block_cache,
+            sol_config=sol_config,
+            quality_enhance=quality_enhance,
+            attention_backend=attention_backend,
+        )
         apply_loader_cond_select_options(
             transformer,
             refs_speedup=refs_speedup,
@@ -973,12 +1212,20 @@ def load_moss_image_pipeline(
             scheduler=sched_obj,
         )
 
-    return finalize_pipeline_load(
+    pipe = finalize_pipeline_load(
         pipe,
         attach_hooks=attach_hooks,
         offload=offload_mode,
         scheduler=eff_scheduler,
     )
+    if pipeline_cls is not None:
+        pipe = attach_pipeline_face_refine(
+            pipe,
+            build_moss_image_refine_backend,
+            is_video=False,
+            label="MOSSImagePipeline",
+        )
+    return pipe
 
 
 __all__ = [

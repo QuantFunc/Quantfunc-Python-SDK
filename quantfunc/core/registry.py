@@ -204,22 +204,49 @@ def _detect_from_mapping(cfg: Mapping[str, Any]) -> str | None:
 
 def _detect_from_filename(path_str: str) -> str | None:
     bundled = _iter_bundled_presets()
-    bundled_excludes = {meta.arch.lower(): meta.exclude_file_hints for meta, _ in bundled}
+    bundled_by_arch = {meta.arch.lower(): meta for meta, _ in bundled}
+    candidates: list[tuple[int, str, tuple[str, ...], tuple[str, ...]]] = []
+    seen: set[str] = set()
     for arch, spec in _REGISTRY.items():
-        if spec.file_hints and name_matches_hints(
-            path_str,
-            spec.file_hints,
-            exclude_patterns=bundled_excludes.get(arch, ()),
-        ):
-            return arch
+        meta = bundled_by_arch.get(arch)
+        prio = meta.detect_priority if meta is not None else 0
+        hints = spec.file_hints or (meta.file_hints if meta is not None else ())
+        excludes = meta.exclude_file_hints if meta is not None else ()
+        if hints:
+            candidates.append((prio, arch, hints, excludes))
+        seen.add(arch)
     for meta, _ in bundled:
-        if meta.file_hints and name_matches_hints(
-            path_str,
-            meta.file_hints,
-            exclude_patterns=meta.exclude_file_hints,
-        ):
-            return meta.arch.lower()
+        arch = meta.arch.lower()
+        if arch in seen or not meta.file_hints:
+            continue
+        candidates.append((meta.detect_priority, arch, meta.file_hints, meta.exclude_file_hints))
+    candidates.sort(key=lambda item: (-item[0], item[1]))
+    for _, arch, hints, excludes in candidates:
+        if name_matches_hints(path_str, hints, exclude_patterns=excludes):
+            return arch
     return None
+
+
+def _preset_matches_tensor_keys(preset: PresetMetadata, keys: Sequence[str]) -> bool:
+    if not (preset.tensor_hints or preset.all_tensor_hints or preset.required_tensor_hints):
+        return False
+    if preset.exclude_tensor_hints and any(
+        any(ex in k for ex in preset.exclude_tensor_hints) for k in keys
+    ):
+        return False
+    if preset.all_tensor_hints:
+        if not all(
+            any(any(hint in k for hint in group) for k in keys)
+            for group in preset.all_tensor_hints
+        ):
+            return False
+    if preset.required_tensor_hints:
+        if not all(any(hint in k for k in keys) for hint in preset.required_tensor_hints):
+            return False
+    if preset.tensor_hints and not (preset.all_tensor_hints or preset.required_tensor_hints):
+        if not any(any(hint in k for hint in preset.tensor_hints) for k in keys):
+            return False
+    return True
 
 
 def _detect_from_safetensors_header(path: Path) -> str | None:
@@ -227,37 +254,57 @@ def _detect_from_safetensors_header(path: Path) -> str | None:
         hdr = sniff_safetensors_header(path)
     except (OSError, ValueError, RecursionError):
         return None
+    bundled = _iter_bundled_presets()
+    bundled_by_arch = {preset.arch.lower(): preset for preset, _ in bundled}
+    keys = [k for k in hdr if k != "__metadata__"]
+
+    def _accept_meta_hit(cand: str | None) -> str | None:
+        if cand is None:
+            return None
+        preset = bundled_by_arch.get(cand.lower())
+        if preset is not None and preset.require_header_check:
+            return cand.lower() if _preset_matches_tensor_keys(preset, keys) else None
+        return cand
+
     meta_dict = hdr.get("__metadata__")
     if isinstance(meta_dict, dict):
-        hit = _detect_from_mapping(meta_dict)
+        hit = _accept_meta_hit(_detect_from_mapping(meta_dict))
         if hit is not None:
             return hit
-        raw_cfg = meta_dict.get("config")
-        if isinstance(raw_cfg, str):
-            try:
-                meta_cfg = _parse_metadata_config_json(raw_cfg)
-            except (OSError, ValueError, RecursionError):
-                meta_cfg = None
-            if meta_cfg is not None:
-                hit = _detect_from_mapping(meta_cfg)
-                if hit is not None:
-                    return hit
-                nested_xfm = meta_cfg.get("transformer")
-                if isinstance(nested_xfm, Mapping):
-                    hit = _detect_from_mapping(nested_xfm)
+        for cfg_key in ("config", "source_config"):
+            raw_cfg = meta_dict.get(cfg_key)
+            if isinstance(raw_cfg, str):
+                try:
+                    meta_cfg = _parse_metadata_config_json(raw_cfg)
+                except (OSError, ValueError, RecursionError):
+                    meta_cfg = None
+                if meta_cfg is not None:
+                    hit = _accept_meta_hit(_detect_from_mapping(meta_cfg))
                     if hit is not None:
                         return hit
-    keys = [k for k in hdr if k != "__metadata__"]
-    for preset, _ in _iter_bundled_presets():
-        if not preset.tensor_hints:
-            continue
-        if any(any(hint in k for hint in preset.tensor_hints) for k in keys):
-            if preset.exclude_tensor_hints and any(
-                any(ex in k for ex in preset.exclude_tensor_hints) for k in keys
-            ):
-                continue
+                    nested_xfm = meta_cfg.get("transformer")
+                    if isinstance(nested_xfm, Mapping):
+                        hit = _accept_meta_hit(_detect_from_mapping(nested_xfm))
+                        if hit is not None:
+                            return hit
+    for preset, _ in bundled:
+        if _preset_matches_tensor_keys(preset, keys):
             return preset.arch.lower()
     return None
+
+
+def _confirm_file_hit(path: Path, hit: str) -> str:
+    if path.is_file() and path.suffix.lower() == ".safetensors":
+        bundled_by_arch = {preset.arch.lower(): preset for preset, _ in _iter_bundled_presets()}
+        preset = bundled_by_arch.get(hit.lower())
+        if preset is not None and preset.require_header_check:
+            hdr_hit = _detect_from_safetensors_header(path)
+            if hdr_hit != hit.lower():
+                raise ValueError(
+                    f"Safetensors header at {str(path)!r} failed verification for architecture "
+                    f"{hit!r} (header resolved to {hdr_hit!r})"
+                )
+    return hit
 
 
 def detect_model_arch(path_or_config: str | os.PathLike[str] | Mapping[str, Any]) -> str:
@@ -288,9 +335,12 @@ def detect_model_arch(path_or_config: str | os.PathLike[str] | Mapping[str, Any]
                 except (OSError, ValueError):
                     pass
         for st_file in sorted(p.glob("*.safetensors")):
-            hit = _detect_from_filename(str(st_file)) or _detect_from_safetensors_header(st_file)
-            if hit is not None:
-                return hit
+            fn_hit = _detect_from_filename(str(st_file))
+            if fn_hit is not None:
+                return _confirm_file_hit(st_file, fn_hit)
+            hdr_hit = _detect_from_safetensors_header(st_file)
+            if hdr_hit is not None:
+                return hdr_hit
         raise ValueError(f"Unable to detect QuantFunc model architecture from directory {raw!r}")
 
     if p.is_file() and p.suffix.lower() == ".json":
@@ -304,7 +354,7 @@ def detect_model_arch(path_or_config: str | os.PathLike[str] | Mapping[str, Any]
 
     hit = _detect_from_filename(raw)
     if hit is not None:
-        return hit
+        return _confirm_file_hit(p, hit)
 
     if p.is_file() and p.suffix.lower() == ".safetensors":
         hit = _detect_from_safetensors_header(p)

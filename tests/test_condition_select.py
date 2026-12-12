@@ -529,12 +529,12 @@ def test_providers() -> None:
 
 
 def test_handle_and_lora(tmp_path: Path, fake_qf_lib: FakeQFLib) -> None:
-    assert len(SESSION_OPTIONS_ALLOWLIST) == 28
+    assert len(SESSION_OPTIONS_ALLOWLIST) == 33
     assert T16_COND_SELECT_SESSION_KEYS == frozenset(
         {"text_keep_plan", "step_ref_keep_masks", "cond_select_schedule"}
     )
     assert MIN_ENGINE_VERSION_FOR_COND_SELECT == (0, 0, 26)
-    assert VALID_LORA_SCOPES == ("auto", "all", "ref_only", "ref_visual_only")
+    assert VALID_LORA_SCOPES == ("auto", "all", "ref_only", "ref_visual_only", "ref_audio_only")
 
     valid_b64_4 = pack_keep_mask_b64([True, False, True, False])
     valid_opts = {
@@ -4836,7 +4836,7 @@ def test_refs_speedup_full_branch_coverage_closure(tmp_path: Path) -> None:
             )
 
         # ── 8. models/minimax_h3.py & minimax_h3_image.py fallback schedule branches ──
-        assert h3_mod._spec_auto_mask_flags(None) == ((), ())
+        assert h3_mod._spec_auto_mask_flags(None) == ((), (), ())
         ref_lat = torch.randn(1, 24, 1, 8, 8)
         manual_b64 = pack_keep_mask_b64([True] * 8 + [False] * 8)
         # H3: bind explicit keep_mask_b64 while refs_speedup=True (defers schedule to None), then disable refs_speedup -> static/0 fallback
@@ -5057,4 +5057,1022 @@ def test_real_source_level_mutations_m1_to_m4_and_m6(tmp_path: Path, monkeypatch
     finally:
         h3.close()
         h3img.close()
+
+
+def test_ref_patch_size_2_grid_mapping_and_cache_key(tmp_path: Path, fake_qf_lib: FakeQFLib) -> None:
+    """v0.0.27 regression: ref_patch_size=2 for zimage/ideogram46/qwen_image maps (H,W)->(1,H//2,W//2) & isolates cache keys."""
+    from quantfunc.models.zimage import QuantFuncZImageTransformer2DModel
+
+    # Write minimal valid Z-Image checkpoint header
+    z_hdr = json.dumps(
+        {
+            "cap_pad_token": {"dtype": "F32", "shape": [1, 3840], "data_offsets": [0, 0]},
+            "x_pad_token": {"dtype": "F32", "shape": [1, 3840], "data_offsets": [0, 0]},
+            "cap_embedder.1.weight": {"dtype": "F32", "shape": [3840, 2560], "data_offsets": [0, 0]},
+            "t_embedder.mlp.0.weight": {"dtype": "F32", "shape": [1024, 256], "data_offsets": [0, 0]},
+            "noise_refiner.0.attention.qkv.weight": {"dtype": "I8", "shape": [11520, 3840], "data_offsets": [0, 0]},
+            "context_refiner.0.attention.qkv.weight": {"dtype": "I8", "shape": [11520, 3840], "data_offsets": [0, 0]},
+            "layers.0.attention.qkv.weight": {"dtype": "I8", "shape": [11520, 3840], "data_offsets": [0, 0]},
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+    ckpt = tmp_path / "zimage-patch2.safetensors"
+    with open(ckpt, "wb") as fh:
+        fh.write(struct.pack("<Q", len(z_hdr)))
+        fh.write(z_hdr)
+
+    zm = QuantFuncZImageTransformer2DModel.from_pretrained(ckpt, lib=fake_qf_lib, torch_dtype=torch.float32)
+    try:
+        assert zm._supports_condition_select is True
+        zm.set_refs_speedup(True)
+        ref_lat = torch.randn(1, 16, 8, 8, dtype=torch.float32)
+        ref_pix = torch.rand(1, 3, 64, 64, dtype=torch.float32)
+        zm.set_ref_pixels([ref_pix])
+
+        # patch_size=2 maps latent (8, 8) -> (1, 4, 4) -> 16 patch tokens
+        opts_p2 = zm._resolve_step_ref_select_options(
+            refs=[ref_lat],
+            condition_select=None,
+            ref_patch_size=2,
+        )
+        assert opts_p2 is not None
+        masks_p2, _sched_p2 = opts_p2
+        assert masks_p2 is not None and masks_p2[0] is not None and masks_p2[0]["orig_tokens"] == 16
+
+        # patch_size=1 maps latent (8, 8) -> (1, 8, 8) -> 64 tokens (distinct cache key, no cross-contamination)
+        opts_p1 = zm._resolve_step_ref_select_options(
+            refs=[ref_lat],
+            condition_select=None,
+            ref_patch_size=1,
+        )
+        assert opts_p1 is not None
+        masks_p1, _sched_p1 = opts_p1
+        assert masks_p1 is not None and masks_p1[0] is not None and masks_p1[0]["orig_tokens"] == 64
+    finally:
+        zm.close()
+
+
+# ── v0.0.27 Track D9: Reference-Audio Condition Selection & Scoped LoRA Tests ──
+
+
+def _make_speech_like_audio(
+    *,
+    sample_rate: int = 32000,
+    duration_s: float = 4.0,
+    channels: int = 2,
+    antiphase: bool = False,
+    hard_panned_right: bool = False,
+    leading_silence_s: float = 0.4,
+    trailing_silence_s: float = 0.4,
+) -> torch.Tensor:
+    """Synthesize a deterministic waveform with silence prefix/suffix and speech-like FM bursts."""
+    total_samples = max(1, int(round(sample_rate * duration_s)))
+    t = torch.arange(total_samples, dtype=torch.float32) / float(sample_rate)
+    sig = torch.zeros((total_samples,), dtype=torch.float32)
+    s0 = int(round(sample_rate * leading_silence_s))
+    s1 = max(s0, total_samples - int(round(sample_rate * trailing_silence_s)))
+    if s1 > s0:
+        t_act = t[s0:s1] - float(leading_silence_s)
+        # Modulated multi-harmonic bursts to produce clear spectral flux & onsets.
+        env = 0.5 * (1.0 + torch.sin(2.0 * math.pi * 3.5 * t_act))
+        f_inst = 220.0 + 660.0 * (0.5 * (1.0 + torch.cos(2.0 * math.pi * 2.0 * t_act)))
+        phase = 2.0 * math.pi * torch.cumsum(f_inst, dim=0) / float(sample_rate)
+        sig[s0:s1] = 0.45 * env * (torch.sin(phase) + 0.5 * torch.sin(2.3 * phase) + 0.25 * torch.sin(4.1 * phase))
+
+    if channels == 1:
+        return sig.unsqueeze(0)
+    if antiphase:
+        return torch.stack([sig, -sig], dim=0)
+    if hard_panned_right:
+        return torch.stack([torch.zeros_like(sig), sig], dim=0)
+    return sig.unsqueeze(0).repeat(channels, 1)
+
+
+def _compile_mutated_helper(fn: Any, old_snippet: str, new_snippet: str) -> Any:
+    """Compile a single-line source mutation of a real production helper for mutation testing."""
+    src = textwrap.dedent(inspect.getsource(fn))
+    assert old_snippet in src, f"Mutation anchor not found in {fn.__qualname__}: {old_snippet!r}"
+    mut_src = src.replace(old_snippet, new_snippet, 1)
+    ns: dict[str, Any] = dict(fn.__globals__)
+    exec(compile(mut_src, f"<mutated:{fn.__qualname__}>", "exec"), ns)
+    return ns[fn.__name__]
+
+
+def test_audio_select_config_and_plan_contract() -> None:
+    """U11 (Config & Plan): AudioSelectConfig, ConditionSelectConfig.audio=None compat, AudioCondKeepEntry, ConditionKeepPlan."""
+    from quantfunc.core.cond_select import (
+        DEFAULT_AUDIO_MAX_DROP_RATIO,
+        MAX_AUDIO_DROP_RATIO,
+        NATIVE_AUDIO_ALGO_VERSION,
+        AudioCondKeepEntry,
+        AudioSelectConfig,
+        build_refs_speedup_config,
+    )
+
+    assert NATIVE_AUDIO_ALGO_VERSION == 1
+    assert DEFAULT_AUDIO_MAX_DROP_RATIO == pytest.approx(0.35)
+    assert MAX_AUDIO_DROP_RATIO == pytest.approx(0.60)
+
+    # Default ConditionSelectConfig has audio=None (audio pruning disabled) and omits 'audio' from to_dict().
+    cfg_default = ConditionSelectConfig()
+    assert cfg_default.audio is None
+    assert "audio" not in cfg_default.to_dict()
+    assert ConditionSelectConfig.from_dict(cfg_default.to_dict()) == cfg_default
+
+    cfg_cm_vis_only = ConditionSelectConfig(enabled=True, provider="custom_mask")
+    assert cfg_cm_vis_only.audio is None
+    assert "audio" not in cfg_cm_vis_only.to_dict()
+
+    # AudioSelectConfig defaults & strict roundtrip
+    aud_default = AudioSelectConfig()
+    assert aud_default.enabled is True
+    assert aud_default.mode == "threshold"
+    assert aud_default.tau_r == pytest.approx(0.65)
+    assert aud_default.max_drop_ratio == pytest.approx(0.35)
+    assert aud_default.target_drop_ratio is None
+    assert aud_default.silence_db_floor == pytest.approx(-55.0)
+    assert aud_default.silence_db_margin == pytest.approx(35.0)
+    assert aud_default.boundary_pad == 2
+    assert aud_default.anchor_stride == 8
+    assert aud_default.min_keep_frames == 16
+    assert aud_default.custom_masks is None
+    assert AudioSelectConfig.from_dict(aud_default.to_dict()) == aud_default
+
+    aud_custom = AudioSelectConfig(
+        enabled=True,
+        mode="hybrid",
+        tau_r=0.8,
+        max_drop_ratio=0.40,
+        target_drop_ratio=0.30,
+        silence_db_floor=-50.0,
+        silence_db_margin=30.0,
+        boundary_pad=3,
+        anchor_stride=6,
+        min_keep_frames=12,
+    )
+    assert AudioSelectConfig.from_dict(aud_custom.to_dict()) == aud_custom
+
+    cfg_with_aud = ConditionSelectConfig(enabled=True, audio=aud_custom)
+    d_with_aud = cfg_with_aud.to_dict()
+    assert "audio" in d_with_aud
+    assert ConditionSelectConfig.from_dict(d_with_aud) == cfg_with_aud
+    assert ConditionSelectConfig(enabled=True, audio=aud_custom.to_dict()).audio == aud_custom
+
+    # build_refs_speedup_config() enables audio pruning by default with conservative AudioSelectConfig()
+    cfg_rs = build_refs_speedup_config()
+    assert isinstance(cfg_rs.audio, AudioSelectConfig)
+    assert cfg_rs.audio.enabled is True
+    assert cfg_rs.audio.max_drop_ratio == pytest.approx(0.35)
+    assert ConditionSelectConfig.from_dict(cfg_rs.to_dict()) == cfg_rs
+
+    cfg_rs_adapt = build_refs_speedup_config(adaptive_schedule=True, num_steps=8)
+    assert isinstance(cfg_rs_adapt.audio, AudioSelectConfig) and cfg_rs_adapt.audio.enabled is True
+
+    # Negative validation on AudioSelectConfig & ConditionSelectConfig.audio
+    with pytest.raises(ValueError, match="Unknown AudioSelectConfig"):
+        AudioSelectConfig.from_dict({"unknown_key": 1})
+    with pytest.raises(ValueError, match="mapping"):
+        AudioSelectConfig.from_dict(["not", "a", "dict"])  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="AudioSelectConfig"):
+        ConditionSelectConfig(audio=123)  # type: ignore[arg-type]
+
+    for bad_kw in (
+        {"enabled": 1},
+        {"mode": "bad"},
+        {"tau_r": -0.1},
+        {"tau_r": float("nan")},
+        {"max_drop_ratio": -0.01},
+        {"max_drop_ratio": 0.61},
+        {"max_drop_ratio": 0.70},
+        {"max_drop_ratio": True},
+        {"target_drop_ratio": -0.1},
+        {"target_drop_ratio": 1.0},
+        {"silence_db_floor": float("inf")},
+        {"silence_db_margin": 0.0},
+        {"silence_db_margin": -5.0},
+        {"boundary_pad": -1},
+        {"boundary_pad": True},
+        {"anchor_stride": 0},
+        {"anchor_stride": False},
+        {"min_keep_frames": 0},
+        {"min_keep_frames": True},
+    ):
+        with pytest.raises(ValueError):
+            AudioSelectConfig(**bad_kw)  # type: ignore[arg-type]
+
+    # AudioCondKeepEntry & ConditionKeepPlan integration
+    ae0 = AudioCondKeepEntry(cond_index=0, orig_frames=4, keep_mask=[True, False, True, True], audio_slot=0)
+    assert ae0.orig_frames == 4 and ae0.orig_tokens == 4
+    assert ae0.kept_frames == 3 and ae0.kept_tokens == 3
+    assert ae0.keep_ratio == pytest.approx(0.75)
+    assert ae0.kept_indices == (0, 2, 3)
+    assert ae0.audio_keep_mask_b64 == pack_keep_mask_b64([True, False, True, True])
+    assert ae0.keep_mask_b64 == ae0.audio_keep_mask_b64
+
+    for bad_ae in (
+        {"cond_index": -1, "orig_frames": 2, "keep_mask": [True, False]},
+        {"cond_index": 0, "orig_frames": 0, "keep_mask": [True]},
+        {"cond_index": 0, "orig_frames": True, "keep_mask": [True]},
+        {"cond_index": 0, "orig_frames": 4, "keep_mask": [True, False]},
+        {"cond_index": 0, "orig_frames": 4, "keep_mask": [False, False, False, False]},
+    ):
+        with pytest.raises(ValueError):
+            AudioCondKeepEntry(**bad_ae)  # type: ignore[arg-type]
+
+    ve0 = CondKeepEntry(cond_index=0, orig_grid=(1, 2, 2), keep_mask=[True, False, True, False])
+    plan_vis = ConditionKeepPlan(entries=(ve0,))
+    plan_va = ConditionKeepPlan(entries=(ve0,), audio_entries=(ae0,))
+    ae0_alt = AudioCondKeepEntry(cond_index=0, orig_frames=4, keep_mask=[True, True, False, True], audio_slot=0)
+    plan_va_alt = ConditionKeepPlan(entries=(ve0,), audio_entries=(ae0_alt,))
+    assert plan_va.total_audio_frames == 4 and plan_va.kept_audio_frames == 3
+    assert plan_va.effective_audio_keep_ratio == pytest.approx(0.75)
+    assert plan_vis.cond_plan_hash != plan_va.cond_plan_hash
+    assert plan_va.cond_plan_hash != plan_va_alt.cond_plan_hash
+
+    # Duplicate cond_index or audio_slot in audio_entries rejected
+    with pytest.raises(ValueError, match="Duplicate cond_index"):
+        ConditionKeepPlan(audio_entries=(ae0, AudioCondKeepEntry(cond_index=0, orig_frames=4, keep_mask=[True] * 4)))
+    with pytest.raises(ValueError, match="Duplicate audio_slot"):
+        ConditionKeepPlan(
+            audio_entries=(ae0, AudioCondKeepEntry(cond_index=1, orig_frames=4, keep_mask=[True] * 4, audio_slot=0))
+        )
+
+    # apply_to_av_conds & to_wire_dict on video_audio and audio-only
+    wire_va = plan_va.to_wire_dict(
+        style="av_conds",
+        av_conds=[{"kind": "video_audio", "latent_ptr": "0x1000", "audio_latent_ptr": "0x2000"}],
+    )
+    assert wire_va["av_conds"][0]["keep_mask_b64"] == ve0.keep_mask_b64
+    assert wire_va["av_conds"][0]["audio_keep_mask_b64"] == ae0.audio_keep_mask_b64
+    assert "cond_select_schedule" in wire_va
+
+    plan_aud_only = ConditionKeepPlan(audio_entries=(ae0,))
+    wire_aud_only = plan_aud_only.to_wire_dict(style="av_conds", av_conds=[{"kind": "audio", "audio_latent_ptr": "0x2000"}])
+    assert wire_aud_only["av_conds"][0]["audio_keep_mask_b64"] == ae0.audio_keep_mask_b64
+    assert "cond_select_schedule" in wire_aud_only
+
+    # Rejects attaching audio_keep_mask_b64 onto non-audio entry or step_refs without av_conds
+    with pytest.raises(ValueError, match="audio_keep_mask_b64"):
+        plan_aud_only.apply_to_av_conds([{"kind": "image"}])
+    with pytest.raises(ValueError, match="out of bounds"):
+        plan_aud_only.apply_to_av_conds([])
+    with pytest.raises(ValueError, match="av_conds"):
+        plan_aud_only.to_wire_dict(style="step_refs")
+
+
+def test_native_audio_codec_provider_physics_streaming_and_mutations(monkeypatch: pytest.MonkeyPatch) -> None:
+    """U9 + M4 + M5 + M10: NativeAudioCodecProvider physics, sr=192k/<1000, <=64MiB streaming, zero NaN, LRU & mutations."""
+    from quantfunc.core.cond_select import AudioSelectConfig
+    from quantfunc.core.cond_select_providers import (
+        NativeAudioCodecProvider,
+        clear_native_audio_cache,
+    )
+
+    clear_native_audio_cache()
+    prov = NativeAudioCodecProvider()
+    cfg = ConditionSelectConfig(enabled=True, audio=AudioSelectConfig())
+
+    # 1. Adaptive N_fft & 24-band filterbank zero empty bands across 1k..192k Hz
+    expected_nfft = {1000: 256, 16000: 1024, 32000: 2048, 48000: 2048, 96000: 4096, 192000: 8192}
+    for sr, exp_n in expected_nfft.items():
+        n_fft = providers_mod._compute_audio_n_fft(float(sr))
+        assert n_fft == exp_n
+        fb = providers_mod._build_audio_log_filterbank_np(float(sr), n_fft)
+        assert fb.shape == (24, n_fft // 2 + 1)
+        assert (fb.sum(axis=1) > 0.0).all(), f"Empty filter band at sr={sr}"
+
+    # 2. Sample rates 16k / 32k / 48k / 192k align accurately to Ta & respect conservative max_drop_ratio=0.35
+    for sr in (16000, 32000, 48000, 192000):
+        wf = _make_speech_like_audio(sample_rate=sr, duration_s=2.0, channels=2)
+        ent = prov.compute_entry(wf, cond_index=0, orig_frames=80, sample_rate=sr, config=cfg)
+        assert ent.orig_frames == 80
+        assert ent.keep_ratio >= 1.0 - 0.35 - 1e-9
+        assert ent.keep_mask[0] is True and ent.keep_mask[-1] is True
+
+    # 3. Speech onset retention, silence dropping, boundary pad, anchors, and all 3 modes
+    wf_speech = _make_speech_like_audio(
+        sample_rate=32000,
+        duration_s=4.0,
+        channels=2,
+        leading_silence_s=1.2,
+        trailing_silence_s=1.2,
+    )
+    for mode in ("threshold", "priority", "hybrid"):
+        aud_cfg = AudioSelectConfig(mode=mode, max_drop_ratio=0.35, target_drop_ratio=0.35 if mode != "threshold" else None)
+        ent_m = prov.compute_entry(wf_speech, cond_index=0, orig_frames=100, sample_rate=32000, config=aud_cfg)
+        assert ent_m.keep_ratio >= 1.0 - 0.35 - 1e-9
+        assert ent_m.keep_mask[0] is True and ent_m.keep_mask[99] is True
+        # Active middle speech frames [35..65] retain more densely than deep silence prefix [5..25]
+        mid_kept = sum(ent_m.keep_mask[35:65])
+        sil_kept = sum(ent_m.keep_mask[5:25])
+        assert mid_kept > sil_kept
+
+    # Priority mode caps target_drop_ratio at max_drop_ratio
+    aud_cap = AudioSelectConfig(mode="priority", max_drop_ratio=0.35, target_drop_ratio=0.80)
+    ent_cap = prov.compute_entry(wf_speech, cond_index=0, orig_frames=100, sample_rate=32000, config=aud_cap)
+    assert ent_cap.kept_frames >= 65
+
+    # 4. Short clip Ta < 20 returns all True; full silence & first-frame silence produce strictly finite scores (zero NaN)
+    for short_ta in (1, 8, 19):
+        ent_short = prov.compute_entry(wf_speech, cond_index=0, orig_frames=short_ta, sample_rate=32000, config=cfg)
+        assert ent_short.keep_mask == (True,) * short_ta
+
+    wf_silent = torch.zeros((2, 32000 * 2), dtype=torch.float32)
+    r_s, o_s, e_s = prov.compute_frame_scores(wf_silent, 32000, 60)
+    assert float(r_s[0].item()) == 0.0 and float(o_s[0].item()) == 0.0
+    _, _, score_silent = providers_mod._compute_audio_selection_signals(
+        r_s.numpy(), o_s.numpy(), e_s.numpy(), aud_cfg=AudioSelectConfig()
+    )
+    assert bool(torch.isfinite(score_silent).all().item())
+    ent_sil = prov.compute_entry(wf_silent, cond_index=0, orig_frames=60, sample_rate=32000, config=cfg)
+    assert ent_sil.keep_ratio >= 0.65 - 1e-9
+
+    # First-frame silence with loud speech later
+    r_fs, o_fs, e_fs = prov.compute_frame_scores(wf_speech, 32000, 100)
+    assert float(r_fs[0].item()) == 0.0 and float(o_fs[0].item()) == 0.0
+    _, _, score_fs = providers_mod._compute_audio_selection_signals(
+        r_fs.numpy(), o_fs.numpy(), e_fs.numpy(), aud_cfg=AudioSelectConfig()
+    )
+    assert bool(torch.isfinite(score_fs).all().item())
+
+    # 5. Anti-phase stereo & hard-panned mono preserve identical scores/masks to mono active channel
+    wf_mono = _make_speech_like_audio(
+        sample_rate=32000, duration_s=3.0, channels=1, leading_silence_s=0.6, trailing_silence_s=0.6
+    )
+    wf_anti = _make_speech_like_audio(
+        sample_rate=32000, duration_s=3.0, channels=2, antiphase=True, leading_silence_s=0.6, trailing_silence_s=0.6
+    )
+    wf_hard_r = _make_speech_like_audio(
+        sample_rate=32000, duration_s=3.0, channels=2, hard_panned_right=True, leading_silence_s=0.6, trailing_silence_s=0.6
+    )
+    r_m, o_m, e_m = prov.compute_frame_scores(wf_mono, 32000, 80)
+    assert float(e_m.max().item()) > -20.0, "Active speech test signal must be non-silent"
+    r_a, o_a, e_a = prov.compute_frame_scores(wf_anti, 32000, 80)
+    r_hr, o_hr, e_hr = prov.compute_frame_scores(wf_hard_r, 32000, 80)
+    assert torch.allclose(r_m, r_a, atol=1e-5) and torch.allclose(e_m, e_a, atol=1e-5)
+    assert torch.allclose(r_m, r_hr, atol=1e-5) and torch.allclose(e_m, e_hr, atol=1e-5)
+    ent_m_ref = prov.compute_entry(wf_mono, cond_index=0, orig_frames=80, sample_rate=32000, config=cfg)
+    ent_anti = prov.compute_entry(wf_anti, cond_index=0, orig_frames=80, sample_rate=32000, config=cfg)
+    ent_hard_r = prov.compute_entry(wf_hard_r, cond_index=0, orig_frames=80, sample_rate=32000, config=cfg)
+    assert ent_anti.keep_mask == ent_m_ref.keep_mask
+    assert ent_hard_r.keep_mask == ent_m_ref.keep_mask
+
+    # Input layouts 1D [L], 2D [C, L], 3D [1, C, L], float16, and NumPy array match cleanly
+    ent_1d = prov.compute_entry(wf_mono[0], cond_index=0, orig_frames=80, sample_rate=32000, config=cfg)
+    ent_3d = prov.compute_entry(wf_mono.unsqueeze(0), cond_index=0, orig_frames=80, sample_rate=32000, config=cfg)
+    ent_np = prov.compute_entry(wf_mono.numpy(), cond_index=0, orig_frames=80, sample_rate=32000, config=cfg)
+    assert ent_1d.keep_mask == ent_m_ref.keep_mask
+    assert ent_3d.keep_mask == ent_m_ref.keep_mask
+    assert ent_np.keep_mask == ent_m_ref.keep_mask
+
+    # 6. Streaming <= 64 MiB chunked scratch enforcement (C=16, sr=48000, Ta=300 forces >= 3 chunks)
+    rfft_batches: list[int] = []
+    orig_rfft = torch.fft.rfft
+
+    def _spy_rfft(inp: torch.Tensor, *a: Any, **kw: Any) -> torch.Tensor:
+        rfft_batches.append(int(inp.shape[0]))
+        c_in = int(inp.shape[1])
+        n_in = int(inp.shape[2])
+        assert int(inp.shape[0]) * c_in * n_in * 16 <= 64 * 1024 * 1024
+        return orig_rfft(inp, *a, **kw)
+
+    wf_16ch = _make_speech_like_audio(
+        sample_rate=48000, duration_s=1.0, channels=16, leading_silence_s=0.2, trailing_silence_s=0.2
+    )
+    clear_native_audio_cache()
+    with monkeypatch.context() as mp:
+        mp.setattr(torch.fft, "rfft", _spy_rfft)
+        ent_16ch = prov.compute_entry(wf_16ch, cond_index=0, orig_frames=300, sample_rate=48000, config=cfg)
+    assert len(rfft_batches) >= 3 and sum(rfft_batches) == 300
+    assert ent_16ch.orig_frames == 300 and ent_16ch.keep_ratio >= 0.65 - 1e-9
+
+    # 7. LRU cache hit & disabled zero-overhead bypass
+    call_cnt = 0
+    orig_scores_fn = providers_mod._compute_audio_scores_torch
+
+    def _spy_scores(*a: Any, **kw: Any) -> Any:
+        nonlocal call_cnt
+        call_cnt += 1
+        return orig_scores_fn(*a, **kw)
+
+    clear_native_audio_cache()
+    with monkeypatch.context() as mp:
+        mp.setattr(providers_mod, "_compute_audio_scores_torch", _spy_scores)
+        # Disabled / audio=None bypasses scoring completely
+        assert prov.compute_entry(
+            wf_mono, cond_index=0, orig_frames=80, sample_rate=32000, config=ConditionSelectConfig(enabled=True, audio=None)
+        ).keep_mask == (True,) * 80
+        assert call_cnt == 0
+        # First active call misses cache; second identical call hits LRU cache
+        e_hit1 = prov.compute_entry(wf_mono, cond_index=0, orig_frames=80, sample_rate=32000, config=cfg)
+        e_hit2 = prov.compute_entry(wf_mono, cond_index=0, orig_frames=80, sample_rate=32000, config=cfg)
+        assert call_cnt == 1 and e_hit1.keep_mask == e_hit2.keep_mask
+
+    # 8. Negative rejections (including on Ta < 20!)
+    for bad_sr in (0, -16000, 125, 999, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="sample_rate"):
+            prov.compute_entry(wf_mono, cond_index=0, orig_frames=10, sample_rate=bad_sr, config=cfg)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="channels"):
+        prov.compute_entry(torch.zeros((17, 4000)), cond_index=0, orig_frames=10, sample_rate=16000, config=cfg)
+    with pytest.raises(ValueError, match="orig_frames"):
+        prov.compute_entry(wf_mono, cond_index=0, orig_frames=MAX_COND_KEEP_TOKENS + 1, sample_rate=16000, config=cfg)
+    for bad_wf in (
+        torch.tensor(1.0),
+        torch.zeros((1, 1, 2, 100)),
+        torch.zeros((2, 2, 100)),
+        torch.zeros((2, 100), dtype=torch.bool),
+    ):
+        with pytest.raises(ValueError):
+            prov.compute_entry(bad_wf, cond_index=0, orig_frames=10, sample_rate=16000, config=cfg)
+    wf_nan = wf_mono.clone()
+    wf_nan[0, -1] = float("nan")
+    with pytest.raises(ValueError, match="NaN|Inf"):
+        prov.compute_entry(wf_nan, cond_index=0, orig_frames=10, sample_rate=32000, config=cfg)
+    wf_inf = wf_mono.clone()
+    wf_inf[0, 5] = float("-inf")
+    with pytest.raises(ValueError, match="NaN|Inf"):
+        prov.compute_entry(wf_inf, cond_index=0, orig_frames=40, sample_rate=32000, config=cfg)
+
+    # 9. Mutation M4: removing k_min floor turns kept_ratio >= 1.0 - max_drop_ratio RED
+    mut_m4 = _compile_mutated_helper(
+        providers_mod._select_audio_keep_mask_1d,
+        "k_min = min(ta, max(int(aud_cfg.min_keep_frames), int(math.ceil((1.0 - d_max) * ta))))",
+        "k_min = 1",
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(providers_mod, "_select_audio_keep_mask_1d", mut_m4)
+        ent_m4 = prov.compute_entry(wf_silent, cond_index=0, orig_frames=100, sample_rate=32000, config=cfg)
+        with pytest.raises(AssertionError):
+            assert ent_m4.keep_ratio >= 1.0 - 0.35 - 1e-9
+
+    # 10. Mutation M5: replacing channel max with channel mean turns anti-phase stereo assertion RED
+    mut_m5 = _compile_mutated_helper(
+        providers_mod._compute_audio_scores_torch,
+        "rms_all[pos:t1] = rms_c.max(dim=1).values",
+        "rms_all[pos:t1] = frames_buf.mean(dim=1).square().mean(dim=-1).add(_AUDIO_RMS_SQ_EPS).sqrt()",
+    )
+    clear_native_audio_cache()
+    with monkeypatch.context() as mp:
+        mp.setattr(providers_mod, "_compute_audio_scores_torch", mut_m5)
+        _, _, e_anti_mut = prov.compute_frame_scores(wf_anti, 32000, 80)
+        with pytest.raises(AssertionError):
+            assert torch.allclose(e_m, e_anti_mut, atol=1e-5)
+
+    # 11. Mutation M10: setting R_a[0] = +inf and multiplying by (~silent).float() produces NaN on first-frame silence
+    mut_m10 = _compile_mutated_helper(
+        providers_mod._compute_audio_selection_signals,
+        "score = torch.where(\n        ~silent,\n        r_a + _AUDIO_SCORE_ONSET_WEIGHT * o_a + _AUDIO_SCORE_ENERGY_WEIGHT * e_norm,\n        zero_t,\n    )",
+        "r_a = r_a.clone()\n    r_a[0] = float('inf')\n    score = (~silent).to(dtype=torch.float32) * (r_a + _AUDIO_SCORE_ONSET_WEIGHT * o_a + _AUDIO_SCORE_ENERGY_WEIGHT * e_norm)",
+    )
+    _, _, score_mut = mut_m10(r_fs.numpy(), o_fs.numpy(), e_fs.numpy(), aud_cfg=AudioSelectConfig())
+    assert not bool(torch.isfinite(score_mut).all().item())
+    with pytest.raises(AssertionError):
+        assert bool(torch.isfinite(score_mut).all().item())
+
+
+def test_custom_audio_mask_provider_contract() -> None:
+    """U10: CustomAudioMaskProvider valid/invalid shapes & conservative default 0.35 (never 0.70)."""
+    from quantfunc.core.cond_select import AudioSelectConfig
+    from quantfunc.core.cond_select_providers import CustomAudioMaskProvider
+
+    prov = CustomAudioMaskProvider()
+    ta = 20
+    bits = [i % 2 == 0 for i in range(ta)]
+    b64 = pack_keep_mask_b64(bits)
+
+    # Valid shapes: b64, [Ta], [1, Ta], [Ta, 1], [1, 1, Ta]
+    assert prov.compute_entry(b64, cond_index=0, orig_frames=ta).keep_mask == tuple(bits)
+    assert prov.compute_entry(bits, cond_index=0, orig_frames=ta).keep_mask == tuple(bits)
+    assert prov.compute_entry(np.array(bits, dtype=np.bool_).reshape(1, ta), cond_index=0, orig_frames=ta).keep_mask == tuple(bits)
+    assert prov.compute_entry(np.array(bits, dtype=np.int32).reshape(ta, 1), cond_index=0, orig_frames=ta).keep_mask == tuple(bits)
+    assert prov.compute_entry(torch.tensor(bits).reshape(1, 1, ta), cond_index=0, orig_frames=ta).keep_mask == tuple(bits)
+
+    # Float priority ranking uses audio.max_drop_ratio=0.35 (keeps 13/20), NEVER visual 0.70 (6/20)
+    scores = np.linspace(0.0, 1.0, ta, dtype=np.float32)
+    cfg_prio = ConditionSelectConfig(
+        enabled=True,
+        provider="custom_mask",
+        mode="priority",
+        audio=AudioSelectConfig(mode="priority"),
+    )
+    ent_prio = prov.compute_entry(scores, cond_index=0, orig_frames=ta, config=cfg_prio)
+    assert ent_prio.kept_frames == 13
+    assert ent_prio.kept_indices == tuple(range(7, 20))
+
+    # target_drop_ratio > max_drop_ratio is capped at max_drop_ratio
+    ent_cap = prov.compute_entry(
+        scores, cond_index=0, orig_frames=ta, config=AudioSelectConfig(mode="priority", max_drop_ratio=0.35, target_drop_ratio=0.70)
+    )
+    assert ent_cap.kept_frames == 13
+
+    # target_drop_ratio < max_drop_ratio is respected
+    ent_less = prov.compute_entry(
+        scores, cond_index=0, orig_frames=ta, config=AudioSelectConfig(mode="priority", max_drop_ratio=0.35, target_drop_ratio=0.20)
+    )
+    assert ent_less.kept_frames == 16
+
+    # Threshold mode on float scores keeps strictly positive entries
+    ent_thr = prov.compute_entry(
+        np.array([0.0, 0.2, -1.0, 0.5] + [0.0] * (ta - 4), dtype=np.float32),
+        cond_index=0,
+        orig_frames=ta,
+        config=AudioSelectConfig(mode="threshold"),
+    )
+    assert ent_thr.kept_indices == (1, 3)
+
+    # Lookup via config.audio.custom_masks (mapping & sequence)
+    cfg_map = ConditionSelectConfig(
+        enabled=True,
+        provider="custom_mask",
+        audio=AudioSelectConfig(custom_masks={2: bits}),
+    )
+    assert prov.compute_entry(None, cond_index=2, orig_frames=ta, config=cfg_map).keep_mask == tuple(bits)
+    cfg_seq = ConditionSelectConfig(
+        enabled=True,
+        provider="custom_mask",
+        audio=AudioSelectConfig(custom_masks=[bits]),
+    )
+    assert prov.compute_entry(None, cond_index=5, orig_frames=ta, audio_slot=0, config=cfg_seq).keep_mask == tuple(bits)
+
+    # Invalid shapes & values rejected with ValueError
+    for bad_mask in (
+        bits[:-1],
+        bits + [True],
+        np.array(True),
+        torch.tensor(1.0),
+        np.ones((1, 1, 1, ta), dtype=np.bool_),
+        np.ones((2, ta), dtype=np.bool_),
+        np.ones((ta, 2), dtype=np.bool_),
+        np.ones((1, 2, ta), dtype=np.bool_),
+        [False] * ta,
+        [0] * ta,
+        np.zeros((ta,), dtype=np.float32),
+        [0, 2] + [1] * (ta - 2),
+        np.array([float("nan")] + [1.0] * (ta - 1), dtype=np.float32),
+        np.array([float("inf")] + [1.0] * (ta - 1), dtype=np.float32),
+    ):
+        with pytest.raises(ValueError):
+            prov.compute_entry(bad_mask, cond_index=0, orig_frames=ta, config=AudioSelectConfig(mode="threshold"))
+
+
+def test_audio_cond_select_handle_lora_and_v027_gates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """U11 (Handle/LoRA) + M6: ref_audio_only, audio_keep_mask_b64 arch/kind/4D/O(1) bounds, <0.0.27 gates & M6 mutations."""
+    valid_b64_4 = pack_keep_mask_b64([True, False, True, True])
+    valid_aud_cond = {
+        "kind": "audio",
+        "audio_latent_ptr": "0x1000",
+        "audio_latent_dims": [1, 16, 2, 4],
+        "audio_keep_mask_b64": valid_b64_4,
+    }
+    valid_va_cond = {
+        "kind": "video_audio",
+        "latent_ptr": "0x1000",
+        "latent_dims": [1, 24, 1, 4, 4],
+        "keep_mask_b64": valid_b64_4,
+        "audio_latent_ptr": "0x2000",
+        "audio_latent_dims": [1, 16, 2, 4],
+        "audio_keep_mask_b64": valid_b64_4,
+    }
+
+    # 1. LoRA metadata & payload allow ref_audio_only
+    assert "ref_audio_only" in VALID_LORA_SCOPES
+    assert "ref_audio_only" in handle_mod.VALID_LORA_SCOPES
+    assert detect_lora_metadata_scope({"qf_lora_token_scope": "ref_audio_only"}) == "ref_audio_only"
+    assert _normalize_lora_payload([("aud.st", 0.75, "ref_audio_only")]) == [
+        {"path": "aud.st", "scale": 0.75, "scope": "ref_audio_only"}
+    ]
+
+    # 2. validate_session_options accepts valid audio_keep_mask_b64 on minimax_h3 / auto / None
+    for ok_arch in (None, "auto", "minimax_h3"):
+        assert validate_session_options({"av_conds": [valid_aud_cond]}, model_arch=ok_arch) is not None
+        assert validate_session_options({"av_conds": [valid_va_cond]}, model_arch=ok_arch) is not None
+
+    # 3. Non-minimax_h3 arches (including minimax_h3_image) reject audio_keep_mask_b64
+    for bad_arch in ("minimax_h3_image", "moss_image", "qwenimage21", "flux2", "wan", "krea2"):
+        with pytest.raises(InvalidArgError, match="minimax_h3"):
+            validate_session_options({"av_conds": [valid_aud_cond]}, model_arch=bad_arch)
+
+    # 4. Invalid kind, missing ptr, 3D dims, Ta overflow, wrong b64 length, O(1) oversize b64, all-zero
+    bad_audio_opts: list[dict[str, Any]] = [
+        {"av_conds": [{**valid_aud_cond, "kind": "image"}]},
+        {"av_conds": [{**valid_aud_cond, "kind": "video"}]},
+        {"av_conds": [{k: v for k, v in valid_aud_cond.items() if k != "audio_latent_ptr"}]},
+        {"av_conds": [{**valid_aud_cond, "audio_latent_ptr": "0x0"}]},
+        {"av_conds": [{**valid_aud_cond, "audio_latent_dims": [1, 8, 16]}]},
+        {"av_conds": [{**valid_aud_cond, "audio_latent_dims": [1, 16, 2, MAX_COND_KEEP_TOKENS // 2 + 1]}]},
+        {"av_conds": [{**valid_aud_cond, "audio_keep_mask_b64": pack_keep_mask_b64([True] * 12)}]},
+        {"av_conds": [{**valid_aud_cond, "audio_keep_mask_b64": "AA=="}]},
+        {"av_conds": [{**valid_aud_cond, "audio_keep_mask_b64": "A" * 500000}]},
+        {"av_conds": [{**valid_aud_cond, "keep_mask_b64": valid_b64_4}]},
+    ]
+    for bad in bad_audio_opts:
+        with pytest.raises(InvalidArgError):
+            validate_session_options(bad, model_arch="minimax_h3")
+
+    # 5. < 0.0.27 fail-closed gates (audio_keep_mask_b64 & ref_audio_only) vs 0.0.26 visual pass
+    lib26 = FakeQFLib(engine_version=(0, 0, 26))
+    h26 = QFEngineHandle.create(lib26, weights_path="h3.st", create_cfg={"model_arch": "minimax_h3"})
+    try:
+        # Pure visual selection & ref_visual_only PASS on 0.0.26
+        h26.set_loras([("vis.safetensors", 1.0, "ref_visual_only")])
+        h26.session_begin(
+            64, 64, 4, (1, 16, 5120), QF_DTYPE_BF16,
+            {"av_conds": [{"kind": "image", "keep_mask_b64": valid_b64_4}]},
+        )
+        h26.session_end()
+
+        # audio_keep_mask_b64 & ref_audio_only FAIL-CLOSED on 0.0.26
+        with pytest.raises(UnsupportedError, match="0.0.27"):
+            h26.session_begin(64, 64, 4, (1, 16, 5120), QF_DTYPE_BF16, {"av_conds": [valid_aud_cond]})
+        with pytest.raises(UnsupportedError, match="0.0.27"):
+            h26.set_loras([("aud.safetensors", 1.0, "ref_audio_only")])
+        with pytest.raises(UnsupportedError, match="0.0.27"):
+            validate_session_options({"av_conds": [valid_aud_cond]}, model_arch="minimax_h3", engine_version=(0, 0, 26))
+
+        # Mutation M6a: removing audio_keep_mask_b64 from _collect_v027_session_features turns 0.0.26 gate RED
+        mut_m6a = _compile_mutated_helper(
+            handle_mod._collect_v027_session_features,
+            'if isinstance(av_conds, list) and any(\n        isinstance(entry, Mapping) and "audio_keep_mask_b64" in entry for entry in av_conds\n    ):',
+            "if False:",
+        )
+        with monkeypatch.context() as mp:
+            mp.setattr(handle_mod, "_collect_v027_session_features", mut_m6a)
+            # Under the broken gate, 0.0.26 fails to reject audio_keep_mask_b64 (proving the gate is live).
+            assert (
+                validate_session_options(
+                    {"av_conds": [valid_aud_cond]}, model_arch="minimax_h3", engine_version=(0, 0, 26)
+                )
+                is not None
+            )
+
+        # Mutation M6b: clearing V027_LORA_SCOPES turns 0.0.26 ref_audio_only gate RED
+        with monkeypatch.context() as mp:
+            mp.setattr(handle_mod, "V027_LORA_SCOPES", frozenset())
+            h26.set_loras([("aud.safetensors", 1.0, "ref_audio_only")])
+    finally:
+        h26.destroy()
+
+    # 6. 0.0.27 accepts audio_keep_mask_b64 & ref_audio_only on minimax_h3; rejects ref_audio_only on minimax_h3_image
+    lib27 = FakeQFLib(engine_version=(0, 0, 27))
+    h27 = QFEngineHandle.create(lib27, weights_path="h3.st", create_cfg={"model_arch": "minimax_h3"})
+    h27_img = QFEngineHandle.create(lib27, weights_path="h3i.st", create_cfg={"model_arch": "minimax_h3_image"})
+    try:
+        aud_lora = _make_lora_file(tmp_path / "aud_ref.safetensors", metadata={"qf_lora_token_scope": "ref_audio_only"})
+        mgr = LoRAManager(h27)
+        mgr.set_loras([LoRAEntry(path=str(aud_lora), scale=0.9, scope="auto")])
+        assert lib27.loras_history[-1][0]["scope"] == "ref_audio_only"
+        assert mgr.resolved_lora_scopes == ("ref_audio_only",)
+
+        h27.session_begin(64, 64, 4, (1, 16, 5120), QF_DTYPE_BF16, {"av_conds": [valid_va_cond]})
+        assert lib27.sessions[-1]["options"]["av_conds"][0]["audio_keep_mask_b64"] == valid_b64_4
+        h27.session_end()
+
+        with pytest.raises(InvalidArgError, match="minimax_h3"):
+            h27_img.set_loras([(str(aud_lora), 1.0, "ref_audio_only")])
+    finally:
+        h27.destroy()
+        h27_img.destroy()
+
+
+def test_minimax_h3_audio_cond_select_propagation_and_downgrade(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """U11 (Models & Pipelines): set_av_conditions alignment, 7 propagation funcs, <0.0.27 graceful downgrade, video_audio parallel."""
+    import quantfunc.models.minimax_h3 as h3_mod
+    from quantfunc.core.cond_select import AudioCondKeepEntry, AudioSelectConfig
+
+    h3_cfg = {
+        "in_channels": 24,
+        "audio_in_channels": 16,
+        "audio_channels": 2,
+        "text_dim": 64,
+        "patch_size": [1, 2, 2],
+        "spatial_compression": 16,
+        "temporal_compression": 4,
+        "default_fps": 16.0,
+        "default_video_sigma_shift": 3.0,
+        "default_audio_sigma_shift": 2.0,
+        "frame_grid": {"base_frames": 5, "frame_stride": 17, "base_latent_t": 2, "latent_t_stride": 5},
+    }
+    fg_img = _make_textured_quadrant_image(128, 128)
+    wf_speech = _make_speech_like_audio(sample_rate=32000, duration_s=3.0, channels=2)
+    dummy_ckpt = _write_safetensors(tmp_path / "h3_aud.safetensors", {"w": ([2], "F32", b"\x00" * 8)})
+
+    vid = torch.randn(1, 24, 2, 8, 8)
+    aud = torch.randn(1, 16, 2, 4)
+    txt = torch.randn(1, 8, 64)
+    ref_img = torch.randn(1, 24, 1, 8, 8)
+    ref_va_lat = torch.randn(1, 24, 2, 8, 8)
+    ref_aud_40 = torch.randn(1, 16, 2, 40)
+    ref_aud_3d = torch.randn(1, 80, 16)
+    mask_a = [i % 2 == 0 for i in range(40)]
+    mask_b = [i % 3 != 0 for i in range(40)]
+    b64_a = pack_keep_mask_b64(mask_a)
+    b64_b = pack_keep_mask_b64(mask_b)
+
+    # ── 1. Engine 0.0.27: alignment, 7 propagation/signature checks, audio=None vs AudioSelectConfig ──
+    lib27 = FakeQFLib(engine_version=(0, 0, 27))
+    lib27.qf_set_host_oom_reclaim_cb = lambda *a: 0  # enable audio_ref_step_gating capability
+    h3 = QuantFuncMiniMaxH3Transformer3DModel.from_pretrained(
+        dummy_ckpt, config=h3_cfg, lib=lib27, torch_dtype=torch.float32
+    )
+    try:
+        # (a) Sequence alignment len == len(refs) with None on non-audio slot
+        h3.set_av_conditions(
+            refs=[
+                {"kind": "image", "latent": ref_img},
+                {"kind": "audio", "audio_latent": ref_aud_40},
+                {"kind": "video_audio", "latent": ref_va_lat, "audio_latent": ref_aud_40},
+            ],
+            audio_keep_masks=[None, mask_a, mask_b],
+        )
+        h3(vid, audio_hidden_states=aud, encoder_hidden_states=txt, timestep=0.5)
+        opts_seq_full = lib27.sessions[-1]["options"]
+        assert "audio_keep_mask_b64" not in opts_seq_full["av_conds"][0]
+        assert opts_seq_full["av_conds"][1]["audio_keep_mask_b64"] == b64_a
+        assert opts_seq_full["av_conds"][2]["audio_keep_mask_b64"] == b64_b
+        assert "cond_select_schedule" in opts_seq_full
+
+        # (b) Sequence alignment len == count(has_audio) maps 1:1 in audio-block order
+        h3.set_av_conditions(
+            refs=[
+                {"kind": "image", "latent": ref_img},
+                {"kind": "audio", "audio_latent": ref_aud_40},
+                {"kind": "video_audio", "latent": ref_va_lat, "audio_latent": ref_aud_40},
+            ],
+            audio_keep_masks=[b64_b, b64_a],
+        )
+        h3(vid, audio_hidden_states=aud, encoder_hidden_states=txt, timestep=0.5)
+        opts_seq_aud = lib27.sessions[-1]["options"]
+        assert opts_seq_aud["av_conds"][1]["audio_keep_mask_b64"] == b64_b
+        assert opts_seq_aud["av_conds"][2]["audio_keep_mask_b64"] == b64_a
+
+        # (c) Mapping alignment (ref_idx and cond_index when keyframes present)
+        h3.set_av_conditions(
+            keyframes=[{"latent": ref_img, "frame_index": 0}],
+            refs=[
+                {"kind": "image", "latent": ref_img},
+                {"kind": "audio", "audio_latent": ref_aud_40},
+            ],
+            audio_keep_masks={2: b64_a},
+        )
+        h3(vid, audio_hidden_states=aud, encoder_hidden_states=txt, timestep=0.5)
+        assert lib27.sessions[-1]["options"]["av_conds"][2]["audio_keep_mask_b64"] == b64_a
+
+        # (d) Fail-closed rejections: ambiguous sequence length, non-audio slot, 3D audio_latent, conflict
+        with pytest.raises(ValueError, match="length"):
+            h3.set_av_conditions(
+                refs=[
+                    {"kind": "image", "latent": ref_img},
+                    {"kind": "image", "latent": ref_img},
+                    {"kind": "audio", "audio_latent": ref_aud_40},
+                ],
+                audio_keep_masks=[mask_a, mask_b],
+            )
+        with pytest.raises(ValueError, match="non-audio"):
+            h3.set_av_conditions(
+                refs=[{"kind": "image", "latent": ref_img}, {"kind": "audio", "audio_latent": ref_aud_40}],
+                audio_keep_masks=[mask_a, mask_b],
+            )
+        with pytest.raises(ValueError, match="non-audio"):
+            h3.set_av_conditions(
+                refs=[{"kind": "image", "latent": ref_img}, {"kind": "audio", "audio_latent": ref_aud_40}],
+                audio_keep_masks={0: mask_a},
+            )
+        with pytest.raises(ValueError, match="4D audio_latent"):
+            h3.set_av_conditions(
+                refs=[{"kind": "audio", "audio_latent": ref_aud_3d, "audio_keep_mask_b64": b64_a}]
+            )
+        with pytest.raises(ValueError, match="conflicting"):
+            h3.set_av_conditions(
+                refs=[{"kind": "audio", "audio_latent": ref_aud_40, "audio_keep_mask_b64": b64_a}],
+                audio_keep_masks=[b64_b],
+            )
+
+        # (e) All 7 propagation / signature checks
+        spec_a = h3._validate_av_condition_spec(
+            refs=[{"kind": "video_audio", "latent": ref_va_lat, "audio_latent": ref_aud_40, "audio_keep_mask_b64": b64_a}]
+        )
+        spec_b = h3._validate_av_condition_spec(
+            refs=[{"kind": "video_audio", "latent": ref_va_lat, "audio_latent": ref_aud_40, "audio_keep_mask_b64": b64_b}]
+        )
+        assert spec_a is not None and spec_b is not None
+        vis_a, full_a, has_a = h3_mod._av_condition_sigs(spec_a)
+        vis_b, full_b, has_b = h3_mod._av_condition_sigs(spec_b)
+        assert has_a is True and has_b is True
+        assert vis_a == vis_b, "vis_refs must strictly exclude audio_keep_mask_b64"
+        assert full_a != full_b, "full_refs must distinguish audio_keep_mask_b64"
+        assert h3_mod._spec_source_cache_key(spec_a) != h3_mod._spec_source_cache_key(spec_b)
+
+        # CFG audio split: pos has video_audio + audio_keep_mask_b64, neg has video only -> vis_sig matches, succeeds!
+        h3.set_av_condition_branches(
+            [
+                {"refs": [{"kind": "video_audio", "latent": ref_va_lat, "audio_latent": ref_aud_40, "audio_keep_mask_b64": b64_a}]},
+                {"refs": [{"kind": "video", "latent": ref_va_lat}]},
+            ]
+        )
+        h3(
+            torch.cat([vid, vid], dim=0),
+            audio_hidden_states=torch.cat([aud, aud], dim=0),
+            encoder_hidden_states=torch.cat([txt, txt], dim=0),
+            timestep=0.5,
+        )
+        assert lib27.sessions[-1]["options"]["av_conds"][0]["audio_keep_mask_b64"] == b64_a
+
+        # Mismatched audio_keep_mask_b64 across two audio-bearing branches raises ValueError
+        with pytest.raises(ValueError, match="mismatched audio"):
+            h3.set_av_condition_branches(
+                [
+                    {"refs": [{"kind": "audio", "audio_latent": ref_aud_40, "audio_keep_mask_b64": b64_a}]},
+                    {"refs": [{"kind": "audio", "audio_latent": ref_aud_40, "audio_keep_mask_b64": b64_b}]},
+                ]
+            )
+
+        # Switching audio_keep_mask_b64 triggers fresh session via cond_sig
+        sess_before = len(lib27.sessions)
+        h3.set_av_conditions(refs=[{"kind": "audio", "audio_latent": ref_aud_40, "audio_keep_mask_b64": b64_a}])
+        h3(vid, audio_hidden_states=aud, encoder_hidden_states=txt, timestep=0.5)
+        h3.set_av_conditions(refs=[{"kind": "audio", "audio_latent": ref_aud_40, "audio_keep_mask_b64": b64_b}])
+        h3(vid, audio_hidden_states=aud, encoder_hidden_states=txt, timestep=0.5)
+        assert len(lib27.sessions) == sess_before + 2
+        assert lib27.sessions[-2]["options"]["av_conds"][0]["audio_keep_mask_b64"] == b64_a
+        assert lib27.sessions[-1]["options"]["av_conds"][0]["audio_keep_mask_b64"] == b64_b
+
+        # (f) ConditionSelectConfig(enabled=True, audio=None) does NOT prune audio; audio=AudioSelectConfig() DOES
+        h3.reset_request_state()
+        h3.set_condition_select(ConditionSelectConfig(enabled=True, audio=None))
+        h3.set_av_conditions(
+            refs=[{"kind": "audio", "audio_latent": ref_aud_40, "audio_waveform": wf_speech, "sample_rate": 32000}]
+        )
+        h3(vid, audio_hidden_states=aud, encoder_hidden_states=txt, timestep=0.5)
+        assert "audio_keep_mask_b64" not in lib27.sessions[-1]["options"]["av_conds"][0]
+
+        h3.reset_request_state()
+        h3.set_condition_select(ConditionSelectConfig(enabled=True, audio=AudioSelectConfig()))
+        h3.set_av_conditions(
+            refs=[{"kind": "audio", "audio_latent": ref_aud_40, "audio_waveform": wf_speech, "sample_rate": 32000}]
+        )
+        h3(vid, audio_hidden_states=aud, encoder_hidden_states=txt, timestep=0.5)
+        assert "audio_keep_mask_b64" in lib27.sessions[-1]["options"]["av_conds"][0]
+        assert "cond_select_schedule" in lib27.sessions[-1]["options"]
+
+        # (g) refs_speedup=True on 0.0.27 computes _auto_audio_keep_mask and toggling OFF strips it cleanly
+        h3.reset_request_state()
+        h3.set_condition_select(None)
+        h3.set_refs_speedup(True)
+        h3.set_av_conditions(
+            refs=[{"kind": "audio", "audio_latent": ref_aud_40, "audio_waveform": wf_speech, "sample_rate": 32000}]
+        )
+        assert h3._av_conditions is not None and h3._av_conditions["refs"][0].get("_auto_audio_keep_mask") is True
+        assert h3_mod._spec_auto_mask_flags(h3._av_conditions) == ((), (), (True,))
+        h3(vid, audio_hidden_states=aud, encoder_hidden_states=txt, timestep=0.5)
+        assert "audio_keep_mask_b64" in lib27.sessions[-1]["options"]["av_conds"][0]
+        h3.set_refs_speedup(False)
+        h3(vid, audio_hidden_states=aud, encoder_hidden_states=txt, timestep=0.5)
+        assert "audio_keep_mask_b64" not in lib27.sessions[-1]["options"]["av_conds"][0]
+    finally:
+        h3.close()
+
+    # ── 2. Engine 0.0.26: refs_speedup=True gracefully skips audio with single warning while keeping visual speedup ──
+    lib26 = FakeQFLib(engine_version=(0, 0, 26))
+    h3_26 = QuantFuncMiniMaxH3Transformer3DModel.from_pretrained(
+        dummy_ckpt, config=h3_cfg, lib=lib26, torch_dtype=torch.float32, refs_speedup=True
+    )
+    try:
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="quantfunc.models.minimax_h3"):
+            h3_26.set_av_conditions(
+                refs=[
+                    {"kind": "image", "latent": ref_img, "pixels": fg_img},
+                    {
+                        "kind": "video_audio",
+                        "latent": ref_va_lat,
+                        "audio_latent": ref_aud_40,
+                        "pixels": _make_translating_video(5, 128, 128),
+                        "audio_waveform": wf_speech,
+                        "sample_rate": 32000,
+                    },
+                ]
+            )
+            h3_26(vid, audio_hidden_states=aud, encoder_hidden_states=txt, timestep=0.5)
+            # Second call does not duplicate warning
+            h3_26.set_av_conditions(
+                refs=[{"kind": "audio", "audio_latent": ref_aud_40, "audio_waveform": wf_speech, "sample_rate": 32000}]
+            )
+            h3_26(vid, audio_hidden_states=aud, encoder_hidden_states=txt, timestep=0.5)
+        downgrade_warns = [r for r in caplog.records if "v0.0.27" in r.getMessage()]
+        assert len(downgrade_warns) == 1
+        opts_vis_ok = lib26.sessions[-2]["options"]
+        assert "keep_mask_b64" in opts_vis_ok["av_conds"][0]
+        assert "keep_mask_b64" in opts_vis_ok["av_conds"][1]
+        assert "audio_keep_mask_b64" not in opts_vis_ok["av_conds"][1]
+
+        # Contrast: explicit audio_keep_masks on 0.0.26 STILL fails closed with UnsupportedError!
+        h3_26.set_av_conditions(
+            refs=[{"kind": "audio", "audio_latent": ref_aud_40}],
+            audio_keep_masks=[b64_a],
+        )
+        with pytest.raises(UnsupportedError, match="0.0.27"):
+            h3_26(vid, audio_hidden_states=aud, encoder_hidden_states=txt, timestep=0.5)
+    finally:
+        h3_26.close()
+
+    # ── 3. pipelines/minimax_h3.py: encode_h3_conditions_with_select dual-modality video_audio parallel backfill ──
+    class _SlowAudProvider:
+        name = "native_audio"
+
+        def compute_entry(
+            self,
+            waveform: Any,
+            *,
+            cond_index: int,
+            orig_frames: int,
+            sample_rate: float,
+            config: Any,
+            audio_slot: int | None = None,
+        ) -> AudioCondKeepEntry:
+            _ = (waveform, sample_rate, config)
+            time.sleep(0.06)
+            return AudioCondKeepEntry(
+                cond_index=cond_index,
+                orig_frames=orig_frames,
+                keep_mask=[i % 2 == 0 for i in range(orig_frames)],
+                audio_slot=audio_slot,
+            )
+
+    class _SlowVisProvider:
+        name = "native_mb"
+
+        def compute_entry(
+            self,
+            pixels: Any,
+            *,
+            cond_index: int,
+            orig_grid: tuple[int, int, int],
+            config: ConditionSelectConfig,
+            is_video: bool = False,
+            temporal_grid: tuple[int, int | None] | None = None,
+        ) -> CondKeepEntry:
+            _ = (pixels, config, is_video, temporal_grid)
+            time.sleep(0.06)
+            n = orig_grid[0] * orig_grid[1] * orig_grid[2]
+            return CondKeepEntry(cond_index=cond_index, orig_grid=orig_grid, keep_mask=[i % 2 == 0 for i in range(n)])
+
+        def compute_plan(self, items: Any, *, config: ConditionSelectConfig) -> ConditionKeepPlan:
+            return compute_condition_masks_parallel(items, config=config, provider=self)
+
+    cfg_both = ConditionSelectConfig(enabled=True, audio=AudioSelectConfig())
+    va_items = [
+        {"kind": "image", "pixels": fg_img, "width": 128, "height": 128, "latent": ref_img},
+        {
+            "kind": "video_audio",
+            "pixels": _make_translating_video(5, 128, 128),
+            "width": 128,
+            "height": 128,
+            "latent_t": 2,
+            "latent": ref_va_lat,
+            "audio_latent": ref_aud_40,
+            "audio_waveform": wf_speech,
+            "sample_rate": 32000,
+        },
+        {
+            "kind": "audio",
+            "audio_latent": ref_aud_40,
+            "audio_waveform": wf_speech,
+            "sample_rate": 32000,
+        },
+    ]
+    conds_out, plan_out = encode_h3_conditions_with_select(
+        None,
+        va_items,
+        config=cfg_both,
+        provider=_SlowVisProvider(),
+        audio_provider=_SlowAudProvider(),
+    )
+    assert plan_out is not None
+    assert len(plan_out.entries) == 2 and len(plan_out.audio_entries) == 2
+    # video_audio at cond_index=1 has BOTH visual and audio entries mapped to the SAME cond_index=1!
+    assert plan_out.entries[1].cond_index == 1 and plan_out.audio_entries[0].cond_index == 1
+    assert plan_out.audio_entries[0].audio_slot == 0 and plan_out.audio_entries[1].audio_slot == 1
+    assert "keep_mask_b64" in conds_out[0] and "audio_keep_mask_b64" not in conds_out[0]
+    assert "keep_mask_b64" in conds_out[1] and "audio_keep_mask_b64" in conds_out[1]
+    assert conds_out[1]["keep_mask_b64"] == plan_out.entries[1].keep_mask_b64
+    assert conds_out[1]["audio_keep_mask_b64"] == plan_out.audio_entries[0].audio_keep_mask_b64
+    assert "keep_mask_b64" not in conds_out[2] and "audio_keep_mask_b64" in conds_out[2]
+
+    # When config.audio is None, encode_h3_conditions_with_select leaves audio untouched
+    conds_no_aud, plan_no_aud = encode_h3_conditions_with_select(
+        None,
+        va_items,
+        config=ConditionSelectConfig(enabled=True, audio=None),
+    )
+    assert plan_no_aud is not None and plan_no_aud.audio_entries == ()
+    assert "keep_mask_b64" in conds_no_aud[1] and "audio_keep_mask_b64" not in conds_no_aud[1]
+    assert "audio_keep_mask_b64" not in conds_no_aud[2]
+
+
 

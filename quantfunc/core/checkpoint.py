@@ -75,9 +75,13 @@ class PresetMetadata:
     transformer_classes: tuple[str, ...] = ()
     file_hints: tuple[str, ...] = ()
     tensor_hints: tuple[str, ...] = ()
+    all_tensor_hints: tuple[tuple[str, ...], ...] = ()
+    required_tensor_hints: tuple[str, ...] = ()
     exclude_tensor_hints: tuple[str, ...] = ()
     exclude_file_hints: tuple[str, ...] = ()
     detect_priority: int = 0
+    require_header_check: bool = False
+    ref_patch_size: int = 1
     min_engine_version: str | None = None
 
     @classmethod
@@ -94,6 +98,23 @@ class PresetMetadata:
         dp_raw = raw.get("detect_priority")
         if isinstance(dp_raw, bool):
             raise ValueError(f"Invalid detect_priority in {path!r}: expected int, got bool")
+        rhc_raw = raw.get("require_header_check", False)
+        if not isinstance(rhc_raw, bool):
+            raise ValueError(f"Invalid require_header_check in {path!r}: expected bool")
+        rps_raw = raw.get("ref_patch_size", 1)
+        if isinstance(rps_raw, bool) or not isinstance(rps_raw, int) or rps_raw < 1:
+            raise ValueError(f"Invalid ref_patch_size in {path!r}: expected positive int, got {rps_raw!r}")
+        raw_ath = raw.get("all_tensor_hints") or ()
+        if not isinstance(raw_ath, list | tuple):
+            raise ValueError(f"Invalid all_tensor_hints in {path!r}: expected list of string groups")
+        ath_groups: list[tuple[str, ...]] = []
+        for grp in raw_ath:
+            if isinstance(grp, str):
+                ath_groups.append((grp,))
+            elif isinstance(grp, list | tuple) and grp:
+                ath_groups.append(tuple(str(x) for x in grp))
+            else:
+                raise ValueError(f"Invalid all_tensor_hints group in {path!r}: {grp!r}")
         min_ver_raw = raw.get("min_engine_version")
         min_engine_version = (
             str(min_ver_raw).strip()
@@ -119,9 +140,13 @@ class PresetMetadata:
             transformer_classes=tuple(str(x) for x in (raw.get("transformer_classes") or ())),
             file_hints=tuple(str(x) for x in (raw.get("file_hints") or ())),
             tensor_hints=tuple(str(x) for x in (raw.get("tensor_hints") or ())),
+            all_tensor_hints=tuple(ath_groups),
+            required_tensor_hints=tuple(str(x) for x in (raw.get("required_tensor_hints") or ())),
             exclude_tensor_hints=tuple(str(x) for x in (raw.get("exclude_tensor_hints") or ())),
             exclude_file_hints=tuple(str(x) for x in (raw.get("exclude_file_hints") or ())),
             detect_priority=int(dp_raw) if dp_raw is not None else 0,
+            require_header_check=rhc_raw,
+            ref_patch_size=int(rps_raw),
             min_engine_version=min_engine_version,
         )
 

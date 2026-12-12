@@ -1,4 +1,4 @@
-"""Frozen 25-symbol QuantFunc C-API ABI declarations and ColdNeed value object.
+"""Frozen QuantFunc C-API ABI declarations (25 required core + optional VAE/callback/enhance extensions) and ColdNeed value object.
 
 Pure stdlib (ctypes + typing) with zero side effects at import time.
 Structs and function signatures match the native qf_capi.h header verbatim.
@@ -40,6 +40,7 @@ QF_VAE_LAYOUT_BTHWC = 1
 QF_VAE_COLOR_RAW = 0
 QF_VAE_COLOR_RGB_01 = 1
 QF_VAE_COLOR_RGB_U8 = 2
+QF_VAE_COLOR_RGB_NEG1_1 = 3
 
 QF_VAE_TEMPORAL_AUTO = 0
 QF_VAE_TEMPORAL_SOL_ALIGNED = 1
@@ -51,6 +52,30 @@ QF_VAE_FLAG_OUTPUT_IS_HOST = 1 << 2
 QF_VAE_FLAG_STILL_FRAME_SINGLE = 1 << 3
 QF_VAE_FLAG_FIRST_FRAME_DWD = 1 << 4
 QF_VAE_FLAGS_KNOWN_MASK = 0x1F
+
+# Optional 4-symbol VAE Encode C-API flags
+QF_VAE_ENC_FLAG_APPLY_LATENT_NORM = 1 << 0
+QF_VAE_ENC_FLAG_PIXELS_IS_HOST = 1 << 1
+QF_VAE_ENC_FLAG_OUTPUT_IS_HOST = 1 << 2
+QF_VAE_ENC_FLAG_RETURN_MOMENTS = 1 << 3
+QF_VAE_ENC_FLAGS_KNOWN_MASK = 0x0F
+
+# Optional 4-symbol Enhance C-API flags, modes, and curve presets
+QF_ENHANCE_PLAN_FLAG_ALIGN_ROLL = 1 << 0
+QF_ENHANCE_PLAN_FLAGS_KNOWN_MASK = 0x01
+
+QF_ENHANCE_STITCH_FLAG_ELLIPSE_MASK = 1 << 0
+QF_ENHANCE_STITCH_FLAG_FULL_CROP_MASK = 1 << 1
+QF_ENHANCE_STITCH_FLAG_ENABLE_DESHINE = 1 << 2
+QF_ENHANCE_STITCH_FLAGS_KNOWN_MASK = 0x07
+
+QF_ENHANCE_PROGRESSIVE_MODE_SOLVE_SIGMAS = 0
+QF_ENHANCE_PROGRESSIVE_MODE_HANDOFF_AV = 1
+
+QF_ENHANCE_CURVE_SIMPLE = 0
+QF_ENHANCE_CURVE_CURVED_4STEP = 1
+QF_ENHANCE_CURVE_FLEX_STD = 2
+QF_ENHANCE_CURVE_FLEX_SHARP = 3
 
 # Capability bits & limits
 QF_ATTN_CAP_FP16 = 1 << 0
@@ -206,7 +231,7 @@ class ColdNeed(NamedTuple):
         return min(resident, min_off)
 
 
-# ── Frozen 25-symbol C-API signatures ────────────────────────────────────────
+# ── Core 25-symbol C-API signatures (57-symbol frozen ABI: 25 core + optional VAE/callback/4 enhance extensions) ──
 
 _V = ctypes.c_void_p
 QF_CANCEL_CB_TYPE = ctypes.CFUNCTYPE(ctypes.c_int, _V)
@@ -289,6 +314,26 @@ class QFVaeDecodeBatchParams(ctypes.Structure):
     ]
 
 
+class QFVaeEncodeParams(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_size_t),
+        ("pixels_in", ctypes.c_void_p),
+        ("latent_out", ctypes.c_void_p),
+        ("latent_out_capacity", ctypes.c_uint64),
+        ("dims", ctypes.c_int32 * 5),
+        ("pixels_dtype", ctypes.c_int32),
+        ("out_dtype", ctypes.c_int32),
+        ("in_layout", ctypes.c_int32),
+        ("color_space", ctypes.c_int32),
+        ("flags", ctypes.c_uint32),
+        ("tile_h", ctypes.c_int32),
+        ("tile_w", ctypes.c_int32),
+        ("tile_overlap", ctypes.c_int32),
+        ("producer_stream", ctypes.c_size_t),
+        ("options_json", ctypes.c_char_p),
+    ]
+
+
 _OPTIONAL_VAE_CAPI_SIGNATURES = (
     ("qf_default_vae_create_params", QFVaeCreateParams, []),
     ("qf_default_vae_decode_params", QFVaeDecodeParams, []),
@@ -305,6 +350,151 @@ _OPTIONAL_VAE_CAPI_SIGNATURES = (
     ("qf_vae_decode_batch", ctypes.c_int, [_V, ctypes.POINTER(QFVaeDecodeBatchParams)]),
     ("qf_vae_unload_vram", ctypes.c_int, [_V, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64)]),
     ("qf_vae_resident_vram_bytes", ctypes.c_int, [_V, ctypes.POINTER(ctypes.c_uint64)]),
+)
+
+_OPTIONAL_VAE_ENCODE_CAPI_SIGNATURES = (
+    ("qf_default_vae_encode_params", QFVaeEncodeParams, []),
+    ("qf_vae_has_encoder", ctypes.c_int, [_V, ctypes.POINTER(ctypes.c_int32)]),
+    (
+        "qf_vae_query_encode_output_shape",
+        ctypes.c_int,
+        [_V, ctypes.POINTER(QFVaeEncodeParams), ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_uint64)],
+    ),
+    ("qf_vae_encode", ctypes.c_int, [_V, ctypes.POINTER(QFVaeEncodeParams)]),
+)
+
+
+# ── Optional 4-symbol Host Enhance C structs & signatures ────────────────────
+
+
+class QFRegionDet(ctypes.Structure):
+    _fields_ = [
+        ("x0", ctypes.c_float),
+        ("y0", ctypes.c_float),
+        ("x1", ctypes.c_float),
+        ("y1", ctypes.c_float),
+        ("confidence", ctypes.c_float),
+        ("frame_index", ctypes.c_int32),
+        ("has_kpts", ctypes.c_uint32),
+        ("kpts", ctypes.c_float * 10),
+    ]
+
+
+class QFEnhancePlanRegionsParams(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("num_frames", ctypes.c_int32),
+        ("frame_width", ctypes.c_int32),
+        ("frame_height", ctypes.c_int32),
+        ("detections", ctypes.POINTER(QFRegionDet)),
+        ("num_detections", ctypes.c_int32),
+        ("max_regions", ctypes.c_int32),
+        ("crop_factor", ctypes.c_float),
+        ("min_region_px", ctypes.c_float),
+        ("max_region_ratio", ctypes.c_float),
+        ("min_confidence", ctypes.c_float),
+        ("smooth_pos_window", ctypes.c_int32),
+        ("smooth_size_window", ctypes.c_int32),
+        ("smooth_weight_window", ctypes.c_int32),
+        ("flags", ctypes.c_uint32),
+        ("options_json", ctypes.c_char_p),
+        ("out_crop_boxes", ctypes.POINTER(ctypes.c_float)),
+        ("out_crop_boxes_capacity", ctypes.c_size_t),
+        ("out_region_rects_norm", ctypes.POINTER(ctypes.c_float)),
+        ("out_region_rects_capacity", ctypes.c_size_t),
+        ("out_frame_weights", ctypes.POINTER(ctypes.c_float)),
+        ("out_frame_weights_capacity", ctypes.c_size_t),
+        ("out_roll_angles", ctypes.POINTER(ctypes.c_float)),
+        ("out_roll_angles_capacity", ctypes.c_size_t),
+        ("out_track_areas", ctypes.POINTER(ctypes.c_float)),
+        ("out_track_areas_capacity", ctypes.c_size_t),
+        ("out_num_tracks", ctypes.POINTER(ctypes.c_int32)),
+    ]
+
+
+class QFEnhanceCropRegionsParams(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("src_frames", ctypes.c_void_p),
+        ("src_frames_bytes", ctypes.c_size_t),
+        ("num_frames", ctypes.c_int32),
+        ("src_height", ctypes.c_int32),
+        ("src_width", ctypes.c_int32),
+        ("dtype", ctypes.c_int32),
+        ("crop_boxes", ctypes.POINTER(ctypes.c_float)),
+        ("roll_angles", ctypes.POINTER(ctypes.c_float)),
+        ("canvas_height", ctypes.c_int32),
+        ("canvas_width", ctypes.c_int32),
+        ("pad_to_frames", ctypes.c_int32),
+        ("out_crops", ctypes.c_void_p),
+        ("out_crops_capacity", ctypes.c_size_t),
+        ("flags", ctypes.c_uint32),
+        ("options_json", ctypes.c_char_p),
+    ]
+
+
+class QFEnhanceStitchRegionsParams(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("base_frames", ctypes.c_void_p),
+        ("base_frames_bytes", ctypes.c_size_t),
+        ("refined_crops", ctypes.c_void_p),
+        ("refined_crops_bytes", ctypes.c_size_t),
+        ("out_frames", ctypes.c_void_p),
+        ("out_frames_capacity", ctypes.c_size_t),
+        ("num_frames", ctypes.c_int32),
+        ("frame_height", ctypes.c_int32),
+        ("frame_width", ctypes.c_int32),
+        ("canvas_height", ctypes.c_int32),
+        ("canvas_width", ctypes.c_int32),
+        ("dtype", ctypes.c_int32),
+        ("crop_boxes", ctypes.POINTER(ctypes.c_float)),
+        ("region_rects_norm", ctypes.POINTER(ctypes.c_float)),
+        ("frame_weights", ctypes.POINTER(ctypes.c_float)),
+        ("roll_angles", ctypes.POINTER(ctypes.c_float)),
+        ("mask_dilation_px", ctypes.c_int32),
+        ("feather_px", ctypes.c_int32),
+        ("color_match", ctypes.c_float),
+        ("blend", ctypes.c_float),
+        ("de_shine_strength", ctypes.c_float),
+        ("flags", ctypes.c_uint32),
+        ("options_json", ctypes.c_char_p),
+    ]
+
+
+class QFEnhanceProgressiveStepParams(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("mode", ctypes.c_int32),
+        ("curve_preset", ctypes.c_int32),
+        ("num_steps", ctypes.c_int32),
+        ("shift_video", ctypes.c_float),
+        ("shift_audio", ctypes.c_float),
+        ("sigma_km1", ctypes.c_float),
+        ("sigma_k", ctypes.c_float),
+        ("noise_scale", ctypes.c_float),
+        ("audio_scale", ctypes.c_float),
+        ("out_video_sigmas", ctypes.POINTER(ctypes.c_float)),
+        ("out_audio_sigmas", ctypes.POINTER(ctypes.c_float)),
+        ("sigmas_capacity", ctypes.c_size_t),
+        ("video_x0_high", ctypes.c_void_p),
+        ("video_noise_high", ctypes.c_void_p),
+        ("out_video_resume", ctypes.c_void_p),
+        ("video_numel", ctypes.c_size_t),
+        ("audio_x_km1", ctypes.c_void_p),
+        ("audio_x0_km1", ctypes.c_void_p),
+        ("out_audio_resume", ctypes.c_void_p),
+        ("audio_numel", ctypes.c_size_t),
+        ("flags", ctypes.c_uint32),
+        ("options_json", ctypes.c_char_p),
+    ]
+
+
+_OPTIONAL_ENHANCE_CAPI_SIGNATURES = (
+    ("qf_enhance_plan_regions", ctypes.c_int, [ctypes.POINTER(QFEnhancePlanRegionsParams)]),
+    ("qf_enhance_crop_regions", ctypes.c_int, [ctypes.POINTER(QFEnhanceCropRegionsParams)]),
+    ("qf_enhance_stitch_regions", ctypes.c_int, [ctypes.POINTER(QFEnhanceStitchRegionsParams)]),
+    ("qf_enhance_progressive_step", ctypes.c_int, [ctypes.POINTER(QFEnhanceProgressiveStepParams)]),
 )
 
 __all__ = [
@@ -335,6 +525,7 @@ __all__ = [
     "QF_VAE_COLOR_RAW",
     "QF_VAE_COLOR_RGB_01",
     "QF_VAE_COLOR_RGB_U8",
+    "QF_VAE_COLOR_RGB_NEG1_1",
     "QF_VAE_TEMPORAL_AUTO",
     "QF_VAE_TEMPORAL_SOL_ALIGNED",
     "QF_VAE_TEMPORAL_CAUSAL_CONTINUOUS",
@@ -344,6 +535,23 @@ __all__ = [
     "QF_VAE_FLAG_STILL_FRAME_SINGLE",
     "QF_VAE_FLAG_FIRST_FRAME_DWD",
     "QF_VAE_FLAGS_KNOWN_MASK",
+    "QF_VAE_ENC_FLAG_APPLY_LATENT_NORM",
+    "QF_VAE_ENC_FLAG_PIXELS_IS_HOST",
+    "QF_VAE_ENC_FLAG_OUTPUT_IS_HOST",
+    "QF_VAE_ENC_FLAG_RETURN_MOMENTS",
+    "QF_VAE_ENC_FLAGS_KNOWN_MASK",
+    "QF_ENHANCE_PLAN_FLAG_ALIGN_ROLL",
+    "QF_ENHANCE_PLAN_FLAGS_KNOWN_MASK",
+    "QF_ENHANCE_STITCH_FLAG_ELLIPSE_MASK",
+    "QF_ENHANCE_STITCH_FLAG_FULL_CROP_MASK",
+    "QF_ENHANCE_STITCH_FLAG_ENABLE_DESHINE",
+    "QF_ENHANCE_STITCH_FLAGS_KNOWN_MASK",
+    "QF_ENHANCE_PROGRESSIVE_MODE_SOLVE_SIGMAS",
+    "QF_ENHANCE_PROGRESSIVE_MODE_HANDOFF_AV",
+    "QF_ENHANCE_CURVE_SIMPLE",
+    "QF_ENHANCE_CURVE_CURVED_4STEP",
+    "QF_ENHANCE_CURVE_FLEX_STD",
+    "QF_ENHANCE_CURVE_FLEX_SHARP",
     "QF_ATTN_CAP_FP16",
     "QF_ATTN_CAP_INT8",
     "QF_ATTN_CAP_INT4",
@@ -361,8 +569,16 @@ __all__ = [
     "QFVaeCreateParams",
     "QFVaeDecodeParams",
     "QFVaeDecodeBatchParams",
+    "QFVaeEncodeParams",
+    "QFRegionDet",
+    "QFEnhancePlanRegionsParams",
+    "QFEnhanceCropRegionsParams",
+    "QFEnhanceStitchRegionsParams",
+    "QFEnhanceProgressiveStepParams",
     "ColdNeed",
     "QF_CANCEL_CB_TYPE",
     "_CAPI_SIGNATURES",
     "_OPTIONAL_VAE_CAPI_SIGNATURES",
+    "_OPTIONAL_VAE_ENCODE_CAPI_SIGNATURES",
+    "_OPTIONAL_ENHANCE_CAPI_SIGNATURES",
 ]

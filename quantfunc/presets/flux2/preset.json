@@ -1,0 +1,90 @@
+{
+  "arch": "flux2",
+  "display_name": "FLUX.2 (Klein 4B/9B & Dev 32B)",
+  "modality": "image",
+  "vae_scale_factors": [1, 16, 16],
+  "spatial_compression": 16,
+  "temporal_compression": 1,
+  "default_quality_ratio": 0.85,
+  "audio_latent_channels": 0,
+  "audio_mel_bins": 0,
+  "audio_stereo_channels": 0,
+  "frame_grid": null,
+  "default_fps": null,
+  "detect_priority": 15,
+  "min_engine_version": "0.0.27",
+  "require_header_check": true,
+  "tensor_hints": [],
+  "all_tensor_hints": [
+    [
+      "double_stream_modulation_img.lin.",
+      "double_stream_modulation_img.linear."
+    ],
+    [
+      "double_stream_modulation_txt.lin.",
+      "double_stream_modulation_txt.linear."
+    ],
+    [
+      "single_stream_modulation.lin.",
+      "single_stream_modulation.linear."
+    ]
+  ],
+  "exclude_tensor_hints": [
+    "vector_in.",
+    ".img_mod.",
+    ".txt_mod.",
+    "single_blocks.0.modulation.",
+    ".norm1.linear.",
+    "single_transformer_blocks.0.norm.linear.",
+    "time_text_embed."
+  ],
+  "pipeline_classes": [
+    "Flux2Pipeline",
+    "Flux2KleinPipeline",
+    "QuantFuncFlux2Pipeline"
+  ],
+  "transformer_classes": [
+    "Flux2Transformer2DModel",
+    "QuantFuncFlux2Transformer2DModel"
+  ],
+  "file_hints": [
+    "*flux2*convrot*",
+    "*flux2*a8w4*",
+    "*flux2*mixed*",
+    "*flux2*quantfunc*",
+    "*flux2*nvfp4*",
+    "*flux-2*convrot*",
+    "*flux-2*a8w4*",
+    "*flux-2*mixed*",
+    "*flux-2*quantfunc*",
+    "*flux-2*nvfp4*",
+    "*flux_2*convrot*",
+    "*flux_2*a8w4*",
+    "*flux_2*mixed*",
+    "*flux_2*quantfunc*",
+    "*flux_2*nvfp4*"
+  ],
+  "exclude_file_hints": [
+    "*vae*",
+    "*text_encoder*",
+    "*clip*",
+    "*t5*",
+    "*mistral*",
+    "*qwen3*",
+    "*lora*",
+    "*flux1*",
+    "*flux-1*",
+    "*flux_1*",
+    "*flux3*",
+    "*flux-3*",
+    "*flux_3*"
+  ],
+  "target_text_len": 512,
+  "default_guidance": 3.5,
+  "default_ref_latents_method": "index",
+  "sampling_settings": {
+    "mu": 2.02,
+    "steps": 4,
+    "dev_steps": 28
+  }
+}

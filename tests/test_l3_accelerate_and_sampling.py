@@ -37,7 +37,12 @@ from quantfunc.sampling.res_multistep import (
     use_res_multistep_scheduler,
 )
 from quantfunc.sampling.runner import MultiStageRunner, StageResult, StageSpec, run_stages
-from quantfunc.sampling.sigmas import build_linear_sigmas, denoise_sigmas, split_sigmas
+from quantfunc.sampling.sigmas import (
+    build_linear_sigmas,
+    build_logit_normal_sigmas,
+    denoise_sigmas,
+    split_sigmas,
+)
 from quantfunc.sampling.upscalers import (
     InterpolateLatentUpscaler,
     LatentUpscaler,
@@ -2293,6 +2298,160 @@ def test_res_multistep_stiff_schedule_guard_and_smooth_parity() -> None:
             FlowMatchResMultistepScheduler(min_step_ratio=bad_ratio)  # type: ignore[arg-type]
         with pytest.raises(ValueError, match="min_step_ratio"):
             sc_cfg.min_step_ratio = bad_ratio  # type: ignore[assignment]
+
+
+# ── Track D6 U23a/U23b/M9/M14/M15 + Track D3 build_logit_normal_sigmas ──────
+
+
+def test_dual_xfm_std_scheduler_relative_cursor_alternating_detach(tmp_path: Path) -> None:
+    """Track D6 U23a + M9 + M14: Dual-xfm pipe uses per-xfm relative cursor, 1st switch closes, alternating sets co_resident_pair, detach restores."""
+    ckpt1 = _make_dummy_krea2_ckpt(tmp_path / "krea2-high.safetensors")
+    ckpt2 = _make_dummy_krea2_ckpt(tmp_path / "krea2-low.safetensors")
+    lib1 = FakeQFLib(echo_scale=1.0)
+    lib2 = FakeQFLib(echo_scale=1.0)
+    xfm1 = QuantFuncKrea2Transformer2DModel.from_pretrained(ckpt1, lib=lib1, torch_dtype=torch.float32)
+    xfm2 = QuantFuncKrea2Transformer2DModel.from_pretrained(ckpt2, lib=lib2, torch_dtype=torch.float32)
+
+    class _StdSched:
+        def __init__(self) -> None:
+            self.sigmas = torch.tensor([1.0, 0.8, 0.6, 0.4, 0.2, 0.0], dtype=torch.float32)
+            self.timesteps = torch.tensor([1000.0, 800.0, 600.0, 400.0, 200.0], dtype=torch.float32)
+            self._step_index = 0
+
+        def set_timesteps(self, num_inference_steps: int, **_kw: Any) -> None:
+            self.sigmas = torch.linspace(1.0, 0.0, num_inference_steps + 1)
+            self.timesteps = self.sigmas[:-1] * 1000.0
+            self._step_index = 0
+
+        def step(self, model_output: torch.Tensor, timestep: Any, sample: torch.Tensor, **_kw: Any) -> tuple[torch.Tensor]:
+            self._step_index += 1
+            return (sample,)
+
+    try:
+        pipe = SimpleNamespace(
+            transformer=xfm1,
+            transformer_2=xfm2,
+            scheduler=_StdSched(),
+            config=SimpleNamespace(boundary_ratio=0.6),
+        )
+        orig_fwd1 = xfm1.forward
+        orig_fwd2 = xfm2.forward
+        attach_session_hooks(pipe)
+        pipe.scheduler.set_timesteps(4)
+
+        # Both transformers MUST have independent StagedSchedule(use_cursor_indexing=True)
+        assert xfm1._staged_schedule is not None and xfm1._staged_schedule.use_cursor_indexing is True
+        assert xfm2._staged_schedule is not None and xfm2._staged_schedule.use_cursor_indexing is True
+
+        x = torch.randn(1, 64, 2, 2, dtype=torch.float32)
+        ctx = torch.randn(1, 4, 2560, dtype=torch.float32)
+
+        # Steps 0..1 on xfm1, then 1st switch to xfm2 for steps 2..3 (sequential dual-expert)
+        for i in range(2):
+            ti = pipe.scheduler.timesteps[i]
+            out = xfm1(x, encoder_hidden_states=ctx, timestep=ti).sample
+            pipe.scheduler.step(out, ti, x)
+        assert [s["step_index"] for s in lib1.steps] == [0, 1]
+
+        # Switching to xfm2 for the 1st time closes xfm1's session (if still open) and runs xfm2 at relative index 0, 1
+        for i in range(2, 4):
+            ti = pipe.scheduler.timesteps[i]
+            out = xfm2(x, encoder_hidden_states=ctx, timestep=ti).sample
+            pipe.scheduler.step(out, ti, x)
+        assert [s["step_index"] for s in lib2.steps] == [0, 1]
+        assert all(s["ended"] for s in lib1.sessions)
+        assert all(s["ended"] for s in lib2.sessions)
+
+        # Alternating A -> B -> A (>= 2 switches) switches to peer_policy="co_resident_pair" and keeps sessions open
+        pipe.scheduler.set_timesteps(4)
+        t0, t1, t2, t3 = pipe.scheduler.timesteps
+        pipe.scheduler.step(xfm1(x, encoder_hidden_states=ctx, timestep=t0).sample, t0, x)  # active=xfm1 (0 switches)
+        pipe.scheduler.step(xfm2(x, encoder_hidden_states=ctx, timestep=t1).sample, t1, x)  # switch 1 -> closes xfm1
+        pipe.scheduler.step(xfm1(x, encoder_hidden_states=ctx, timestep=t2).sample, t2, x)  # switch 2 -> co_resident_pair!
+        assert lib1.sessions[-1]["options"].get("peer_policy") == "co_resident_pair"
+        pipe.scheduler.step(xfm2(x, encoder_hidden_states=ctx, timestep=t3).sample, t3, x)
+
+        # detach_session_hooks restores both forward methods cleanly (M14)
+        detach_session_hooks(pipe)
+        assert xfm1.forward == orig_fwd1
+        assert xfm2.forward == orig_fwd2
+        assert getattr(pipe, _HOOK_STATE_ATTR, None) is None
+    finally:
+        xfm1.close()
+        xfm2.close()
+
+
+def test_multistage_same_vs_diff_xfm_handoff(tmp_path: Path) -> None:
+    """Track D6 U23b + M15: MultiStageRunner sets release_on_last_step ONLY when next stage uses a DIFFERENT transformer."""
+    ckpt1 = _make_dummy_krea2_ckpt(tmp_path / "krea2-s1.safetensors")
+    ckpt2 = _make_dummy_krea2_ckpt(tmp_path / "krea2-s2.safetensors")
+    lib1 = FakeQFLib()
+    lib2 = FakeQFLib()
+    xfm1 = QuantFuncKrea2Transformer2DModel.from_pretrained(ckpt1, lib=lib1, torch_dtype=torch.float32)
+    xfm2 = QuantFuncKrea2Transformer2DModel.from_pretrained(ckpt2, lib=lib2, torch_dtype=torch.float32)
+
+    try:
+        observed_release: list[bool | None] = []
+
+        class _Pipe:
+            def __init__(self) -> None:
+                self.transformer = xfm1
+                self.transformer_2 = xfm2
+
+            def __call__(self, **kw: Any) -> Any:
+                # Record active release_on_last_step on whichever transformer is targeted
+                target = xfm2 if kw.get("use_second") else xfm1
+                observed_release.append(target._peer_release_on_last_step)
+                return SimpleNamespace(images=[torch.zeros(1, 64, 2, 2)])
+
+        # Case A: Same transformer across both stages -> release_on_last_step MUST stay None/False (M15)
+        stages_same = [
+            StageSpec(name="s1", num_inference_steps=2, extra_kwargs={"use_second": False}),
+            StageSpec(name="s2", num_inference_steps=2, extra_kwargs={"use_second": False}),
+        ]
+        observed_release.clear()
+        MultiStageRunner(stages_same).run(_Pipe(), prompt="same_xfm")
+        assert observed_release == [None, None]
+
+        # Case B: Stage 1 uses transformer, Stage 2 uses transformer_2 -> Stage 1 sets release_on_last_step=True, Stage 2 keeps None
+        stages_diff = [
+            StageSpec(name="s1", num_inference_steps=2, transformer_attr="transformer", extra_kwargs={"use_second": False}),
+            StageSpec(name="s2", num_inference_steps=2, transformer_attr="transformer_2", extra_kwargs={"use_second": True}),
+        ]
+        observed_release.clear()
+        MultiStageRunner(stages_diff).run(_Pipe(), prompt="diff_xfm")
+        assert observed_release == [True, None]
+        # Context restored cleanly after run()
+        assert xfm1._peer_release_on_last_step is None
+        assert xfm2._peer_release_on_last_step is None
+    finally:
+        xfm1.close()
+        xfm2.close()
+
+
+def test_build_logit_normal_sigmas_parity_and_validation() -> None:
+    """Track D3: Pure-stdlib build_logit_normal_sigmas produces monotonic [1..0] schedule and rejects invalid args."""
+    s = build_logit_normal_sigmas(10, 1024, 1024)
+    assert len(s) == 11
+    assert 0.999 < s[0] < 1.0
+    assert s[-1] == pytest.approx(0.0)
+    assert all(s[i] > s[i + 1] for i in range(len(s) - 1))
+
+    # Higher resolution shifts sigmas upward relative to 512x512
+    s_512 = build_logit_normal_sigmas(10, 512, 512)
+    assert s[5] > s_512[5]
+
+    for bad_steps in (0, -1, True):
+        with pytest.raises(ValueError):
+            build_logit_normal_sigmas(bad_steps, 512, 512)  # type: ignore[arg-type]
+    for bad_dim in (0, -64):
+        with pytest.raises(ValueError):
+            build_logit_normal_sigmas(4, bad_dim, 512)
+        with pytest.raises(ValueError):
+            build_logit_normal_sigmas(4, 512, bad_dim)
+    for bad_std in (0.0, -1.0, float("inf")):
+        with pytest.raises(ValueError):
+            build_logit_normal_sigmas(4, 512, 512, std=bad_std)
 
 
 

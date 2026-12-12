@@ -5,6 +5,52 @@ All notable changes to **QuantFunc Python SDK** are documented in this file.
 
 ---
 
+## [0.1.8] - 2026-12-12 (Engine 0.0.27)
+
+> Release tag: `v0.1.08-engine-0.0.27` · Package version: `0.1.8` · Engine: `0.0.27`
+
+### English
+
+- **7 New Model Families (13 Built-In Architectures Total):**
+  - Added full L1/L2/L4 model wrappers, pipelines, presets, checkpoint converters, and CLI support for `FLUX.2`, `FLUX.3`, `Qwen-Image` / `Qwen-Image-Edit`, `Wan 2.2` (A14B T2V/I2V dual-expert & TI2V-5B), `Ideogram 4.6`, `Z-Image` / `Z-Image-Turbo` / `Z-Image-Omni`, and `FIBO 2.0` (`Engine >= 0.0.27`).
+  - Enabled one-switch `refs_speedup=True` across all 10 supported model families (`MiniMax-H3`, `MiniMax-H3-Image`, `Qwen-Image-2.1`, `MOSS-Image`, `FLUX.2`, `FLUX.3`, `Qwen-Image`, `Ideogram 4.6`, `Z-Image`, `FIBO 2.0`) with patch-size-aware grid alignment.
+- **Audio Reference `refs_speedup` & Bidirectional Audio/Video Isolation:**
+  - Added dedicated audio condition selection (`AudioSelectConfig`, `AudioCondKeepEntry`, `NativeAudioCodecProvider`, `CustomAudioMaskProvider`, `compute_audio_condition_masks_parallel`) with GPU/CPU bit-aligned `float64` FFT spectral-flux + energy scoring and independent audio/video selection budgets so audio reference compression never perturbs video reference tokens (and vice versa).
+- **Universal Native Fast VAE (`QuantFuncVAE` / `QuantFuncFastVAE` / `load_vae`) & H3-Aligned Sparsity:**
+  - Added universal 2D/3D native VAE decode and optional `qf_vae_encode*` native encode C-API bindings (`NativeVaeHandle`, `LazyNativeVaeHandle`, `has_native_vae_encode_api`, `device_supports_native_bf16`) with H3-aligned spatial/temporal sparsity (`Engine >= 0.0.27`, ABI `16u`) alongside Conv-ResNet 4D/5D `int8_tensorwise` checkpoint conversion and `--verify`.
+- **Zero Automatic Network Pulls & Explicit Manual `quantfunc update`:**
+  - Disabled automatic engine downloads and background update checks across all loaders and CLI entrypoints (`auto_install=False` default; `QF_AUTO_UPDATE` retained only as a deprecated no-op).
+  - Added explicit `quantfunc update` CLI (`--check`, `--dry-run`, `--engine-only`, `--upgrade-pkg`, `--pkg-spec`, `--allow-private-mirror`, `--json`) with dual-stack IP+DNS anti-SSRF validation and `HTTPS_PROXY` tunnel verification.
+- **Dual-Transformer Weight Transfer & Peer Handoff Scheduling:**
+  - Added `EngineConfig.keep_host_backup`, session `release_on_last_step` / `peer_policy`, automatic multi-transformer per-transformer `StagedSchedule(use_cursor_indexing=True)` in `attach_session_hooks`, and cross-transformer stage handoff in `MultiStageRunner`.
+- **Native Region Detection/Refinement (`quantfunc.enhance`), Universal `face_refine` & 57-Symbol C-API (`Engine >= 0.0.27`):**
+  - Extended the optional C-API with 4 `qf_enhance_*` symbols (`25` required core + optional VAE/callback/`4` enhance = `57`-symbol ABI; `has_native_enhance_api`, `bind_optional_enhance`) and added model-agnostic Layer-3 `quantfunc.enhance` (`FaceDetectConfig`, `RegionRefineConfig`, `FaceRefineConfig`, `RegionTrackBundle`, `SdkRefineBackend`, `detect_face_tracks`, `refine_regions`, `solve_progressive_sigmas`, `progressive_handoff_av`).
+  - Wired optional `face_refine` / `region_track` and `apply_face_refine` across all 14 pipelines (all 13 model families + two-stage / `ServingPipeline`), preserving RGBA alpha channels and sibling audio outputs.
+- **FP32 2D/3D `MiniMaxH3NeuralLatentUpscaler` (`SHARPNESS_DEFAULT=1`) & H3 4-Step Zero-Restart Progressive Handoff:**
+  - Upgraded `MiniMaxH3NeuralLatentUpscaler` to FP32-default compute with automatic 2D/3D checkpoint detection and `SHARPNESS_DEFAULT = 1` (aligned with `quantfunc render --upscaler-sharpness`), and added 4-step zero-restart MiniMax-H3 progressive AV continuation (`build_h3_progressive_sigmas`, `handoff_h3_progressive_av`).
+
+### 简体中文
+
+- **新增 7 大模型家族（内置架构增至 13 款）：**
+  - 完整支持 `FLUX.2`、`FLUX.3`、`Qwen-Image` / `Qwen-Image-Edit`、`Wan 2.2`（A14B 双专家 T2V/I2V 与 TI2V-5B）、`Ideogram 4.6`、`Z-Image` / `Z-Image-Turbo` / `Z-Image-Omni` 与 `FIBO 2.0`（要求 `Engine >= 0.0.27`）。
+  - 一键参考图加速 `refs_speedup=True` 扩展至全部 10 款支持架构并支持参考图 patch 对齐。
+- **音频参考 `refs_speedup` 与双向音视频严格隔离：**
+  - 新增音频条件选择配置与原生音频打分器（`AudioSelectConfig`、`AudioCondKeepEntry`、`NativeAudioCodecProvider`、`CustomAudioMaskProvider`、`compute_audio_condition_masks_parallel`），采用 GPU/CPU 高精度对齐的 `float64` FFT 频谱变化 + 能量评分，并与视觉参考选择掩码完全隔离，确保音频参考加速零污染视频支路。
+- **通用原生加速 VAE（`QuantFuncVAE` / `QuantFuncFastVAE` / `load_vae`）与 H3 对齐稀疏策略：**
+  - 新增通用 2D/3D 原生 VAE 解码与可选 `qf_vae_encode*` 编码绑定（`NativeVaeHandle`、`LazyNativeVaeHandle`、`has_native_vae_encode_api`、`device_supports_native_bf16`），支持与 MiniMax-H3 对齐的空间/时间稀疏解码策略（`Engine >= 0.0.27`、ABI `16u`），并支持 Conv-ResNet 4D/5D `int8_tensorwise` 权重转换与 `--verify`。
+- **零自动拉取与显式手动 `quantfunc update`：**
+  - 全链路默认关闭自动下载引擎与后台更新探测（`auto_install=False`；`QF_AUTO_UPDATE` 仅保留弃用空操作兼容）。
+  - 新增显式手动 `quantfunc update` 命令（支持 `--check`、`--dry-run`、`--engine-only`、`--upgrade-pkg`、`--pkg-spec`、`--allow-private-mirror`、`--json`），内置双栈 IP+DNS 反 SSRF 校验与 `HTTPS_PROXY` 隧道安全检查。
+- **双 Transformer 权重协同与接力调度：**
+  - 新增 `EngineConfig.keep_host_backup`、会话级 `release_on_last_step` / `peer_policy`、`attach_session_hooks` 多 Transformer 独立游标分阶段调度，以及 `MultiStageRunner` 跨 Transformer 阶段交接。
+- **原生人脸/区域检测精修（`quantfunc.enhance`）、全 14 管线 `face_refine` 与 57 符号 C-API（`Engine >= 0.0.27`）：**
+  - 新增 4 个可选 `qf_enhance_*` C-API 符号（`25` 核心 + 可选 VAE/回调/`4` 增强 = `57` 符号 ABI；`has_native_enhance_api`、`bind_optional_enhance`），并新增模型无关 Layer-3 `quantfunc.enhance` 模块（`FaceDetectConfig`、`RegionRefineConfig`、`FaceRefineConfig`、`RegionTrackBundle`、`SdkRefineBackend`、`detect_face_tracks`、`refine_regions`、`solve_progressive_sigmas`、`progressive_handoff_av`）。
+  - 在全部 14 条管线（13 款模型家族 + 两阶段与 `ServingPipeline`）接入可选 `face_refine` / `region_track` 与 `apply_face_refine`，无损保留 RGBA Alpha 通道与同级音频输出。
+- **FP32 2D/3D `MiniMaxH3NeuralLatentUpscaler`（`SHARPNESS_DEFAULT=1`）与 H3 4 步零重启渐进衔接：**
+  - `MiniMaxH3NeuralLatentUpscaler` 升级为默认 FP32 计算并自动识别 2D/3D 权重，统一默认锐度 `SHARPNESS_DEFAULT = 1`（同步 `quantfunc render --upscaler-sharpness`）；新增 MiniMax-H3 4 步零重启音视频渐进衔接接口（`build_h3_progressive_sigmas`、`handoff_h3_progressive_av`）。
+
+---
+
 ## [0.1.7] - 2026-12-11 (Engine 0.0.26)
 
 > Release tag: `v0.1.07-engine-0.0.26` · Package version: `0.1.7` · Engine: `0.0.26`

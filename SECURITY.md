@@ -27,7 +27,7 @@ Please include:
 
 - **Official / standard quantized checkpoints (`INT8 ConvRot`, `A8W4 ConvRot`, `SM120 NVFP4`, dense `BF16/FP16`):** Execute **100% offline** with zero network requests and no API key required.
 - **QuantFunc INT4 checkpoints:** Perform only a **one-time HTTPS metadata download on first load** and cache it locally; all subsequent loads and inference runs execute **100% offline** with zero background heartbeats and zero telemetry.
-- **Air-gapped / offline opt-out:** Bare `import quantfunc` performs zero network I/O; background engine update checks can be disabled completely with `QF_AUTO_UPDATE=0`, `QF_NATIVE_SO_PATH`, or `auto_install=False`.
+- **Air-gapped / offline by default:** Bare `import quantfunc`, `load_lib()`, and `from_pretrained()` perform zero network I/O and spawn zero background update threads (`auto_install=False` by default); native engine updates happen only when explicitly invoked via `quantfunc update` / `quantfunc install-engine` (`QF_AUTO_UPDATE=0` is retained as a deprecated no-op alongside `QF_NATIVE_SO_PATH`).
 - **Zero content collection:** Prompts, images, videos, audio, LoRA weights, and workflows are never transmitted remotely.
 
 ### API Key Handling
@@ -40,7 +40,8 @@ Please include:
 ### Engine Binary Verification
 
 - Engine binaries are installed into a user-writable cache directory (`~/.cache/quantfunc/engine` or `QF_ENGINE_DIR`) and never written into `site-packages`.
-- All manifest and binary fetches require HTTPS (`https://`) with strict URL validation (rejecting non-HTTPS schemes, embedded credentials, query strings, fragments, and plaintext redirects).
+- All manifest and binary fetches require HTTPS (`https://`) with strict URL + IP/DNS Anti-SSRF validation (rejecting non-HTTPS schemes, embedded credentials, query strings, fragments, plaintext redirects, non-global/private/metadata IPs, and unverified proxy tunnel targets; private/intranet HTTPS mirrors require explicit `--allow-private-mirror` or `QF_ALLOW_PRIVATE_MIRROR=1`).
+- Optional SDK self-upgrade (`quantfunc update --upgrade-pkg`) enforces a strict PEP 508 allowlist on `--pkg-spec` and executes `pip` with `shell=False` and `--` argument separation.
 - Every downloaded artifact is verified against its published SHA-256 digest before atomic replacement.
 - On Linux and Windows, the loader verifies host/kernel build pairing, PyTorch CUDA major version alignment (CUDA 12 or 13), and `QF_KERNEL_PLUGIN_DIR` directory/file safety (rejecting symlinks and unsafe permissions on POSIX).
 

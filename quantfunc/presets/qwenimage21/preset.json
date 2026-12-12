@@ -11,9 +11,7 @@
   "frame_grid": null,
   "default_fps": null,
   "pipeline_classes": [
-    "QwenImage21Pipeline",
-    "QwenImagePipeline",
-    "QwenImageEditPipeline"
+    "QwenImage21Pipeline"
   ],
   "transformer_classes": [
     "QwenImage21Transformer2DModel"

@@ -1,4 +1,4 @@
-"""Dynamic library loader, 25-symbol C-API binder, seamless auto-updater hook, Linux dlinfo CUDA guard, and Windows DLL directory registration."""
+"""Dynamic library loader, C-API binder (25 required core + optional VAE/callback/enhance extensions), Linux dlinfo CUDA guard, and Windows DLL directory registration."""
 
 from __future__ import annotations
 
@@ -10,18 +10,26 @@ import os
 import re
 import sys
 import threading
+import warnings
 from collections.abc import Callable
 from typing import Any
 
 from . import installer
-from .capi import _CAPI_SIGNATURES, _OPTIONAL_VAE_CAPI_SIGNATURES, QF_CANCEL_CB_TYPE, QF_OK, QFDeviceCaps
+from .capi import (
+    _CAPI_SIGNATURES,
+    _OPTIONAL_ENHANCE_CAPI_SIGNATURES,
+    _OPTIONAL_VAE_CAPI_SIGNATURES,
+    _OPTIONAL_VAE_ENCODE_CAPI_SIGNATURES,
+    QF_CANCEL_CB_TYPE,
+    QF_OK,
+    QFDeviceCaps,
+)
 from .errors import console_safe, raise_for_status
 from .installer import (
     _BIN_SUBDIR,
     _ENGINE_KERNEL_RE,
     _ENV_KERNEL_PLUGIN_DIR,
     _IS_WINDOWS,
-    _auto_update_enabled,
     _engine_load_failed,
     _engine_load_ok,
     _engine_local_choice,
@@ -33,7 +41,6 @@ from .installer import (
     has_ready_so,
     install_engine,
     resolve_so_path,
-    start_engine_install,
 )
 
 _LIB: Any = None
@@ -150,7 +157,7 @@ def _unregister_host_oom_reclaim_cb() -> None:
 
 
 def _register_host_oom_reclaim_cb(lib: Any) -> bool:
-    """Optionally probe and register qf_set_host_oom_reclaim_cb (compatible with 25-symbol 0.0.24 engines)."""
+    """Optionally probe and register qf_set_host_oom_reclaim_cb (backward compatible with legacy 25-symbol 0.0.24 engines; part of the 57-symbol C-API)."""
     global _HOST_OOM_CB_REF, _HOST_OOM_CB_FN, _HOST_OOM_CB_ATEXIT_REGISTERED
     fn = getattr(lib, "qf_set_host_oom_reclaim_cb", None)
     if fn is None or not callable(fn):
@@ -211,6 +218,156 @@ def has_native_vae_api(lib: Any = None) -> bool:
     if isinstance(cached, bool):
         return cached
     return all(callable(getattr(target, name, None)) for name, _, _ in _OPTIONAL_VAE_CAPI_SIGNATURES)
+
+
+def _bind_optional_vae_encode(lib: Any) -> bool:
+    """Non-intrusively probe and bind all 4 optional ``qf_vae_encode*`` symbols; sets ``lib._qf_has_vae_encode_api``."""
+    fns: list[tuple[Any, Any, Any]] = []
+    for name, restype, argtypes in _OPTIONAL_VAE_ENCODE_CAPI_SIGNATURES:
+        fn = getattr(lib, name, None)
+        if fn is None or not callable(fn):
+            try:
+                lib._qf_has_vae_encode_api = False
+            except (AttributeError, TypeError):
+                pass
+            return False
+        fns.append((fn, restype, argtypes))
+    for fn, restype, argtypes in fns:
+        try:
+            fn.restype = restype
+            fn.argtypes = argtypes
+        except (AttributeError, TypeError):
+            pass
+    try:
+        lib._qf_has_vae_encode_api = True
+    except (AttributeError, TypeError):
+        pass
+    return True
+
+
+def has_native_vae_encode_api(lib: Any = None) -> bool:
+    """Return True iff ``lib`` (or the process-wide loaded ``_LIB``) exposes base VAE + all 4 ``qf_vae_encode*`` symbols."""
+    target = _LIB if lib is None else lib
+    if target is None:
+        return False
+    if not has_native_vae_api(target):
+        return False
+    return all(callable(getattr(target, name, None)) for name, _, _ in _OPTIONAL_VAE_ENCODE_CAPI_SIGNATURES)
+
+
+def bind_optional_enhance(lib: Any) -> bool:
+    """Non-intrusively probe and bind all 4 optional ``qf_enhance_*`` symbols; sets ``lib._qf_has_enhance_api``.
+
+    Legacy engines lacking any of the 4 symbols continue to load and operate normally
+    with ``has_native_enhance_api(lib) == False``.
+    """
+    if lib is None:
+        return False
+    fns: list[tuple[Any, Any, Any]] = []
+    for name, restype, argtypes in _OPTIONAL_ENHANCE_CAPI_SIGNATURES:
+        fn = getattr(lib, name, None)
+        if fn is None or not callable(fn):
+            try:
+                lib._qf_has_enhance_api = False
+            except (AttributeError, TypeError):
+                pass
+            return False
+        fns.append((fn, restype, argtypes))
+    for fn, restype, argtypes in fns:
+        try:
+            fn.restype = restype
+            fn.argtypes = argtypes
+        except (AttributeError, TypeError):
+            pass
+    try:
+        lib._qf_has_enhance_api = True
+    except (AttributeError, TypeError):
+        pass
+    return True
+
+
+def has_native_enhance_api(lib: Any = None) -> bool:
+    """Return True iff ``lib`` (or the process-wide loaded ``_LIB``) exposes all 4 ``qf_enhance_*`` symbols."""
+    target = _LIB if lib is None else lib
+    if target is None:
+        return False
+    return all(callable(getattr(target, name, None)) for name, _, _ in _OPTIONAL_ENHANCE_CAPI_SIGNATURES)
+
+
+_MIN_NATIVE_BF16_SM: int = 80
+_MIN_NATIVE_BF16_MAJOR: int = 8
+
+
+def _parse_device_index_and_type(device: Any, device_id: int | None) -> tuple[str, int]:
+    if isinstance(device_id, int) and not isinstance(device_id, bool) and device_id >= 0:
+        eff_idx = int(device_id)
+    else:
+        eff_idx = 0
+    if device is None:
+        return ("auto", eff_idx)
+    if isinstance(device, int) and not isinstance(device, bool):
+        return ("cuda", max(0, int(device)))
+    if isinstance(device, str):
+        raw = device.strip().lower()
+        if raw == "cpu":
+            return ("cpu", eff_idx)
+        if raw.startswith("cuda"):
+            if ":" in raw:
+                tail = raw.split(":", 1)[1].strip()
+                if tail.isdigit():
+                    return ("cuda", int(tail))
+            return ("cuda", eff_idx)
+        return (raw, eff_idx)
+    dev_type = str(getattr(device, "type", "cpu")).lower()
+    dev_idx_attr = getattr(device, "index", None)
+    if dev_idx_attr is not None and isinstance(dev_idx_attr, int) and not isinstance(dev_idx_attr, bool):
+        eff_idx = max(0, int(dev_idx_attr))
+    return (dev_type, eff_idx)
+
+
+def device_supports_native_bf16(
+    device: Any = None,
+    *,
+    lib: Any = None,
+    device_id: int | None = None,
+) -> bool:
+    """Return True iff target device natively supports BF16 tensor compute (SM >= 80; False on SM75)."""
+    dev_type, dev_idx = _parse_device_index_and_type(device, device_id)
+    if lib is not None:
+        for fn_name in ("qf_query_device_caps", "qf_device_query_caps"):
+            qfn = getattr(lib, fn_name, None)
+            if callable(qfn):
+                caps = QFDeviceCaps()
+                ctypes.memset(ctypes.byref(caps), 0, ctypes.sizeof(caps))
+                caps.struct_size = ctypes.sizeof(QFDeviceCaps)
+                try:
+                    st = int(qfn(int(dev_idx), ctypes.byref(caps)))
+                except Exception:  # noqa: BLE001
+                    st = -1
+                if st == QF_OK and int(caps.arch_code) > 0:
+                    return int(caps.arch_code) >= _MIN_NATIVE_BF16_SM
+
+    if dev_type == "cpu":
+        return True
+
+    try:
+        import torch  # noqa: PLC0415
+    except ImportError:
+        return True
+
+    if torch.cuda.is_available():
+        is_bf16 = getattr(torch.cuda, "is_bf16_supported", None)
+        if callable(is_bf16):
+            try:
+                return bool(is_bf16(including_emulation=False))
+            except TypeError:
+                pass
+        try:
+            major, _ = torch.cuda.get_device_capability(dev_idx)
+            return int(major) >= _MIN_NATIVE_BF16_MAJOR
+        except Exception:  # noqa: BLE001
+            return False
+    return dev_type != "cuda"
 
 
 _CANCEL_CB_LOCK = threading.RLock()
@@ -757,7 +914,7 @@ def _resolve_engine_version(resolved: str, *, explicit_or_local: bool) -> tuple[
 
 
 def _bind(lib: Any) -> Any:
-    """Bind exact 25 frozen C-API symbols (plus optional OOM reclaim cb, native VAE API, cancel cb, and load progress cb); fail-closed if required symbol is absent."""
+    """Bind exact 25 frozen C-API symbols (plus optional OOM reclaim cb, native VAE API, cancel cb, load progress cb, and enhance API); fail-closed if required symbol is absent."""
     missing = [name for name, _, _ in _CAPI_SIGNATURES if not hasattr(lib, name)]
     if missing:
         raise RuntimeError(
@@ -770,8 +927,10 @@ def _bind(lib: Any) -> Any:
         fn.argtypes = argtypes
     _register_host_oom_reclaim_cb(lib)
     _bind_optional_vae(lib)
+    _bind_optional_vae_encode(lib)
     bind_optional_cancel_cb(lib)
     bind_optional_load_progress_cb(lib)
+    bind_optional_enhance(lib)
     return lib
 
 
@@ -895,24 +1054,37 @@ def _register_windows_dll_dirs(so_path: str) -> None:
 def load_lib(
     device_id: int | None = None,
     so_path: str | os.PathLike[str] | None = None,
-    auto_install: bool = True,
-    check_updates: bool = True,
+    auto_install: bool = False,
+    check_updates: bool = False,
 ) -> Any:
-    """Load and bind the 25-symbol QuantFunc native host library once per process.
+    """Load and bind the 57-symbol QuantFunc native host library (25 required core + optional VAE/callback/4 enhance extensions) once per process.
 
     - Never runs on bare ``import quantfunc``.
-    - If no intact pair is installed and ``auto_install=True``, installs synchronously.
-    - If an intact pair is already installed, loads immediately with zero blocking latency
-      and (when ``check_updates=True`` and ``QF_AUTO_UPDATE != 0``) stages background updates
-      for the next launch.
+    - Default offline fail-closed: performs zero network requests and launches zero background
+      update threads (run ``quantfunc update`` or ``quantfunc install-engine`` explicitly).
+    - Passing ``auto_install=True`` is deprecated and performs synchronous install only.
+    - Passing ``check_updates=True`` is deprecated and performs no network requests.
     """
     global _LIB, _LIB_PATH
+    if check_updates:
+        warnings.warn(
+            "load_lib(check_updates=True) is deprecated and performs no network requests; "
+            "run `quantfunc update --check` explicitly.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+    if auto_install:
+        warnings.warn(
+            "load_lib(auto_install=True) is deprecated; install the native engine explicitly via "
+            "`quantfunc update` or `quantfunc install-engine`.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
     if _LIB is not None:
         return _LIB
     with _LIB_LOCK:
         if _LIB is not None:
             return _LIB
-        was_installed = False
         explicit_or_local = (so_path is not None) or (_engine_local_choice() is not None)
         if so_path is not None:
             resolved = os.fspath(so_path)
@@ -921,11 +1093,10 @@ def load_lib(
             resolved = os.path.realpath(resolved)
         else:
             if not explicit_or_local and has_ready_so(device_id=device_id):
-                was_installed = True
-                resolved = resolve_so_path(device_id=device_id)
+                resolved = resolve_so_path(device_id=device_id, trigger_self_heal=False)
             else:
                 try:
-                    resolved = resolve_so_path(device_id=device_id, trigger_self_heal=not auto_install)
+                    resolved = resolve_so_path(device_id=device_id, trigger_self_heal=False)
                 except RuntimeError:
                     if not auto_install or explicit_or_local:
                         raise
@@ -966,7 +1137,7 @@ def load_lib(
         try:
             lib = ctypes.CDLL(resolved, **cdll_kwargs)
         except OSError as exc:
-            msg = _engine_load_failed(resolved, exc)
+            msg = _engine_load_failed(resolved, exc, trigger_reinstall=False)
             raise RuntimeError(f"quantfunc: {msg}") from exc
         _engine_load_ok(resolved)
 
@@ -995,9 +1166,6 @@ def load_lib(
         if _LOG_STDERR is not None:
             _LIB.qf_set_log_stderr(int(_LOG_STDERR))
 
-        if was_installed and not explicit_or_local and check_updates and _auto_update_enabled():
-            start_engine_install(device_idx=device_id)
-
         return _LIB
 
 
@@ -1021,7 +1189,11 @@ __all__ = [
     "resolve_effective_engine_version",
     "describe_engine_version",
     "query_device_caps",
+    "device_supports_native_bf16",
     "has_native_vae_api",
+    "has_native_vae_encode_api",
+    "bind_optional_enhance",
+    "has_native_enhance_api",
     "has_cancel_callback_api",
     "set_cancel_callback",
     "bind_optional_cancel_cb",
@@ -1031,6 +1203,7 @@ __all__ = [
     "bind_optional_load_progress_cb",
     "_bind",
     "_bind_optional_vae",
+    "_bind_optional_vae_encode",
     "_linker_path",
     "_torch_cuda_plan",
     "_assert_torch_cuda_family",

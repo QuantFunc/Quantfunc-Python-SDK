@@ -11,7 +11,7 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
-__version__ = "0.1.7"
+__version__ = "0.1.8"
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # L0: quantfunc.native
@@ -38,9 +38,15 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "set_log_level": ("quantfunc.native.loader", "set_log_level"),
     "get_log_level": ("quantfunc.native.loader", "get_log_level"),
     "query_device_caps": ("quantfunc.native.loader", "query_device_caps"),
+    "device_supports_native_bf16": ("quantfunc.native.loader", "device_supports_native_bf16"),
+    "has_native_vae_api": ("quantfunc.native.loader", "has_native_vae_api"),
+    "has_native_vae_encode_api": ("quantfunc.native.loader", "has_native_vae_encode_api"),
+    "has_native_enhance_api": ("quantfunc.native.loader", "has_native_enhance_api"),
     "has_load_progress_callback_api": ("quantfunc.native.loader", "has_load_progress_callback_api"),
     "set_load_progress_callback": ("quantfunc.native.loader", "set_load_progress_callback"),
     "QFEngineHandle": ("quantfunc.native.handle", "QFEngineHandle"),
+    "NativeVaeHandle": ("quantfunc.native.handle", "NativeVaeHandle"),
+    "LazyNativeVaeHandle": ("quantfunc.native.handle", "LazyNativeVaeHandle"),
     # L1: quantfunc.core
     "SPARSE_PROFILES": ("quantfunc.core.sol", "SPARSE_PROFILES"),
     "SolConfig": ("quantfunc.core.sol", "SolConfig"),
@@ -65,13 +71,16 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "UNSET": ("quantfunc.core.overrides", "UNSET"),
     "RuntimeOverrides": ("quantfunc.core.overrides", "RuntimeOverrides"),
     "NATIVE_MB_ALGO_VERSION": ("quantfunc.core.cond_select", "NATIVE_MB_ALGO_VERSION"),
+    "NATIVE_AUDIO_ALGO_VERSION": ("quantfunc.core.cond_select", "NATIVE_AUDIO_ALGO_VERSION"),
     "DEFAULT_REFS_SPEEDUP_TAU_M": ("quantfunc.core.cond_select", "DEFAULT_REFS_SPEEDUP_TAU_M"),
     "DEFAULT_REFS_SPEEDUP_TAU_R": ("quantfunc.core.cond_select", "DEFAULT_REFS_SPEEDUP_TAU_R"),
     "resolve_refs_speedup_schedule": ("quantfunc.core.cond_select", "resolve_refs_speedup_schedule"),
     "build_refs_speedup_config": ("quantfunc.core.cond_select", "build_refs_speedup_config"),
     "ConditionSelectionSchedule": ("quantfunc.core.cond_select", "ConditionSelectionSchedule"),
+    "AudioSelectConfig": ("quantfunc.core.cond_select", "AudioSelectConfig"),
     "ConditionSelectConfig": ("quantfunc.core.cond_select", "ConditionSelectConfig"),
     "CondKeepEntry": ("quantfunc.core.cond_select", "CondKeepEntry"),
+    "AudioCondKeepEntry": ("quantfunc.core.cond_select", "AudioCondKeepEntry"),
     "ConditionKeepPlan": ("quantfunc.core.cond_select", "ConditionKeepPlan"),
     "ConditionMaskProvider": ("quantfunc.core.cond_select", "ConditionMaskProvider"),
     "pack_keep_mask_b64": ("quantfunc.core.cond_select", "pack_keep_mask_b64"),
@@ -79,9 +88,15 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "rescale_thresholds": ("quantfunc.core.cond_select", "rescale_thresholds"),
     "NativeMacroblockProvider": ("quantfunc.core.cond_select_providers", "NativeMacroblockProvider"),
     "CustomMaskProvider": ("quantfunc.core.cond_select_providers", "CustomMaskProvider"),
+    "NativeAudioCodecProvider": ("quantfunc.core.cond_select_providers", "NativeAudioCodecProvider"),
+    "CustomAudioMaskProvider": ("quantfunc.core.cond_select_providers", "CustomAudioMaskProvider"),
     "compute_condition_masks_parallel": (
         "quantfunc.core.cond_select_providers",
         "compute_condition_masks_parallel",
+    ),
+    "compute_audio_condition_masks_parallel": (
+        "quantfunc.core.cond_select_providers",
+        "compute_audio_condition_masks_parallel",
     ),
     "PresetMetadata": ("quantfunc.core.checkpoint", "PresetMetadata"),
     "resolve_checkpoint": ("quantfunc.core.checkpoint", "resolve_checkpoint"),
@@ -116,6 +131,26 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "quantfunc.models.moss_image",
         "QuantFuncMOSSImageTransformer2DModel",
     ),
+    "QuantFuncFlux2Transformer2DModel": ("quantfunc.models.flux2", "QuantFuncFlux2Transformer2DModel"),
+    "QuantFuncFlux3Transformer2DModel": ("quantfunc.models.flux3", "QuantFuncFlux3Transformer2DModel"),
+    "QuantFuncQwenImageTransformer2DModel": (
+        "quantfunc.models.qwen_image",
+        "QuantFuncQwenImageTransformer2DModel",
+    ),
+    "QuantFuncWanTransformer3DModel": ("quantfunc.models.wan", "QuantFuncWanTransformer3DModel"),
+    "Wan22DualExpertRouter": ("quantfunc.models.wan", "Wan22DualExpertRouter"),
+    "QuantFuncIdeogram46Transformer2DModel": (
+        "quantfunc.models.ideogram46",
+        "QuantFuncIdeogram46Transformer2DModel",
+    ),
+    "QuantFuncZImageTransformer2DModel": ("quantfunc.models.zimage", "QuantFuncZImageTransformer2DModel"),
+    "QuantFuncFibo2Transformer": ("quantfunc.models.fibo2", "QuantFuncFibo2Transformer"),
+    "QuantFuncFibo2Transformer2DModel": ("quantfunc.models.fibo2", "QuantFuncFibo2Transformer2DModel"),
+    "QuantFuncVAE": ("quantfunc.models.vae", "QuantFuncVAE"),
+    "QuantFuncFastVAE": ("quantfunc.models.vae", "QuantFuncFastVAE"),
+    "FastVAECheckpointInfo": ("quantfunc.models.vae", "FastVAECheckpointInfo"),
+    "detect_fast_vae_checkpoint": ("quantfunc.models.vae", "detect_fast_vae_checkpoint"),
+    "load_vae": ("quantfunc.models.vae", "load_vae"),
     "QuantFuncMiniMaxH3VideoVAE": (
         "quantfunc.models.minimax_h3_vae",
         "QuantFuncMiniMaxH3VideoVAE",
@@ -139,6 +174,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "split_sigmas": ("quantfunc.sampling.sigmas", "split_sigmas"),
     "denoise_sigmas": ("quantfunc.sampling.sigmas", "denoise_sigmas"),
     "build_linear_sigmas": ("quantfunc.sampling.sigmas", "build_linear_sigmas"),
+    "build_logit_normal_sigmas": ("quantfunc.sampling.sigmas", "build_logit_normal_sigmas"),
     "interpolate_anchor_sigmas": ("quantfunc.sampling.sigmas", "interpolate_anchor_sigmas"),
     "FlowMatchRenoise": ("quantfunc.sampling.renoise", "FlowMatchRenoise"),
     "FlowMatchResMultistepScheduler": (
@@ -164,6 +200,18 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "StageResult": ("quantfunc.sampling.runner", "StageResult"),
     "MultiStageRunner": ("quantfunc.sampling.runner", "MultiStageRunner"),
     "run_stages": ("quantfunc.sampling.runner", "run_stages"),
+    # L3c: quantfunc.enhance
+    "FaceDetectConfig": ("quantfunc.enhance", "FaceDetectConfig"),
+    "RegionRefineConfig": ("quantfunc.enhance", "RegionRefineConfig"),
+    "FaceRefineConfig": ("quantfunc.enhance", "FaceRefineConfig"),
+    "RegionTrackBundle": ("quantfunc.enhance", "RegionTrackBundle"),
+    "SdkRefineBackend": ("quantfunc.enhance", "SdkRefineBackend"),
+    "CallbackRefineBackend": ("quantfunc.enhance", "CallbackRefineBackend"),
+    "detect_face_tracks": ("quantfunc.enhance", "detect_face_tracks"),
+    "refine_regions": ("quantfunc.enhance", "refine_regions"),
+    "solve_progressive_sigmas": ("quantfunc.enhance", "solve_progressive_sigmas"),
+    "progressive_handoff_av": ("quantfunc.enhance", "progressive_handoff_av"),
+    "clear_detector_cache": ("quantfunc.enhance", "clear_detector_cache"),
     # L4a: quantfunc.pipelines
     "load_krea2_pipeline": ("quantfunc.pipelines.krea2", "load_krea2_pipeline"),
     "make_krea2_two_stage_stages": ("quantfunc.pipelines.krea2", "make_krea2_two_stage_stages"),
@@ -195,6 +243,8 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "H3_FLEX_STEP_CHOICES": ("quantfunc.pipelines.minimax_h3", "H3_FLEX_STEP_CHOICES"),
     "H3_FLEX_SCHEDULES": ("quantfunc.pipelines.minimax_h3", "H3_FLEX_SCHEDULES"),
     "build_h3_flex_sigmas": ("quantfunc.pipelines.minimax_h3", "build_h3_flex_sigmas"),
+    "build_h3_progressive_sigmas": ("quantfunc.pipelines.minimax_h3", "build_h3_progressive_sigmas"),
+    "handoff_h3_progressive_av": ("quantfunc.pipelines.minimax_h3", "handoff_h3_progressive_av"),
     "encode_h3_image_latent": ("quantfunc.pipelines.minimax_h3", "encode_h3_image_latent"),
     "reuse_h3_stage2_conditioning": ("quantfunc.pipelines.minimax_h3", "reuse_h3_stage2_conditioning"),
     "make_minimax_h3_two_stage_stages": (
@@ -214,6 +264,27 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "build_moss_image_sigmas": ("quantfunc.pipelines.moss_image", "build_moss_image_sigmas"),
     "QuantFuncMOSSImagePipeline": ("quantfunc.pipelines.moss_image", "QuantFuncMOSSImagePipeline"),
     "load_moss_image_pipeline": ("quantfunc.pipelines.moss_image", "load_moss_image_pipeline"),
+    "build_flux2_sigmas": ("quantfunc.pipelines.flux2", "build_flux2_sigmas"),
+    "QuantFuncFlux2Pipeline": ("quantfunc.pipelines.flux2", "QuantFuncFlux2Pipeline"),
+    "load_flux2_pipeline": ("quantfunc.pipelines.flux2", "load_flux2_pipeline"),
+    "build_flux3_sigmas": ("quantfunc.pipelines.flux3", "build_flux3_sigmas"),
+    "QuantFuncFlux3Pipeline": ("quantfunc.pipelines.flux3", "QuantFuncFlux3Pipeline"),
+    "load_flux3_pipeline": ("quantfunc.pipelines.flux3", "load_flux3_pipeline"),
+    "build_qwen_image_sigmas": ("quantfunc.pipelines.qwen_image", "build_qwen_image_sigmas"),
+    "QuantFuncQwenImagePipeline": ("quantfunc.pipelines.qwen_image", "QuantFuncQwenImagePipeline"),
+    "load_qwen_image_pipeline": ("quantfunc.pipelines.qwen_image", "load_qwen_image_pipeline"),
+    "build_wan22_sigmas": ("quantfunc.pipelines.wan", "build_wan22_sigmas"),
+    "QuantFuncWanPipeline": ("quantfunc.pipelines.wan", "QuantFuncWanPipeline"),
+    "load_wan_pipeline": ("quantfunc.pipelines.wan", "load_wan_pipeline"),
+    "build_ideogram46_sigmas": ("quantfunc.pipelines.ideogram46", "build_ideogram46_sigmas"),
+    "QuantFuncIdeogram46Pipeline": ("quantfunc.pipelines.ideogram46", "QuantFuncIdeogram46Pipeline"),
+    "load_ideogram46_pipeline": ("quantfunc.pipelines.ideogram46", "load_ideogram46_pipeline"),
+    "build_zimage_sigmas": ("quantfunc.pipelines.zimage", "build_zimage_sigmas"),
+    "QuantFuncZImagePipeline": ("quantfunc.pipelines.zimage", "QuantFuncZImagePipeline"),
+    "load_zimage_pipeline": ("quantfunc.pipelines.zimage", "load_zimage_pipeline"),
+    "build_fibo2_sigmas": ("quantfunc.pipelines.fibo2", "build_fibo2_sigmas"),
+    "QuantFuncFibo2Pipeline": ("quantfunc.pipelines.fibo2", "QuantFuncFibo2Pipeline"),
+    "load_fibo2_pipeline": ("quantfunc.pipelines.fibo2", "load_fibo2_pipeline"),
     "VIDEO_RESOLUTION_TIERS": ("quantfunc.pipelines.media", "VIDEO_RESOLUTION_TIERS"),
     "VIDEO_ASPECT_RATIOS": ("quantfunc.pipelines.media", "VIDEO_ASPECT_RATIOS"),
     "VideoResolution": ("quantfunc.pipelines.media", "VideoResolution"),
@@ -227,7 +298,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 _LAZY_SUBMODULES: frozenset[str] = frozenset(
-    {"native", "core", "models", "accelerate", "sampling", "pipelines", "cli"}
+    {"native", "core", "models", "accelerate", "sampling", "enhance", "pipelines", "cli"}
 )
 
 __all__ = ["__version__", *sorted(_LAZY_EXPORTS.keys())]

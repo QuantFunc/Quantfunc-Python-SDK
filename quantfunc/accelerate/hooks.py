@@ -10,7 +10,7 @@ import contextlib
 import copy
 import types
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from quantfunc.core.session import StagedSchedule
@@ -63,6 +63,11 @@ class _PipeHookState:
     primary_scheduler: Any | None
     saved_sched_attrs: dict[str, Any]
     saved_pipe_attrs: dict[str, Any]
+    saved_xfm_attrs: dict[int, tuple[Any, dict[str, Any]]] = field(default_factory=dict)
+    per_xfm_step_calls: dict[int, int] = field(default_factory=dict)
+    last_active_xfm_id: int | None = None
+    switch_count: int = 0
+    saved_peer_handoffs: dict[int, tuple[Any, bool | None, str | None]] = field(default_factory=dict)
     total_step_calls: int | None = None
     step_calls: int = 0
     low_vram: bool = False
@@ -89,6 +94,7 @@ def discover_transformers(pipe: Any) -> list[Any]:
                 found.append(candidate)
 
     _consider(getattr(pipe, "transformer", None))
+    _consider(getattr(pipe, "transformer_2", None))
     _consider(getattr(pipe, "transformer_ref", None))
 
     components = getattr(pipe, "components", None)
@@ -249,6 +255,141 @@ def _get_hook_state(pipe: Any) -> _PipeHookState | None:
     return state if isinstance(state, _PipeHookState) else None
 
 
+def _split_dual_stage_schedules(
+    pipe: Any,
+    sched: Any,
+    transformers: list[Any],
+    *,
+    sigmas_tuple: tuple[float, ...],
+    ts_list: list[float] | None,
+    total_calls: int,
+    guidance_scale: float,
+    do_cfg: bool,
+    timestep_scale: float | None,
+) -> list[tuple[StagedSchedule, list[float] | None]]:
+    """Build per-transformer sub-stage schedules with forced ``use_cursor_indexing=True``."""
+    if len(transformers) == 2:
+        n0: int | None = None
+        bt = getattr(pipe, "boundary_timestep", None)
+        if bt is None:
+            br = getattr(pipe, "boundary_ratio", None)
+            if br is None:
+                cfg = getattr(pipe, "config", None)
+                if isinstance(cfg, dict):
+                    br = cfg.get("boundary_ratio")
+                elif cfg is not None:
+                    br = getattr(cfg, "boundary_ratio", None)
+            if isinstance(br, int | float) and not isinstance(br, bool) and 0.0 < float(br) < 1.0:
+                sched_cfg = getattr(sched, "config", None)
+                train_steps = None
+                if isinstance(sched_cfg, dict):
+                    train_steps = sched_cfg.get("num_train_timesteps")
+                elif sched_cfg is not None:
+                    train_steps = getattr(sched_cfg, "num_train_timesteps", None)
+                if ts_list:
+                    scale_ref = float(train_steps) if isinstance(train_steps, int | float) and train_steps > 0 else (
+                        _HIGH_TIMESTEP_SCALE if max(ts_list) > 1.0 else _UNIT_TIMESTEP_SCALE
+                    )
+                    bt = float(br) * scale_ref
+                elif sigmas_tuple and len(sigmas_tuple) >= total_calls:
+                    n0 = sum(1 for s in sigmas_tuple[:total_calls] if float(s) >= float(br))
+        if n0 is None and isinstance(bt, int | float) and not isinstance(bt, bool) and ts_list:
+            n0 = sum(1 for t in ts_list[:total_calls] if float(t) >= float(bt))
+
+        if n0 is not None and 0 < n0 < total_calls:
+            n1 = total_calls - n0
+            if len(sigmas_tuple) == total_calls + 1:
+                s0 = sigmas_tuple[: n0 + 1]
+                s1 = sigmas_tuple[n0:]
+            elif len(sigmas_tuple) == total_calls:
+                s0 = sigmas_tuple[:n0]
+                s1 = sigmas_tuple[n0:]
+            else:
+                s0 = sigmas_tuple
+                s1 = sigmas_tuple
+            return [
+                (
+                    StagedSchedule(
+                        sigmas=s0,
+                        num_steps=n0,
+                        guidance_scale=guidance_scale,
+                        do_cfg=do_cfg,
+                        timestep_scale=timestep_scale,
+                        use_cursor_indexing=True,
+                    ),
+                    list(s0) if s0 else None,
+                ),
+                (
+                    StagedSchedule(
+                        sigmas=s1,
+                        num_steps=n1,
+                        guidance_scale=guidance_scale,
+                        do_cfg=do_cfg,
+                        timestep_scale=timestep_scale,
+                        use_cursor_indexing=True,
+                    ),
+                    list(s1) if s1 else None,
+                ),
+            ]
+
+    per_xfm_sigmas = list(sigmas_tuple) if sigmas_tuple else None
+    return [
+        (
+            StagedSchedule(
+                sigmas=sigmas_tuple,
+                num_steps=total_calls,
+                guidance_scale=guidance_scale,
+                do_cfg=do_cfg,
+                timestep_scale=timestep_scale,
+                use_cursor_indexing=True,
+            ),
+            per_xfm_sigmas,
+        )
+        for _ in transformers
+    ]
+
+
+def _ensure_multi_xfm_forward_hooks(pipe: Any, state: _PipeHookState, transformers: list[Any]) -> None:
+    if len(transformers) < 2:
+        return
+    for xfm in transformers:
+        xid = id(xfm)
+        if xid in state.saved_xfm_attrs or not hasattr(xfm, "__dict__"):
+            continue
+        saved: dict[str, Any] = {}
+
+        def _make_fwd_wrapper(orig_fwd: Any, bound_xfm: Any = xfm, bound_id: int = xid) -> Any:
+            def _wrapped_forward(*args: Any, **kwargs: Any) -> Any:
+                prev_id = state.last_active_xfm_id
+                if prev_id is not None and prev_id != bound_id:
+                    state.switch_count += 1
+                    cur_xfms = discover_transformers(pipe)
+                    if state.switch_count == 1:
+                        for cand in cur_xfms:
+                            if id(cand) == prev_id:
+                                _close_transformer_session(cand, unload_low_vram=False)
+                                break
+                    else:
+                        for cand in cur_xfms:
+                            setter = getattr(cand, "set_peer_handoff", None)
+                            if callable(setter):
+                                cid = id(cand)
+                                if cid not in state.saved_peer_handoffs:
+                                    prev_rel = getattr(cand, "_peer_release_on_last_step", None)
+                                    prev_pol = getattr(cand, "_peer_policy", None)
+                                    state.saved_peer_handoffs[cid] = (cand, prev_rel, prev_pol)
+                                cur_rel = getattr(cand, "_peer_release_on_last_step", None)
+                                setter(release_on_last_step=cur_rel, peer_policy="co_resident_pair")
+                state.last_active_xfm_id = bound_id
+                return orig_fwd(*args, **kwargs)
+
+            return _wrapped_forward
+
+        _save_and_wrap(xfm, "forward", saved, _make_fwd_wrapper)
+        if saved:
+            state.saved_xfm_attrs[xid] = (xfm, saved)
+
+
 def attach_session_hooks(pipe: Any, *, primary_scheduler: Any | None = None) -> Any:
     """Attach instance-level Tier-1 session lifecycle hooks to ``pipe``.
 
@@ -272,6 +413,7 @@ def attach_session_hooks(pipe: Any, *, primary_scheduler: Any | None = None) -> 
         low_vram=prev_low_vram,
     )
     pipe.__dict__[_HOOK_STATE_ATTR] = state
+    _ensure_multi_xfm_forward_hooks(pipe, state, discover_transformers(pipe))
 
     if sched is not None and hasattr(sched, "__dict__"):
         def _make_set_timesteps_wrapper(orig_set_timesteps: Any) -> Any:
@@ -284,6 +426,8 @@ def attach_session_hooks(pipe: Any, *, primary_scheduler: Any | None = None) -> 
                 total_calls = _infer_total_step_calls(sched, sigmas_list)
                 state.total_step_calls = total_calls
                 state.step_calls = 0
+                state.last_active_xfm_id = None
+                state.switch_count = 0
                 sched.__dict__[_STEP_CALLS_ATTR] = 0
 
                 guidance_scale_raw = getattr(pipe, "guidance_scale", None)
@@ -296,21 +440,41 @@ def attach_session_hooks(pipe: Any, *, primary_scheduler: Any | None = None) -> 
                 do_cfg = bool(getattr(pipe, "do_classifier_free_guidance", False))
 
                 transformers = discover_transformers(pipe)
+                state.per_xfm_step_calls = {id(t): 0 for t in transformers}
+                _ensure_multi_xfm_forward_hooks(pipe, state, transformers)
                 if total_calls is not None and total_calls > 0:
                     sigmas_tuple = tuple(sigmas_list) if sigmas_list is not None else ()
                     timestep_scale = _infer_timestep_scale(ts_list)
-                    use_cursor_indexing = _should_use_cursor_indexing(sigmas_tuple, total_calls)
-                    schedule = StagedSchedule(
-                        sigmas=sigmas_tuple,
-                        num_steps=total_calls,
-                        guidance_scale=guidance_scale,
-                        do_cfg=do_cfg,
-                        timestep_scale=timestep_scale,
-                        use_cursor_indexing=use_cursor_indexing,
-                    )
-                    for transformer in transformers:
-                        _push_schedule_to_transformer(transformer, schedule, sigmas_list)
-                        _set_transformer_hook_cursor(transformer, 0)
+                    if len(transformers) >= 2:
+                        per_schedules = _split_dual_stage_schedules(
+                            pipe,
+                            sched,
+                            transformers,
+                            sigmas_tuple=sigmas_tuple,
+                            ts_list=ts_list,
+                            total_calls=total_calls,
+                            guidance_scale=guidance_scale,
+                            do_cfg=do_cfg,
+                            timestep_scale=timestep_scale,
+                        )
+                        for transformer, (xfm_sched, xfm_sigmas) in zip(
+                            transformers, per_schedules, strict=True
+                        ):
+                            _push_schedule_to_transformer(transformer, xfm_sched, xfm_sigmas)
+                            _set_transformer_hook_cursor(transformer, 0)
+                    else:
+                        use_cursor_indexing = _should_use_cursor_indexing(sigmas_tuple, total_calls)
+                        schedule = StagedSchedule(
+                            sigmas=sigmas_tuple,
+                            num_steps=total_calls,
+                            guidance_scale=guidance_scale,
+                            do_cfg=do_cfg,
+                            timestep_scale=timestep_scale,
+                            use_cursor_indexing=use_cursor_indexing,
+                        )
+                        for transformer in transformers:
+                            _push_schedule_to_transformer(transformer, schedule, sigmas_list)
+                            _set_transformer_hook_cursor(transformer, 0)
                 else:
                     for transformer in transformers:
                         _set_transformer_hook_cursor(transformer, 0)
@@ -328,8 +492,18 @@ def attach_session_hooks(pipe: Any, *, primary_scheduler: Any | None = None) -> 
 
                 state.step_calls += 1
                 sched.__dict__[_STEP_CALLS_ATTR] = state.step_calls
-                for transformer in discover_transformers(pipe):
-                    _set_transformer_hook_cursor(transformer, state.step_calls)
+                transformers = discover_transformers(pipe)
+                if len(transformers) >= 2 and state.last_active_xfm_id is not None:
+                    active_id = state.last_active_xfm_id
+                    next_cursor = state.per_xfm_step_calls.get(active_id, 0) + 1
+                    state.per_xfm_step_calls[active_id] = next_cursor
+                    for transformer in transformers:
+                        if id(transformer) == active_id:
+                            _set_transformer_hook_cursor(transformer, next_cursor)
+                            break
+                else:
+                    for transformer in transformers:
+                        _set_transformer_hook_cursor(transformer, state.step_calls)
 
                 total = state.total_step_calls
                 cur_idx = getattr(sched, "step_index", None)
@@ -363,7 +537,7 @@ def attach_session_hooks(pipe: Any, *, primary_scheduler: Any | None = None) -> 
 
 
 def detach_session_hooks(pipe: Any) -> Any:
-    """Restore primary scheduler and pipeline instance dictionaries."""
+    """Restore primary scheduler, transformer, and pipeline instance dictionaries."""
     pipe_dict = getattr(pipe, "__dict__", None)
     if not isinstance(pipe_dict, dict):
         return pipe
@@ -375,6 +549,12 @@ def detach_session_hooks(pipe: Any) -> Any:
         _restore_attrs(state.primary_scheduler, state.saved_sched_attrs)
         if hasattr(state.primary_scheduler, "__dict__"):
             state.primary_scheduler.__dict__.pop(_STEP_CALLS_ATTR, None)
+    for xfm, saved_attrs in state.saved_xfm_attrs.values():
+        _restore_attrs(xfm, saved_attrs)
+    for xfm, prev_rel, prev_pol in state.saved_peer_handoffs.values():
+        setter = getattr(xfm, "set_peer_handoff", None)
+        if callable(setter):
+            setter(release_on_last_step=prev_rel, peer_policy=prev_pol)
     _restore_attrs(pipe, state.saved_pipe_attrs)
     return pipe
 

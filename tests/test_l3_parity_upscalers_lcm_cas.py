@@ -957,3 +957,262 @@ def test_bypass_explicit_sigma_shift_on_res_multistep_and_euler() -> None:
     assert torch.isfinite(sc_strip.sigmas).all()
     assert float(sc_strip.sigmas[-1].item()) == 0.0
     assert float(sc_strip.sigmas[-2].item()) > 0.0
+
+
+# ── S04 & Mutation M-S2: H3 Upscaler FP32, 3D LatentResizer3D, Caps & Adaptive Chunking ─
+
+
+def _build_tiny_3d_h3_upscaler_ckpt(
+    path: Path,
+    *,
+    in_channels: int = 24,
+    channels: int = 32,
+    in_blocks: int = 1,
+    out_blocks: int = 1,
+    embed_dim: int = 16,
+    temporal_every: int = 2,
+    temporal_kernel: int = 5,
+    key_prefix: str = "",
+    seed: int = 41,
+) -> tuple[Path, Any]:
+    import quantfunc.pipelines.h3_upscaler as h3_up_mod
+
+    safetensors_torch = pytest.importorskip("safetensors.torch")
+    nn_classes = h3_up_mod._ensure_nn_classes()
+    torch.manual_seed(seed)
+    model = nn_classes["LatentResizer3D"](
+        in_channels=in_channels,
+        in_blocks=in_blocks,
+        out_blocks=out_blocks,
+        channels=channels,
+        embed_dim=embed_dim,
+        temporal_every=temporal_every,
+        temporal_kernel=temporal_kernel,
+    )
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            param.copy_(torch.randn_like(param) * 0.04)
+            if "bias" in name:
+                param.copy_(torch.randn_like(param) * 0.01)
+    sd = {f"{key_prefix}{k}": v.detach().to(dtype=torch.float32).contiguous() for k, v in model.state_dict().items()}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    safetensors_torch.save_file(sd, str(path))
+    return path, model.eval()
+
+
+def test_h3_upscaler_compute_dtype_always_fp32(monkeypatch: pytest.MonkeyPatch) -> None:
+    """M-S2: Default compute dtype is unconditionally torch.float32 on CUDA and CPU; SHARPNESS_DEFAULT == 1."""
+    from quantfunc.pipelines.h3_upscaler import (
+        SHARPNESS_DEFAULT,
+        MiniMaxH3NeuralLatentUpscaler,
+    )
+
+    assert SHARPNESS_DEFAULT == 1
+    up = MiniMaxH3NeuralLatentUpscaler()
+    assert up.sharpness == 1
+    assert up._resolve_compute_dtype(torch.device("cpu")) == torch.float32
+    assert up._resolve_compute_dtype(torch.device("cuda")) == torch.float32
+    assert up._resolve_compute_dtype(torch.device("cuda", 0)) == torch.float32
+
+    # Explicit user override still honored
+    up_explicit = MiniMaxH3NeuralLatentUpscaler(compute_dtype=torch.float16)
+    assert up_explicit._resolve_compute_dtype(torch.device("cuda")) == torch.float16
+
+    # Mutation arm M-S2: reverting CUDA default back to torch.float16 MUST turn assertion RED
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            MiniMaxH3NeuralLatentUpscaler,
+            "_resolve_compute_dtype",
+            lambda self, run_dev: (
+                self.compute_dtype
+                if self.compute_dtype is not None
+                else (torch.float32 if run_dev.type == "cpu" else torch.float16)
+            ),
+        )
+        with pytest.raises(AssertionError):
+            assert up._resolve_compute_dtype(torch.device("cuda")) == torch.float32
+
+
+def test_h3_upscaler_fp32_3d_caps_and_adaptive_chunking(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S04: 3D LatentResizer3D auto-detect/forward/chunk-blending, anti-DoS caps, and low-VRAM chunking."""
+    import quantfunc.pipelines.h3_upscaler as h3_up_mod
+    from quantfunc.pipelines.h3_upscaler import (
+        H3_LATENTS_MEAN,
+        H3_LATENTS_STD,
+        MiniMaxH3NeuralLatentUpscaler,
+        clear_h3_upscaler_cache,
+    )
+
+    clear_h3_upscaler_cache()
+    ckpt_3d, ref_3d = _build_tiny_3d_h3_upscaler_ckpt(tmp_path / "tiny_3d.safetensors", seed=51)
+    ckpt_3d_prefixed, _ = _build_tiny_3d_h3_upscaler_ckpt(
+        tmp_path / "tiny_3d_prefixed.safetensors", key_prefix="upscaler.", seed=51
+    )
+
+    # (1) Header auto-detection recognizes 3D LatentResizer3D (k=5)
+    hdr_3d = h3_up_mod._read_safetensors_header(str(ckpt_3d))
+    cfg_3d, prefix_3d, _ = h3_up_mod._detect_arch_from_header(hdr_3d, expected_in_channels=24)
+    assert cfg_3d["arch"] == "3d"
+    assert cfg_3d["temporal_kernel"] == 5
+    assert prefix_3d == ""
+
+    # (2) Single-chunk (T=4 <= chunk_frames) 3D forward matches reference & preserves audio & runs FP32
+    x4 = torch.randn(1, 24, 4, 4, 4, generator=torch.Generator().manual_seed(61), dtype=torch.float32)
+    audio = torch.randn(1, 8, 10, generator=torch.Generator().manual_seed(62), dtype=torch.float32)
+    audio_copy = audio.clone()
+    up3d = MiniMaxH3NeuralLatentUpscaler(ckpt_3d, chunk_frames=24)
+    out4 = up3d(LatentBundle(video_or_image=x4, audio=audio), target_height=128, target_width=128)
+    assert tuple(out4.video_or_image.shape) == (1, 24, 4, 8, 8)
+    assert torch.isfinite(out4.video_or_image).all()
+    assert out4.audio is audio and torch.equal(out4.audio, audio_copy)
+    assert up3d._last_compute_dtype == torch.float32
+    assert up3d._last_arch == "3d"
+
+    mean_t = torch.tensor(H3_LATENTS_MEAN, dtype=torch.float32).view(1, 24, 1, 1, 1)
+    std_t = torch.tensor(H3_LATENTS_STD, dtype=torch.float32).view(1, 24, 1, 1, 1)
+    with torch.no_grad():
+        ref4 = ref_3d((x4 - mean_t) / std_t, target_hw=(8, 8), enable_chunking=False) * std_t + mean_t
+    assert (out4.video_or_image - ref4).abs().max().item() < 1e-5
+
+    # Prefixed 3D checkpoint produces identical output
+    out4_pref = MiniMaxH3NeuralLatentUpscaler(ckpt_3d_prefixed)(
+        LatentBundle(video_or_image=x4), target_height=128, target_width=128
+    ).video_or_image
+    assert (out4.video_or_image - out4_pref).abs().max().item() < 1e-6
+
+    # (3) Multi-chunk (T=14, chunk_frames=6) overlapping linear-blend forward stays finite & close to full
+    x14 = torch.randn(1, 24, 14, 4, 4, generator=torch.Generator().manual_seed(63), dtype=torch.float32)
+    out14_chunk = MiniMaxH3NeuralLatentUpscaler(ckpt_3d, chunk_frames=6, enable_chunking=True)(
+        LatentBundle(video_or_image=x14), target_height=128, target_width=128
+    ).video_or_image
+    out14_full = MiniMaxH3NeuralLatentUpscaler(ckpt_3d, enable_chunking=False)(
+        LatentBundle(video_or_image=x14), target_height=128, target_width=128
+    ).video_or_image
+    assert tuple(out14_chunk.shape) == (1, 24, 14, 8, 8)
+    assert torch.isfinite(out14_chunk).all()
+    # Interior frames across the chunk seam (t=3..10, away from replicate vs zero edge pad) stay tightly aligned
+    assert (out14_chunk[:, :, 3:-3] - out14_full[:, :, 3:-3]).abs().mean().item() < 0.15
+
+    # (4) Anti-DoS structural upper bounds: official 640ch 2D & 512ch 3D pass; over-limit & malformed rejected
+    official_2d_cfg = {
+        "in_channels": 24,
+        "channels": 640,
+        "in_blocks": 12,
+        "out_blocks": 12,
+        "embed_dim": 128,
+        "num_frequencies": 16,
+        "tier_dim": 32,
+        "temporal_every": 2,
+        "temporal_kernel": 5,
+    }
+    hdr_2d_official = {k: ("F16", shp) for k, shp in h3_up_mod._build_expected_shapes(official_2d_cfg).items()}
+    det_2d, _, _ = h3_up_mod._detect_arch_from_header(hdr_2d_official, expected_in_channels=24)
+    assert det_2d["arch"] == "2d" and det_2d["channels"] == 640
+
+    official_3d_cfg = {
+        "in_channels": 24,
+        "channels": 512,
+        "in_blocks": 12,
+        "out_blocks": 12,
+        "embed_dim": 64,
+        "temporal_every": 2,
+        "temporal_kernel": 5,
+    }
+    hdr_3d_official = {k: ("F32", shp) for k, shp in h3_up_mod._build_expected_shapes_3d(official_3d_cfg).items()}
+    det_3d, _, _ = h3_up_mod._detect_arch_from_header(hdr_3d_official, expected_in_channels=24)
+    assert det_3d["arch"] == "3d" and det_3d["channels"] == 512
+
+    # Over-limit 2D & 3D headers rejected before any tensor allocation
+    for label, bad_overrides in (
+        ("channels_2048", {"channels": 2048}),
+        ("in_channels_512", {"in_channels": 512}),
+        ("embed_dim_2048", {"embed_dim": 2048}),
+        ("in_blocks_33", {"in_blocks": 33}),
+        ("temporal_kernel_9", {"temporal_kernel": 9}),
+        ("temporal_kernel_4", {"temporal_kernel": 4}),
+    ):
+        bad_cfg = {**official_3d_cfg, "channels": 32, "in_blocks": 1, "out_blocks": 1, **bad_overrides}
+        bad_hdr = {k: ("F32", shp) for k, shp in h3_up_mod._build_expected_shapes_3d(bad_cfg).items()}
+        with pytest.raises(ValueError, match="upscaler"):
+            h3_up_mod._detect_arch_from_header(bad_hdr)
+        if label == "channels_2048":
+            bad_2d = {**official_2d_cfg, "channels": 2048, "in_blocks": 1, "out_blocks": 1}
+            bad_2d_hdr = {k: ("F16", shp) for k, shp in h3_up_mod._build_expected_shapes(bad_2d).items()}
+            with pytest.raises(ValueError, match="channels"):
+                h3_up_mod._detect_arch_from_header(bad_2d_hdr)
+
+    # Mixed 2D + 3D keys & bad 3D embed width rejected
+    mixed_hdr = {**hdr_3d, "resizer.conv_in.weight": ("F32", (32, 24, 3, 3))}
+    with pytest.raises(ValueError, match="mixes 2D"):
+        h3_up_mod._detect_arch_from_header(mixed_hdr)
+
+    bad_emb_hdr = dict(hdr_3d)
+    bad_emb_hdr["embed.0.weight"] = ("F32", (16, 4))
+    with pytest.raises(ValueError, match="embed.0.weight"):
+        h3_up_mod._detect_arch_from_header(bad_emb_hdr)
+
+    # (5) Low-VRAM adaptive chunk_frames shrinking (minimum 4) & finally CPU offload
+    with monkeypatch.context() as mp:
+        mp.setattr(h3_up_mod, "_query_free_cuda_bytes", lambda _dev: 768 * 1024 * 1024)
+        shrunk = h3_up_mod._resolve_adaptive_chunk_frames(
+            32, run_dev=torch.device("cuda"), is_3d=True, target_hw=(48, 84), channels=512
+        )
+        assert 4 <= shrunk < 32
+
+        mp.setattr(h3_up_mod, "_query_free_cuda_bytes", lambda _dev: 0)
+        floored = h3_up_mod._resolve_adaptive_chunk_frames(
+            32, run_dev=torch.device("cuda"), is_3d=True, target_hw=(48, 84), channels=512
+        )
+        assert floored == 4
+
+        mp.setattr(h3_up_mod, "_query_free_cuda_bytes", lambda _dev: 32 * 1024 * 1024 * 1024)
+        full_budget = h3_up_mod._resolve_adaptive_chunk_frames(
+            32, run_dev=torch.device("cuda"), is_3d=True, target_hw=(48, 84), channels=512
+        )
+        assert full_budget == 32
+
+    # Verify finally CPU offload & CUDA cache clear on 3D model failure path
+    moves: list[str] = []
+    empty_calls: list[int] = []
+
+    class _Fail3DModel:
+        _qf_upscaler_arch = "3d"
+        tier_dim = 0
+
+        def __init__(self) -> None:
+            self.conv_in = SimpleNamespace(in_channels=24, out_channels=512)
+
+        def to(self, *args: Any, **kwargs: Any) -> Any:
+            moves.append(str(kwargs.get("device", args[0] if args else None)))
+            return self
+
+        def __call__(self, *_a: Any, **_kw: Any) -> torch.Tensor:
+            raise RuntimeError("synthetic_3d_oom")
+
+    orig_to = torch.Tensor.to
+
+    def _cpu_intercept_to(self: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
+        dev = kwargs.get("device")
+        if isinstance(dev, torch.device) and dev.type == "cuda":
+            kwargs = dict(kwargs)
+            kwargs["device"] = torch.device("cpu")
+        return orig_to(self, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(h3_up_mod, "_load_cached_upscaler", lambda *_a, **_kw: _Fail3DModel())
+        mp.setattr(h3_up_mod, "_try_empty_cuda_cache", lambda: empty_calls.append(1))
+        mp.setattr(h3_up_mod, "_query_free_cuda_bytes", lambda _dev: 600 * 1024 * 1024)
+        mp.setattr(torch.Tensor, "to", _cpu_intercept_to)
+
+        up_fail = MiniMaxH3NeuralLatentUpscaler(ckpt_3d, device="cuda")
+        with pytest.raises(RuntimeError, match="synthetic_3d_oom"):
+            up_fail(LatentBundle(video_or_image=x4), target_height=128, target_width=128)
+        assert moves == ["cuda", "cpu"]
+        assert len(empty_calls) == 1
+        assert up_fail._last_compute_dtype == torch.float32
+        assert up_fail._last_effective_chunk_frames is not None and up_fail._last_effective_chunk_frames >= 4
+
+    clear_h3_upscaler_cache()

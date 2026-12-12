@@ -46,8 +46,8 @@ def _normalize_img_shapes(img_shapes: Any) -> list[tuple[int, int, int]]:
 
 @register_model(
     arch="qwenimage21",
-    pipeline_classes=("QwenImage21Pipeline", "QwenImageEditPipeline", "QwenImagePipeline"),
-    transformer_classes=("QwenImage21Transformer2DModel", "QwenImageTransformer2DModel"),
+    pipeline_classes=("QwenImage21Pipeline",),
+    transformer_classes=("QwenImage21Transformer2DModel",),
     engine_arch="qwenimage21",
 )
 class QuantFuncQwenImage21Transformer2DModel(QuantFuncBaseTransformer):

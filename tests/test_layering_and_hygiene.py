@@ -28,14 +28,18 @@ _LAYER_RANK: dict[str, int] = {
     "models": 2,
     "accelerate": 3,
     "sampling": 3,
+    "enhance": 3,
     "pipelines": 4,
     "cli": 4,
 }
 
-_MODEL_AGNOSTIC_SUBPKGS: frozenset[str] = frozenset({"core", "sampling", "accelerate"})
+_MODEL_AGNOSTIC_SUBPKGS: frozenset[str] = frozenset({"core", "sampling", "accelerate", "enhance"})
 
 _MODEL_NAME_PATTERN = re.compile(
-    r"(?:krea2|krea_2|qwenimage|qwen_image|qwen3_vl|ltx25|ltx2|minimax_h3|minimax|h3_stage2|moss_?image|moss-image|moss_?img)",
+    r"(?:krea2|krea_2|qwenimage|qwen_image|qwen3_vl|ltx25|ltx2|minimax_h3|minimax|h3_stage2|"
+    r"moss_?image|moss-image|moss_?img|flux2|flux_2|flux-2|flux3|flux_3|flux-3|"
+    r"wan22|wan_22|wan2\.2|ideogram46|ideogram_46|ideogram-4\.6|zimage|z_image|z-image|"
+    r"fibo2|fibo_2|fibo-2)",
     re.IGNORECASE,
 )
 
@@ -55,6 +59,10 @@ _EXPECTED_EXAMPLES: tuple[str, ...] = (
     "minimax_h3_ref2va_two_stage.py",
     "minimax_h3_image_t2i.py",
     "moss_image_t2i.py",
+    "ideogram46_t2i.py",
+    "zimage_t2i.py",
+    "fibo2_t2i.py",
+    "fibo2_edit_turbo.py",
     "custom_multi_stage.py",
     "12_http_fastapi_server.py",
 )
@@ -74,6 +82,8 @@ def _subpkg_of(rel_path: Path) -> str | None:
         return None
     if parts[1] == "cli.py":
         return "cli"
+    if parts[1] == "enhance.py":
+        return "enhance"
     return parts[1]
 
 
@@ -273,7 +283,7 @@ def _extract_top_level_exports(repo_root: Path) -> set[str]:
 
 
 def check_examples_ast_and_exports(repo_root: Path) -> list[str]:
-    """Verify all 11 examples exist, parse cleanly with AST, and reference real SDK exports."""
+    """Verify all 18 examples exist, parse cleanly with AST, and reference real SDK exports."""
     errors: list[str] = []
     examples_dir = repo_root / "examples"
     if not examples_dir.is_dir():
@@ -1398,7 +1408,7 @@ def _check_public_opsec_ip_hygiene_with_policy(
         else:
             skill_text = skill_path.read_text(encoding="utf-8")
             for req in (
-                "0.1.7",
+                "0.1.8",
                 "QuantFunc INT4",
                 "convert-checkpoint",
                 "QF_AUTO_UPDATE=0",
@@ -1610,6 +1620,13 @@ def test_all_11_examples_ast_and_exported_symbols() -> None:
 def test_clean_import_quantfunc_without_optional_deps() -> None:
     script = """
 import sys
+import urllib.request
+
+def _blocked_network(*_args, **_kwargs):
+    raise AssertionError("Unexpected network call during quantfunc import")
+
+urllib.request.urlopen = _blocked_network
+urllib.request.build_opener = _blocked_network
 
 BLOCKED = (
     "diffusers",
@@ -1625,13 +1642,18 @@ BLOCKED = (
     "PIL",
     "numpy",
     "safetensors",
+    "onnxruntime",
+    "cv2",
+    "ultralytics",
 )
 for mod in BLOCKED:
     sys.modules[mod] = None
 
 import quantfunc
+import quantfunc.native.installer
+import quantfunc.native.loader
 
-assert quantfunc.__version__ == "0.1.7"
+assert quantfunc.__version__ == "0.1.8"
 assert quantfunc.SPARSE_PROFILES == ("off", "balanced", "quality", "fast")
 for mod in BLOCKED:
     assert sys.modules.get(mod) is None, f"Optional dependency eagerly imported: {mod}"
@@ -1650,6 +1672,34 @@ sched_s1 = quantfunc.resolve_refs_speedup_schedule(1, is_terminal_stage=False)
 assert (sched_s1.mode, sched_s1.dense_tail_steps) == ("static", 0)
 assert callable(quantfunc.set_load_progress_callback)
 assert callable(quantfunc.has_load_progress_callback_api)
+assert callable(quantfunc.has_native_enhance_api)
+for enh_name in (
+    "FaceDetectConfig",
+    "RegionRefineConfig",
+    "FaceRefineConfig",
+    "RegionTrackBundle",
+    "SdkRefineBackend",
+    "CallbackRefineBackend",
+    "detect_face_tracks",
+    "refine_regions",
+    "solve_progressive_sigmas",
+    "progressive_handoff_av",
+    "clear_detector_cache",
+):
+    assert hasattr(quantfunc, enh_name), f"Missing lazy export: {enh_name}"
+import quantfunc.enhance as _qenh
+for new_enh_sym in (
+    "ShotSegment",
+    "REGION_TRACK_SCHEMA_VERSION_V2",
+    "plan_region_tracks_by_shots",
+    "try_detect_single_face_crops",
+    "DEFAULT_CHUNK_FRAMES",
+    "LOW_VRAM_CHUNK_FRAMES",
+    "DEFAULT_OVERLAP_FRAMES",
+):
+    assert hasattr(_qenh, new_enh_sym), f"Missing quantfunc.enhance export: {new_enh_sym}"
+for mod in BLOCKED:
+    assert sys.modules.get(mod) is None, f"Optional dependency imported by enhance exports: {mod}"
 
 sol = quantfunc.SolConfig(enabled=True, min_sequence_length=4096)
 assert sol.min_sequence_length == 4096
@@ -1835,6 +1885,24 @@ def test_mutation_m6_static_gates(tmp_path: Path) -> None:
     assert any("Model-name leak" in e for e in leak_errs), f"Expected model-name leak, got {leak_errs}"
     runner_path.write_text(orig_runner, encoding="utf-8")
 
+    # (2b) S06: Inject L3->L4 upward import & model-name leak inside quantfunc/enhance.py
+    enhance_path = copy_root / "quantfunc" / "enhance.py"
+    orig_enhance = enhance_path.read_text(encoding="utf-8")
+    enhance_path.write_text(
+        orig_enhance + "\ndef _bad_up():\n    from quantfunc.pipelines import load_flux2_pipeline\n    return load_flux2_pipeline\n",
+        encoding="utf-8",
+    )
+    enh_up_errs = check_layering_dag(copy_root)
+    assert any("Upward import violation" in e and "enhance.py" in e for e in enh_up_errs), (
+        f"Expected L3->L4 upward violation in enhance.py, got {enh_up_errs}"
+    )
+    enhance_path.write_text(orig_enhance + "\n_LEAK = 'minimax_h3'\n", encoding="utf-8")
+    enh_leak_errs = check_layering_dag(copy_root)
+    assert any("Model-name leak" in e and "enhance.py" in e for e in enh_leak_errs), (
+        f"Expected model-name leak in enhance.py, got {enh_leak_errs}"
+    )
+    enhance_path.write_text(orig_enhance, encoding="utf-8")
+
     # (3) Inject synthetic API key literal ("qf_" + "a" * 64)
     secret_file = copy_root / "examples" / "leaked_sample.py"
     secret_file.write_text(f'API_KEY = "{"qf_" + "a" * 64}"\n', encoding="utf-8")
@@ -1915,7 +1983,7 @@ def test_mutation_m6_static_gates(tmp_path: Path) -> None:
 def test_version_and_packaging_metadata_parity() -> None:
     import quantfunc
 
-    assert quantfunc.__version__ == "0.1.7"
+    assert quantfunc.__version__ == "0.1.8"
 
     pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
     if sys.version_info >= (3, 11):
@@ -1923,7 +1991,7 @@ def test_version_and_packaging_metadata_parity() -> None:
 
         meta = tomllib.loads(pyproject_text)
         project = meta["project"]
-        assert project["version"] == "0.1.7"
+        assert project["version"] == "0.1.8"
         assert "Programming Language :: Python :: 3.13" in project["classifiers"]
         opt = project["optional-dependencies"]
         for extra in ("serve", "video", "all"):
@@ -1931,23 +1999,23 @@ def test_version_and_packaging_metadata_parity() -> None:
         assert set(opt["serve"]).issubset(set(opt["all"]))
         assert set(opt["video"]).issubset(set(opt["all"]))
     else:
-        assert 'version = "0.1.7"' in pyproject_text
+        assert 'version = "0.1.8"' in pyproject_text
         assert "Programming Language :: Python :: 3.13" in pyproject_text
         for extra in ("serve =", "video =", "all ="):
             assert extra in pyproject_text
 
     req_text = (REPO_ROOT / "requirements.txt").read_text(encoding="utf-8")
-    assert "0.1.7" in req_text
+    assert "0.1.8" in req_text
     assert "0.1.2" not in req_text
     assert "0.1.03" not in req_text
 
     for doc_name in ("README.md", "README_zh.md"):
         doc_text = (REPO_ROOT / doc_name).read_text(encoding="utf-8")
-        assert "0.1.7" in doc_text
+        assert "0.1.8" in doc_text
         assert "0.1.03" not in doc_text
 
     skill_text = (REPO_ROOT / "skills" / "quantfunc" / "SKILL.md").read_text(encoding="utf-8")
-    assert "0.1.7" in skill_text
+    assert "0.1.8" in skill_text
 
     http_src = (REPO_ROOT / "quantfunc" / "pipelines" / "http_server.py").read_text(encoding="utf-8")
     assert '"0.1.2"' not in http_src
@@ -2063,10 +2131,10 @@ def test_public_opsec_ip_hygiene() -> None:
     errors = check_public_opsec_ip_hygiene(REPO_ROOT)
     assert errors == [], "\n".join(errors)
 
-    # B02: SKILL.md (0.1.7) positive contract preserved
+    # B02: SKILL.md (0.1.8) positive contract preserved
     skill_text = (REPO_ROOT / "skills" / "quantfunc" / "SKILL.md").read_text(encoding="utf-8")
     for tok in (
-        "0.1.7",
+        "0.1.8",
         "QuantFunc INT4",
         "convert-checkpoint",
         "QF_AUTO_UPDATE=0",

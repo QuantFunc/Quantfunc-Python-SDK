@@ -11,7 +11,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from quantfunc.native.handle import CREATE_CONFIG_ALLOWLIST
+from quantfunc.native.handle import CREATE_CONFIG_ALLOWLIST, VALID_KEEP_HOST_BACKUP_POLICIES
 from quantfunc.native.installer import validate_https_url
 
 DEFAULT_TIMESTEP_SCALE: float = 1000.0
@@ -154,7 +154,7 @@ class QualityConfig:
 
 @dataclass
 class EngineConfig:
-    """Create-time engine configuration covering the strict 12-key C-API create allowlist."""
+    """Create-time engine configuration covering the strict 13-key C-API create allowlist."""
 
     model_arch: str = "auto"
     config_path: str | None = None
@@ -168,6 +168,7 @@ class EngineConfig:
     server_url: str | None = None
     api_key: str | None = None
     cache_dir: str | None = None
+    keep_host_backup: str | None = None
     device_id: int = 0
     producer_stream_mode: str = "torch_current"
 
@@ -189,6 +190,16 @@ class EngineConfig:
         if self.glu_fuse is not None and not isinstance(self.glu_fuse, bool):
             raise ValueError(f"glu_fuse must be bool or None, got {self.glu_fuse!r}")
 
+        if self.keep_host_backup is not None:
+            if (
+                not isinstance(self.keep_host_backup, str)
+                or self.keep_host_backup not in VALID_KEEP_HOST_BACKUP_POLICIES
+            ):
+                raise ValueError(
+                    f"keep_host_backup must be one of {sorted(VALID_KEEP_HOST_BACKUP_POLICIES)}, "
+                    f"got {self.keep_host_backup!r}"
+                )
+
         if isinstance(self.device_id, bool) or not isinstance(self.device_id, int) or not 0 <= self.device_id < (1 << 31):
             raise ValueError(f"device_id must be a nonnegative int32, got {self.device_id!r}")
 
@@ -204,7 +215,7 @@ class EngineConfig:
             validate_api_key(self.api_key)
 
     def to_create_dict(self) -> dict[str, Any]:
-        """Serialize strictly to the 12-key C-API create ``config_json`` dictionary."""
+        """Serialize strictly to the 13-key C-API create ``config_json`` dictionary."""
         raw: dict[str, Any] = {
             "model_arch": self.model_arch,
             "attention_backend": self.attention_backend,
@@ -226,6 +237,8 @@ class EngineConfig:
             raw["api_key"] = self.api_key
         if self.cache_dir:
             raw["cache_dir"] = os.fspath(self.cache_dir)
+        if self.keep_host_backup is not None:
+            raw["keep_host_backup"] = self.keep_host_backup
         return {k: v for k, v in raw.items() if k in CREATE_CONFIG_ALLOWLIST}
 
 

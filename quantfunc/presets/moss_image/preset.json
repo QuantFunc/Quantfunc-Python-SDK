@@ -5,7 +5,7 @@
   "vae_scale_factors": [1, 16, 16],
   "spatial_compression": 16,
   "temporal_compression": 1,
-  "default_quality_ratio": 1.0,
+  "default_quality_ratio": 0.85,
   "audio_latent_channels": 0,
   "audio_mel_bins": 0,
   "audio_stereo_channels": 0,

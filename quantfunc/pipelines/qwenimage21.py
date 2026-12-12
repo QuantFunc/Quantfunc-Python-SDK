@@ -8,11 +8,19 @@ from typing import Any
 import torch
 
 from quantfunc.core.cond_select import ConditionSelectConfig
+from quantfunc.enhance import SdkRefineBackend
 from quantfunc.models.qwenimage21 import QuantFuncQwenImage21Transformer2DModel
 from quantfunc.pipelines._common import (
+    _callable_accepts_kwarg,
     apply_loader_cond_select_options,
+    attach_pipeline_face_refine,
     finalize_pipeline_load,
     import_diffusers_class,
+    infer_module_device_dtype,
+    make_2d_serial_refine_backend,
+    normalize_anchor_latent_4d,
+    resolve_pipeline_execution_device,
+    resolve_refine_prompt_context,
 )
 
 _PRE_NORM_PROBE_PATHS: tuple[tuple[str, ...], ...] = (
@@ -132,9 +140,147 @@ def load_qwenimage21_pipeline(
         pipe_kwargs["torch_dtype"] = torch_dtype
     pipe = cls.from_pretrained(model_id_or_path, transformer=transformer, **pipe_kwargs)
 
-    return finalize_pipeline_load(
+    pipe = finalize_pipeline_load(
         pipe,
         attach_hooks=attach_hooks,
         offload=offload_mode,
         scheduler=scheduler,
     )
+    return attach_pipeline_face_refine(
+        pipe,
+        build_qwenimage21_refine_backend,
+        is_video=False,
+        label="QwenImage21Pipeline",
+    )
+
+
+def build_qwenimage21_refine_backend(
+    pipe: Any,
+    *,
+    prompt: Any = None,
+    negative_prompt: Any = None,
+    prompt_embeds: torch.Tensor | None = None,
+    negative_prompt_embeds: torch.Tensor | None = None,
+    encoder_attention_mask: torch.Tensor | None = None,
+    negative_encoder_attention_mask: torch.Tensor | None = None,
+    **extra: Any,
+) -> SdkRefineBackend:
+    """Build a strict ``B=1`` 2D ``SdkRefineBackend`` for Qwen-Image-2.1 (T2I/Edit)."""
+    vae = getattr(pipe, "vae", None)
+    xfm = getattr(pipe, "transformer", None)
+    if vae is None or xfm is None:
+        raise ValueError("Qwen-Image-2.1 refine backend requires pipe.vae and pipe.transformer.")
+
+    resolved_ctx = resolve_refine_prompt_context(
+        pipe,
+        prompt=prompt,
+        negative_prompt=negative_prompt,
+        prompt_embeds=prompt_embeds,
+        negative_prompt_embeds=negative_prompt_embeds,
+        encoder_attention_mask=encoder_attention_mask,
+        negative_encoder_attention_mask=negative_encoder_attention_mask,
+        prompt_attention_mask=extra.get("prompt_attention_mask"),
+        negative_prompt_attention_mask=extra.get("negative_prompt_attention_mask"),
+        attention_mask=extra.get("attention_mask"),
+        negative_attention_mask=extra.get("negative_attention_mask"),
+        do_cfg=bool(extra.get("do_cfg", False)),
+        skip_encode=bool(extra.get("_skip_prompt_encode", False)),
+    )
+    eff_prompt_embeds = resolved_ctx["prompt_embeds"]
+    eff_neg_embeds = resolved_ctx["negative_prompt_embeds"]
+    eff_pos_mask = resolved_ctx["encoder_attention_mask"]
+    eff_neg_mask = resolved_ctx["negative_encoder_attention_mask"]
+
+    dev = resolve_pipeline_execution_device(xfm, prompt_embeds=eff_prompt_embeds)
+    act_dtype = xfm.dtype if getattr(xfm, "dtype", None) in (torch.float16, torch.bfloat16, torch.float32) else torch.bfloat16
+    pos_ctx = eff_prompt_embeds[:1].to(device=dev, dtype=act_dtype) if torch.is_tensor(eff_prompt_embeds) else None
+    neg_ctx = eff_neg_embeds[:1].to(device=dev, dtype=act_dtype) if torch.is_tensor(eff_neg_embeds) else None
+    pos_mask = eff_pos_mask[:1].to(device=dev) if torch.is_tensor(eff_pos_mask) else None
+    neg_mask = eff_neg_mask[:1].to(device=dev) if torch.is_tensor(eff_neg_mask) else None
+
+    vae_cfg = getattr(vae, "config", None)
+    sf = float(getattr(vae_cfg, "scaling_factor", getattr(vae, "scaling_factor", 1.0)) or 1.0)
+    sh = float(getattr(vae_cfg, "shift_factor", getattr(vae, "shift_factor", 0.0)) or 0.0)
+    accepts_ref_latents = _callable_accepts_kwarg(xfm, "ref_latents")
+
+    def _encode(frame_01_bchw: torch.Tensor) -> torch.Tensor:
+        vae_dev, vae_dtype = infer_module_device_dtype(vae)
+        x = frame_01_bchw.float() * 2.0 - 1.0
+        if vae_dev is not None:
+            x = x.to(device=vae_dev)
+        if vae_dtype is not None:
+            x = x.to(dtype=vae_dtype)
+        with torch.no_grad():
+            enc = vae.encode(x)
+            if hasattr(enc, "latent_dist"):
+                lat = enc.latent_dist.mode() if callable(getattr(enc.latent_dist, "mode", None)) else enc.latent_dist.sample()
+            elif hasattr(enc, "latents"):
+                lat = enc.latents
+            elif isinstance(enc, tuple):
+                lat = enc[0]
+            else:
+                lat = enc
+        return ((lat - sh) * sf).to(device=dev, dtype=act_dtype)
+
+    def _predict(
+        x_cur: torch.Tensor,
+        _orig: torch.Tensor,
+        sigma: float,
+        _idx: int,
+        _total: int,
+        cfg: float,
+        *,
+        anchor_latent: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        t_val = torch.tensor([sigma], device=dev, dtype=torch.float32)
+
+        def _call(ctx: torch.Tensor | None, mask: torch.Tensor | None) -> torch.Tensor:
+            kw: dict[str, Any] = {"timestep": t_val, "return_dict": False}
+            if ctx is not None:
+                kw["encoder_hidden_states"] = ctx
+            if mask is not None:
+                kw["encoder_attention_mask"] = mask
+            if accepts_ref_latents:
+                kw["ref_latents"] = normalize_anchor_latent_4d(anchor_latent)
+            try:
+                out = xfm(x_cur, **kw)
+            except TypeError:
+                kw.pop("encoder_attention_mask", None)
+                try:
+                    out = xfm(x_cur, **kw)
+                except TypeError:
+                    kw.pop("ref_latents", None)
+                    out = xfm(x_cur, **kw)
+            if hasattr(out, "sample"):
+                return out.sample
+            return out[0] if isinstance(out, tuple) else out
+
+        if cfg > 1.0 and neg_ctx is not None:
+            pos_v = _call(pos_ctx, pos_mask)
+            neg_v = _call(neg_ctx, neg_mask)
+            return neg_v + cfg * (pos_v - neg_v)
+        return _call(pos_ctx, pos_mask)
+
+    def _decode(lat: torch.Tensor) -> torch.Tensor:
+        vae_dev, vae_dtype = infer_module_device_dtype(vae)
+        z = lat / sf + sh
+        if vae_dev is not None:
+            z = z.to(device=vae_dev)
+        if vae_dtype is not None:
+            z = z.to(dtype=vae_dtype)
+        with torch.no_grad():
+            dec = vae.decode(z)
+            img = dec.sample if hasattr(dec, "sample") else (dec[0] if isinstance(dec, tuple) else dec)
+        return (img.float() * 0.5 + 0.5).clamp(0.0, 1.0)
+
+    return make_2d_serial_refine_backend(
+        spatial_multiple=16,
+        encode_frame=_encode,
+        predict_velocity=_predict,
+        decode_frame=_decode,
+        transformers=(xfm,),
+        spatial_compression=16,
+    )
+
+
+_build_refine_backend = build_qwenimage21_refine_backend

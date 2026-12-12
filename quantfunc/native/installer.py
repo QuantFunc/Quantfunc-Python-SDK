@@ -1,15 +1,19 @@
-"""Secure engine binary installer, auto-updater, cache resolver, and binary toolchain validator.
+"""Secure manual engine binary installer, cache resolver, and binary toolchain validator.
 
 Pure stdlib at import time; lazy ``torch`` import occurs strictly inside CUDA probe helpers.
 Engine binaries are installed exclusively into a user-writable cache directory
-(``~/.cache/quantfunc/engine`` or ``QF_ENGINE_DIR``) and never into ``site-packages``.
+(``~/.cache/quantfunc/engine`` or ``QF_ENGINE_DIR``) via explicit CLI/API calls and never
+automatically downloaded on import or library load.
 """
 
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import ctypes
 import hashlib
+import http.client
+import ipaddress
 import json
 import mmap
 import os
@@ -17,12 +21,16 @@ import platform
 import re
 import secrets
 import shutil
+import socket
+import ssl
 import stat
 import struct
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
+import warnings
 from dataclasses import dataclass
 from typing import Any
 
@@ -41,11 +49,30 @@ _ENV_ENGINE_DIR = "QF_ENGINE_DIR"
 _ENV_SO_OVERRIDE = "QF_NATIVE_SO_PATH"
 _ENV_KERNEL_PLUGIN_DIR = "QF_KERNEL_PLUGIN_DIR"
 _ENV_ENGINE_BASE_URL = "QF_ENGINE_BASE_URL"
+_ENV_ALLOW_PRIVATE_MIRROR = "QF_ALLOW_PRIVATE_MIRROR"
 _ENV_ENGINE_COMPAT_VERSION = "QF_ENGINE_COMPAT_VERSION"
 _ENV_ALLOW_UNVERIFIED_TOOLCHAIN = "QF_NATIVE_ALLOW_UNVERIFIED_TOOLCHAIN"
 _ENV_AUTO_UPDATE = "QF_AUTO_UPDATE"
 
-_DEFAULT_ENGINE_BASE_URL = "https://www.modelscope.cn/models/QuantFunc/Plugin/resolve/master"
+_ENGINE_SOURCES: dict[str, str] = {
+    "modelscope": "https://www.modelscope.cn/models/QuantFunc/Plugin/resolve/master",
+    "github": "https://github.com/QuantFunc/ComfyUI-QuantFunc/releases/download/engine-artifacts",
+}
+_DEFAULT_ENGINE_BASE_URL = _ENGINE_SOURCES["modelscope"]
+_ALLOW_PRIVATE_MIRROR_CTX: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_qf_allow_private_mirror", default=False
+)
+_CLOUD_METADATA_HOSTS: frozenset[str] = frozenset({"metadata.google.internal", "metadata.goog"})
+_CLOUD_METADATA_IPS = frozenset(
+    {
+        ipaddress.ip_address("100.100.100.200"),
+        ipaddress.ip_address("fd00:ec2::254"),
+    }
+)
+_NUMERIC_IPV4_HOST_RE = re.compile(
+    r"^(?:0[xX][0-9a-fA-F]+|0[0-7]+|\d+)(?:\.(?:0[xX][0-9a-fA-F]+|0[0-7]+|\d+)){0,3}$",
+    re.ASCII,
+)
 _ENGINE_PLATFORMS: dict[str, dict[str, Any]] = {
     "linux": {
         "key": "linux",
@@ -76,7 +103,6 @@ _ENGINE_PAIR_RE = re.compile(r"(\d+\.\d+\.\d+)-([a-z][a-z0-9_]{0,31})-cu(\d+)")
 _ENGINE_STALE_RE = re.compile(r"\..+\.stale-\d+-[0-9a-f]+")
 _ENGINE_LOCAL_BUILD_LOCK = ".dev_lib_lock"
 _ENGINE_INSTALL_LOCKFILE = ".engine-install.lock"
-_ENGINE_REINSTALLED = ".reinstalled"
 _ENGINE_VERIFY_SCHEMA_MAX = 1
 _ENGINE_HTTP_TIMEOUT_S = 120
 
@@ -155,7 +181,21 @@ def _allow_unverified_toolchain() -> bool:
 
 
 def _auto_update_enabled() -> bool:
-    return os.environ.get(_ENV_AUTO_UPDATE, "1").strip().lower() not in ("0", "false", "no", "off")
+    """Deprecated compatibility stub: automatic background engine updates are permanently disabled."""
+    return False
+
+
+def _allow_private_mirror_env() -> bool:
+    return os.environ.get(_ENV_ALLOW_PRIVATE_MIRROR, "").strip().lower() in ("1", "true", "yes")
+
+
+@contextlib.contextmanager
+def _private_mirror_scope(enabled: bool):
+    token = _ALLOW_PRIVATE_MIRROR_CTX.set(bool(enabled))
+    try:
+        yield
+    finally:
+        _ALLOW_PRIVATE_MIRROR_CTX.reset(token)
 
 
 def _has_local_build_lock(engine_dir: str | os.PathLike[str] | None = None) -> bool:
@@ -174,12 +214,81 @@ def _engine_local_choice(engine_dir: str | os.PathLike[str] | None = None) -> st
     return None
 
 
-# ── Strict HTTPS URL & redirect validation ───────────────────────────────────
+# ── Strict HTTPS URL, Anti-SSRF, dual-stack & proxy-tunnel validation ────────
 
 
-def validate_https_url(url: str) -> str:
-    """Validate an HTTPS URL strictly: require ``https://`` and hostname; reject userinfo, query, fragment."""
-    if not isinstance(url, str) or not url or url != url.strip() or any(c.isspace() or ord(c) < 32 for c in url):
+def _expand_ip_candidates(
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    out: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [ip_obj]
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj.ipv4_mapped is not None:
+            out.append(ip_obj.ipv4_mapped)
+        if ip_obj.sixtofour is not None:
+            out.append(ip_obj.sixtofour)
+        if ip_obj.teredo is not None:
+            out.extend(ip_obj.teredo)
+    return out
+
+
+def _assert_allowed_ip(
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    *,
+    allow_private_mirror: bool = False,
+) -> None:
+    """Enforce Anti-SSRF IP policy, always blocking cloud metadata/link-local addresses."""
+    for eff in _expand_ip_candidates(ip_obj):
+        if eff in _CLOUD_METADATA_IPS or eff.is_link_local or eff.is_multicast or eff.is_unspecified:
+            raise ValueError(f"Refusing forbidden cloud metadata or non-routable IP address: {ip_obj}")
+        if not allow_private_mirror:
+            if (
+                not eff.is_global
+                or eff.is_private
+                or eff.is_loopback
+                or eff.is_reserved
+            ):
+                raise ValueError(f"Refusing non-public IP address: {ip_obj}")
+        else:
+            if not (eff.is_global or eff.is_private or eff.is_loopback):
+                raise ValueError(f"Refusing reserved/non-routable IP address: {ip_obj}")
+
+
+def _validate_host_string(host: str, *, allow_private_mirror: bool = False) -> None:
+    if not isinstance(host, str) or not host or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in host):
+        raise ValueError(f"Invalid hostname: {host!r}")
+    cleaned = host.rstrip(".").lower()
+    if not cleaned:
+        raise ValueError(f"Invalid hostname: {host!r}")
+    if cleaned in _CLOUD_METADATA_HOSTS or cleaned.endswith(".metadata.google.internal"):
+        raise ValueError(f"Refusing cloud metadata hostname: {host!r}")
+    host_no_zone = cleaned.split("%", 1)[0]
+    try:
+        ip_obj = ipaddress.ip_address(host_no_zone)
+    except ValueError:
+        ip_obj = None
+    if ip_obj is not None:
+        _assert_allowed_ip(ip_obj, allow_private_mirror=allow_private_mirror)
+        return
+    if not allow_private_mirror:
+        if (
+            cleaned == "localhost"
+            or cleaned.endswith(".localhost")
+            or cleaned.endswith(".local")
+            or cleaned.endswith(".internal")
+        ):
+            raise ValueError(f"Refusing local/internal hostname: {host!r}")
+        if _NUMERIC_IPV4_HOST_RE.fullmatch(cleaned):
+            raise ValueError(f"Refusing obfuscated numeric IPv4 hostname: {host!r}")
+
+
+def validate_https_url(url: str, *, allow_private_mirror: bool = False) -> str:
+    """Validate an HTTPS URL strictly: require ``https://`` and safe hostname; reject userinfo, query, fragment."""
+    if (
+        not isinstance(url, str)
+        or not url
+        or url != url.strip()
+        or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url)
+    ):
         raise ValueError(f"Invalid HTTPS URL: {url!r}")
     if "?" in url or "#" in url:
         raise ValueError(f"Refusing URL with query or fragment: {url!r}")
@@ -196,12 +305,13 @@ def validate_https_url(url: str) -> str:
         _ = parts.port
     except ValueError as exc:
         raise ValueError(f"Invalid port in HTTPS URL: {url!r}") from exc
+    _validate_host_string(parts.hostname, allow_private_mirror=allow_private_mirror)
     return url
 
 
-def _validate_redirect_url(url: str) -> str:
-    """Validate an HTTPS redirect hop (allows signed CDN query strings, refuses downgrade/userinfo/fragment)."""
-    if not isinstance(url, str) or not url or any(c.isspace() or ord(c) < 32 for c in url):
+def _validate_redirect_url(url: str, *, allow_private_mirror: bool = False) -> str:
+    """Validate an HTTPS redirect hop (allows signed CDN query strings, refuses downgrade/userinfo/fragment/SSRF)."""
+    if not isinstance(url, str) or not url or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url):
         raise RuntimeError(f"Refusing malformed redirect URL: {url!r}")
     parts = urllib.parse.urlsplit(url)
     if parts.scheme.lower() != "https" or not parts.hostname:
@@ -210,25 +320,162 @@ def _validate_redirect_url(url: str) -> str:
         raise RuntimeError(f"Refusing redirect URL with userinfo: {url}")
     if parts.fragment or "#" in url:
         raise RuntimeError(f"Refusing redirect URL with fragment: {url}")
+    try:
+        _ = parts.port
+        _validate_host_string(parts.hostname, allow_private_mirror=allow_private_mirror)
+    except ValueError as exc:
+        raise RuntimeError(f"Refusing redirect to unsafe engine URL ({exc}): {url}") from exc
     return url
 
 
+def _resolve_and_validate_host_ips(
+    host: str,
+    port: int,
+    *,
+    allow_private_mirror: bool = False,
+) -> list[tuple[Any, Any, Any, str, Any]]:
+    """Resolve ``host`` via DNS and validate EVERY returned IP before allowing any socket connect."""
+    try:
+        _validate_host_string(host, allow_private_mirror=allow_private_mirror)
+    except ValueError as exc:
+        raise RuntimeError(f"Refusing unsafe target host {host!r}: {exc}") from exc
+    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    if not infos:
+        raise RuntimeError(f"DNS lookup returned no addresses for {host!r}")
+    for _af, _st, _pr, _cn, sockaddr in infos:
+        addr_str = str(sockaddr[0]).split("%", 1)[0]
+        try:
+            ip_obj = ipaddress.ip_address(addr_str)
+            _assert_allowed_ip(ip_obj, allow_private_mirror=allow_private_mirror)
+        except ValueError as exc:
+            raise RuntimeError(f"Refusing resolved IP {addr_str!r} for host {host!r}: {exc}") from exc
+    return infos
+
+
+class _SafeHTTPSConnection(http.client.HTTPSConnection):
+    """Anti-SSRF HTTPSConnection with dual-stack fallback and HTTPS_PROXY tunnel target validation."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int | None = None,
+        *,
+        allow_private_mirror: bool = False,
+        context: ssl.SSLContext | None = None,
+        **kwargs: Any,
+    ) -> None:
+        eff_ctx = context if context is not None else ssl.create_default_context()
+        super().__init__(host, port=port, context=eff_ctx, **kwargs)
+        self._allow_private_mirror = bool(allow_private_mirror)
+
+    def connect(self) -> None:
+        if self._tunnel_host:
+            tunnel_host = str(self._tunnel_host)
+            tunnel_port = int(self._tunnel_port or http.client.HTTPS_PORT)
+            try:
+                _validate_host_string(tunnel_host, allow_private_mirror=self._allow_private_mirror)
+            except ValueError as exc:
+                raise RuntimeError(f"Refusing unsafe HTTPS_PROXY tunnel target {tunnel_host!r}: {exc}") from exc
+            try:
+                _resolve_and_validate_host_ips(
+                    tunnel_host,
+                    tunnel_port,
+                    allow_private_mirror=self._allow_private_mirror,
+                )
+            except socket.gaierror:
+                # Enterprise proxies may isolate local DNS while resolving public destinations upstream.
+                pass
+            http.client.HTTPConnection.connect(self)
+            self.sock = self._context.wrap_socket(self.sock, server_hostname=tunnel_host)
+            return
+
+        infos = _resolve_and_validate_host_ips(
+            self.host,
+            int(self.port),
+            allow_private_mirror=self._allow_private_mirror,
+        )
+        last_exc: OSError | None = None
+        sock: socket.socket | None = None
+        for af, socktype, proto, _canon, sa in infos:
+            cand: socket.socket | None = None
+            try:
+                cand = socket.socket(af, socktype, proto)
+                if self.timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                    cand.settimeout(self.timeout)
+                if self.source_address:
+                    cand.bind(self.source_address)
+                cand.connect(sa)
+                sock = cand
+                break
+            except OSError as exc:
+                last_exc = exc
+                if cand is not None:
+                    try:
+                        cand.close()
+                    except OSError:
+                        pass
+        if sock is None:
+            if last_exc is not None:
+                raise last_exc
+            raise OSError(f"Failed to connect to {self.host}:{self.port}")
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        try:
+            self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+        except BaseException:
+            try:
+                sock.close()
+            except OSError:
+                pass
+            raise
+
+
+class _SafeHTTPSHandler(urllib.request.HTTPSHandler):
+    """urllib HTTPSHandler backed by ``_SafeHTTPSConnection``."""
+
+    def __init__(
+        self,
+        *,
+        allow_private_mirror: bool = False,
+        context: ssl.SSLContext | None = None,
+    ) -> None:
+        eff_ctx = context if context is not None else ssl.create_default_context()
+        super().__init__(context=eff_ctx)
+        self._allow_private_mirror = bool(allow_private_mirror)
+
+    def https_open(self, req: urllib.request.Request):
+        allow_priv = self._allow_private_mirror
+
+        def _factory(host: str, **kw: Any) -> _SafeHTTPSConnection:
+            return _SafeHTTPSConnection(host, allow_private_mirror=allow_priv, **kw)
+
+        return self.do_open(_factory, req, context=self._context)
+
+
 class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Refuse any redirect hop that downgrades from HTTPS or carries credentials."""
+    """Refuse any redirect hop that downgrades from HTTPS, carries credentials, or hits unsafe targets."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         resolved = urllib.parse.urljoin(req.full_url, newurl)
-        _validate_redirect_url(resolved)
+        _validate_redirect_url(resolved, allow_private_mirror=_ALLOW_PRIVATE_MIRROR_CTX.get())
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def _engine_http_open(url: str):
-    validate_https_url(url)
-    opener = urllib.request.build_opener(_HttpsOnlyRedirectHandler)
+    allow_private = _ALLOW_PRIVATE_MIRROR_CTX.get()
+    validate_https_url(url, allow_private_mirror=allow_private)
+    handlers: list[Any] = []
+    if allow_private:
+        handlers.append(urllib.request.ProxyHandler({}))
+    handlers.append(_SafeHTTPSHandler(allow_private_mirror=allow_private))
+    handlers.append(_HttpsOnlyRedirectHandler)
+    opener = urllib.request.build_opener(*handlers)
     resp = opener.open(url, timeout=_ENGINE_HTTP_TIMEOUT_S)
     final_url = resp.geturl()
     try:
-        _validate_redirect_url(final_url)
+        _validate_redirect_url(final_url, allow_private_mirror=allow_private)
     except BaseException:
         resp.close()
         raise
@@ -373,38 +620,166 @@ def _gpu_sm(device_idx: int = 0) -> int | None:
         return None
 
 
-def engine_choice(device_idx: int = 0) -> tuple[int, int]:
-    """Return ``(cuda_major, sm)`` for this machine or raise ``EngineNotInstallable``."""
+def _validate_device_idx(device_idx: int | None) -> int:
+    if device_idx is None:
+        return _ENGINE_DEVICE
+    if isinstance(device_idx, bool) or not isinstance(device_idx, int) or device_idx < 0:
+        raise ValueError(f"device_idx must be a non-negative integer, got {device_idx!r}")
+    return int(device_idx)
+
+
+def _normalize_cuda_major(value: int | str) -> int:
+    """Normalize CUDA version specifications (e.g. 12, 13, 'cu128', '12.9', 'cu130') to major int."""
+    if isinstance(value, bool):
+        raise ValueError(f"Invalid CUDA version: {value!r}")
+    if isinstance(value, int):
+        major = value if value < 100 else value // 10
+    elif isinstance(value, str):
+        raw = value.strip().lower()
+        if raw.startswith("cu"):
+            raw = raw[2:]
+        if not raw:
+            raise ValueError(f"Invalid CUDA version: {value!r}")
+        if "." in raw:
+            head, tail = raw.split(".", 1)
+            if not head.isdigit() or not tail or not tail.isdigit():
+                raise ValueError(f"Invalid CUDA version: {value!r}")
+            major = int(head)
+        elif raw.isdigit():
+            num = int(raw)
+            major = num if num < 100 else num // 10
+        else:
+            raise ValueError(f"Invalid CUDA version: {value!r}")
+    else:
+        raise ValueError(f"Invalid CUDA version: {value!r}")
     plat = _engine_platform()
-    if plat is None:
+    hosts = plat["hosts"] if plat is not None else {12: "", 13: ""}
+    if major not in hosts:
         raise EngineNotInstallable(
-            f"QuantFunc engines are published for Linux and Windows only (current platform: {platform.system()})"
+            f"No QuantFunc engine is published for CUDA {major}; published: CUDA {sorted(hosts)}"
         )
-    torch_major, driver_major = _torch_cuda_major(), _driver_cuda_major()
-    if torch_major is None:
-        raise EngineNotInstallable(
-            "PyTorch reports no CUDA version (CPU-only PyTorch?); the QuantFunc engine requires a CUDA build of PyTorch"
-        )
-    hosts = plat["hosts"]
-    if torch_major not in hosts:
-        raise EngineNotInstallable(
-            f"No QuantFunc engine is published for CUDA {torch_major} "
-            f"(torch CUDA {torch_major}, driver CUDA {driver_major}); published: CUDA {sorted(hosts)}"
-        )
-    if driver_major is not None and driver_major < torch_major:
-        raise EngineNotInstallable(
-            f"NVIDIA driver supports up to CUDA {driver_major}, but torch uses CUDA {torch_major}: update the driver"
-        )
-    sm = _gpu_sm(device_idx)
-    if sm is None:
-        raise EngineNotInstallable("No CUDA GPU is visible to PyTorch; no engine was installed")
+    return int(major)
+
+
+def _normalize_sm(value: int | str) -> int:
+    """Normalize SM architecture specs (e.g. 89, 'sm89', 'sm_120a', '8.9', '12.0') to integer code."""
+    if isinstance(value, bool):
+        raise ValueError(f"Invalid SM architecture: {value!r}")
+    if isinstance(value, int):
+        sm = value
+    elif isinstance(value, str):
+        raw = value.strip().lower()
+        if raw.startswith("sm_"):
+            raw = raw[3:]
+        elif raw.startswith("sm"):
+            raw = raw[2:]
+        if raw.endswith("a") and raw[:-1].isdigit():
+            raw = raw[:-1]
+        if "." in raw:
+            parts = raw.split(".", 1)
+            if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit() or len(parts[1]) != 1:
+                raise ValueError(f"Invalid SM architecture: {value!r}")
+            sm = int(parts[0]) * 10 + int(parts[1])
+        elif raw.isdigit():
+            sm = int(raw)
+        else:
+            raise ValueError(f"Invalid SM architecture: {value!r}")
+    else:
+        raise ValueError(f"Invalid SM architecture: {value!r}")
     if sm not in _CONSUMER_SMS:
         supported = ", ".join(f"{s // 10}.{s % 10}" for s in _CONSUMER_SMS)
         raise EngineNotInstallable(
             f"No QuantFunc PC Engine is published for GPU architecture SM {sm // 10}.{sm % 10}; "
             f"supported consumer GPUs: SM {supported}"
         )
-    return torch_major, sm
+    return int(sm)
+
+
+def _validate_explicit_version(version: str | None) -> str | None:
+    if version is None:
+        return None
+    if not isinstance(version, str) or not _ENGINE_VERSION_RE.fullmatch(version.strip()):
+        raise ValueError(f"Malformed engine version {version!r}; expected X.Y.Z")
+    return version.strip()
+
+
+def _resolve_engine_sources(
+    *,
+    source: str = "auto",
+    base_url: str | None = None,
+    allow_private_mirror: bool = False,
+) -> list[tuple[str, str, bool]]:
+    """Resolve ordered ``[(source_name, base_url, eff_allow_private), ...]`` with strict validation."""
+    raw_base = (base_url if base_url is not None else os.environ.get(_ENV_ENGINE_BASE_URL, "")).strip()
+    if raw_base:
+        eff_private = bool(allow_private_mirror or _allow_private_mirror_env())
+        cleaned = validate_https_url(raw_base, allow_private_mirror=eff_private).rstrip("/")
+        return [("custom", cleaned, eff_private)]
+    if not isinstance(source, str) or not source.strip():
+        raise ValueError(f"Invalid engine source: {source!r}")
+    src = source.strip().lower()
+    if src == "auto":
+        return [
+            ("modelscope", _ENGINE_SOURCES["modelscope"], False),
+            ("github", _ENGINE_SOURCES["github"], False),
+        ]
+    if src in _ENGINE_SOURCES:
+        return [(src, _ENGINE_SOURCES[src], False)]
+    raise ValueError(f"Unsupported engine source {source!r}; expected one of ('auto', 'modelscope', 'github')")
+
+
+def engine_choice(
+    device_idx: int = 0,
+    *,
+    cuda_major: int | str | None = None,
+    sm: int | str | None = None,
+) -> tuple[int, int]:
+    """Return ``(cuda_major, sm)`` for this machine or explicit overrides, or raise ``EngineNotInstallable``."""
+    eff_dev = _validate_device_idx(device_idx)
+    plat = _engine_platform()
+    if plat is None:
+        raise EngineNotInstallable(
+            f"QuantFunc engines are published for Linux and Windows only (current platform: {platform.system()})"
+        )
+    if platform.machine() not in plat["arches"]:
+        raise EngineNotInstallable(
+            f"QuantFunc engines are published for {'/'.join(plat['arches'])} only, "
+            f"and this machine is {platform.machine() or 'unknown'}"
+        )
+    hosts = plat["hosts"]
+    if cuda_major is not None:
+        eff_major = _normalize_cuda_major(cuda_major)
+    else:
+        torch_major, driver_major = _torch_cuda_major(), _driver_cuda_major()
+        if torch_major is None:
+            raise EngineNotInstallable(
+                "PyTorch reports no CUDA version (CPU-only PyTorch?); the QuantFunc engine requires a CUDA build of PyTorch"
+            )
+        if torch_major not in hosts:
+            raise EngineNotInstallable(
+                f"No QuantFunc engine is published for CUDA {torch_major} "
+                f"(torch CUDA {torch_major}, driver CUDA {driver_major}); published: CUDA {sorted(hosts)}"
+            )
+        if driver_major is not None and driver_major < torch_major:
+            raise EngineNotInstallable(
+                f"NVIDIA driver supports up to CUDA {driver_major}, but torch uses CUDA {torch_major}: update the driver"
+            )
+        eff_major = torch_major
+
+    if sm is not None:
+        eff_sm = _normalize_sm(sm)
+    else:
+        det_sm = _gpu_sm(eff_dev)
+        if det_sm is None:
+            raise EngineNotInstallable("No CUDA GPU is visible to PyTorch; no engine was installed")
+        if det_sm not in _CONSUMER_SMS:
+            supported = ", ".join(f"{s // 10}.{s % 10}" for s in _CONSUMER_SMS)
+            raise EngineNotInstallable(
+                f"No QuantFunc PC Engine is published for GPU architecture SM {det_sm // 10}.{det_sm % 10}; "
+                f"supported consumer GPUs: SM {supported}"
+            )
+        eff_sm = det_sm
+    return eff_major, eff_sm
 
 
 # ── Pure-stdlib ELF / PE readers & zero-CUDA-host toolchain guard ────────────
@@ -721,10 +1096,14 @@ def _markers(engine_dir: str | os.PathLike[str] | None = None) -> list[tuple[str
 def _installed_pair(
     device_id: int | None = None,
     engine_dir: str | os.PathLike[str] | None = None,
+    *,
+    cuda_major: int | str | None = None,
+    sm: int | str | None = None,
 ) -> tuple[str | None, dict[str, Any] | None]:
-    dev = _ENGINE_DEVICE if device_id is None else int(device_id)
-    major, sm = _torch_cuda_major(), _gpu_sm(dev)
-    mine = [(p, m) for p, m in _markers(engine_dir) if m["cuda"] == major and sm in m["sms"]]
+    dev = _validate_device_idx(device_id)
+    major = _normalize_cuda_major(cuda_major) if cuda_major is not None else _torch_cuda_major()
+    eff_sm = _normalize_sm(sm) if sm is not None else _gpu_sm(dev)
+    mine = [(p, m) for p, m in _markers(engine_dir) if m["cuda"] == major and eff_sm in m["sms"]]
     return max(mine, key=lambda pm: _version_key(pm[1]["version"])) if mine else (None, None)
 
 
@@ -939,42 +1318,67 @@ def _install_lock(path: str):
             yield
 
 
-def _resolve_base_url(base_url: str | None = None) -> str:
-    raw = (base_url if base_url is not None else os.environ.get(_ENV_ENGINE_BASE_URL, "")).strip()
-    url = raw or _DEFAULT_ENGINE_BASE_URL
-    return validate_https_url(url).rstrip("/")
+def _validate_release_version(
+    versions: dict[str, Any] | None,
+    target_version: str,
+    compat_version: str,
+    major: int,
+) -> str:
+    if not isinstance(versions, dict) or target_version not in versions:
+        raise EngineNotInstallable(
+            f"Requested engine version {target_version} is not published for this platform"
+        )
+    info_entry = versions[target_version]
+    if not isinstance(info_entry, dict) or not info_entry.get("kernel_so"):
+        raise EngineNotInstallable(
+            f"Requested engine version {target_version} has no per-SM kernel layout"
+        )
+    suffix = "-12" if major == 12 else ""
+    req = info_entry.get(
+        "sdk" + suffix,
+        info_entry.get("sdk", info_entry.get("comfy" + suffix, info_entry.get("comfy"))),
+    )
+    if not isinstance(req, str) or not _ENGINE_VERSION_RE.fullmatch(req):
+        raise EngineNotInstallable(
+            f"Requested engine version {target_version} has invalid compatibility metadata"
+        )
+    if _version_key(req) > _version_key(compat_version):
+        raise EngineNotInstallable(
+            f"Requested engine version {target_version} requires compatibility version {req} "
+            f"(current: {compat_version})"
+        )
+    return target_version
 
 
-def check_engine_update(
-    device_idx: int = 0,
-    engine_dir: str | os.PathLike[str] | None = None,
+def _resolve_base_url(
     base_url: str | None = None,
-) -> UpdateInfo:
-    """Read-only check for newer or drifted engine releases without modifying disk state."""
-    why = _engine_local_choice(engine_dir)
-    if why:
-        return UpdateInfo(
-            installed_version=None,
-            latest_version=None,
-            update_available=False,
-            detail=why,
-        )
-    resolved_base = _resolve_base_url(base_url)
-    plat = _engine_platform()
-    if plat is None:
-        return UpdateInfo(
-            installed_version=None,
-            latest_version=None,
-            update_available=False,
-            detail=f"Unsupported platform {platform.system()}",
-        )
-    major, sm = engine_choice(device_idx)
-    _, installed = _installed_pair(device_id=device_idx, engine_dir=engine_dir)
-    installed_ver = installed["version"] if installed else None
+    *,
+    allow_private_mirror: bool = False,
+) -> str:
+    raw = (base_url if base_url is not None else os.environ.get(_ENV_ENGINE_BASE_URL, "")).strip()
+    if raw:
+        eff_private = bool(allow_private_mirror or _allow_private_mirror_env())
+        return validate_https_url(raw, allow_private_mirror=eff_private).rstrip("/")
+    return validate_https_url(_DEFAULT_ENGINE_BASE_URL, allow_private_mirror=False).rstrip("/")
 
+
+def _check_engine_update_from_source(
+    *,
+    base_url: str,
+    plat: dict[str, Any],
+    major: int,
+    sm: int,
+    installed: dict[str, Any] | None,
+    installed_ver: str | None,
+    target_version: str | None,
+    engine_dir: str | os.PathLike[str] | None,
+) -> UpdateInfo:
     compat_version = _engine_compat_version()
-    versions = json.loads(_engine_http_get(f"{resolved_base}/version.json")).get(plat["key"])
-    latest = _engine_pick_version(versions, compat_version, major)
+    versions = json.loads(_engine_http_get(f"{base_url}/version.json")).get(plat["key"])
+    if target_version is not None:
+        latest = _validate_release_version(versions, target_version, compat_version, major)
+    else:
+        latest = _engine_pick_version(versions, compat_version, major)
     if latest is None:
         return UpdateInfo(
             installed_version=installed_ver,
@@ -983,7 +1387,7 @@ def check_engine_update(
             cuda_major=major,
             detail=f"No published release compatible with {compat_version} (CUDA {major})",
         )
-    manifest = json.loads(_engine_http_get(f"{resolved_base}/{latest}/verify.json"))
+    manifest = json.loads(_engine_http_get(f"{base_url}/{latest}/verify.json"))
     if not (
         isinstance(manifest, dict)
         and isinstance(manifest.get("schema"), int)
@@ -992,7 +1396,7 @@ def check_engine_update(
     ):
         raise RuntimeError(f"Release {latest} verify.json is not a recognized manifest")
     hashes = manifest[plat["key"]]
-    sets = _engine_sets(latest, hashes, resolved_base)
+    sets = _engine_sets(latest, hashes, base_url)
     gpu_set = next((k for k, sms in sets.items() if sm in sms), None)
     if gpu_set is None:
         return UpdateInfo(
@@ -1045,18 +1449,35 @@ def check_engine_update(
     )
 
 
-def install_engine(
-    device_idx: int | None = None,
-    force: bool = False,
+def check_engine_update(
+    device_idx: int = 0,
     engine_dir: str | os.PathLike[str] | None = None,
     base_url: str | None = None,
-) -> dict[str, Any] | None:
-    """Download, verify (HTTPS + SHA-256 + binary toolchain + pair-id), and atomically install the engine pair."""
+    *,
+    source: str = "auto",
+    allow_private_mirror: bool = False,
+    version: str | None = None,
+    cuda_major: int | str | None = None,
+    sm: int | str | None = None,
+) -> UpdateInfo:
+    """Read-only check for newer or drifted engine releases without modifying disk state."""
+    eff_dev = _validate_device_idx(device_idx)
+    target_version = _validate_explicit_version(version)
+    eff_cuda = _normalize_cuda_major(cuda_major) if cuda_major is not None else None
+    eff_sm = _normalize_sm(sm) if sm is not None else None
     why = _engine_local_choice(engine_dir)
     if why:
-        _engine_status("local", why)
-        return None
-    resolved_base = _resolve_base_url(base_url)
+        return UpdateInfo(
+            installed_version=None,
+            latest_version=None,
+            update_available=False,
+            detail=why,
+        )
+    sources = _resolve_engine_sources(
+        source=source,
+        base_url=base_url,
+        allow_private_mirror=allow_private_mirror,
+    )
     plat = _engine_platform()
     if plat is None:
         raise EngineNotInstallable(
@@ -1067,6 +1488,79 @@ def install_engine(
             f"QuantFunc engines are published for {'/'.join(plat['arches'])} only, "
             f"and this machine is {platform.machine() or 'unknown'}"
         )
+    major, chosen_sm = engine_choice(eff_dev, cuda_major=eff_cuda, sm=eff_sm)
+    _, installed = _installed_pair(
+        device_id=eff_dev,
+        engine_dir=engine_dir,
+        cuda_major=major,
+        sm=chosen_sm,
+    )
+    installed_ver = installed["version"] if installed else None
+
+    last_net_exc: Exception | None = None
+    for idx, (_src_name, src_url, eff_priv) in enumerate(sources):
+        try:
+            with _private_mirror_scope(eff_priv):
+                return _check_engine_update_from_source(
+                    base_url=src_url,
+                    plat=plat,
+                    major=major,
+                    sm=chosen_sm,
+                    installed=installed,
+                    installed_ver=installed_ver,
+                    target_version=target_version,
+                    engine_dir=engine_dir,
+                )
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+            if isinstance(exc, PermissionError):
+                raise
+            last_net_exc = exc
+            if idx + 1 < len(sources):
+                continue
+            raise
+    assert last_net_exc is not None  # pragma: no cover
+    raise last_net_exc
+
+
+def install_engine(
+    device_idx: int | None = None,
+    force: bool = False,
+    engine_dir: str | os.PathLike[str] | None = None,
+    base_url: str | None = None,
+    *,
+    source: str = "auto",
+    allow_private_mirror: bool = False,
+    version: str | None = None,
+    cuda_major: int | str | None = None,
+    sm: int | str | None = None,
+) -> dict[str, Any] | None:
+    """Download, verify (HTTPS + Anti-SSRF + SHA-256 + binary toolchain + pair-id), and atomically install the engine pair."""
+    # Strict preflight validation BEFORE touching the filesystem (zero dir/lock creation on invalid args).
+    eff_dev = _validate_device_idx(device_idx)
+    target_version = _validate_explicit_version(version)
+    eff_cuda = _normalize_cuda_major(cuda_major) if cuda_major is not None else None
+    eff_sm = _normalize_sm(sm) if sm is not None else None
+    sources = _resolve_engine_sources(
+        source=source,
+        base_url=base_url,
+        allow_private_mirror=allow_private_mirror,
+    )
+    plat = _engine_platform()
+    if plat is None:
+        raise EngineNotInstallable(
+            f"QuantFunc engines are published for Linux and Windows only (current platform: {platform.system()})"
+        )
+    if platform.machine() not in plat["arches"]:
+        raise EngineNotInstallable(
+            f"QuantFunc engines are published for {'/'.join(plat['arches'])} only, "
+            f"and this machine is {platform.machine() or 'unknown'}"
+        )
+    why = _engine_local_choice(engine_dir)
+    if why:
+        _engine_status("local", why)
+        return None
+    major, chosen_sm = engine_choice(eff_dev, cuda_major=eff_cuda, sm=eff_sm)
+
     root_dir = default_engine_dir(engine_dir)
     _refuse_symlink_dir(root_dir, "engine cache root")
     bin_dir = _engine_bin_dir(engine_dir)
@@ -1074,13 +1568,29 @@ def install_engine(
     os.makedirs(bin_dir, exist_ok=True)
     _harden_posix_mode(bin_dir, 0o755)
     with _install_lock(os.path.join(bin_dir, _ENGINE_INSTALL_LOCKFILE)):
-        return _install_pair(
-            bin_dir,
-            _ENGINE_DEVICE if device_idx is None else int(device_idx),
-            force=bool(force),
-            engine_dir=engine_dir,
-            base_url=resolved_base,
-        )
+        last_net_exc: Exception | None = None
+        for idx, (_src_name, src_url, eff_priv) in enumerate(sources):
+            try:
+                with _private_mirror_scope(eff_priv):
+                    return _install_pair(
+                        bin_dir,
+                        eff_dev,
+                        force=bool(force),
+                        engine_dir=engine_dir,
+                        base_url=src_url,
+                        version=target_version,
+                        cuda_major=major,
+                        sm=chosen_sm,
+                    )
+            except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+                if isinstance(exc, PermissionError):
+                    raise
+                last_net_exc = exc
+                if idx + 1 < len(sources):
+                    continue
+                raise
+        assert last_net_exc is not None  # pragma: no cover
+        raise last_net_exc
 
 
 def _install_pair(
@@ -1090,18 +1600,28 @@ def _install_pair(
     force: bool,
     engine_dir: str | os.PathLike[str] | None,
     base_url: str,
+    version: str | None = None,
+    cuda_major: int | None = None,
+    sm: int | None = None,
 ) -> dict[str, Any]:
     _engine_status("checking")
-    major, sm = engine_choice(device_idx)
+    if cuda_major is not None and sm is not None:
+        major, chosen_sm = int(cuda_major), int(sm)
+    else:
+        major, chosen_sm = engine_choice(device_idx, cuda_major=cuda_major, sm=sm)
     compat_version = _engine_compat_version()
     plat = _engine_platform()
     assert plat is not None
     versions = json.loads(_engine_http_get(f"{base_url}/version.json")).get(plat["key"])
-    version = _engine_pick_version(versions, compat_version, major)
-    if version is None:
+    if version is not None:
+        resolved_version = _validate_release_version(versions, version, compat_version, major)
+    else:
+        resolved_version = _engine_pick_version(versions, compat_version, major)
+    if resolved_version is None:
         raise EngineNotInstallable(
             f"No published QuantFunc engine with per-SM layout is compatible with {compat_version} (CUDA {major})"
         )
+    version = resolved_version
     manifest = json.loads(_engine_http_get(f"{base_url}/{version}/verify.json"))
     if not (
         isinstance(manifest, dict)
@@ -1112,11 +1632,11 @@ def _install_pair(
         raise RuntimeError(f"Release {version} verify.json is not a recognized manifest")
     hashes = manifest[plat["key"]]
     sets = _engine_sets(version, hashes, base_url)
-    gpu_set = next((k for k, sms in sets.items() if sm in sms), None)
+    gpu_set = next((k for k, sms in sets.items() if chosen_sm in sms), None)
     if gpu_set is None:
         published = ", ".join(f"{s // 10}.{s % 10}" for s in sorted({s for v in sets.values() for s in v}))
         raise EngineNotInstallable(
-            f"No QuantFunc engine is published for SM {sm // 10}.{sm % 10}; "
+            f"No QuantFunc engine is published for SM {chosen_sm // 10}.{chosen_sm % 10}; "
             f"release {version} publishes SM {published}"
         )
     host = plat["hosts"][major]
@@ -1139,7 +1659,7 @@ def _install_pair(
                 return have
         known_bad, have = version, None
 
-    kernel = _resolve_kernel_for_set(version, gpu_set, sm, major, hashes) if plat["kernel"] else None
+    kernel = _resolve_kernel_for_set(version, gpu_set, chosen_sm, major, hashes) if plat["kernel"] else None
     pair = os.path.join(bin_dir, f"{version}-{gpu_set}-cu{major}")
     _refuse_symlink_dir(pair, "engine pair")
     os.makedirs(pair, exist_ok=True)
@@ -1215,7 +1735,13 @@ def _install_pair(
                 if _BIN_SUBDIR != "windows" or not os.path.exists(dst):
                     raise
                 stale = os.path.join(pair, f".{n}.stale-{os.getpid()}-{secrets.token_hex(4)}")
-                os.rename(dst, stale)
+                try:
+                    os.rename(dst, stale)
+                except PermissionError as rename_exc:
+                    raise PermissionError(
+                        f"Cannot replace locked Windows engine binary {dst}: "
+                        "close all running Python/QuantFunc processes and re-run `quantfunc update --engine-only`."
+                    ) from rename_exc
                 stales[n] = stale
                 replaced.append(n)
                 os.replace(part_path, dst)
@@ -1286,7 +1812,7 @@ def _cleanup_stale(pair_dir: str) -> None:
                 pass
 
 
-# ── Self-healing on load failure & background daemon auto-updater ────────────
+# ── Deprecated background installer shims & offline load diagnostics ─────────
 
 
 def start_engine_install(
@@ -1294,22 +1820,15 @@ def start_engine_install(
     engine_dir: str | os.PathLike[str] | None = None,
     base_url: str | None = None,
 ) -> threading.Thread:
-    """Run ``install_engine`` in a background daemon thread with offline-tolerant status updates."""
-    global _ENGINE_DEVICE
-    if device_idx is not None:
-        _ENGINE_DEVICE = int(device_idx)
-    eff_dev = _ENGINE_DEVICE if device_idx is None else int(device_idx)
-
-    def _run() -> None:
-        try:
-            install_engine(device_idx=eff_dev, engine_dir=engine_dir, base_url=base_url)
-        except EngineNotInstallable as exc:
-            _engine_status("unavailable", str(exc))
-        except Exception as exc:  # noqa: BLE001
-            kept = _installed_pair(device_id=eff_dev, engine_dir=engine_dir)[1]
-            _engine_status("offline" if kept else "failed", f"{type(exc).__name__}: {exc}")
-
-    t = threading.Thread(target=_run, name="qf-engine-install", daemon=True)
+    """Deprecated no-op compatibility shim; automatic background downloads are permanently disabled."""
+    _ = (device_idx, engine_dir, base_url)
+    warnings.warn(
+        "quantfunc.start_engine_install() is deprecated and performs no network download; "
+        "run `quantfunc update` or call `quantfunc.install_engine()` explicitly.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    t = threading.Thread(target=lambda: None, name="qf-engine-install-noop", daemon=True)
     t.start()
     return t
 
@@ -1319,29 +1838,28 @@ def _engine_load_failed(
     err: BaseException,
     *,
     engine_dir: str | os.PathLike[str] | None = None,
-    trigger_reinstall: bool = True,
+    trigger_reinstall: bool = False,
 ) -> str:
-    """Record one-shot ``.reinstalled`` sentinel on CDLL failure and trigger a single background reinstall."""
-    detail = str(err)[:400]
-    mpath, m = _marker_of(so_path, engine_dir=engine_dir)
-    if not m or not mpath:
-        return f"the engine library failed to load: {detail}"
-    flag = os.path.join(os.path.dirname(mpath), _pair_dir(m), _ENGINE_REINSTALLED)
-    if os.path.exists(flag):
-        return (
-            f"the engine library {m['version']} failed to load again after one re-download: {detail}. "
-            "It will not be re-downloaded again for this release: check the NVIDIA driver and GPU."
-        )
-    _engine_write_file(flag, m["version"].encode("utf-8"))
-    try:
-        os.remove(mpath)
-    except OSError:
-        pass
+    """Format an offline fail-closed diagnostic on CDLL failure without deleting markers or downloading."""
     if trigger_reinstall:
-        start_engine_install(engine_dir=engine_dir)
+        warnings.warn(
+            "trigger_reinstall=True is deprecated and ignored; "
+            "run `quantfunc update --force` to reinstall the native engine.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+    detail = str(err)[:400]
+    _mpath, m = _marker_of(so_path, engine_dir=engine_dir)
+    _engine_status("failed", detail)
+    if not m:
+        return (
+            f"the engine library failed to load: {detail}. "
+            "Run `quantfunc update --force` to reinstall the native engine."
+        )
     return (
         f"the engine library {m['version']} failed to load: {detail}. "
-        "It is being re-downloaded once; retry after installation finishes."
+        "Automatic re-download is disabled; run `quantfunc update --force` "
+        "(or `quantfunc install-engine --force`) after checking your NVIDIA driver and GPU."
     )
 
 
@@ -1350,13 +1868,8 @@ def _engine_load_ok(
     *,
     engine_dir: str | os.PathLike[str] | None = None,
 ) -> None:
-    """Clear the one-shot ``.reinstalled`` sentinel once the engine loads cleanly."""
-    mpath, m = _marker_of(so_path, engine_dir=engine_dir)
-    if m and mpath:
-        try:
-            os.remove(os.path.join(os.path.dirname(mpath), _pair_dir(m), _ENGINE_REINSTALLED))
-        except OSError:
-            pass
+    """Compatibility no-op retained after removing legacy automatic reinstall sentinels."""
+    _ = (so_path, engine_dir)
 
 
 # ── Resolution & toolchain compatibility check ───────────────────────────────
@@ -1412,9 +1925,16 @@ def resolve_so_path(
     device_id: int | None = None,
     engine_dir: str | os.PathLike[str] | None = None,
     *,
-    trigger_self_heal: bool = True,
+    trigger_self_heal: bool = False,
 ) -> str:
-    """Resolve the verified engine host library path; self-heals tampered cache markers and fails closed."""
+    """Resolve the verified engine host library path offline; removes corrupt markers and fails closed."""
+    if trigger_self_heal:
+        warnings.warn(
+            "resolve_so_path(trigger_self_heal=True) is deprecated and performs no network download; "
+            "run `quantfunc update` or `quantfunc install-engine` explicitly.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
     override = os.environ.get(_ENV_SO_OVERRIDE, "").strip()
     if override:
         if not os.path.isfile(override):
@@ -1434,8 +1954,8 @@ def resolve_so_path(
                 if os.path.isfile(cand):
                     return os.path.realpath(cand)
         raise RuntimeError(
-            f"quantfunc: no engine library found in {bin_dir}; run `quantfunc install-engine` "
-            f"or set {_ENV_SO_OVERRIDE}=<abs path>"
+            f"quantfunc: no engine library found in {bin_dir}; run `quantfunc update` "
+            f"(or `quantfunc install-engine`) or set {_ENV_SO_OVERRIDE}=<abs path>"
         )
     mpath, m = _installed_pair(device_id=device_id, engine_dir=engine_dir)
     if m and mpath:
@@ -1451,18 +1971,18 @@ def resolve_so_path(
             os.remove(mpath)
         except OSError:
             pass
-        if trigger_self_heal:
-            start_engine_install(device_idx=device_id, engine_dir=engine_dir)
+        _engine_status("offline_corrupt", f"engine {m['version']} failed SHA-256 verification on disk")
         raise RuntimeError(
             f"quantfunc: installed engine {m['version']} failed SHA-256 verification on disk "
-            "(marker removed; self-healing re-download triggered)"
+            "(corrupt marker removed); run `quantfunc update --force` (or `quantfunc install-engine --force`)."
         )
     state, detail = engine_install_status()
     if state in ("checking", "downloading"):
         raise RuntimeError(f"quantfunc: engine library is still downloading ({detail}); retry once complete")
     raise RuntimeError(
         f"quantfunc: no QuantFunc engine is installed in {bin_dir} "
-        f"({state}: {detail or 'run `quantfunc install-engine`'})."
+        f"({state}{f': {detail}' if detail else ''}); "
+        f"run `quantfunc update` (or `quantfunc install-engine`) or set {_ENV_SO_OVERRIDE}=<abs path>."
     )
 
 

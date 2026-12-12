@@ -1,0 +1,68 @@
+{
+  "arch": "zimage",
+  "display_name": "Z-Image (Turbo / Base / Omni)",
+  "modality": "image",
+  "vae_scale_factors": [1, 8, 8],
+  "spatial_compression": 8,
+  "temporal_compression": 1,
+  "default_quality_ratio": 0.85,
+  "audio_latent_channels": 0,
+  "audio_mel_bins": 0,
+  "audio_stereo_channels": 0,
+  "frame_grid": null,
+  "default_fps": null,
+  "detect_priority": 10,
+  "min_engine_version": "0.0.27",
+  "require_header_check": true,
+  "ref_patch_size": 2,
+  "required_tensor_hints": [
+    "cap_pad_token",
+    "x_pad_token"
+  ],
+  "tensor_hints": [
+    "cap_pad_token",
+    "x_pad_token"
+  ],
+  "exclude_tensor_hints": [
+    "dec_net.cond_embed.weight",
+    "clip_text_pooled_proj.0.weight",
+    "__ming_image__"
+  ],
+  "pipeline_classes": [
+    "ZImagePipeline",
+    "QuantFuncZImagePipeline"
+  ],
+  "transformer_classes": [
+    "ZImageTransformer2DModel",
+    "QuantFuncZImageTransformer2DModel"
+  ],
+  "file_hints": [
+    "*z-image*convrot*",
+    "*z-image*a8w4*",
+    "*z-image*mixed*",
+    "*z-image*quantfunc*",
+    "*z-image*nvfp4*",
+    "*z_image*convrot*",
+    "*z_image*a8w4*",
+    "*z_image*mixed*",
+    "*z_image*quantfunc*",
+    "*z_image*nvfp4*",
+    "*zimage*convrot*",
+    "*zimage*a8w4*",
+    "*zimage*mixed*",
+    "*zimage*quantfunc*",
+    "*zimage*nvfp4*"
+  ],
+  "exclude_file_hints": [
+    "*vae*",
+    "*text_encoder*",
+    "*qwen3*",
+    "*clip*",
+    "*lora*",
+    "*lumina*"
+  ],
+  "sampling_settings": {
+    "multiplier": 1.0,
+    "shift": 3.0
+  }
+}

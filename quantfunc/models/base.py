@@ -72,6 +72,7 @@ from quantfunc.native.capi import (
 from quantfunc.native.errors import UnsupportedError
 from quantfunc.native.handle import (
     MIN_ENGINE_VERSION_FOR_COND_SELECT,
+    VALID_PEER_POLICIES,
     QFEngineHandle,
     estimate_vram,
     make_create_params,
@@ -87,6 +88,12 @@ logger = logging.getLogger(__name__)
 
 _CUDA_STREAM_LEGACY: int = 1  # cudaStreamLegacy sentinel (0x1) for GPU-side default-stream sync
 _MAX_SESSION_CTX_KEEPALIVE: int = 16
+_NONCANONICAL_ACCEL_KWARGS: dict[str, str] = {
+    "step_cache_thresh": "step_cache",
+    "block_cache_thresh": "block_cache",
+    "sparse_attn": "sol_config",
+    WIRE_QUALITY_RATIO_KEY: "quality_enhance",
+}
 
 _TORCH_TO_QF_DTYPE: dict[torch.dtype, int] = {
     torch.float32: QF_DTYPE_FP32,
@@ -220,18 +227,50 @@ _H3_IMAGE_LORA_ALIASES: tuple[str, ...] = (
     "minimax-h3-img",
     "minimax_h3_img",
 )
+_QWEN_IMAGE_21_LORA_ALIASES: tuple[str, ...] = (
+    "qwen-image-2.1",
+    "qwen_image_2.1",
+    "qwenimage21",
+    "qwen-image-21",
+    "qwen_image_21",
+)
+_QWEN_IMAGE_CLASSIC_EXCLUDES: tuple[str, ...] = (
+    "qwen-image-edit",
+    "qwen_image_edit",
+    "qwen-image-2512",
+    "qwen_image_2512",
+    "qwen-image-2511",
+    "qwen_image_2511",
+    "qwen-image-2509",
+    "qwen_image_2509",
+    "qwen-image-layered",
+    "qwen_image_layered",
+)
+_WAN21_LORA_EXCLUDES: tuple[str, ...] = ("wan2.1", "wan-2.1", "wan_2.1", "wan21")
 
 _LORA_FAMILY_ALIASES: dict[str, tuple[str, ...]] = {
     "minimax_h3": ("minimax-h3", "minimax_h3", "minimaxh3"),
     "minimax_h3_image": _H3_IMAGE_LORA_ALIASES,
     "moss_image": ("moss-image", "moss_image", "mossimage", "moss-img", "moss_img"),
     "ltx25": ("ltx25", "ltx-2.5", "ltx_2_5", "ltx2", "ltx-2", "ltx_2", "ltxv"),
-    "qwenimage21": ("qwen-image", "qwen_image", "qwenimage"),
+    "qwenimage21": _QWEN_IMAGE_21_LORA_ALIASES,
+    "qwen_image": ("qwen-image", "qwen_image", "qwenimage"),
     "krea2": ("krea2", "krea-2", "krea_2"),
+    "flux2": ("flux2", "flux-2", "flux_2"),
+    "flux3": ("flux3", "flux-3", "flux_3"),
+    "wan": ("wan2.2", "wan-2.2", "wan_2.2", "wan22"),
+    "ideogram46": ("ideogram46", "ideogram-4.6", "ideogram_4.6", "ideogram-46"),
+    "zimage": ("zimage", "z-image", "z_image"),
+    "fibo2": ("fibo2", "fibo-2", "fibo_2"),
 }
 
 _LORA_FAMILY_EXCLUDE_ALIASES: dict[str, tuple[str, ...]] = {
     "minimax_h3": _H3_IMAGE_LORA_ALIASES,
+    "qwen_image": _QWEN_IMAGE_21_LORA_ALIASES,
+    "qwenimage21": _QWEN_IMAGE_CLASSIC_EXCLUDES,
+    "wan": _WAN21_LORA_EXCLUDES,
+    "flux2": ("flux1", "flux-1", "flux_1", "flux3", "flux-3", "flux_3"),
+    "flux3": ("flux1", "flux-1", "flux_1", "flux2", "flux-2", "flux_2"),
 }
 
 
@@ -257,7 +296,7 @@ def _check_min_engine_version(
             raise UnsupportedError(
                 f"Model architecture '{arch}' requires libquantfunc >= v{req_str}, "
                 f"but the loaded engine is {ver_desc}. "
-                "Run 'quantfunc update-engine' to upgrade the native engine."
+                "Run 'quantfunc update' (or 'quantfunc update-engine') to upgrade the native engine."
             )
         return
 
@@ -272,7 +311,7 @@ def _check_min_engine_version(
         raise UnsupportedError(
             f"Model architecture '{arch}' requires libquantfunc >= v{req_str}, "
             f"but the loaded managed engine is v{actual_str}. "
-            "Run 'quantfunc update-engine' to upgrade the native engine."
+            "Run 'quantfunc update' (or 'quantfunc update-engine') to upgrade the native engine."
         )
 
 _H3_LORA_TRUNK_RULES: tuple[LoRATrunkMismatchRule, ...] = (
@@ -623,6 +662,8 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
             getattr(self._engine_config, "producer_stream_mode", "torch_current")
         )
         self._active_cache_context: str | None = None
+        self._peer_release_on_last_step: bool | None = None
+        self._peer_policy: str | None = None
         self._scratch: dict[str, torch.Tensor] = {}
         self._closed: bool = False
 
@@ -680,7 +721,8 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         source: str = "auto",
         revision: str | None = None,
         subfolder: str | None = None,
-        auto_install: bool = True,
+        auto_install: bool = False,
+        keep_host_backup: str | None = None,
         so_path: str | os.PathLike[str] | None = None,
         lib: Any | None = None,
         handle: QFEngineHandle | None = None,
@@ -696,6 +738,24 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         **kwargs: Any,
     ) -> QuantFuncBaseTransformer:
         """Load a QuantFunc transformer from a local file/dir, HuggingFace Hub, or ModelScope."""
+        for bad_key, canonical_key in _NONCANONICAL_ACCEL_KWARGS.items():
+            if bad_key in kwargs:
+                raise ValueError(
+                    f"{cls.__name__}.from_pretrained() does not accept non-canonical argument "
+                    f"{bad_key!r}; use {canonical_key!r} instead."
+                )
+        if not isinstance(quality_enhance, bool):
+            raise ValueError(f"quality_enhance must be bool, got {quality_enhance!r}")
+        eff_block_cache = _validate_finite_nonneg(block_cache, "block_cache")
+        eff_step_cache = _validate_finite_nonneg(step_cache, "step_cache")
+        if isinstance(sol_config, str):
+            eff_sol_config: SolConfig | None = SolConfig.from_profile(sol_config)
+        elif sol_config is None or isinstance(sol_config, SolConfig):
+            eff_sol_config = sol_config
+        else:
+            raise TypeError(
+                f"sol_config must be a SolConfig, profile string, or None, got {type(sol_config).__name__}"
+            )
         if not isinstance(refs_speedup, bool):
             raise ValueError(f"refs_speedup must be bool, got {refs_speedup!r}")
         if refs_speedup and not cls._supports_condition_select:
@@ -780,6 +840,7 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
             glu_fuse=glu_fuse,
             producer_stream_mode=producer_stream_mode,
             cache_dir=str(cache_dir) if cache_dir is not None else None,
+            keep_host_backup=keep_host_backup,
         )
         auth_cfg = resolve_auth(
             api_key=api_key,
@@ -842,11 +903,11 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
             **kwargs,
         )
         model.set_attention_backend(norm_backend)
-        model.set_quality_enhance(bool(quality_enhance))
-        if block_cache or step_cache:
-            model.set_cache(block_cache=block_cache, step_cache=step_cache)
-        if sol_config is not None:
-            model.set_sol(sol_config)
+        model.set_quality_enhance(quality_enhance)
+        if eff_block_cache > 0.0 or eff_step_cache > 0.0:
+            model.set_cache(block_cache=eff_block_cache, step_cache=eff_step_cache)
+        if eff_sol_config is not None:
+            model.set_sol(eff_sol_config)
         if refs_speedup:
             model.set_refs_speedup(True)
         if condition_select is not None:
@@ -1458,8 +1519,19 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         ref_pixels: Sequence[Any] | None = None,
         condition_keep_plan: ConditionKeepPlan | None = None,
         condition_select: ConditionSelectConfig | Mapping[str, Any] | None = None,
+        ref_patch_size: int = 1,
     ) -> tuple[list[dict[str, Any] | None] | None, dict[str, Any] | None]:
         """Resolve validated ``(step_ref_keep_masks, cond_select_schedule)`` for step-reference models."""
+        if isinstance(ref_patch_size, bool) or not isinstance(ref_patch_size, int) or ref_patch_size < 1:
+            raise ValueError(f"ref_patch_size must be a positive int, got {ref_patch_size!r}")
+        ps = int(ref_patch_size)
+
+        def _ref_token_grid(ref_t: torch.Tensor) -> tuple[int, int, int]:
+            rt = int(ref_t.shape[-3]) if ref_t.ndim == 5 else 1
+            rh = max(1, (int(ref_t.shape[-2]) + ps - 1) // ps)
+            rw = max(1, (int(ref_t.shape[-1]) + ps - 1) // ps)
+            return (rt, rh, rw)
+
         eff_plan = condition_keep_plan if condition_keep_plan is not None else self._active_condition_keep_plan
         eff_masks = ref_keep_masks if ref_keep_masks is not None else self._active_ref_keep_masks
         eff_pixels = ref_pixels if ref_pixels is not None else self._active_ref_pixels
@@ -1478,7 +1550,8 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
             for idx, (ref, slot) in enumerate(zip(refs, wire_slots, strict=True)):
                 if slot is None:
                     continue
-                expected_tok = int(ref.shape[-2]) * int(ref.shape[-1])
+                rt, rh, rw = _ref_token_grid(ref)
+                expected_tok = rt * rh * rw
                 if int(slot["orig_tokens"]) != expected_tok:
                     raise ValueError(
                         f"step_ref_keep_masks[{idx}].orig_tokens ({slot['orig_tokens']}) != "
@@ -1498,7 +1571,8 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
                     wire_slots_out.append(None)
                     continue
                 any_active = True
-                expected_tok = int(ref.shape[-2]) * int(ref.shape[-1])
+                rt, rh, rw = _ref_token_grid(ref)
+                expected_tok = rt * rh * rw
                 if expected_tok > MAX_STEP_REF_MASK_TOKENS:
                     raise ValueError(
                         f"ref_latents[{idx}] token count ({expected_tok}) exceeds MAX_STEP_REF_MASK_TOKENS "
@@ -1548,8 +1622,8 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
                 px_fps = _step_ref_pixel_fingerprints(strong_refs) if cfg.custom_masks is None else None
                 cache_key: tuple[Any, ...] | None = None
                 if px_fps is not None:
-                    ref_grids = tuple((int(r.shape[-2]), int(r.shape[-1])) for r in refs)
-                    cache_key = (_cond_select_cfg_cache_key(cfg), ref_grids, px_fps)
+                    ref_grids = tuple(_ref_token_grid(r) for r in refs)
+                    cache_key = (_cond_select_cfg_cache_key(cfg), ps, ref_grids, px_fps)
                     cached = self._step_ref_select_cache
                     if cached is not None and cached[0] == cache_key:
                         cached_wire, cached_sched = cached[1], cached[2]
@@ -1567,7 +1641,7 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
                     tasks.append(
                         {
                             "cond_index": idx,
-                            "orig_grid": (1, int(ref.shape[-2]), int(ref.shape[-1])),
+                            "orig_grid": _ref_token_grid(ref),
                             "pixels": px,
                             "is_video": False,
                         }
@@ -1591,7 +1665,7 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
                 tasks = [
                     {
                         "cond_index": idx,
-                        "orig_grid": (1, int(ref.shape[-2]), int(ref.shape[-1])),
+                        "orig_grid": _ref_token_grid(ref),
                         "is_video": False,
                     }
                     for idx, ref in enumerate(refs)
@@ -1633,7 +1707,9 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
 
     def set_quality_enhance(self, enabled: bool) -> None:
         """Toggle quality enhancement mode (True forces full ratio 1.0)."""
-        self._quality_enhance = bool(enabled)
+        if not isinstance(enabled, bool):
+            raise ValueError(f"quality_enhance must be bool, got {enabled!r}")
+        self._quality_enhance = enabled
 
     def set_default_steps(self, n: int) -> None:
         """Override Tier-2 AutoSessionTracker fallback step budget."""
@@ -1662,6 +1738,43 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         """Update active sigma schedule used for SolConfig window conversion."""
         self._sol_sigmas = [float(s) for s in sigmas] if sigmas is not None else None
 
+    def set_peer_handoff(
+        self,
+        *,
+        release_on_last_step: bool | None = None,
+        peer_policy: str | None = None,
+    ) -> tuple[bool | None, str | None]:
+        """Configure dual-transformer peer handoff session options for subsequent sessions."""
+        if release_on_last_step is not None and not isinstance(release_on_last_step, bool):
+            raise ValueError(f"release_on_last_step must be bool or None, got {release_on_last_step!r}")
+        if peer_policy is not None:
+            if not isinstance(peer_policy, str) or peer_policy not in VALID_PEER_POLICIES:
+                raise ValueError(
+                    f"peer_policy must be one of {sorted(VALID_PEER_POLICIES)} or None, got {peer_policy!r}"
+                )
+        prev = (self._peer_release_on_last_step, self._peer_policy)
+        self._peer_release_on_last_step = release_on_last_step
+        self._peer_policy = peer_policy
+        return prev
+
+    @contextmanager
+    def peer_handoff_context(
+        self,
+        *,
+        release_on_last_step: bool | None = None,
+        peer_policy: str | None = None,
+    ) -> Iterator[QuantFuncBaseTransformer]:
+        """Temporarily apply peer handoff session options and restore previous values on exit."""
+        prev_rel, prev_pol = self._peer_release_on_last_step, self._peer_policy
+        new_rel = prev_rel if release_on_last_step is None else release_on_last_step
+        new_pol = prev_pol if peer_policy is None else peer_policy
+        self.set_peer_handoff(release_on_last_step=new_rel, peer_policy=new_pol)
+        try:
+            yield self
+        finally:
+            self._peer_release_on_last_step = prev_rel
+            self._peer_policy = prev_pol
+
     def _effective_quality_ratio(
         self,
         has_refs: bool = False,
@@ -1669,8 +1782,7 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         single_cond_group: bool = True,
     ) -> float:
         """Compute model-appropriate quality ratio for session options."""
-        _ = (has_refs, batch, single_cond_group)
-        if self._quality_enhance:
+        if self._quality_enhance or has_refs or batch != 1 or not single_cond_group:
             return 1.0
         if self._preset is not None and self._preset.default_quality_ratio is not None:
             return float(self._preset.default_quality_ratio)
@@ -1730,6 +1842,10 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
             sparse = self._sol_config.to_native(sigmas=eff_sigmas, total_steps=eff_total_steps)
             if sparse is not None:
                 opts["sparse"] = sparse
+        if self._peer_release_on_last_step is not None:
+            opts["release_on_last_step"] = bool(self._peer_release_on_last_step)
+        if self._peer_policy is not None:
+            opts["peer_policy"] = str(self._peer_policy)
         return opts
 
     # ── Session & VRAM lifecycle ────────────────────────────────────────────

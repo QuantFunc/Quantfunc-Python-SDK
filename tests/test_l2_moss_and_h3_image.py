@@ -548,8 +548,18 @@ def test_moss_image_control_widening_batch_split_and_dense(
                 assert lib.steps[-1]["dims"] == [1, in_ch, 16, 16]
                 assert torch.allclose(out.sample, x)
 
-            # (c) Zero API key + pure dense default
+            # (c) Zero API key + preset default quality ratio (0.85) for single-pass T2I
+            assert lib.sessions[-1]["options"][WIRE_QUALITY_RATIO_KEY] == pytest.approx(0.85)
+            # quality_enhance=True forces full 1.0 quality ratio
+            m.set_quality_enhance(True)
+            m.reset_request_state()
+            if in_ch == _MOSS_LATENT_CH:
+                m(x, encoder_hidden_states=ctx, timestep=0.6)
+            else:
+                ctrl_qe = torch.full((1, in_ch - _MOSS_LATENT_CH, 16, 16), -1.0, dtype=torch.float32)
+                m(x, encoder_hidden_states=ctx, timestep=0.6, concat_latent_image=ctrl_qe)
             assert lib.sessions[-1]["options"][WIRE_QUALITY_RATIO_KEY] == pytest.approx(1.0)
+            m.set_quality_enhance(False)
         finally:
             m.close()
 
@@ -573,6 +583,7 @@ def test_moss_image_control_widening_batch_split_and_dense(
         assert lib_b.steps[0]["dims"] == [1, _MOSS_LATENT_CH, 8, 8]
         assert lib_b.steps[1]["dims"] == [1, _MOSS_LATENT_CH, 8, 8]
         assert lib_b.steps[0]["sigma"] == pytest.approx(0.9)
+        assert lib_b.sessions[-1]["options"][WIRE_QUALITY_RATIO_KEY] == pytest.approx(1.0)
         assert lib_b.steps[1]["sigma"] == pytest.approx(0.35)
         assert torch.allclose(out2.sample, x2)
 
@@ -961,13 +972,15 @@ def test_mutation_h3_image_and_moss_invariants(
         m8c.close()
         monkeypatch.undo()
 
-    # M_SDK_10: Corrupted default_quality_ratio=0.80 breaks pure dense cat_keep_ratio == 1.0 contract
+    # M_SDK_10: Corrupted default_quality_ratio breaks preset quality ratio contract
     orig_load_preset = base_mod.QuantFuncBaseTransformer._load_preset_metadata
 
     def _mutated_preset(cls: Any, arch: str | None) -> Any:
         preset = orig_load_preset.__func__(cls, arch)
-        if preset is not None and arch in ("minimax_h3_image", "moss_image"):
+        if preset is not None and arch == "minimax_h3_image":
             return dataclasses.replace(preset, default_quality_ratio=0.80)
+        if preset is not None and arch == "moss_image":
+            return dataclasses.replace(preset, default_quality_ratio=1.0)
         return preset
 
     monkeypatch.setattr(base_mod.QuantFuncBaseTransformer, "_load_preset_metadata", classmethod(_mutated_preset))
@@ -980,7 +993,7 @@ def test_mutation_h3_image_and_moss_invariants(
             assert lib_m10.sessions[-1]["options"][WIRE_QUALITY_RATIO_KEY] == pytest.approx(1.0)
         m10_moss(x_m, encoder_hidden_states=ctx_mc, timestep=1.0)
         with pytest.raises(AssertionError):
-            assert lib_m10.sessions[-1]["options"][WIRE_QUALITY_RATIO_KEY] == pytest.approx(1.0)
+            assert lib_m10.sessions[-1]["options"][WIRE_QUALITY_RATIO_KEY] == pytest.approx(0.85)
     finally:
         m10_h3.close()
         m10_moss.close()

@@ -16,15 +16,29 @@ import torch
 
 from quantfunc.core.cond_select import ConditionKeepPlan, ConditionSelectConfig
 from quantfunc.core.cond_select_providers import resolve_mask_provider, submit_condition_masks
+from quantfunc.enhance import (
+    FaceRefineConfig,
+    RegionRefineConfig,
+    RegionTrackBundle,
+    SdkRefineBackend,
+)
 from quantfunc.models.minimax_h3_image import QuantFuncMiniMaxH3ImageTransformer2DModel
 from quantfunc.pipelines._common import (
+    _callable_accepts_kwarg,
     align_size,
     apply_loader_cond_select_options,
+    apply_optional_face_refine,
+    attach_pipeline_face_refine,
     finalize_pipeline_load,
     infer_module_device_dtype,
+    invoke_pipeline_face_refine,
+    make_2d_serial_refine_backend,
     resolve_pipeline_execution_device,
+    resolve_refine_prompt_context,
+    validate_face_refine_args,
 )
 from quantfunc.pipelines.minimax_h3 import (
+    _decode_h3_latent_to_01,
     _validate_h3_vae_args,
     build_h3_vlm_text_keep_plan,
     encode_h3_image_latent,
@@ -559,12 +573,21 @@ class QuantFuncMiniMaxH3ImagePipeline:
         latents: torch.Tensor | None = None,
         output_type: Literal["pil", "pt", "latent", "np"] = "pil",
         return_dict: bool = True,
+        face_refine: FaceRefineConfig | RegionRefineConfig | None = None,
+        region_track: RegionTrackBundle | Mapping[str, Any] | None = None,
+        ref_images: Any = None,
     ) -> Any:
         """Run MiniMax-H3-Image denoising and optional single-frame VAE decode."""
         if not isinstance(output_type, str) or output_type not in _VALID_OUTPUT_TYPES:
             raise ValueError(
                 f"MiniMax-H3-Image output_type must be one of {_VALID_OUTPUT_TYPES}, got {output_type!r}."
             )
+        _, active_refine_cfg = validate_face_refine_args(
+            face_refine,
+            region_track,
+            output_type=output_type,
+            label="QuantFuncMiniMaxH3ImagePipeline",
+        )
         if isinstance(guidance_scale, bool) or not isinstance(guidance_scale, int | float):
             raise ValueError(f"guidance_scale must be a finite number >= 1.0, got {guidance_scale!r}.")
         eff_cfg = float(guidance_scale)
@@ -679,26 +702,195 @@ class QuantFuncMiniMaxH3ImagePipeline:
                 else:
                     noise_pred = v_cond
                 latents_5d = self.scheduler.step(noise_pred, t, latents_5d, return_dict=True).prev_sample
+
+            end_sess = getattr(self.transformer, "end_session_if_open", None)
+            if callable(end_sess):
+                end_sess()
+
+            if output_type == "latent":
+                images: Any = latents_5d
+            else:
+                pixels = self._decode_latents_to_01(latents_5d)
+                if output_type == "pt":
+                    images = pixels
+                elif output_type == "np":
+                    import numpy as np
+
+                    images = pixels.permute(0, 2, 3, 1).cpu().numpy().astype(np.float32)
+                else:
+                    images = _tensor_01_to_pil_list(pixels)
+
+                if active_refine_cfg is not None:
+                    images = apply_optional_face_refine(
+                        images,
+                        face_refine=face_refine,
+                        region_track=region_track,
+                        ref_images=ref_images,
+                        backend_factory=lambda: self._build_refine_backend(
+                            prompt_embeds=cond_embeds,
+                            negative_prompt_embeds=uncond_embeds,
+                            ref_conds=ref_conds,
+                            text_token_tags=eff_tags,
+                        ),
+                        lib=getattr(self, "_enhance_lib", None),
+                        is_video=False,
+                        label="QuantFuncMiniMaxH3ImagePipeline",
+                    )
         finally:
             self._last_ref_keep_plan = None
             self.transformer.reset_request_state()
 
-        if output_type == "latent":
-            images: Any = latents_5d
-        else:
-            pixels = self._decode_latents_to_01(latents_5d)
-            if output_type == "pt":
-                images = pixels
-            elif output_type == "np":
-                import numpy as np
-
-                images = pixels.permute(0, 2, 3, 1).cpu().numpy().astype(np.float32)
-            else:
-                images = _tensor_01_to_pil_list(pixels)
-
         if not return_dict:
             return (images,)
         return SimpleNamespace(images=images)
+
+    def _build_refine_backend(
+        self,
+        *,
+        prompt_embeds: torch.Tensor | None = None,
+        negative_prompt_embeds: torch.Tensor | None = None,
+        ref_conds: Sequence[Mapping[str, Any]] | None = None,
+        text_token_tags: Any = None,
+        **extra: Any,
+    ) -> SdkRefineBackend:
+        return build_minimax_h3_image_refine_backend(
+            self,
+            prompt_embeds=prompt_embeds,
+            negative_prompt_embeds=negative_prompt_embeds,
+            ref_conds=ref_conds,
+            text_token_tags=text_token_tags,
+            **extra,
+        )
+
+    def apply_face_refine(
+        self,
+        output: Any,
+        *,
+        face_refine: FaceRefineConfig | RegionRefineConfig | None = None,
+        region_track: RegionTrackBundle | Mapping[str, Any] | None = None,
+        ref_images: Any = None,
+        lib: Any = None,
+        **backend_kwargs: Any,
+    ) -> Any:
+        return invoke_pipeline_face_refine(
+            self,
+            output,
+            face_refine=face_refine,
+            region_track=region_track,
+            ref_images=ref_images,
+            lib=lib,
+            is_video=False,
+            label="QuantFuncMiniMaxH3ImagePipeline",
+            **backend_kwargs,
+        )
+
+    generate = __call__
+
+
+def build_minimax_h3_image_refine_backend(
+    pipe: Any,
+    *,
+    prompt: Any = None,
+    negative_prompt: Any = None,
+    prompt_embeds: torch.Tensor | None = None,
+    negative_prompt_embeds: torch.Tensor | None = None,
+    ref_conds: Sequence[Mapping[str, Any]] | None = None,
+    text_token_tags: Any = None,
+    **extra: Any,
+) -> SdkRefineBackend:
+    """Build a strict ``B=1`` 5D MiniMax-H3-Image ``SdkRefineBackend`` with PDD ``sample_sigmas`` & CFG ref mirroring."""
+    xfm = getattr(pipe, "transformer", None)
+    vae = getattr(pipe, "vae", None)
+    if xfm is None or vae is None:
+        raise ValueError("MiniMax-H3-Image refine backend requires pipe.transformer and pipe.vae.")
+
+    resolved_ctx = resolve_refine_prompt_context(
+        pipe,
+        prompt=prompt,
+        negative_prompt=negative_prompt,
+        prompt_embeds=prompt_embeds,
+        negative_prompt_embeds=negative_prompt_embeds,
+        text_token_tags=text_token_tags,
+        do_cfg=bool(extra.get("do_cfg", False)),
+        skip_encode=bool(extra.get("_skip_prompt_encode", False)),
+    )
+    eff_prompt_embeds = resolved_ctx["prompt_embeds"]
+    eff_neg_embeds = resolved_ctx["negative_prompt_embeds"]
+    eff_tags = resolved_ctx["text_token_tags"]
+
+    scale_fn = getattr(pipe, "_spatial_scale", None)
+    scale = max(int(scale_fn()) if callable(scale_fn) else _DEFAULT_SPATIAL_SCALE, 16)
+    dev = resolve_pipeline_execution_device(xfm, prompt_embeds=eff_prompt_embeds)
+    act_dtype = xfm.dtype if getattr(xfm, "dtype", None) in (torch.float16, torch.bfloat16, torch.float32) else torch.bfloat16
+    pos_ctx = eff_prompt_embeds[:1].to(device=dev, dtype=act_dtype) if torch.is_tensor(eff_prompt_embeds) else None
+    neg_ctx = eff_neg_embeds[:1].to(device=dev, dtype=act_dtype) if torch.is_tensor(eff_neg_embeds) else None
+    image_refs = [
+        dict(r) for r in (ref_conds or ()) if isinstance(r, Mapping) and str(r.get("kind", "")).lower() == "image"
+    ]
+    accepts_sigmas = _callable_accepts_kwarg(xfm, "sample_sigmas")
+    accepts_data_dir = _callable_accepts_kwarg(xfm, "data_direction")
+
+    def _encode(frame_01_bchw: torch.Tensor) -> torch.Tensor:
+        h_px, w_px = int(frame_01_bchw.shape[-2]), int(frame_01_bchw.shape[-1])
+        lat = encode_h3_image_latent(
+            vae, frame_01_bchw.clamp(0.0, 1.0), w_px, h_px, device=dev, dtype=act_dtype
+        )
+        return lat.unsqueeze(2) if lat.ndim == 4 else lat
+
+    def _predict(
+        x_cur: torch.Tensor,
+        _orig: torch.Tensor,
+        sigma: float,
+        _idx: int,
+        _total: int,
+        cfg: float,
+        *,
+        sample_sigmas: Sequence[float] | None = None,
+        anchor_latent: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        t_val = torch.tensor([sigma], device=dev, dtype=torch.float32)
+        step_kw: dict[str, Any] = {"timestep": t_val, "return_dict": True}
+        if sample_sigmas is not None and accepts_sigmas:
+            step_kw["sample_sigmas"] = list(sample_sigmas)
+        if accepts_data_dir:
+            step_kw["data_direction"] = False
+        if anchor_latent is not None:
+            a_5d = anchor_latent.unsqueeze(2) if anchor_latent.ndim == 4 else anchor_latent[:, :, :1]
+            eff_refs: list[dict[str, Any]] = [{"kind": "image", "latent": a_5d.to(device=dev, dtype=act_dtype)}]
+            eff_tags_for_step: Any = None
+        else:
+            eff_refs = list(image_refs)
+            eff_tags_for_step = eff_tags if eff_refs else None
+        set_img_cond = getattr(xfm, "set_image_conditions", None)
+        # Unconditionally update/clear image conditions per track so stale refs & text_vision_row_ranges never leak.
+        if callable(set_img_cond):
+            set_img_cond(refs=eff_refs, text_token_tags=eff_tags_for_step)
+        if cfg > 1.0 and neg_ctx is not None:
+            pos_v = xfm(x_cur, encoder_hidden_states=pos_ctx, **step_kw).sample
+            if callable(set_img_cond):
+                set_img_cond(refs=eff_refs, text_token_tags=None)
+            neg_v = xfm(x_cur, encoder_hidden_states=neg_ctx, **step_kw).sample
+            return neg_v + cfg * (pos_v - neg_v)
+        return xfm(x_cur, encoder_hidden_states=pos_ctx, **step_kw).sample
+
+    def _decode(lat: torch.Tensor) -> torch.Tensor:
+        decode_fn = getattr(pipe, "_decode_latents_to_01", None)
+        if callable(decode_fn):
+            return decode_fn(lat)
+        px = _decode_h3_latent_to_01(vae, lat)
+        return px[:, :, 0] if (px.ndim == 5 and int(px.shape[2]) == 1) else px
+
+    return make_2d_serial_refine_backend(
+        spatial_multiple=scale,
+        encode_frame=_encode,
+        predict_velocity=_predict,
+        decode_frame=_decode,
+        transformers=(xfm,),
+        spatial_compression=scale,
+    )
+
+
+_build_refine_backend = build_minimax_h3_image_refine_backend
 
 
 def load_minimax_h3_image_pipeline(
@@ -812,12 +1004,20 @@ def load_minimax_h3_image_pipeline(
                 image_processor=image_processor,
             )
 
-        return finalize_pipeline_load(
+        pipe = finalize_pipeline_load(
             pipe,
             attach_hooks=attach_hooks,
             offload=offload_mode,
             scheduler=eff_scheduler,
         )
+        if pipeline_cls is not None:
+            pipe = attach_pipeline_face_refine(
+                pipe,
+                build_minimax_h3_image_refine_backend,
+                is_video=False,
+                label="MiniMaxH3ImagePipeline",
+            )
+        return pipe
     except BaseException:
         for obj in (created_vae, created_transformer):
             if obj is not None and callable(getattr(obj, "close", None)):

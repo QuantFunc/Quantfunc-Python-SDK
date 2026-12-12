@@ -3,15 +3,29 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from typing import Any
 
 import torch
 
+from quantfunc.enhance import (
+    FaceRefineConfig,
+    RegionRefineConfig,
+    RegionTrackBundle,
+    SdkRefineBackend,
+)
 from quantfunc.models.krea2 import QuantFuncKrea2Transformer2DModel
 from quantfunc.pipelines._common import (
     align_size,
+    apply_optional_face_refine,
+    attach_pipeline_face_refine,
     finalize_pipeline_load,
     import_diffusers_class,
+    infer_module_device_dtype,
+    make_2d_serial_refine_backend,
+    resolve_pipeline_execution_device,
+    resolve_refine_prompt_context,
+    validate_face_refine_args,
 )
 from quantfunc.sampling.bundle import LatentBundle
 from quantfunc.sampling.renoise import FlowMatchRenoise
@@ -111,8 +125,17 @@ def make_krea2_two_stage_stages(
     output_type: str = "pil",
     mode: str = "nearest-exact",
     canvas_multiple: int = 16,
+    face_refine: FaceRefineConfig | RegionRefineConfig | None = None,
+    region_track: RegionTrackBundle | Mapping[str, Any] | None = None,
+    enhance_lib: Any = None,
 ) -> list[StageSpec]:
-    """Create a 2-stage Krea-2 generation schedule (base -> upscaled refine)."""
+    """Create a 2-stage Krea-2 generation schedule (base -> upscaled refine) with optional face refine."""
+    _, active_refine_cfg = validate_face_refine_args(
+        face_refine,
+        region_track,
+        output_type=output_type,
+        label="make_krea2_two_stage_stages",
+    )
     inner_upscaler = InterpolateLatentUpscaler(
         scale_by=scale_by,
         mode=mode,
@@ -130,6 +153,36 @@ def make_krea2_two_stage_stages(
         guidance_scale=guidance_scale,
         output_type="latent",
     )
+    stage2_adapter = None
+    if active_refine_cfg is not None:
+        def _stage2_adapter(
+            pipe: Any,
+            stage: StageSpec,
+            bundle: LatentBundle | None,
+            call_kwargs: dict[str, Any],
+        ) -> Any:
+            del stage, bundle
+            out = pipe(**call_kwargs)
+            return apply_optional_face_refine(
+                out,
+                face_refine=face_refine,
+                region_track=region_track,
+                backend_factory=lambda: build_krea2_refine_backend(
+                    pipe,
+                    prompt=call_kwargs.get("prompt"),
+                    prompt_embeds=call_kwargs.get("prompt_embeds"),
+                    pooled_prompt_embeds=call_kwargs.get("pooled_prompt_embeds"),
+                    _skip_prompt_encode=(
+                        active_refine_cfg.steps <= 0 or active_refine_cfg.denoise <= 0.0
+                    ),
+                ),
+                lib=enhance_lib,
+                is_video=False,
+                label="Krea2TwoStage",
+            )
+
+        stage2_adapter = _stage2_adapter
+
     stage2 = StageSpec(
         name="refine",
         width=stage2_width,
@@ -139,10 +192,110 @@ def make_krea2_two_stage_stages(
         denoise=denoise,
         upscaler=adapter_upscaler,
         renoise=FlowMatchRenoise(),
+        stage_call_adapter=stage2_adapter,
         transformer_overrides={"quality_enhance": bool(stage2_quality_enhance)},
         output_type=output_type,
     )
     return [stage1, stage2]
+
+
+def build_krea2_refine_backend(
+    pipe: Any,
+    *,
+    prompt: Any = None,
+    prompt_embeds: torch.Tensor | None = None,
+    pooled_prompt_embeds: torch.Tensor | None = None,
+    **extra: Any,
+) -> SdkRefineBackend:
+    """Build a strict ``B=1`` 2D ``SdkRefineBackend`` for Krea-2 (supports 4D and 3D packed latents)."""
+    vae = getattr(pipe, "vae", None)
+    xfm = getattr(pipe, "transformer", None)
+    if vae is None or xfm is None:
+        raise ValueError("Krea-2 refine backend requires pipe.vae and pipe.transformer.")
+
+    resolved_ctx = resolve_refine_prompt_context(
+        pipe,
+        prompt=prompt,
+        prompt_embeds=prompt_embeds,
+        pooled_prompt_embeds=pooled_prompt_embeds,
+        skip_encode=bool(extra.get("_skip_prompt_encode", False)),
+    )
+    eff_prompt_embeds = resolved_ctx["prompt_embeds"]
+    eff_pooled_embeds = resolved_ctx["pooled_prompt_embeds"]
+
+    dev = resolve_pipeline_execution_device(xfm, prompt_embeds=eff_prompt_embeds)
+    act_dtype = xfm.dtype if getattr(xfm, "dtype", None) in (torch.float16, torch.bfloat16, torch.float32) else torch.bfloat16
+    pos_ctx = eff_prompt_embeds[:1].to(device=dev, dtype=act_dtype) if torch.is_tensor(eff_prompt_embeds) else None
+    pooled_ctx = eff_pooled_embeds[:1].to(device=dev, dtype=act_dtype) if torch.is_tensor(eff_pooled_embeds) else None
+
+    vae_cfg = getattr(vae, "config", None)
+    sf = float(getattr(vae_cfg, "scaling_factor", getattr(vae, "scaling_factor", 1.0)) or 1.0)
+    sh = float(getattr(vae_cfg, "shift_factor", getattr(vae, "shift_factor", 0.0)) or 0.0)
+
+    def _encode(frame_01_bchw: torch.Tensor) -> torch.Tensor:
+        vae_dev, vae_dtype = infer_module_device_dtype(vae)
+        x = frame_01_bchw.float() * 2.0 - 1.0
+        if vae_dev is not None:
+            x = x.to(device=vae_dev)
+        if vae_dtype is not None:
+            x = x.to(dtype=vae_dtype)
+        with torch.no_grad():
+            enc = vae.encode(x)
+            if hasattr(enc, "latent_dist"):
+                lat = enc.latent_dist.mode() if callable(getattr(enc.latent_dist, "mode", None)) else enc.latent_dist.sample()
+            elif hasattr(enc, "latents"):
+                lat = enc.latents
+            elif isinstance(enc, tuple):
+                lat = enc[0]
+            else:
+                lat = enc
+        return ((lat - sh) * sf).to(device=dev, dtype=act_dtype)
+
+    def _predict(
+        x_cur: torch.Tensor,
+        _orig: torch.Tensor,
+        sigma: float,
+        _idx: int,
+        _total: int,
+        _cfg: float,
+    ) -> torch.Tensor:
+        t_val = torch.tensor([sigma], device=dev, dtype=torch.float32)
+        kw: dict[str, Any] = {"timestep": t_val, "return_dict": False}
+        if pos_ctx is not None:
+            kw["encoder_hidden_states"] = pos_ctx
+        if pooled_ctx is not None:
+            kw["pooled_projections"] = pooled_ctx
+        try:
+            out = xfm(x_cur, **kw)
+        except TypeError:
+            kw.pop("pooled_projections", None)
+            out = xfm(x_cur, **kw)
+        if hasattr(out, "sample"):
+            return out.sample
+        return out[0] if isinstance(out, tuple) else out
+
+    def _decode(lat: torch.Tensor) -> torch.Tensor:
+        vae_dev, vae_dtype = infer_module_device_dtype(vae)
+        z = lat / sf + sh
+        if vae_dev is not None:
+            z = z.to(device=vae_dev)
+        if vae_dtype is not None:
+            z = z.to(dtype=vae_dtype)
+        with torch.no_grad():
+            dec = vae.decode(z)
+            img = dec.sample if hasattr(dec, "sample") else (dec[0] if isinstance(dec, tuple) else dec)
+        return (img.float() * 0.5 + 0.5).clamp(0.0, 1.0)
+
+    return make_2d_serial_refine_backend(
+        spatial_multiple=16,
+        encode_frame=_encode,
+        predict_velocity=_predict,
+        decode_frame=_decode,
+        transformers=(xfm,),
+    )
+
+
+_build_refine_backend = build_krea2_refine_backend
 
 
 def load_krea2_pipeline(
@@ -177,9 +330,15 @@ def load_krea2_pipeline(
         pipe_kwargs["torch_dtype"] = torch_dtype
     pipe = cls.from_pretrained(model_id_or_path, transformer=transformer, **pipe_kwargs)
 
-    return finalize_pipeline_load(
+    pipe = finalize_pipeline_load(
         pipe,
         attach_hooks=attach_hooks,
         offload=offload_mode,
         scheduler=scheduler,
+    )
+    return attach_pipeline_face_refine(
+        pipe,
+        build_krea2_refine_backend,
+        is_video=False,
+        label="Krea2Pipeline",
     )

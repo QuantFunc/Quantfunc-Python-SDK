@@ -435,17 +435,6 @@ class QuantFuncMOSSImageTransformer2DModel(QuantFuncBaseTransformer):
             config["in_channels"] = in_ch
         return {}
 
-    def _effective_quality_ratio(
-        self,
-        has_refs: bool = False,
-        batch: int = 1,
-        single_cond_group: bool = True,
-    ) -> float:
-        _ = (has_refs, batch, single_cond_group)
-        if self._preset is not None and self._preset.default_quality_ratio is not None:
-            return float(self._preset.default_quality_ratio)
-        return 1.0
-
     # ── Persistent & per-request state mutators ───────────────────────────
 
     def set_rope_options(
@@ -1059,8 +1048,8 @@ class QuantFuncMOSSImageTransformer2DModel(QuantFuncBaseTransformer):
 
                 opts = self._build_base_session_options(
                     has_refs=has_refs,
-                    batch=1,
-                    single_cond_group=True,
+                    batch=batch,
+                    single_cond_group=(batch == 1),
                 )
                 if eff_rope:
                     opts["rope_options"] = dict(eff_rope)

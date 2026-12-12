@@ -48,7 +48,10 @@ from quantfunc.sampling.runner import StageSpec
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 _MODEL_NAME_PATTERN = re.compile(
-    r"(?:krea2|krea_2|qwenimage|qwen_image|qwen3_vl|ltx25|ltx2|minimax_h3|minimax|h3_stage2|moss_?image|moss-image|moss_?img)",
+    r"(?:krea2|krea_2|qwenimage|qwen_image|qwen3_vl|ltx25|ltx2|minimax_h3|minimax|h3_stage2|"
+    r"moss_?image|moss-image|moss_?img|flux2|flux_2|flux-2|flux3|flux_3|flux-3|"
+    r"wan22|wan_22|wan2\.2|ideogram46|ideogram_46|ideogram-4\.6|zimage|z_image|z-image|"
+    r"fibo2|fibo_2|fibo-2)",
     re.IGNORECASE,
 )
 

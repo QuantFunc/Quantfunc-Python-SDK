@@ -1,0 +1,120 @@
+{
+  "arch": "wan",
+  "display_name": "Wan 2.2 (A14B T2V/I2V & TI2V-5B)",
+  "modality": "video",
+  "vae_scale_factors": [4, 8, 8],
+  "spatial_compression": 8,
+  "temporal_compression": 4,
+  "default_quality_ratio": 0.8,
+  "audio_latent_channels": 0,
+  "audio_mel_bins": 0,
+  "audio_stereo_channels": 0,
+  "frame_grid": {
+    "base_frames": 1,
+    "frame_stride": 4,
+    "base_latent_t": 1,
+    "latent_t_stride": 1
+  },
+  "default_fps": 16.0,
+  "detect_priority": 10,
+  "min_engine_version": "0.0.27",
+  "require_header_check": true,
+  "allowed_geometries": [
+    {
+      "variant": "a14b_t2v",
+      "dim": 5120,
+      "in_dim": 16,
+      "out_dim": 16,
+      "ffn_dim": 13824,
+      "num_layers": 40,
+      "spatial_compression": 8
+    },
+    {
+      "variant": "a14b_i2v",
+      "dim": 5120,
+      "in_dim": 36,
+      "out_dim": 16,
+      "ffn_dim": 13824,
+      "num_layers": 40,
+      "spatial_compression": 8
+    },
+    {
+      "variant": "ti2v_5b",
+      "dim": 3072,
+      "in_dim": 48,
+      "out_dim": 48,
+      "ffn_dim": 14336,
+      "num_layers": 30,
+      "spatial_compression": 16
+    }
+  ],
+  "pipeline_classes": [
+    "WanPipeline",
+    "WanImageToVideoPipeline",
+    "QuantFuncWanPipeline"
+  ],
+  "transformer_classes": [
+    "WanTransformer3DModel",
+    "QuantFuncWanTransformer3DModel"
+  ],
+  "file_hints": [
+    "*wan*2.2*convrot*",
+    "*wan*2.2*a8w4*",
+    "*wan*2.2*mixed*",
+    "*wan*2.2*nvfp4*",
+    "*wan2.2*quantfunc*",
+    "*wan_2.2*quantfunc*",
+    "*wan-2.2*quantfunc*",
+    "*wan22*convrot*",
+    "*wan22*a8w4*",
+    "*wan22*mixed*",
+    "*wan22*nvfp4*",
+    "*wan22*quantfunc*"
+  ],
+  "exclude_file_hints": [
+    "*wan*2.1*",
+    "*wan21*",
+    "*vace*",
+    "*vae*",
+    "*umt5*",
+    "*t5*",
+    "*clip*",
+    "*lora*"
+  ],
+  "tensor_hints": [
+    "head.modulation",
+    "scale_shift_table"
+  ],
+  "exclude_tensor_hints": [
+    "img_emb.",
+    ".k_img.",
+    ".v_img.",
+    ".norm_k_img.",
+    "condition_embedder.image_embedder.",
+    ".attn2.add_k_proj.",
+    ".attn2.add_v_proj.",
+    ".attn2.norm_added_k.",
+    "vace_",
+    "control_adapter.",
+    "casual_audio_encoder.",
+    "audio_proj.",
+    "face_adapter.",
+    "patch_embedding_pose.",
+    "patch_embedding_mask.",
+    "patch_embedding_global.",
+    "lq_proj_in.",
+    "ref_conv.",
+    "double_blocks.",
+    "single_blocks.",
+    "input_blocks.",
+    "middle_block.",
+    "output_blocks.",
+    "audio_to_video_attn.",
+    "video_embeddings_connector.",
+    "audio_attn1.",
+    "adaln_single."
+  ],
+  "sampling_settings": {
+    "shift": 8.0
+  }
+}

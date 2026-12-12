@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+import statistics
+import struct
 from collections.abc import Sequence
 from typing import Any
 
@@ -199,3 +201,101 @@ def denoise_sigmas(
 
     end_val = vals[-1]
     return [end_val + (v - end_val) * denoise_f for v in vals]
+
+
+def build_logit_normal_sigmas(
+    num_steps: int,
+    width: int,
+    height: int,
+    *,
+    mu: float = 1.25,
+    std: float = 2.25,
+    alpha: float = 0.25,
+    logsnr_min: float = -15.0,
+    logsnr_max: float = 18.0,
+    ref_side: int = 512,
+) -> list[float]:
+    """Build a resolution-shifted logit-normal flow-matching sigma schedule.
+
+    Maps uniform quantile grid ``u in [0, 1]`` through a normal inverse CDF with
+    resolution-dependent mean ``mu + alpha * log((width * height) / ref_side**2)``,
+    clamps to ``[t_min, t_max]`` derived from ``(logsnr_min, logsnr_max)``, and
+    returns ``num_steps + 1`` float32-rounded sigmas ending at ``0.0``.
+    """
+    for label, val in (
+        ("num_steps", num_steps),
+        ("width", width),
+        ("height", height),
+        ("ref_side", ref_side),
+    ):
+        if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+            raise ValueError(f"{label} must be a positive integer, got {val!r}.")
+
+    for label, val in (
+        ("mu", mu),
+        ("std", std),
+        ("alpha", alpha),
+        ("logsnr_min", logsnr_min),
+        ("logsnr_max", logsnr_max),
+    ):
+        if isinstance(val, bool) or not isinstance(val, int | float):
+            raise ValueError(f"{label} must be a finite real number, got {val!r}.")
+        try:
+            fval = float(val)
+        except OverflowError as exc:
+            raise ValueError(f"{label} out of float64 range: {val!r}.") from exc
+        if not math.isfinite(fval):
+            raise ValueError(f"{label} must be finite, got {val!r}.")
+
+    mu_f = float(mu)
+    std_f = float(std)
+    alpha_f = float(alpha)
+    lsnr_min_f = float(logsnr_min)
+    lsnr_max_f = float(logsnr_max)
+    if std_f <= 0.0:
+        raise ValueError(f"std must be > 0, got {std!r}.")
+    if alpha_f < 0.0:
+        raise ValueError(f"alpha must be >= 0, got {alpha!r}.")
+    if lsnr_min_f >= lsnr_max_f:
+        raise ValueError(
+            f"logsnr_min ({logsnr_min!r}) must be < logsnr_max ({logsnr_max!r})."
+        )
+
+    mean = mu_f + alpha_f * math.log((width * height) / float(ref_side * ref_side))
+    t_min = 1.0 / (1.0 + math.exp(0.5 * lsnr_max_f))
+    t_max = 1.0 / (1.0 + math.exp(0.5 * lsnr_min_f))
+
+    norm = statistics.NormalDist()
+    ts: list[float] = []
+    for i in range(num_steps + 1):
+        u = i / num_steps
+        if u <= 0.0:
+            t = 1.0
+        elif u >= 1.0:
+            t = 0.0
+        else:
+            z = mean + std_f * norm.inv_cdf(u)
+            if z >= 0.0:
+                expit_z = 1.0 / (1.0 + math.exp(-z))
+            else:
+                ez = math.exp(z)
+                expit_z = ez / (1.0 + ez)
+            t = 1.0 - expit_z
+        if t < t_min:
+            t = t_min
+        elif t > t_max:
+            t = t_max
+        ts.append(t)
+
+    sigmas = [1.0 - t for t in reversed(ts)]
+    sigmas[-1] = 0.0
+    return [float(struct.unpack("<f", struct.pack("<f", s))[0]) for s in sigmas]
+
+
+__all__ = [
+    "build_linear_sigmas",
+    "build_logit_normal_sigmas",
+    "denoise_sigmas",
+    "interpolate_anchor_sigmas",
+    "split_sigmas",
+]

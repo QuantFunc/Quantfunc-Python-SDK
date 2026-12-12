@@ -5,11 +5,13 @@ from __future__ import annotations
 import argparse
 import getpass
 import importlib
+import inspect
 import json
 import math
 import os
 import platform
 import re
+import subprocess
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, is_dataclass
@@ -29,15 +31,43 @@ from quantfunc.core.registry import list_registered_models
 from quantfunc.native.errors import console_safe
 from quantfunc.native.handle import estimate_vram, make_create_params
 from quantfunc.native.installer import (
+    _ENGINE_VERSION_RE,
+    _normalize_cuda_major,
+    _normalize_sm,
+    _resolve_engine_sources,
+    _validate_device_idx,
     check_engine_update,
     default_engine_dir,
+    engine_choice,
     engine_install_status,
     install_engine,
     resolve_so_path,
 )
-from quantfunc.native.loader import load_lib
+from quantfunc.native.loader import (
+    device_supports_native_bf16,
+    has_native_vae_api,
+    has_native_vae_encode_api,
+    load_lib,
+    resolve_effective_engine_version,
+)
 
 _RAW_KEY_PATTERN = re.compile(r"qf_[0-9a-fA-F]{8,}")
+_DEFAULT_PKG_SPEC = "quantfunc @ git+https://github.com/QuantFunc/Quantfunc-Python-SDK.git"
+_PKG_EXTRAS = r"(?:all|diffusers|transformers|hf|modelscope|video|serve|vae-fast)"
+_PKG_EXTRAS_LIST = rf"\[{_PKG_EXTRAS}(?:,{_PKG_EXTRAS})*\]"
+_PKG_VER_CLAUSE = r"(?:==|!=|<=|>=|<|>|~=)\d+(?:\.\d+){0,3}(?:(?:a|b|rc)\d+)?(?:\.post\d+)?(?:\.dev\d+)?"
+_PKG_NAME_SPEC_RE = re.compile(
+    rf"^quantfunc(?:{_PKG_EXTRAS_LIST})?(?:{_PKG_VER_CLAUSE}(?:,{_PKG_VER_CLAUSE})*)?$",
+    re.ASCII,
+)
+_PKG_GIT_SPEC_RE = re.compile(
+    rf"^(?:quantfunc(?:{_PKG_EXTRAS_LIST})? @ )?"
+    r"git\+https://github\.com/QuantFunc/Quantfunc-Python-SDK(?:\.git)?"
+    r"(?:@([A-Za-z0-9][A-Za-z0-9._/-]{0,127}))?$",
+    re.ASCII,
+)
+_PKG_SHELL_META = frozenset(";|&$()`")
+_ENV_UPDATE_PHASE = "_QF_UPDATE_PHASE"
 _OPTIONAL_PACKAGES = (
     "diffusers",
     "transformers",
@@ -89,6 +119,80 @@ def _probe_optional_packages() -> dict[str, str | None]:
         except Exception:
             versions[pkg] = None
     return versions
+
+
+def _validate_pkg_spec(spec: str) -> str:
+    """Strictly validate ``--pkg-spec`` against the official QuantFunc PEP 508 allowlist."""
+    if not isinstance(spec, str) or not spec or spec != spec.strip():
+        raise ValueError("Invalid --pkg-spec: must be a non-empty string without leading/trailing whitespace")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in spec):
+        raise ValueError("Invalid --pkg-spec: control characters are not allowed")
+    if any(ch in _PKG_SHELL_META for ch in spec) or "\\" in spec or ".." in spec:
+        raise ValueError(f"Invalid --pkg-spec: disallowed characters in {spec!r}")
+    low = spec.lower()
+    if "file:" in low or "http:" in low:
+        raise ValueError(f"Invalid --pkg-spec: non-HTTPS or file URL rejected in {spec!r}")
+    if _PKG_NAME_SPEC_RE.fullmatch(spec):
+        return spec
+    m_git = _PKG_GIT_SPEC_RE.fullmatch(spec)
+    if m_git is not None:
+        ref = m_git.group(1)
+        if ref is not None and (".." in ref or "//" in ref or ref.endswith("/") or ref.startswith("-")):
+            raise ValueError(f"Invalid --pkg-spec git ref: {ref!r}")
+        return spec
+    raise ValueError(
+        f"Disallowed --pkg-spec {spec!r}: only official 'quantfunc[...]' or "
+        "'git+https://github.com/QuantFunc/Quantfunc-Python-SDK.git[@ref]' specs are permitted"
+    )
+
+
+def _preflight_update_args(args: argparse.Namespace) -> dict[str, Any]:
+    """Validate all update/install CLI arguments before touching filesystem, pip, or network."""
+    device_raw = getattr(args, "device", None)
+    if device_raw is None:
+        device_raw = getattr(args, "device_idx", None)
+    dev_idx = _validate_device_idx(device_raw)
+    cuda_raw = getattr(args, "cuda", None)
+    cuda_major = _normalize_cuda_major(cuda_raw) if cuda_raw is not None else None
+    sm_raw = getattr(args, "sm", None)
+    sm = _normalize_sm(sm_raw) if sm_raw is not None else None
+    version = getattr(args, "version", None)
+    if version is not None:
+        if not isinstance(version, str) or _ENGINE_VERSION_RE.fullmatch(version.strip()) is None:
+            raise ValueError(f"Invalid --version {version!r}: expected X.Y.Z")
+        version = version.strip()
+    source = str(getattr(args, "source", "auto") or "auto").strip().lower()
+    base_url = getattr(args, "base_url", None)
+    allow_private_mirror = bool(getattr(args, "allow_private_mirror", False))
+    sources = _resolve_engine_sources(
+        source=source,
+        base_url=base_url,
+        allow_private_mirror=allow_private_mirror,
+    )
+    pkg_spec_raw = getattr(args, "pkg_spec", None)
+    upgrade_pkg = bool(getattr(args, "upgrade_pkg", False))
+    if upgrade_pkg and (
+        bool(getattr(args, "check", False))
+        or bool(getattr(args, "dry_run", False))
+        or bool(getattr(args, "engine_only", False))
+    ):
+        raise ValueError("--upgrade-pkg cannot be combined with --check, --dry-run, or --engine-only")
+    validated_pkg_spec: str | None = None
+    if pkg_spec_raw is not None:
+        validated_pkg_spec = _validate_pkg_spec(pkg_spec_raw)
+    elif upgrade_pkg:
+        validated_pkg_spec = _validate_pkg_spec(_DEFAULT_PKG_SPEC)
+    return {
+        "device_idx": dev_idx,
+        "cuda_major": cuda_major,
+        "sm": sm,
+        "version": version,
+        "source": source,
+        "base_url": base_url,
+        "allow_private_mirror": allow_private_mirror,
+        "sources": sources,
+        "pkg_spec": validated_pkg_spec,
+    }
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
@@ -143,6 +247,20 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         "registered_models": sorted(list_registered_models()),
         "optional_packages": _probe_optional_packages(),
     }
+    try:
+        from quantfunc.native import loader as _loader
+
+        loaded_lib = getattr(_loader, "_LIB", None)
+        if loaded_lib is not None:
+            eff_ver = resolve_effective_engine_version(loaded_lib)
+            report["engine_capabilities"] = {
+                "version": ".".join(str(x) for x in eff_ver) if eff_ver is not None else None,
+                "vae_api": bool(has_native_vae_api(loaded_lib)),
+                "vae_encode_api": bool(has_native_vae_encode_api(loaded_lib)),
+                "native_bf16": bool(device_supports_native_bf16("cuda:0", lib=loaded_lib)),
+            }
+    except Exception:
+        pass
     if update_payload is not None:
         report["engine_update"] = update_payload
 
@@ -282,14 +400,115 @@ def _emit_install_result(
         print(f"{label}: {path_str}")
 
 
+def _build_install_result_payload(
+    res: Any,
+    *,
+    device_idx: int | None,
+    engine_dir: str | None,
+    force: bool | None = None,
+) -> dict[str, Any]:
+    if res is None:
+        raw_status = engine_install_status()
+        if isinstance(raw_status, tuple) and len(raw_status) >= 2:
+            state, detail = str(raw_status[0]), str(raw_status[1])
+        else:
+            state, detail = "skipped", str(raw_status)
+        reason = _sanitize_text(detail or state or "local engine override active")
+        payload: dict[str, Any] = {
+            "status": "skipped",
+            "installed": None,
+            "version": None,
+            "state": state,
+            "reason": reason,
+        }
+        if force is not None:
+            payload["force"] = bool(force)
+        return payload
+
+    if isinstance(res, Mapping):
+        marker = dict(res)
+        version = marker.get("version")
+        gpu_set = marker.get("set")
+        cuda = marker.get("cuda")
+        host_path = _resolve_installed_host_path(
+            marker,
+            device_idx=device_idx,
+            engine_dir=engine_dir,
+        )
+        payload = {
+            "status": "installed",
+            "installed": marker,
+            "version": version,
+            "gpu_set": gpu_set,
+            "cuda": cuda,
+            "installed_path": host_path,
+        }
+        if force is not None:
+            payload["force"] = bool(force)
+        return payload
+
+    path_str = os.fspath(res) if isinstance(res, str | os.PathLike) else str(res)
+    payload = {
+        "status": "installed",
+        "installed": path_str,
+        "version": None,
+        "installed_path": path_str,
+    }
+    if force is not None:
+        payload["force"] = bool(force)
+    return payload
+
+
+def _format_dry_run_target(choice: tuple[int, int] | None) -> dict[str, Any] | None:
+    if choice is None:
+        return None
+    cuda_major, sm = choice
+    return {
+        "cuda_major": int(cuda_major),
+        "sm": int(sm),
+        "cuda": f"cu{int(cuda_major)}",
+        "arch": f"sm{int(sm)}",
+    }
+
+
 def _cmd_install_engine(args: argparse.Namespace) -> int:
     try:
-        installed = install_engine(
-            device_idx=args.device_idx,
-            force=args.force,
-            engine_dir=args.engine_dir,
-            base_url=args.base_url,
-        )
+        pre = _preflight_update_args(args)
+        if getattr(args, "dry_run", False):
+            choice = engine_choice(
+                device_idx=pre["device_idx"] if pre["device_idx"] is not None else 0,
+                cuda_major=pre["cuda_major"],
+                sm=pre["sm"],
+            )
+            dry_payload = {
+                "status": "dry_run",
+                "target": _format_dry_run_target(choice),
+                "version": pre["version"] or "latest",
+                "sources": list(pre["sources"]),
+                "engine_dir": str(default_engine_dir(args.engine_dir)),
+            }
+            if bool(getattr(args, "json", False)):
+                print(json.dumps(dry_payload, indent=2, sort_keys=True))
+            else:
+                print(f"Engine install dry-run: {dry_payload}")
+            return 0
+        install_kw: dict[str, Any] = {
+            "device_idx": args.device_idx,
+            "force": args.force,
+            "engine_dir": args.engine_dir,
+            "base_url": args.base_url,
+        }
+        if pre["version"] is not None:
+            install_kw["version"] = pre["version"]
+        if pre["source"] != "auto":
+            install_kw["source"] = pre["source"]
+        if pre["cuda_major"] is not None:
+            install_kw["cuda_major"] = pre["cuda_major"]
+        if pre["sm"] is not None:
+            install_kw["sm"] = pre["sm"]
+        if pre["allow_private_mirror"]:
+            install_kw["allow_private_mirror"] = True
+        installed = install_engine(**install_kw)
     except Exception as exc:
         print(f"Failed to install engine: {_sanitize_text(str(exc))}", file=sys.stderr)
         return 1
@@ -304,13 +523,54 @@ def _cmd_install_engine(args: argparse.Namespace) -> int:
 
 
 def _cmd_update_engine(args: argparse.Namespace) -> int:
+    try:
+        pre = _preflight_update_args(args)
+    except Exception as exc:
+        print(f"Failed to update engine: {_sanitize_text(str(exc))}", file=sys.stderr)
+        return 1
+
+    if getattr(args, "dry_run", False):
+        try:
+            choice = engine_choice(
+                device_idx=pre["device_idx"] if pre["device_idx"] is not None else 0,
+                cuda_major=pre["cuda_major"],
+                sm=pre["sm"],
+            )
+            target_payload = _format_dry_run_target(choice)
+        except Exception as exc:
+            print(f"Failed to dry-run engine update: {_sanitize_text(str(exc))}", file=sys.stderr)
+            return 1
+        dry_payload = {
+            "status": "dry_run",
+            "target": target_payload,
+            "version": pre["version"] or "latest",
+            "sources": list(pre["sources"]),
+            "engine_dir": str(default_engine_dir(args.engine_dir)),
+        }
+        if args.json:
+            print(json.dumps(dry_payload, indent=2, sort_keys=True))
+        else:
+            print(f"Engine update dry-run: {dry_payload}")
+        return 0
+
     if args.check:
         try:
-            info = check_engine_update(
-                device_idx=args.device,
-                engine_dir=args.engine_dir,
-                base_url=args.base_url,
-            )
+            check_kw: dict[str, Any] = {
+                "device_idx": args.device,
+                "engine_dir": args.engine_dir,
+                "base_url": args.base_url,
+            }
+            if pre["version"] is not None:
+                check_kw["version"] = pre["version"]
+            if pre["source"] != "auto":
+                check_kw["source"] = pre["source"]
+            if pre["cuda_major"] is not None:
+                check_kw["cuda_major"] = pre["cuda_major"]
+            if pre["sm"] is not None:
+                check_kw["sm"] = pre["sm"]
+            if pre["allow_private_mirror"]:
+                check_kw["allow_private_mirror"] = True
+            info = check_engine_update(**check_kw)
         except Exception as exc:
             print(f"Failed to check engine update: {_sanitize_text(str(exc))}", file=sys.stderr)
             return 1
@@ -326,12 +586,23 @@ def _cmd_update_engine(args: argparse.Namespace) -> int:
         return 0
 
     try:
-        installed_res = install_engine(
-            device_idx=args.device,
-            force=args.force,
-            engine_dir=args.engine_dir,
-            base_url=args.base_url,
-        )
+        install_kw: dict[str, Any] = {
+            "device_idx": args.device,
+            "force": args.force,
+            "engine_dir": args.engine_dir,
+            "base_url": args.base_url,
+        }
+        if pre["version"] is not None:
+            install_kw["version"] = pre["version"]
+        if pre["source"] != "auto":
+            install_kw["source"] = pre["source"]
+        if pre["cuda_major"] is not None:
+            install_kw["cuda_major"] = pre["cuda_major"]
+        if pre["sm"] is not None:
+            install_kw["sm"] = pre["sm"]
+        if pre["allow_private_mirror"]:
+            install_kw["allow_private_mirror"] = True
+        installed_res = install_engine(**install_kw)
     except Exception as exc:
         print(f"Failed to update engine: {_sanitize_text(str(exc))}", file=sys.stderr)
         return 1
@@ -344,6 +615,283 @@ def _cmd_update_engine(args: argparse.Namespace) -> int:
         engine_dir=args.engine_dir,
         force=bool(args.force),
     )
+    return 0
+
+
+def _build_engine_phase_argv(args: argparse.Namespace) -> list[str]:
+    argv = [sys.executable, "-m", "quantfunc.cli", "update", "--engine-only"]
+    if args.check:
+        argv.append("--check")
+    if args.dry_run:
+        argv.append("--dry-run")
+    if args.force:
+        argv.append("--force")
+    if args.yes:
+        argv.append("--yes")
+    if args.json:
+        argv.append("--json")
+    if args.version is not None:
+        argv.extend(["--version", str(args.version)])
+    if args.source and args.source != "auto":
+        argv.extend(["--source", str(args.source)])
+    if args.cuda is not None:
+        argv.extend(["--cuda", str(args.cuda)])
+    if args.sm is not None:
+        argv.extend(["--sm", str(args.sm)])
+    if args.device is not None:
+        argv.extend(["--device", str(args.device)])
+    if args.engine_dir is not None:
+        argv.extend(["--engine-dir", str(args.engine_dir)])
+    if args.base_url is not None:
+        argv.extend(["--base-url", str(args.base_url)])
+    if args.allow_private_mirror:
+        argv.append("--allow-private-mirror")
+    return argv
+
+
+def _cmd_update(args: argparse.Namespace) -> int:
+    """Explicit manual updater for the native engine and optional SDK package upgrade."""
+    mode = "check" if args.check else ("dry_run" if args.dry_run else "update")
+
+    def _emit_error(
+        message: str,
+        *,
+        pkg_payload: dict[str, Any] | None = None,
+        engine_payload: dict[str, Any] | None = None,
+        exit_code: int = 1,
+    ) -> int:
+        safe_msg = _sanitize_text(message)
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "mode": mode,
+                        "pkg_upgrade": pkg_payload,
+                        "engine": engine_payload,
+                        "error": safe_msg,
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
+        else:
+            print(f"Update failed: {safe_msg}", file=sys.stderr)
+        return exit_code
+
+    try:
+        pre = _preflight_update_args(args)
+    except ValueError as exc:
+        return _emit_error(str(exc), exit_code=2)
+    except Exception as exc:
+        return _emit_error(str(exc), exit_code=1)
+
+    in_phase2 = os.environ.get(_ENV_UPDATE_PHASE) == "engine"
+    pkg_payload: dict[str, Any] | None = None
+
+    if args.upgrade_pkg and not in_phase2:
+        pkg_spec = pre["pkg_spec"]
+        assert pkg_spec is not None
+        pip_cmd = [sys.executable, "-m", "pip", "install", "--upgrade", "--", pkg_spec]
+        if args.dry_run or args.check:
+            pkg_payload = {
+                "ok": True,
+                "status": "dry_run" if args.dry_run else "check",
+                "pkg_spec": pkg_spec,
+                "command": pip_cmd,
+            }
+        else:
+            proc = subprocess.run(
+                pip_cmd,
+                shell=False,
+                capture_output=bool(args.json),
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                err_tail = _sanitize_text((proc.stderr or proc.stdout or f"pip exited with code {proc.returncode}").strip())
+                return _emit_error(
+                    f"SDK package upgrade failed (rc={proc.returncode}): {err_tail}",
+                    pkg_payload={
+                        "ok": False,
+                        "status": "error",
+                        "pkg_spec": pkg_spec,
+                        "returncode": int(proc.returncode),
+                    },
+                )
+            pkg_payload = {
+                "ok": True,
+                "status": "upgraded",
+                "pkg_spec": pkg_spec,
+                "returncode": 0,
+            }
+            phase2_env = dict(os.environ)
+            phase2_env[_ENV_UPDATE_PHASE] = "engine"
+            child_argv = _build_engine_phase_argv(args)
+            child = subprocess.run(
+                child_argv,
+                shell=False,
+                env=phase2_env,
+                capture_output=bool(args.json),
+                text=True,
+                check=False,
+            )
+            if args.json:
+                child_stdout = (child.stdout or "").strip()
+                if child.stderr:
+                    print(_sanitize_text(child.stderr.rstrip()), file=sys.stderr)
+                child_doc: dict[str, Any] | None = None
+                try:
+                    parsed = json.loads(child_stdout) if child_stdout else None
+                    if isinstance(parsed, dict):
+                        child_doc = parsed
+                except ValueError:
+                    child_doc = None
+                if child_doc is not None:
+                    engine_sub = child_doc.get("engine")
+                    child_err = child_doc.get("error")
+                    ok_val = bool(child.returncode == 0 and child_doc.get("ok", child.returncode == 0))
+                else:
+                    engine_sub = None
+                    child_err = _sanitize_text(
+                        child_stdout or f"engine update phase exited with code {child.returncode}"
+                    ) if child.returncode != 0 else None
+                    ok_val = child.returncode == 0
+                print(
+                    json.dumps(
+                        {
+                            "ok": ok_val,
+                            "mode": mode,
+                            "pkg_upgrade": pkg_payload,
+                            "engine": engine_sub,
+                            "error": child_err,
+                        },
+                        indent=2,
+                        sort_keys=True,
+                    )
+                )
+            return int(child.returncode)
+
+    # Phase 2 / direct --engine-only execution
+    if args.dry_run:
+        try:
+            choice = engine_choice(
+                device_idx=pre["device_idx"] if pre["device_idx"] is not None else 0,
+                cuda_major=pre["cuda_major"],
+                sm=pre["sm"],
+            )
+            target_payload = _format_dry_run_target(choice)
+        except Exception as exc:
+            return _emit_error(str(exc), pkg_payload=pkg_payload)
+        engine_payload: dict[str, Any] = {
+            "status": "dry_run",
+            "target": target_payload,
+            "version": pre["version"] or "latest",
+            "sources": list(pre["sources"]),
+            "engine_dir": str(default_engine_dir(args.engine_dir)),
+        }
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "mode": mode,
+                        "pkg_upgrade": pkg_payload,
+                        "engine": engine_payload,
+                        "error": None,
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
+        else:
+            print(
+                f"QuantFunc update dry-run: target={engine_payload['target']}, "
+                f"version={engine_payload['version']}, sources={engine_payload['sources']}"
+            )
+        return 0
+
+    if args.check:
+        try:
+            info = check_engine_update(
+                device_idx=pre["device_idx"],
+                engine_dir=args.engine_dir,
+                base_url=pre["base_url"],
+                source=pre["source"],
+                version=pre["version"],
+                cuda_major=pre["cuda_major"],
+                sm=pre["sm"],
+                allow_private_mirror=pre["allow_private_mirror"],
+            )
+        except Exception as exc:
+            return _emit_error(str(exc), pkg_payload=pkg_payload)
+        engine_payload = _serialize_update_info(info)
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "mode": mode,
+                        "pkg_upgrade": pkg_payload,
+                        "engine": engine_payload,
+                        "error": None,
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
+        else:
+            installed = engine_payload.get("installed_version", "none")
+            latest = engine_payload.get("latest_version", "unknown")
+            avail = engine_payload.get("update_available", False)
+            status = "update available" if avail else "up to date"
+            print(f"Engine version check: {status} (installed={installed}, latest={latest})")
+        return 0
+
+    try:
+        installed_res = install_engine(
+            device_idx=pre["device_idx"],
+            force=args.force,
+            engine_dir=args.engine_dir,
+            base_url=pre["base_url"],
+            version=pre["version"],
+            source=pre["source"],
+            cuda_major=pre["cuda_major"],
+            sm=pre["sm"],
+            allow_private_mirror=pre["allow_private_mirror"],
+        )
+    except Exception as exc:
+        return _emit_error(str(exc), pkg_payload=pkg_payload)
+
+    engine_payload = _build_install_result_payload(
+        installed_res,
+        device_idx=pre["device_idx"],
+        engine_dir=args.engine_dir,
+        force=bool(args.force),
+    )
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "mode": mode,
+                    "pkg_upgrade": pkg_payload,
+                    "engine": engine_payload,
+                    "error": None,
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+    else:
+        _emit_install_result(
+            installed_res,
+            verb="update",
+            as_json=False,
+            device_idx=pre["device_idx"],
+            engine_dir=args.engine_dir,
+            force=bool(args.force),
+        )
     return 0
 
 
@@ -394,7 +942,7 @@ def _cmd_estimate_vram(args: argparse.Namespace) -> int:
     except Exception as exc:
         print(
             f"VRAM estimation failed: {_sanitize_text(str(exc))}. "
-            "Run `quantfunc install-engine` if the native engine is not yet installed.",
+            "Run `quantfunc update` (or `quantfunc install-engine`) if the native engine is not yet installed.",
             file=sys.stderr,
         )
         return 1
@@ -514,6 +1062,13 @@ _SUPPORTED_CLI_MODELS: tuple[str, ...] = (
     "ltx25",
     "krea2",
     "qwenimage21",
+    "qwen_image",
+    "wan",
+    "flux2",
+    "flux3",
+    "ideogram46",
+    "zimage",
+    "fibo2",
 )
 _CLI_MODEL_ALIASES: dict[str, str] = {
     "minimax_h3": "minimax_h3",
@@ -535,15 +1090,67 @@ _CLI_MODEL_ALIASES: dict[str, str] = {
     "qwenimage21": "qwenimage21",
     "qwen-image-2.1": "qwenimage21",
     "qwen21": "qwenimage21",
+    "qwen_image": "qwen_image",
+    "qwen-image": "qwen_image",
+    "qwen-image-edit": "qwen_image",
+    "qwen_image_edit": "qwen_image",
+    "wan": "wan",
+    "wan22": "wan",
+    "wan2.2": "wan",
+    "wan-2.2": "wan",
+    "wan_2.2": "wan",
+    "flux2": "flux2",
+    "flux-2": "flux2",
+    "flux_2": "flux2",
+    "flux2-klein": "flux2",
+    "flux3": "flux3",
+    "flux-3": "flux3",
+    "flux_3": "flux3",
+    "ideogram46": "ideogram46",
+    "ideogram-4.6": "ideogram46",
+    "ideogram_4.6": "ideogram46",
+    "ideogram-46": "ideogram46",
+    "zimage": "zimage",
+    "z-image": "zimage",
+    "z_image": "zimage",
+    "fibo2": "fibo2",
+    "fibo-2": "fibo2",
+    "fibo-2.0": "fibo2",
+    "fibo_2": "fibo2",
 }
 _VAE_PATH_SUPPORTED_MODELS: frozenset[str] = frozenset(
-    {"minimax_h3", "minimax_h3_image", "moss_image"}
+    {
+        "minimax_h3",
+        "minimax_h3_image",
+        "moss_image",
+        "qwen_image",
+        "wan",
+        "flux2",
+        "flux3",
+        "ideogram46",
+        "zimage",
+        "fibo2",
+    }
 )
 _REFS_SPEEDUP_SUPPORTED_MODELS: frozenset[str] = frozenset(
-    {"minimax_h3", "minimax_h3_image", "moss_image", "qwenimage21"}
+    {
+        "minimax_h3",
+        "minimax_h3_image",
+        "moss_image",
+        "qwenimage21",
+        "qwen_image",
+        "flux2",
+        "flux3",
+        "ideogram46",
+        "zimage",
+        "fibo2",
+    }
 )
+_REF_LATENTS_METHOD_MODELS: frozenset[str] = frozenset({"moss_image", "qwen_image", "flux2", "flux3"})
+_ROPE_SCALE_MODELS: frozenset[str] = frozenset({"moss_image", "wan", "flux2", "fibo2"})
 _SHARPNESS_MIN: int = 1
 _SHARPNESS_MAX: int = 6
+_SHARPNESS_DEFAULT: int = 1
 _MAX_TCP_PORT: int = 65535
 
 
@@ -610,13 +1217,13 @@ def _validate_cli_model_options(
     use_two_stage: bool = False,
 ) -> dict[str, float] | None:
     from quantfunc.native.errors import InvalidArgError
-    from quantfunc.native.handle import REF_LATENTS_METHODS, validate_session_options
+    from quantfunc.native.handle import validate_session_options
 
     if not isinstance(refs_speedup, bool):
         raise ValueError(f"--refs-speedup must be bool, got {refs_speedup!r}")
     if refs_speedup and arch not in _REFS_SPEEDUP_SUPPORTED_MODELS:
         raise ValueError(
-            "--refs-speedup is only supported for --model minimax_h3, minimax_h3_image, moss_image, or qwenimage21."
+            f"--refs-speedup is only supported for --model {', '.join(sorted(_REFS_SPEEDUP_SUPPORTED_MODELS))}."
         )
     if split_step is not None:
         if arch != "minimax_h3":
@@ -631,19 +1238,22 @@ def _validate_cli_model_options(
         raise ValueError("--connectors is only supported for --model ltx25.")
     if vae_path is not None and arch not in _VAE_PATH_SUPPORTED_MODELS:
         raise ValueError(
-            "--vae-path is only supported for --model minimax_h3, minimax_h3_image, or moss_image."
+            f"--vae-path is only supported for --model {', '.join(sorted(_VAE_PATH_SUPPORTED_MODELS))}."
         )
-    if (
-        ref_latents_method is not None or rope_scale_x is not None or rope_scale_y is not None
-    ) and arch != "moss_image":
+    if ref_latents_method is not None and arch not in _REF_LATENTS_METHOD_MODELS:
         raise ValueError(
-            "--ref-latents-method, --rope-scale-x, and --rope-scale-y are only supported for --model moss_image."
+            f"--ref-latents-method is only supported for --model {', '.join(sorted(_REF_LATENTS_METHOD_MODELS))}."
+        )
+    if (rope_scale_x is not None or rope_scale_y is not None) and arch not in _ROPE_SCALE_MODELS:
+        raise ValueError(
+            f"--ref-latents-method, --rope-scale-x, and --rope-scale-y are only supported for "
+            f"--model {', '.join(sorted(_ROPE_SCALE_MODELS))}."
         )
     if ref_latents_method is not None:
-        if not isinstance(ref_latents_method, str) or ref_latents_method not in REF_LATENTS_METHODS:
-            raise ValueError(
-                f"--ref-latents-method must be one of {sorted(REF_LATENTS_METHODS)}, got {ref_latents_method!r}."
-            )
+        try:
+            validate_session_options({"ref_latents_method": ref_latents_method}, model_arch=arch)
+        except InvalidArgError as exc:
+            raise ValueError(f"Invalid --ref-latents-method {ref_latents_method!r} for {arch}: {exc}") from exc
     rope_opts: dict[str, float] | None = None
     if rope_scale_x is not None or rope_scale_y is not None:
         rope_opts = {}
@@ -652,7 +1262,7 @@ def _validate_cli_model_options(
         if rope_scale_y is not None:
             rope_opts["scale_y"] = float(rope_scale_y)
         try:
-            validate_session_options({"rope_options": rope_opts})
+            validate_session_options({"rope_options": rope_opts}, model_arch=arch)
         except InvalidArgError as exc:
             raise ValueError(f"Invalid --rope-scale-x/--rope-scale-y option: {exc}") from exc
     if audio_cond_noise_aug is not None:
@@ -684,6 +1294,22 @@ def _apply_moss_persistent_defaults(
             xfm.set_rope_options(dict(rope_opts), persistent=True)
         except TypeError:
             xfm.set_rope_options(dict(rope_opts))
+
+
+def _pipe_accepts_kwarg(pipe: Any, name: str) -> bool:
+    try:
+        sig = inspect.signature(pipe)
+    except (TypeError, ValueError):
+        return True
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == name and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
 
 
 def _open_cli_ref_images(paths: Sequence[str]) -> Any:
@@ -840,6 +1466,40 @@ def _load_cli_pipeline(
         if refs_speedup:
             qwen_kw["refs_speedup"] = True
         pipe = load_qwenimage21_pipeline(model_id, **qwen_kw)
+    elif arch in ("qwen_image", "wan", "flux2", "flux3", "ideogram46", "zimage", "fibo2"):
+        _loader_map = {
+            "qwen_image": ("quantfunc.pipelines.qwen_image", "load_qwen_image_pipeline"),
+            "wan": ("quantfunc.pipelines.wan", "load_wan_pipeline"),
+            "flux2": ("quantfunc.pipelines.flux2", "load_flux2_pipeline"),
+            "flux3": ("quantfunc.pipelines.flux3", "load_flux3_pipeline"),
+            "ideogram46": ("quantfunc.pipelines.ideogram46", "load_ideogram46_pipeline"),
+            "zimage": ("quantfunc.pipelines.zimage", "load_zimage_pipeline"),
+            "fibo2": ("quantfunc.pipelines.fibo2", "load_fibo2_pipeline"),
+        }
+        mod_name, fn_name = _loader_map[arch]
+        loader_fn = getattr(importlib.import_module(mod_name), fn_name)
+        new_kw: dict[str, Any] = {
+            "transformer_path": transformer_path,
+            "torch_dtype": torch_dtype,
+            "attention_backend": eff_attn,
+            "offload_mode": eff_offload,
+            "scheduler": sampler,
+            "attach_hooks": True,
+        }
+        if vae_path is not None:
+            new_kw["vae_path"] = vae_path
+        if refs_speedup and arch in _REFS_SPEEDUP_SUPPORTED_MODELS:
+            new_kw["refs_speedup"] = True
+        if variant is not None and arch in ("fibo2", "qwen_image", "wan"):
+            new_kw["variant"] = variant
+        primary_arg = model_id if model_id else transformer_path
+        pipe = loader_fn(primary_arg, **new_kw)
+        if arch in _REF_LATENTS_METHOD_MODELS or arch in _ROPE_SCALE_MODELS:
+            _apply_moss_persistent_defaults(
+                pipe,
+                ref_latents_method=ref_latents_method,
+                rope_opts=rope_opts,
+            )
     else:  # pragma: no cover - defensive
         raise ValueError(f"Unsupported model architecture {arch!r}")
 
@@ -1202,7 +1862,7 @@ def _cmd_render(args: argparse.Namespace) -> int:
             pipe.transformer.set_audio_cond_noise_aug(args.audio_cond_noise_aug)
 
         generator = torch.Generator(device="cpu").manual_seed(int(args.seed))
-        default_out = "output.mp4" if arch in ("minimax_h3", "ltx25") else "output.png"
+        default_out = "output.mp4" if arch in ("minimax_h3", "ltx25", "wan") else "output.png"
         out_path = Path(args.output or default_out)
 
         if arch == "minimax_h3":
@@ -1541,6 +2201,72 @@ def _cmd_render(args: argparse.Namespace) -> int:
             print(f"Rendered MOSS-Image image to {out_path}")
             return 0
 
+        if arch == "wan":
+            call_kw = {
+                "prompt": args.prompt,
+                "width": int(args.width) if args.width is not None else 832,
+                "height": int(args.height) if args.height is not None else 480,
+                "num_frames": int(args.num_frames) if args.num_frames is not None else 81,
+                "generator": generator,
+            }
+            if args.steps is not None:
+                call_kw["num_inference_steps"] = int(args.steps)
+            if args.negative_prompt is not None:
+                call_kw["negative_prompt"] = args.negative_prompt
+            if args.guidance_scale is not None:
+                call_kw["guidance_scale"] = args.guidance_scale
+            if args.first_frame is not None:
+                call_kw["image"] = _open_cli_ref_images([args.first_frame])
+            if rope_opts is not None and _pipe_accepts_kwarg(pipe, "rope_options"):
+                call_kw["rope_options"] = rope_opts
+            result = pipe(**call_kw)
+            export_av_mp4(
+                _extract_media_frames(result),
+                audio=None,
+                output_path=out_path,
+                fps=args.fps,
+            )
+            print(f"Rendered Wan 2.2 video to {out_path}")
+            return 0
+
+        if arch in ("qwen_image", "flux2", "flux3", "ideogram46", "zimage", "fibo2"):
+            if arch == "ideogram46":
+                if args.negative_prompt is not None:
+                    raise ValueError("--negative-prompt is not supported for --model ideogram46 (CFG-free).")
+                if args.guidance_scale is not None:
+                    raise ValueError("--guidance-scale is not supported for --model ideogram46 (CFG-free).")
+            call_kw = {
+                "prompt": args.prompt,
+                "width": int(args.width) if args.width is not None else 1024,
+                "height": int(args.height) if args.height is not None else 1024,
+                "generator": generator,
+            }
+            if args.steps is not None:
+                call_kw["num_inference_steps"] = int(args.steps)
+            if args.negative_prompt is not None:
+                call_kw["negative_prompt"] = args.negative_prompt
+            if args.guidance_scale is not None:
+                call_kw["guidance_scale"] = args.guidance_scale
+            if args.ref_image:
+                call_kw["image"] = _open_cli_ref_images(args.ref_image)
+            if (
+                ref_latents_method is not None
+                and arch in _REF_LATENTS_METHOD_MODELS
+                and _pipe_accepts_kwarg(pipe, "ref_latents_method")
+            ):
+                call_kw["ref_latents_method"] = ref_latents_method
+            if (
+                rope_opts is not None
+                and arch in _ROPE_SCALE_MODELS
+                and _pipe_accepts_kwarg(pipe, "rope_options")
+            ):
+                call_kw["rope_options"] = rope_opts
+            result = pipe(**call_kw)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            result.images[0].save(out_path)
+            print(f"Rendered {arch} image to {out_path}")
+            return 0
+
         # qwenimage21
         default_qwen_steps = 25 if eff_variant == "transparent" else (8 if eff_variant == "edit" else 6)
         call_kw = {
@@ -1615,6 +2341,64 @@ def build_parser() -> argparse.ArgumentParser:
     p_doctor.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_doctor.set_defaults(func=_cmd_doctor)
 
+    # update (primary unified manual updater)
+    p_upd = subparsers.add_parser(
+        "update",
+        help="Manually check or update the QuantFunc native engine (and optionally the SDK package).",
+    )
+    p_upd.add_argument(
+        "--check",
+        action="store_true",
+        default=False,
+        help="Check for available engine updates without installing (read-only).",
+    )
+    p_upd.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=False,
+        help="Print resolved target platform, version, and source URLs without writing to disk.",
+    )
+    upd_mode_group = p_upd.add_mutually_exclusive_group()
+    upd_mode_group.add_argument(
+        "--engine-only",
+        action="store_true",
+        default=False,
+        help="Update only the native engine binaries (default).",
+    )
+    upd_mode_group.add_argument(
+        "--upgrade-pkg",
+        action="store_true",
+        default=False,
+        help="Upgrade the quantfunc Python package via pip first, then update the native engine.",
+    )
+    p_upd.add_argument(
+        "--pkg-spec",
+        default=None,
+        help="Official QuantFunc PEP 508 package spec used with --upgrade-pkg.",
+    )
+    p_upd.add_argument("--version", default=None, help="Pin an explicit engine release version (X.Y.Z).")
+    p_upd.add_argument(
+        "--source",
+        choices=("auto", "github", "modelscope"),
+        default="auto",
+        help="Engine release source preference (default: auto).",
+    )
+    p_upd.add_argument("--cuda", default=None, help="Override CUDA major version (e.g. 12 or 13).")
+    p_upd.add_argument("--sm", default=None, help="Override target GPU SM architecture (e.g. 89 or sm89).")
+    p_upd.add_argument("--device", type=int, default=0, help="Target CUDA device index (default: 0).")
+    p_upd.add_argument("--engine-dir", default=None, help="Override engine cache directory.")
+    p_upd.add_argument("--base-url", default=None, help="Override HTTPS release base URL.")
+    p_upd.add_argument(
+        "--allow-private-mirror",
+        action="store_true",
+        default=False,
+        help="Allow private/intranet HTTPS mirrors for --base-url (bypasses external proxy).",
+    )
+    p_upd.add_argument("--force", action="store_true", default=False, help="Force reinstall even if up to date.")
+    p_upd.add_argument("-y", "--yes", action="store_true", default=False, help="Non-interactive confirmation.")
+    p_upd.add_argument("--json", action="store_true", default=False, help="Emit single-object JSON output.")
+    p_upd.set_defaults(func=_cmd_update)
+
     # install-engine
     p_install = subparsers.add_parser(
         "install-engine",
@@ -1622,15 +2406,31 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_install.add_argument("--device-idx", type=int, default=None, help="Target CUDA device index.")
     p_install.add_argument("--force", action="store_true", help="Re-download even if already installed.")
+    p_install.add_argument("--version", default=None, help="Pin an explicit engine release version (X.Y.Z).")
+    p_install.add_argument(
+        "--source",
+        choices=("auto", "github", "modelscope"),
+        default="auto",
+        help="Engine release source preference (default: auto).",
+    )
+    p_install.add_argument("--cuda", default=None, help="Override CUDA major version (e.g. 12 or 13).")
+    p_install.add_argument("--sm", default=None, help="Override target GPU SM architecture (e.g. 89).")
+    p_install.add_argument("--dry-run", action="store_true", default=False, help="Show planned install without downloading.")
     p_install.add_argument("--engine-dir", default=None, help="Override engine cache directory.")
     p_install.add_argument("--base-url", default=None, help="Override HTTPS release base URL.")
+    p_install.add_argument(
+        "--allow-private-mirror",
+        action="store_true",
+        default=False,
+        help="Allow private/intranet HTTPS mirrors for --base-url.",
+    )
     p_install.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_install.set_defaults(func=_cmd_install_engine)
 
     # update-engine
     p_update = subparsers.add_parser(
         "update-engine",
-        help="Check for or apply native engine updates in the user cache.",
+        help="Check for or apply native engine updates in the user cache (alias of `quantfunc update --engine-only`).",
     )
     p_update.add_argument(
         "--check",
@@ -1638,12 +2438,22 @@ def build_parser() -> argparse.ArgumentParser:
         default=False,
         help="Check for available engine updates without installing.",
     )
+    p_update.add_argument("--dry-run", action="store_true", default=False, help="Show planned update without downloading.")
     p_update.add_argument(
         "--force",
         action="store_true",
         default=False,
         help="Force reinstall of the latest engine release.",
     )
+    p_update.add_argument("--version", default=None, help="Pin an explicit engine release version (X.Y.Z).")
+    p_update.add_argument(
+        "--source",
+        choices=("auto", "github", "modelscope"),
+        default="auto",
+        help="Engine release source preference (default: auto).",
+    )
+    p_update.add_argument("--cuda", default=None, help="Override CUDA major version (e.g. 12 or 13).")
+    p_update.add_argument("--sm", default=None, help="Override target GPU SM architecture (e.g. 89).")
     p_update.add_argument(
         "--device",
         type=int,
@@ -1652,6 +2462,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_update.add_argument("--engine-dir", default=None, help="Override engine cache directory.")
     p_update.add_argument("--base-url", default=None, help="Override HTTPS release base URL.")
+    p_update.add_argument(
+        "--allow-private-mirror",
+        action="store_true",
+        default=False,
+        help="Allow private/intranet HTTPS mirrors for --base-url.",
+    )
     p_update.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_update.set_defaults(func=_cmd_update_engine)
 
@@ -1760,16 +2576,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument(
         "--model",
         required=True,
-        help="Model architecture (minimax_h3, minimax_h3_image, moss_image, ltx25, krea2, qwenimage21).",
+        help=f"Model architecture ({', '.join(_SUPPORTED_CLI_MODELS)}).",
     )
     p_serve.add_argument("--model-id", required=True, help="Diffusers model ID or local model directory.")
     p_serve.add_argument("--transformer-path", "--transformer", dest="transformer_path", default=None, help="QuantFunc transformer weights path.")
-    p_serve.add_argument("--vae-path", default=None, help="Optional QuantFunc VAE path (minimax_h3, minimax_h3_image, moss_image).")
+    p_serve.add_argument("--vae-path", default=None, help="Optional QuantFunc VAE weights path.")
     p_serve.add_argument("--connectors", default=None, help="Optional LTX-2.5 connectors .safetensors path.")
     p_serve.add_argument("--variant", default=None, help="Optional pipeline variant (e.g. 't2i' or 'edit').")
-    p_serve.add_argument("--ref-latents-method", default=None, help="Default MOSS-Image ref_latents placement method (moss_image only).")
-    p_serve.add_argument("--rope-scale-x", type=float, default=None, help="Default MOSS-Image RoPE X scale (moss_image only).")
-    p_serve.add_argument("--rope-scale-y", type=float, default=None, help="Default MOSS-Image RoPE Y scale (moss_image only).")
+    p_serve.add_argument("--ref-latents-method", default=None, help="Default ref_latents placement method (moss_image, qwen_image, flux2, flux3).")
+    p_serve.add_argument("--rope-scale-x", type=float, default=None, help="Default RoPE X scale (moss_image, wan, flux2, fibo2).")
+    p_serve.add_argument("--rope-scale-y", type=float, default=None, help="Default RoPE Y scale (moss_image, wan, flux2, fibo2).")
     p_serve.add_argument("--host", default="127.0.0.1", help="Bind host address (default: 127.0.0.1).")
     p_serve.add_argument("--port", type=int, default=8000, help="Bind TCP port (default: 8000).")
     p_serve.add_argument("--dtype", choices=("bfloat16", "float16", "float32"), default="bfloat16", help="Model dtype.")
@@ -1780,7 +2596,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--refs-speedup",
         action="store_true",
         default=False,
-        help="Enable reference token selection speedup (minimax_h3, minimax_h3_image, moss_image, qwenimage21).",
+        help="Enable reference token selection speedup for supported reference-conditioning models.",
     )
     p_serve.add_argument("--sampler", choices=("res_multistep", "euler", "lcm"), default=None, help="Initial sampler mode (auto per model if omitted).")
     p_serve.add_argument("--lora-dir", default=None, help="Authorized LoRA root directory (default: deny all LoRA paths).")
@@ -1799,15 +2615,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_render.add_argument(
         "--model",
         required=True,
-        help="Model architecture (minimax_h3, minimax_h3_image, moss_image, ltx25, krea2, qwenimage21).",
+        help=f"Model architecture ({', '.join(_SUPPORTED_CLI_MODELS)}).",
     )
     p_render.add_argument("--model-id", required=True, help="Diffusers model ID or local model directory.")
     p_render.add_argument("--transformer-path", "--transformer", dest="transformer_path", default=None, help="QuantFunc transformer weights path.")
-    p_render.add_argument("--vae-path", default=None, help="Optional QuantFunc VAE path (minimax_h3, minimax_h3_image, moss_image).")
+    p_render.add_argument("--vae-path", default=None, help="Optional QuantFunc VAE weights path.")
     p_render.add_argument("--connectors", default=None, help="Optional LTX-2.5 connectors .safetensors path.")
-    p_render.add_argument("--ref-latents-method", default=None, help="MOSS-Image ref_latents placement method (moss_image only).")
-    p_render.add_argument("--rope-scale-x", type=float, default=None, help="MOSS-Image RoPE X scale (moss_image only).")
-    p_render.add_argument("--rope-scale-y", type=float, default=None, help="MOSS-Image RoPE Y scale (moss_image only).")
+    p_render.add_argument("--ref-latents-method", default=None, help="ref_latents placement method (moss_image, qwen_image, flux2, flux3).")
+    p_render.add_argument("--rope-scale-x", type=float, default=None, help="RoPE X scale (moss_image, wan, flux2, fibo2).")
+    p_render.add_argument("--rope-scale-y", type=float, default=None, help="RoPE Y scale (moss_image, wan, flux2, fibo2).")
     p_render.add_argument("--prompt", required=True, help="Text prompt.")
     p_render.add_argument("--negative-prompt", default=None, help="Optional negative prompt.")
     p_render.add_argument("--output", default=None, help="Output file path (.mp4 for video, .png for image).")
@@ -1831,7 +2647,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_render.add_argument("--two-stage", action="store_true", default=False, help="Enable two-stage upscaled refinement.")
     p_render.add_argument("--upscaler", choices=("interp", "neural"), default="interp", help="Latent upscaler backend.")
     p_render.add_argument("--upscaler-path", default=None, help="Path or repo ID for neural latent upscaler.")
-    p_render.add_argument("--upscaler-sharpness", type=int, default=3, help="Neural upscaler sharpness tier (1..6).")
+    p_render.add_argument(
+        "--upscaler-sharpness",
+        type=int,
+        default=_SHARPNESS_DEFAULT,
+        help="Neural upscaler sharpness tier (1..6, default: 1).",
+    )
     p_render.add_argument("--flex-6step", action="store_true", default=False, help="Use Flex 6-step schedule (defaults sampler to lcm).")
     p_render.add_argument("--two-stage-sharp", action="store_true", default=False, help="Use Flex two_stage_sharp curve (defaults sampler to lcm).")
     p_render.add_argument(
@@ -1851,7 +2672,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--refs-speedup",
         action="store_true",
         default=False,
-        help="Enable reference token selection speedup (minimax_h3, minimax_h3_image, moss_image, qwenimage21).",
+        help="Enable reference token selection speedup for supported reference-conditioning models.",
     )
     p_render.add_argument("--sampler", choices=("res_multistep", "euler", "lcm"), default=None, help="Sampling algorithm.")
     p_render.add_argument("--attention-backend", default="auto", help="Attention backend.")

@@ -1120,8 +1120,11 @@ def test_h3_image_pipeline_with_image_2d_and_ph3_vae(
             loader._bind(lib_pipe_fail)
             closed_vaes: list[QuantFuncMiniMaxH3VideoVAE] = []
 
-            def _spy_close(self_vae: QuantFuncMiniMaxH3VideoVAE) -> None:
-                closed_vaes.append(self_vae)
+            def _spy_close(
+                self_vae: QuantFuncMiniMaxH3VideoVAE,
+                _closed: list[QuantFuncMiniMaxH3VideoVAE] = closed_vaes,
+            ) -> None:
+                _closed.append(self_vae)
                 orig_vae_close(self_vae)
 
             with monkeypatch.context() as mp:
@@ -1183,13 +1186,16 @@ def test_h3_image_pipeline_with_image_2d_and_ph3_vae(
         loader._bind(lib_ext_xfm)
         closed_ext_vaes: list[QuantFuncMiniMaxH3VideoVAE] = []
 
-        def _spy_ext_close(self_vae: QuantFuncMiniMaxH3VideoVAE) -> None:
-            closed_ext_vaes.append(self_vae)
+        def _spy_ext_close(
+            self_vae: QuantFuncMiniMaxH3VideoVAE,
+            _closed: list[QuantFuncMiniMaxH3VideoVAE] = closed_ext_vaes,
+        ) -> None:
+            _closed.append(self_vae)
             orig_vae_close(self_vae)
 
         with monkeypatch.context() as mp:
             mp.setattr(torch.cuda, "is_available", lambda: True)
-            mp.setattr(minimax_h3_vae, "load_lib", lambda **_kw: lib_ext_xfm)
+            mp.setattr(minimax_h3_vae, "load_lib", lambda _lib=lib_ext_xfm, **_kw: _lib)
             mp.setattr(QuantFuncMiniMaxH3VideoVAE, "close", _spy_ext_close)
             with pytest.raises(ValueError, match="unsupported kwargs"):
                 load_minimax_h3_image_pipeline(

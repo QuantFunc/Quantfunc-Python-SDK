@@ -648,7 +648,7 @@ def _apply_av_conditions(transformers: Sequence[Any], av_conditions: dict[str, A
             }
             if "audio_cond_noise_aug" in av_conditions:
                 av_kw["audio_cond_noise_aug"] = av_conditions["audio_cond_noise_aug"]
-            for opt_k in ("text_keep_plan", "condition_keep_plan", "condition_select"):
+            for opt_k in ("text_keep_plan", "condition_keep_plan", "condition_select", "audio_keep_masks"):
                 if opt_k in av_conditions:
                     av_kw[opt_k] = av_conditions[opt_k]
             transformer.set_av_conditions(**av_kw)

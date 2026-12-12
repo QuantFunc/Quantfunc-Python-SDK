@@ -27,6 +27,7 @@ from quantfunc.native.capi import (  # noqa: E402
     QF_DTYPE_FP32,
     QF_DTYPE_INT8,
     QF_DTYPE_INT32,
+    QF_DTYPE_UINT8,
     QF_ERR_AUTH,
     QF_ERR_BUSY,
     QF_ERR_INVALID_ARG,
@@ -34,24 +35,34 @@ from quantfunc.native.capi import (  # noqa: E402
     QF_MAX_STEP_REF_AREA,
     QF_MAX_STEP_REFS,
     QF_OK,
+    QF_VAE_ENC_FLAG_RETURN_MOMENTS,
+    QF_VAE_ENC_FLAGS_KNOWN_MASK,
+    QF_VAE_LAYOUT_BTHWC,
     QFAuthConfig,
     QFDeviceCaps,
     QFSessionBeginParams,
     QFStepAvParams,
     QFStepParams,
     QFStepRefsParams,
+    QFVaeEncodeParams,
     QFVramEstimate,
     QFXfmCreateParams,
 )
 from quantfunc.native.handle import (  # noqa: E402
     CREATE_CONFIG_ALLOWLIST,
+    FLUX2_REF_LATENTS_METHODS,
+    FLUX3_REF_LATENTS_METHODS,
     FORBIDDEN_CREATE_KEYS,
     MAX_API_JSON_DEPTH,
     MAX_CREATE_JSON_BYTES,
     MAX_SESSION_JSON_BYTES,
+    QWEN_IMAGE_REF_LATENTS_METHODS,
     REJECTED_LEGACY_OPTION_KEYS,
     SESSION_OPTIONS_ALLOWLIST,
     SPARSE_SUBKEY_ALLOWLIST,
+    VALID_KEEP_HOST_BACKUP_POLICIES,
+    VALID_PEER_POLICIES,
+    WAN_ROPE_OPTION_SUBKEYS,
 )
 
 _DTYPE_ITEMSIZE: dict[int, int] = {
@@ -61,14 +72,55 @@ _DTYPE_ITEMSIZE: dict[int, int] = {
     QF_DTYPE_INT8: 1,
     QF_DTYPE_INT32: 4,
     QF_DTYPE_FP8_E4M3: 1,
+    QF_DTYPE_UINT8: 1,
 }
 
 _TRACK2_MODEL_ARCHES = frozenset({"minimax_h3_image", "moss_image"})
 _VALID_MODEL_ARCHES = frozenset(
-    {"auto", "krea2", "qwenimage21", "ltx25", "minimax_h3", "minimax_h3_image", "moss_image"}
+    {
+        "auto",
+        "krea2",
+        "qwenimage21",
+        "ltx25",
+        "minimax_h3",
+        "minimax_h3_image",
+        "moss_image",
+        "flux2",
+        "flux3",
+        "qwen_image",
+        "wan",
+        "ideogram46",
+        "zimage",
+        "fibo2",
+    }
 )
-_IMAGE_ONLY_MODEL_ARCHES = frozenset({"krea2", "qwenimage21", "minimax_h3_image", "moss_image"})
-_AUDIO_REJECTED_MODEL_ARCHES = frozenset({"minimax_h3_image", "moss_image"})
+_IMAGE_ONLY_MODEL_ARCHES = frozenset(
+    {
+        "krea2",
+        "qwenimage21",
+        "minimax_h3_image",
+        "moss_image",
+        "flux2",
+        "flux3",
+        "qwen_image",
+        "ideogram46",
+        "zimage",
+        "fibo2",
+    }
+)
+_AUDIO_REJECTED_MODEL_ARCHES = frozenset(
+    {
+        "minimax_h3_image",
+        "moss_image",
+        "flux2",
+        "flux3",
+        "qwen_image",
+        "wan",
+        "ideogram46",
+        "zimage",
+        "fibo2",
+    }
+)
 _VALID_OFFLOAD_MODES = frozenset({"auto", "resident", "block_offload"})
 _VALID_ATTN_BACKENDS = frozenset({"auto", "int8", "int4_pv8", "i4xi8", "int4", "fp16"})
 
@@ -78,8 +130,21 @@ _TRACK2_IMAGE_SESSION_KEYS = frozenset(
 _COND_SELECT_SESSION_KEYS = frozenset(
     {"text_keep_plan", "step_ref_keep_masks", "cond_select_schedule"}
 )
-_VALID_LORA_SCOPES = frozenset({"auto", "all", "ref_only", "ref_visual_only"})
-_COND_SELECT_ARCHES = frozenset({"minimax_h3", "minimax_h3_image", "qwenimage21", "moss_image"})
+_VALID_LORA_SCOPES = frozenset({"auto", "all", "ref_only", "ref_visual_only", "ref_audio_only"})
+_COND_SELECT_ARCHES = frozenset(
+    {
+        "minimax_h3",
+        "minimax_h3_image",
+        "qwenimage21",
+        "moss_image",
+        "flux2",
+        "flux3",
+        "qwen_image",
+        "ideogram46",
+        "zimage",
+        "fibo2",
+    }
+)
 _MAX_SAMPLE_SIGMAS_LEN = 1024
 _ROPE_OPTIONS_SUBKEYS = frozenset({"scale_x", "scale_y", "shift_t", "shift_y", "shift_x"})
 _ROPE_SCALE_MIN_F32 = struct.unpack("<f", struct.pack("<f", 1e-3))[0]
@@ -94,7 +159,31 @@ _QF_UINT64_MAX = (1 << 64) - 1
 _MOSS_LATENT_CHANNELS = 128
 _MOSS_ALLOWED_IN_CHANNELS = frozenset({128, 256, 384, 512})
 _H3_IMAGE_LATENT_CHANNELS = 24
-_STEP_REFS_SUPPORTED_ARCHES = frozenset({"qwenimage21", "moss_image"})
+_WAN_I2V_IN_CHANNELS = 36
+_WAN_OUT_CHANNELS = 16
+_STEP_REFS_SUPPORTED_ARCHES = frozenset(
+    {
+        "qwenimage21",
+        "moss_image",
+        "flux2",
+        "flux3",
+        "qwen_image",
+        "ideogram46",
+        "zimage",
+        "fibo2",
+    }
+)
+_SLOTLESS_STEP_REFS_ARCHES = frozenset(
+    {
+        "moss_image",
+        "flux2",
+        "flux3",
+        "qwen_image",
+        "ideogram46",
+        "zimage",
+        "fibo2",
+    }
+)
 
 
 def _deref(arg: Any) -> Any:
@@ -150,6 +239,8 @@ def _output_dims_for_step(model_arch: str, dims: list[int]) -> list[int]:
     """Compute velocity_out tensor shape from validated latent_in dims for the active model_arch."""
     if model_arch == "moss_image":
         return [dims[0], _MOSS_LATENT_CHANNELS, dims[2], dims[3]]
+    if model_arch == "wan" and len(dims) == 5 and dims[1] == _WAN_I2V_IN_CHANNELS:
+        return [dims[0], _WAN_OUT_CHANNELS, dims[2], dims[3], dims[4]]
     return dims
 
 
@@ -261,6 +352,7 @@ class FakeQFLib:
         estimate_recommended_offload_mode: int = 0,
         legacy_v0024: bool = False,
         engine_version: tuple[int, int, int] | None = None,
+        include_vae_encode: bool = True,
     ) -> None:
         self.busy_once: bool = bool(busy_once)
         self.fail_status: int | None = fail_status
@@ -297,8 +389,9 @@ class FakeQFLib:
         self.loras_history: list[list[dict[str, Any]]] = []
         self.unloads: list[int] = []
         self.destroyed: list[int] = []
+        self.vae_encode_calls: list[dict[str, Any]] = []
 
-        # Expose all 25 symbols as bindable callables
+        # Expose all 25 core symbols + optional v0.0.27 qf_vae_encode* stubs
         self.qf_version = _FakeSym(self._qf_version)
         self.qf_last_error = _FakeSym(self._qf_last_error)
         self.qf_set_log_level = _FakeSym(self._qf_set_log_level)
@@ -324,6 +417,77 @@ class FakeQFLib:
         self.qf_xfm_step_av = _FakeSym(self._qf_xfm_step_av)
         self.qf_xfm_step_refs = _FakeSym(self._qf_xfm_step_refs)
         self.qf_xfm_session_end = _FakeSym(self._qf_xfm_session_end)
+        if include_vae_encode:
+            self.qf_default_vae_encode_params = _FakeSym(self._qf_default_vae_encode_params)
+            self.qf_vae_has_encoder = _FakeSym(self._qf_vae_has_encoder)
+            self.qf_vae_query_encode_output_shape = _FakeSym(self._qf_vae_query_encode_output_shape)
+            self.qf_vae_encode = _FakeSym(self._qf_vae_encode)
+
+    def _qf_default_vae_encode_params(self) -> QFVaeEncodeParams:
+        return QFVaeEncodeParams(struct_size=ctypes.sizeof(QFVaeEncodeParams))
+
+    def _qf_vae_has_encoder(self, vae: Any, out_has_ptr: Any) -> int:
+        out_has = _deref(out_has_ptr)
+        if _ptr_int(vae) == 0 or out_has is None:
+            return self._fail(QF_ERR_INVALID_ARG, "qf_vae_has_encoder: invalid arguments")
+        out_has.value = 1
+        return self._ok()
+
+    def _qf_vae_query_encode_output_shape(
+        self,
+        vae: Any,
+        params_ptr: Any,
+        out_dims: Any,
+        out_bytes_ptr: Any,
+    ) -> int:
+        params = _deref(params_ptr)
+        if _ptr_int(vae) == 0 or params is None:
+            return self._fail(QF_ERR_INVALID_ARG, "qf_vae_query_encode_output_shape: invalid arguments")
+        if int(params.struct_size) != ctypes.sizeof(QFVaeEncodeParams):
+            return self._fail(QF_ERR_INVALID_ARG, "qf_vae_query_encode_output_shape: struct_size mismatch")
+        if int(params.flags) & ~QF_VAE_ENC_FLAGS_KNOWN_MASK:
+            return self._fail(QF_ERR_INVALID_ARG, "qf_vae_query_encode_output_shape: unknown flags")
+        raw_dims = [int(params.dims[i]) for i in range(5)]
+        if int(params.in_layout) == QF_VAE_LAYOUT_BTHWC:
+            b, t, h, w, c = raw_dims
+        else:
+            b, c, t, h, w = raw_dims
+        if b <= 0 or c <= 0 or t <= 0 or h <= 0 or w <= 0:
+            return self._fail(QF_ERR_INVALID_ARG, "qf_vae_query_encode_output_shape: non-positive dims")
+        out_c = 32 if (int(params.flags) & QF_VAE_ENC_FLAG_RETURN_MOMENTS) else 16
+        od = [b, out_c, max(1, (t - 1) // 4 + 1), max(1, h // 8), max(1, w // 8)]
+        if out_dims is not None:
+            for i, v in enumerate(od):
+                out_dims[i] = v
+        out_bytes = _deref(out_bytes_ptr)
+        if out_bytes is not None:
+            elem_size = _DTYPE_ITEMSIZE.get(int(params.out_dtype), 2)
+            out_bytes.value = math.prod(od) * elem_size
+        return self._ok()
+
+    def _qf_vae_encode(self, vae: Any, params_ptr: Any) -> int:
+        params = _deref(params_ptr)
+        if _ptr_int(vae) == 0 or params is None:
+            return self._fail(QF_ERR_INVALID_ARG, "qf_vae_encode: invalid arguments")
+        if int(params.struct_size) != ctypes.sizeof(QFVaeEncodeParams):
+            return self._fail(QF_ERR_INVALID_ARG, "qf_vae_encode: struct_size mismatch")
+        if int(params.flags) & ~QF_VAE_ENC_FLAGS_KNOWN_MASK:
+            return self._fail(QF_ERR_INVALID_ARG, "qf_vae_encode: unknown flags")
+        self.vae_encode_calls.append(
+            {
+                "vae": _ptr_int(vae),
+                "dims": [int(params.dims[i]) for i in range(5)],
+                "pixels_dtype": int(params.pixels_dtype),
+                "out_dtype": int(params.out_dtype),
+                "in_layout": int(params.in_layout),
+                "color_space": int(params.color_space),
+                "flags": int(params.flags),
+                "tile_h": int(params.tile_h),
+                "tile_w": int(params.tile_w),
+                "tile_overlap": int(params.tile_overlap),
+            }
+        )
+        return self._ok()
 
     def _fail(self, code: int, msg: str) -> int:
         self._last_error = msg.encode("utf-8", "replace")
@@ -338,7 +502,7 @@ class FakeQFLib:
     def _qf_version(self) -> bytes:
         if self._qf_engine_version is not None:
             return ".".join(str(x) for x in self._qf_engine_version).encode("ascii")
-        return b"0.0.26"
+        return b"0.0.27"
 
     def _qf_last_error(self) -> bytes:
         return self._last_error
@@ -437,6 +601,8 @@ class FakeQFLib:
                 return None, QF_ERR_INVALID_ARG, f"invalid config_json.attention_backend: {v}"
             if k == "vram_budget_mb" and (isinstance(v, bool) or not isinstance(v, int) or v < 0 or v > (1 << 44) - 1):
                 return None, QF_ERR_INVALID_ARG, "invalid config_json.vram_budget_mb"
+            if k == "keep_host_backup" and (not isinstance(v, str) or v not in VALID_KEEP_HOST_BACKUP_POLICIES):
+                return None, QF_ERR_INVALID_ARG, f"invalid config_json.keep_host_backup: {v!r}"
         return parsed, QF_OK, ""
 
     def _qf_xfm_estimate_vram(self, params_ptr: Any, out_ptr: Any) -> int:
@@ -525,6 +691,7 @@ class FakeQFLib:
             return self._fail(QF_ERR_INVALID_ARG, f"qf_xfm_set_loras: invalid json: {exc}")
         if not isinstance(parsed, list):
             return self._fail(QF_ERR_INVALID_ARG, "qf_xfm_set_loras: expected JSON array")
+        xfm_arch = str(self._live_xfms[hid].get("model_arch", "auto"))
         for item in parsed:
             if not isinstance(item, dict):
                 return self._fail(QF_ERR_INVALID_ARG, "qf_xfm_set_loras: entry must be object")
@@ -532,6 +699,11 @@ class FakeQFLib:
                 sc = item["scope"]
                 if not isinstance(sc, str) or sc not in _VALID_LORA_SCOPES:
                     return self._fail(QF_ERR_INVALID_ARG, f"qf_xfm_set_loras: invalid scope {sc!r}")
+                if sc == "ref_audio_only" and xfm_arch not in ("minimax_h3", "auto"):
+                    return self._fail(
+                        QF_ERR_INVALID_ARG,
+                        f"UL_SCOPE_NOAUDREF: ref_audio_only refused on {xfm_arch}",
+                    )
         self.loras_history.append(parsed)
         return self._ok()
 
@@ -658,16 +830,50 @@ class FakeQFLib:
                     for item in v:
                         if not isinstance(item, dict) or item.get("kind") != "image":
                             return None, QF_ERR_INVALID_ARG, "minimax_h3_image av_conds only allows kind=='image'"
-                        if any(ak in item for ak in ("audio_latent_ptr", "audio_latent_dims", "audio_latent_dtype")):
-                            return None, QF_ERR_INVALID_ARG, "minimax_h3_image av_conds refuses audio_latent fields"
+                        if any(
+                            ak in item
+                            for ak in (
+                                "audio_latent_ptr",
+                                "audio_latent_dims",
+                                "audio_latent_dtype",
+                                "audio_keep_mask_b64",
+                            )
+                        ):
+                            return None, QF_ERR_INVALID_ARG, "minimax_h3_image av_conds refuses audio fields"
                 for item in v:
-                    if isinstance(item, dict) and "keep_mask_b64" in item and item.get("kind") == "audio":
+                    if not isinstance(item, dict):
+                        continue
+                    if "keep_mask_b64" in item and item.get("kind") == "audio":
                         return None, QF_ERR_INVALID_ARG, "av_conds audio entry cannot have keep_mask_b64"
+                    if "audio_keep_mask_b64" in item:
+                        if model_arch not in ("minimax_h3", "auto"):
+                            return (
+                                None,
+                                QF_ERR_INVALID_ARG,
+                                f"CA_AVC_AKM_ARCH: audio_keep_mask_b64 refused on {model_arch}",
+                            )
+                        if item.get("kind") not in ("audio", "video_audio"):
+                            return (
+                                None,
+                                QF_ERR_INVALID_ARG,
+                                f"CA_AVC_AKM_KIND: audio_keep_mask_b64 invalid for kind={item.get('kind')!r}",
+                            )
+                        adims = item.get("audio_latent_dims")
+                        if (
+                            "audio_latent_ptr" not in item
+                            or not isinstance(adims, list)
+                            or len(adims) != 4
+                        ):
+                            return (
+                                None,
+                                QF_ERR_INVALID_ARG,
+                                "CA_AVC_AKM_LAT: audio_keep_mask_b64 requires 4D audio_latent_ptr/dims",
+                            )
             if k == "text_keep_plan":
                 if model_arch not in ("minimax_h3", "minimax_h3_image"):
                     return None, QF_ERR_INVALID_ARG, f"text_keep_plan refused on {model_arch}"
             if k == "step_ref_keep_masks":
-                if model_arch not in ("qwenimage21", "moss_image"):
+                if model_arch not in _STEP_REFS_SUPPORTED_ARCHES:
                     return None, QF_ERR_INVALID_ARG, f"step_ref_keep_masks refused on {model_arch}"
             if k == "cond_select_schedule":
                 if model_arch not in _COND_SELECT_ARCHES:
@@ -675,8 +881,8 @@ class FakeQFLib:
             if k == "text_vision_row_ranges" and model_arch == "moss_image":
                 return None, QF_ERR_INVALID_ARG, "text_vision_row_ranges refused on moss_image"
             if k == "sample_sigmas":
-                if model_arch not in ("minimax_h3", "minimax_h3_image"):
-                    return None, QF_ERR_INVALID_ARG, "sample_sigmas is only allowed on minimax_h3/minimax_h3_image"
+                if model_arch not in ("minimax_h3", "minimax_h3_image", "flux3"):
+                    return None, QF_ERR_INVALID_ARG, "sample_sigmas is only allowed on minimax_h3/minimax_h3_image/flux3"
                 if not isinstance(v, list) or not (2 <= len(v) <= _MAX_SAMPLE_SIGMAS_LEN):
                     return None, QF_ERR_INVALID_ARG, "sample_sigmas must be array of 2..1024 numbers"
                 prev_f32: float | None = None
@@ -688,30 +894,68 @@ class FakeQFLib:
                         return None, QF_ERR_INVALID_ARG, "sample_sigmas must be non-increasing"
                     prev_f32 = f32
             if k == "rope_options":
-                if model_arch != "moss_image":
-                    return None, QF_ERR_INVALID_ARG, "rope_options is only allowed on moss_image"
+                if model_arch not in ("moss_image", "flux2", "wan", "fibo2"):
+                    return None, QF_ERR_INVALID_ARG, f"rope_options is refused on {model_arch}"
                 if not isinstance(v, dict):
                     return None, QF_ERR_INVALID_ARG, "rope_options must be JSON object"
+                allowed_rope_keys = WAN_ROPE_OPTION_SUBKEYS if model_arch == "wan" else _ROPE_OPTIONS_SUBKEYS
                 for rk, rv in v.items():
-                    if rk not in _ROPE_OPTIONS_SUBKEYS:
+                    if rk not in allowed_rope_keys:
                         return None, QF_ERR_INVALID_ARG, f"unknown rope_options key: {rk}"
                     f32 = _to_f32_finite(rv)
                     if f32 is None:
                         return None, QF_ERR_INVALID_ARG, f"rope_options.{rk} value must be finite float32"
-                    if rk in ("scale_x", "scale_y") and f32 != 0.0 and (
+                    if model_arch == "fibo2" and rk == "shift_t" and f32 != 0.0:
+                        return None, QF_ERR_INVALID_ARG, "rope_options.shift_t must be 0.0 on fibo2"
+                    if rk in ("scale_x", "scale_y", "scale_t") and f32 != 0.0 and (
                         f32 < _ROPE_SCALE_MIN_F32 or f32 > _ROPE_SCALE_MAX_F32
                     ):
                         return None, QF_ERR_INVALID_ARG, f"rope_options.{rk} must be 0 or in [1e-3, 1e3]"
             if k == "ref_latents_method":
-                if model_arch != "moss_image":
-                    return None, QF_ERR_INVALID_ARG, "ref_latents_method is only allowed on moss_image"
+                if model_arch not in ("moss_image", "flux2", "flux3", "qwen_image"):
+                    return None, QF_ERR_INVALID_ARG, f"ref_latents_method is refused on {model_arch}"
                 if not isinstance(v, str):
                     return None, QF_ERR_INVALID_ARG, "ref_latents_method must be string"
-                if v not in _REF_LATENTS_METHODS:
+                allowed_methods = (
+                    FLUX2_REF_LATENTS_METHODS
+                    if model_arch == "flux2"
+                    else (
+                        FLUX3_REF_LATENTS_METHODS
+                        if model_arch == "flux3"
+                        else (
+                            QWEN_IMAGE_REF_LATENTS_METHODS
+                            if model_arch == "qwen_image"
+                            else _REF_LATENTS_METHODS
+                        )
+                    )
+                )
+                if v not in allowed_methods:
                     return None, QF_ERR_INVALID_ARG, f"unsupported ref_latents_method: {v}"
+            if k == "guidance":
+                if model_arch not in ("flux2", "auto"):
+                    return None, QF_ERR_INVALID_ARG, f"guidance is refused on {model_arch}"
+                f32 = _to_f32_finite(v)
+                if f32 is None or f32 < 0.0:
+                    return None, QF_ERR_INVALID_ARG, f"invalid guidance: {v!r}"
+            if k == "attn_head_chunks":
+                if model_arch not in ("flux2", "flux3", "auto"):
+                    return None, QF_ERR_INVALID_ARG, f"attn_head_chunks is refused on {model_arch}"
+                if isinstance(v, bool) or not isinstance(v, int) or v < 0 or v > 0x7FFFFFFF:
+                    return None, QF_ERR_INVALID_ARG, f"invalid attn_head_chunks: {v!r}"
+            if k == "additional_t_cond":
+                if model_arch not in ("qwen_image", "auto"):
+                    return None, QF_ERR_INVALID_ARG, f"additional_t_cond is refused on {model_arch}"
+                if isinstance(v, bool) or not isinstance(v, int) or v not in (0, 1):
+                    return None, QF_ERR_INVALID_ARG, f"invalid additional_t_cond: {v!r}"
+            if k == "release_on_last_step":
+                if not isinstance(v, bool):
+                    return None, QF_ERR_INVALID_ARG, "release_on_last_step must be boolean"
+            if k == "peer_policy":
+                if not isinstance(v, str) or v not in VALID_PEER_POLICIES:
+                    return None, QF_ERR_INVALID_ARG, f"invalid peer_policy: {v!r}"
             if k == "context_attention_biases":
-                if model_arch != "moss_image":
-                    return None, QF_ERR_INVALID_ARG, "context_attention_biases is only allowed on moss_image"
+                if model_arch not in ("moss_image", "qwen_image"):
+                    return None, QF_ERR_INVALID_ARG, f"context_attention_biases is refused on {model_arch}"
                 if not isinstance(v, list) or len(v) > _MAX_CONTEXT_BIAS_ENTRIES:
                     return None, QF_ERR_INVALID_ARG, "context_attention_biases must be array of <= 16 entries"
                 seen_keys: set[int] = set()
@@ -984,6 +1228,7 @@ class FakeQFLib:
                 QF_ERR_UNSUPPORTED,
                 f"qf_xfm_step_refs unsupported on model: {model_arch}",
             )
+        is_slotless_refs = model_arch in _SLOTLESS_STEP_REFS_ARCHES
         is_moss_refs = model_arch == "moss_image"
         dims, st, err = self._validate_base_step(sess_rec, params.base)
         if st != QF_OK or dims is None:
@@ -991,7 +1236,7 @@ class FakeQFLib:
         nrefs = int(params.num_refs)
         if not 1 <= nrefs <= QF_MAX_STEP_REFS:
             return self._fail(QF_ERR_INVALID_ARG, f"qf_xfm_step_refs: num_refs {nrefs} out of [1, {QF_MAX_STEP_REFS}]")
-        if not params.ref_latents or not params.ref_dims or (not is_moss_refs and not params.image_slots):
+        if not params.ref_latents or not params.ref_dims or (not is_slotless_refs and not params.image_slots):
             return self._fail(QF_ERR_INVALID_ARG, "qf_xfm_step_refs: null ref_latents/ref_dims/image_slots")
 
         txt_len = int(params.base.context_dims[1])
@@ -1015,12 +1260,12 @@ class FakeQFLib:
             total_area += rd[2] * rd[3]
             if total_area > QF_MAX_STEP_REF_AREA:
                 return self._fail(QF_ERR_INVALID_ARG, "qf_xfm_step_refs: total ref area exceeds 2^24")
-            if is_moss_refs:
+            if is_slotless_refs:
                 slot = int(params.image_slots[i]) if has_slots else 0
                 if slot != 0:
                     return self._fail(
                         QF_ERR_INVALID_ARG,
-                        f"qf_xfm_step_refs: moss_image image_slots must be null or all 0, got {slot}",
+                        f"qf_xfm_step_refs: {model_arch} image_slots must be null or all 0, got {slot}",
                     )
             else:
                 slot = int(params.image_slots[i])

@@ -506,6 +506,8 @@ class SolConfig:
             payload["plan_interval"] = int(self.plan_interval)
         elif steps is not None and steps <= _SHORT_SCHEDULE_MAX_STEPS:
             payload["plan_interval"] = 1
+        if self.profile is not None and steps is not None and steps <= _SHORT_SCHEDULE_MAX_STEPS:
+            payload["budget_edge_steps"] = 0
         if self.auto_dense_guard is not None:
             payload["auto_dense_guard"] = bool(self.auto_dense_guard)
         if self.require_permute is not None:

@@ -1,0 +1,84 @@
+{
+  "arch": "fibo2",
+  "display_name": "FIBO 2.0 (Dev & Edit-Turbo)",
+  "modality": "image",
+  "vae_scale_factors": [1, 16, 16],
+  "spatial_compression": 16,
+  "temporal_compression": 1,
+  "default_quality_ratio": 0.85,
+  "audio_latent_channels": 0,
+  "audio_mel_bins": 0,
+  "audio_stereo_channels": 0,
+  "frame_grid": null,
+  "default_fps": null,
+  "detect_priority": 10,
+  "min_engine_version": "0.0.27",
+  "require_header_check": true,
+  "tensor_hints": [
+    "perceiver.latent_queries"
+  ],
+  "all_tensor_hints": [
+    [
+      "perceiver.latent_queries"
+    ],
+    [
+      "layers.0.attention.qkv.",
+      "layers.0.attention.to_q."
+    ],
+    [
+      "final_layer.linear."
+    ]
+  ],
+  "exclude_tensor_hints": [
+    "cap_embedder.",
+    "cap_pad_token",
+    "x_pad_token",
+    "context_refiner.",
+    "shared_block_modulation.",
+    "video_head_modulation."
+  ],
+  "pipeline_classes": [
+    "Fibo2Pipeline",
+    "BriaFibo2Pipeline",
+    "QuantFuncFibo2Pipeline"
+  ],
+  "transformer_classes": [
+    "BriaFibo2Transformer2DModel",
+    "QuantFuncFibo2Transformer",
+    "QuantFuncFibo2Transformer2DModel"
+  ],
+  "file_hints": [
+    "*fibo2*int8*",
+    "*fibo2*convrot*",
+    "*fibo2*a8w4*",
+    "*fibo2*mixed*",
+    "*fibo2*quantfunc*",
+    "*fibo2*nvfp4*",
+    "*fibo-2*int8*",
+    "*fibo-2*convrot*",
+    "*fibo-2*a8w4*",
+    "*fibo-2*mixed*",
+    "*fibo-2*quantfunc*",
+    "*fibo-2*nvfp4*",
+    "*fibo_2*int8*",
+    "*fibo_2*convrot*",
+    "*fibo_2*a8w4*",
+    "*fibo_2*mixed*",
+    "*fibo_2*quantfunc*",
+    "*fibo_2*nvfp4*"
+  ],
+  "exclude_file_hints": [
+    "*vae*",
+    "*text_encoder*",
+    "*clip*",
+    "*qwen3*",
+    "*lora*"
+  ],
+  "sampling_settings": {
+    "mu": 1.15,
+    "dev_steps": 50,
+    "dev_guidance_scale": 5.0,
+    "edit_turbo_steps": 4,
+    "edit_turbo_guidance_scale": 1.0
+  }
+}

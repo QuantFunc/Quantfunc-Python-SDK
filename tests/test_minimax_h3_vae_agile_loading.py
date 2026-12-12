@@ -21,12 +21,12 @@ import pytest
 import safetensors as st_mod
 import torch
 import torch.nn as nn
-from conftest import FakeQFLib, _decode_cstr, _deref
+from conftest import _decode_cstr, _deref
 from safetensors.torch import save_file as st_save_file
 from test_l4_moss_and_h3_image import _make_h3_image_ckpt
 from test_minimax_h3_image_vae import _build_image_vae_checkpoint, _ImageAwareMockVaeEngineLib
 from test_minimax_h3_vae import _build_synthetic_vae_checkpoint
-from test_minimax_h3_vae_native import MockVaeEngineLib, _patch_cuda_to_for_cpu_fallback
+from test_minimax_h3_vae_native import _patch_cuda_to_for_cpu_fallback
 
 import quantfunc.pipelines.minimax_h3 as h3_pipe_mod
 import quantfunc.pipelines.minimax_h3_image as h3_img_pipe_mod
@@ -35,7 +35,6 @@ from quantfunc.models import minimax_h3_vae
 from quantfunc.models.minimax_h3_vae import (
     QuantFuncMiniMaxH3VideoVAE,
     _LazyNativeVaeHandle,
-    _NativeVaeHandle,
     _resolve_vae_vram_budget_mb,
     _validate_regular_safetensors_path,
     detect_minimax_h3_vae_checkpoint,
@@ -166,6 +165,8 @@ def test_cold_estimate_vram_no_create_and_live_error_probe(
         lib_no_est = _EstimateCapturingMockVaeLib(omit_vae_symbol="qf_vae_estimate_vram")
         loader._bind(lib_no_est)
         with monkeypatch.context() as mp:
+            if not torch.cuda.is_available():
+                _patch_cuda_to_for_cpu_fallback(mp)
             mp.setattr(minimax_h3_vae, "load_lib", lambda **_kw: lib_no_est)
             vae_no_est = QuantFuncMiniMaxH3VideoVAE.from_pretrained(ckpt, device="cuda", dtype="fp16")
         assert vae_no_est.backend == "python"
@@ -483,11 +484,17 @@ def test_concurrent_8thread_ensure_single_create(
             barrier = threading.Barrier(8)
             z = torch.zeros((1, 24, 1, 2, 2), dtype=torch.float16)
 
-            def _worker(_idx: int) -> Any:
-                barrier.wait(timeout=5.0)
-                if call_mode == "decode":
-                    return vae.decode(z).sample
-                return vae.ensure()
+            def _worker(
+                _idx: int,
+                _barrier: threading.Barrier = barrier,
+                _mode: str = call_mode,
+                _vae: QuantFuncMiniMaxH3VideoVAE = vae,
+                _z: torch.Tensor = z,
+            ) -> Any:
+                _barrier.wait(timeout=5.0)
+                if _mode == "decode":
+                    return _vae.decode(_z).sample
+                return _vae.ensure()
 
             with ThreadPoolExecutor(max_workers=8) as pool:
                 outs = list(pool.map(_worker, range(8)))
@@ -1217,8 +1224,11 @@ def test_pipeline_vae_kwargs_forwarding_and_failure_cleanup(
         loader._bind(lib_fail)
         closed_vaes: list[QuantFuncMiniMaxH3VideoVAE] = []
 
-        def _spy_close(self_v: QuantFuncMiniMaxH3VideoVAE) -> None:
-            closed_vaes.append(self_v)
+        def _spy_close(
+            self_v: QuantFuncMiniMaxH3VideoVAE,
+            _closed: list[QuantFuncMiniMaxH3VideoVAE] = closed_vaes,
+        ) -> None:
+            _closed.append(self_v)
             orig_close(self_v)
 
         class _BoomPipe:

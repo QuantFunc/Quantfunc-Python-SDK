@@ -975,3 +975,2707 @@ def test_examples_qwen_pre_norm_and_minimax_vae_encode(
 
     ref2va_src = (examples_dir / "minimax_h3_ref2va.py").read_text(encoding="utf-8")
     assert '"audio_latent"' in ref2va_src
+
+
+# ── Track D5 S04/S06/S07/M-S3 + v0.0.27 7 New Models CLI ────────────────────
+
+
+def test_all_pipeline_loaders_keep_auto_install_false() -> None:
+    """Track D5 S04: Every loader in quantfunc.pipelines.* has auto_install=False (or does not default True)."""
+    import importlib
+    import inspect
+    import pkgutil
+
+    import quantfunc.pipelines as pipes_pkg
+
+    found_loaders = 0
+    for mod_info in pkgutil.iter_modules(pipes_pkg.__path__):
+        mod = importlib.import_module(f"quantfunc.pipelines.{mod_info.name}")
+        for attr_name in dir(mod):
+            if not attr_name.startswith("load_"):
+                continue
+            fn = getattr(mod, attr_name)
+            if not callable(fn) or getattr(fn, "__module__", "") != mod.__name__:
+                continue
+            found_loaders += 1
+            sig = inspect.signature(fn)
+            if "auto_install" in sig.parameters:
+                assert sig.parameters["auto_install"].default is False, (
+                    f"{mod.__name__}.{attr_name} auto_install default must be False"
+                )
+    assert found_loaders >= 10
+
+
+def test_cli_update_subcommand_full_matrix(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Track D5 S06: `quantfunc update` default engine-only, --check, --dry-run, --json, & mutual exclusion."""
+    from quantfunc.native import installer
+
+    eng_dir = tmp_path / "cli_upd_eng"
+
+    # 1. Mutual exclusion: --check/--dry-run/--engine-only with --upgrade-pkg -> exit 2 (or SystemExit(2))
+    for bad_argv in (
+        ["update", "--check", "--upgrade-pkg"],
+        ["update", "--dry-run", "--upgrade-pkg"],
+        ["update", "--engine-only", "--upgrade-pkg"],
+    ):
+        try:
+            rc = cli.main(bad_argv)
+        except SystemExit as exc:
+            rc = int(exc.code) if isinstance(exc.code, int) else 1
+        assert rc == 2
+
+    # 2. Invalid --base-url / --device rejected BEFORE network/pip/fs side effects
+    rc_bad_url = cli.main(["update", "--base-url", "http://bad.example/engine", "--engine-dir", str(eng_dir)])
+    assert rc_bad_url != 0
+    assert not eng_dir.exists()
+
+    # 3. --check --json reports update status cleanly with zero writes
+    fake_info = installer.UpdateInfo(
+        installed_version="0.0.26",
+        latest_version="0.0.27",
+        update_available=True,
+        gpu_set="sm89",
+        cuda_major=13,
+    )
+    monkeypatch.setattr(cli, "check_engine_update", lambda **_kw: fake_info)
+    rc_chk = cli.main(["update", "--check", "--json", "--engine-dir", str(eng_dir)])
+    assert rc_chk == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["mode"] == "check"
+    assert payload["engine"]["installed_version"] == "0.0.26"
+    assert payload["engine"]["latest_version"] == "0.0.27"
+    assert payload["engine"]["update_available"] is True
+
+    # 4. --dry-run --json uses real unmocked 2-tuple engine_choice without calling install_engine
+    called_install: list[dict[str, Any]] = []
+    monkeypatch.setattr(cli, "install_engine", lambda **kw: called_install.append(kw) or str(eng_dir / "libquantfunc.so"))
+    rc_dry = cli.main([
+        "update",
+        "--dry-run",
+        "--json",
+        "--cuda",
+        "13",
+        "--sm",
+        "89",
+        "--engine-dir",
+        str(eng_dir),
+    ])
+    assert rc_dry == 0
+    dry_payload = json.loads(capsys.readouterr().out)
+    assert dry_payload["ok"] is True
+    assert dry_payload["mode"] == "dry_run"
+    assert dry_payload["engine"]["status"] == "dry_run"
+    assert dry_payload["engine"]["target"] == {
+        "cuda_major": 13,
+        "sm": 89,
+        "cuda": "cu13",
+        "arch": "sm89",
+    }
+    assert called_install == []
+
+    # 5. Default `quantfunc update --json` runs engine-only synchronously & forwards --allow-private-mirror / --version
+    rc_eng = cli.main([
+        "update",
+        "--json",
+        "--version",
+        "0.0.27",
+        "--source",
+        "github",
+        "--allow-private-mirror",
+        "--engine-dir",
+        str(eng_dir),
+    ])
+    assert rc_eng == 0
+    eng_payload = json.loads(capsys.readouterr().out)
+    assert eng_payload["ok"] is True
+    assert len(called_install) == 1
+    assert called_install[0]["version"] == "0.0.27"
+    assert called_install[0]["allow_private_mirror"] is True
+
+
+def test_cli_update_upgrade_pkg_json_whitelist_and_reexec(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Track D5 S07 + M-S3: --upgrade-pkg strict PEP 508 whitelist rejects injection, runs pip + re-exec with single JSON."""
+    import subprocess as sp_mod
+
+    # 1. PEP 508 whitelist rejects URLs, flags, shell metachars, non-quantfunc packages BEFORE calling pip
+    pip_calls: list[list[str]] = []
+
+    def _spy_run(cmd: list[str], **_kw: Any) -> Any:
+        pip_calls.append(list(cmd))
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(sp_mod, "run", _spy_run)
+    for bad_spec in (
+        "-r requirements.txt",
+        "quantfunc @ https://evil.example/pkg.whl",
+        "git+https://evil.example/repo.git",
+        "other-pkg==1.0.0",
+        "quantfunc; rm -rf /",
+        "quantfunc[all] --extra-index-url https://evil.example",
+        "",
+    ):
+        rc = cli.main(["update", "--upgrade-pkg", "--pkg-spec", bad_spec])
+        assert rc == 2, f"Expected exit 2 for bad --pkg-spec={bad_spec!r}, got {rc}"
+    assert pip_calls == []
+
+    # 2. Valid PEP 508 spec runs pip then re-execs phase-2 engine update with single merged JSON output
+    monkeypatch.delenv("_QF_UPDATE_PHASE", raising=False)
+    reexec_envs: list[dict[str, str]] = []
+
+    def _mock_two_phase(cmd: list[str], **kw: Any) -> Any:
+        pip_calls.append(list(cmd))
+        env = kw.get("env") or {}
+        if env.get("_QF_UPDATE_PHASE") == "engine":
+            reexec_envs.append(dict(env))
+            return SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps({"ok": True, "mode": "engine", "engine": {"installed_path": "/tmp/libquantfunc.so"}}),
+                stderr="",
+            )
+        return SimpleNamespace(returncode=0, stdout="Successfully installed quantfunc-0.1.7\n", stderr="")
+
+    monkeypatch.setattr(sp_mod, "run", _mock_two_phase)
+    rc_ok = cli.main(["update", "--upgrade-pkg", "--pkg-spec", "quantfunc[all]>=0.1.7", "--json"])
+    assert rc_ok == 0
+    out_raw = capsys.readouterr().out.strip()
+    merged = json.loads(out_raw)  # Single valid JSON document!
+    assert merged["ok"] is True
+    assert merged["pkg_upgrade"]["pkg_spec"] == "quantfunc[all]>=0.1.7"
+    assert merged["engine"]["installed_path"] == "/tmp/libquantfunc.so"
+    assert len(pip_calls) == 2
+    assert "pip" in pip_calls[0]
+    assert "--engine-only" in pip_calls[1]
+    assert len(reexec_envs) == 1
+
+
+def test_cli_v027_seven_new_models_and_aliases() -> None:
+    """v0.0.27 CLI parser & validation accept all 13 model families and aliases."""
+    parser = cli.build_parser()
+    for model_alias, expected_canon in (
+        ("flux2", "flux2"),
+        ("flux-2", "flux2"),
+        ("flux3", "flux3"),
+        ("flux-3", "flux3"),
+        ("qwen_image", "qwen_image"),
+        ("qwen-image", "qwen_image"),
+        ("wan", "wan"),
+        ("wan2.2", "wan"),
+        ("ideogram46", "ideogram46"),
+        ("ideogram-4.6", "ideogram46"),
+        ("zimage", "zimage"),
+        ("z-image", "zimage"),
+        ("fibo2", "fibo2"),
+        ("fibo-2.0", "fibo2"),
+    ):
+        ns = parser.parse_args([
+            "render",
+            "--model",
+            model_alias,
+            "--model-id",
+            "dummy/repo",
+            "--transformer-path",
+            "dummy.safetensors",
+            "--prompt",
+            "hi",
+        ])
+        assert cli._normalize_cli_model(ns.model) == expected_canon
+        assert expected_canon in cli._SUPPORTED_CLI_MODELS
+    assert len(cli._SUPPORTED_CLI_MODELS) == 13
+    assert len(cli._REFS_SPEEDUP_SUPPORTED_MODELS) == 10
+    # Legacy negative-test invariant preserved: ltx25/krea2/qwenimage21 remain excluded from --vae-path
+    for excluded in ("ltx25", "krea2", "qwenimage21"):
+        assert excluded not in cli._VAE_PATH_SUPPORTED_MODELS
+
+
+def test_cli_dry_run_all_three_subcommands_unmocked_engine_choice(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify install-engine, update-engine, and update --dry-run work cleanly with real 2-tuple engine_choice."""
+    from quantfunc.native.installer import EngineNotInstallable
+
+    eng_dir = tmp_path / "dry_run_eng"
+    expected_target = {"cuda_major": 13, "sm": 89, "cuda": "cu13", "arch": "sm89"}
+
+    for subcmd in ("install-engine", "update-engine", "update"):
+        # JSON mode with explicit --cuda / --sm (unmocked real engine_choice -> (13, 89))
+        rc_json = cli.main([subcmd, "--dry-run", "--json", "--cuda", "13", "--sm", "89", "--engine-dir", str(eng_dir)])
+        assert rc_json == 0
+        data = json.loads(capsys.readouterr().out)
+        if subcmd == "update":
+            assert data["ok"] is True
+            assert data["mode"] == "dry_run"
+            assert data["engine"]["status"] == "dry_run"
+            assert data["engine"]["target"] == expected_target
+        else:
+            assert data["status"] == "dry_run"
+            assert data["target"] == expected_target
+
+        # Plain-text mode
+        rc_txt = cli.main([subcmd, "--dry-run", "--cuda", "12", "--sm", "86", "--engine-dir", str(eng_dir)])
+        assert rc_txt == 0
+        out_txt = capsys.readouterr().out
+        assert "cu12" in out_txt and "sm86" in out_txt
+
+    # Negative: EngineNotInstallable cleanly returns rc=1 across all 3 subcommands (no traceback)
+    def _raise_not_inst(**_kw: Any) -> Any:
+        raise EngineNotInstallable("No supported GPU")
+
+    monkeypatch.setattr(cli, "engine_choice", _raise_not_inst)
+    for subcmd in ("install-engine", "update-engine", "update"):
+        rc_err = cli.main([subcmd, "--dry-run", "--json", "--engine-dir", str(eng_dir)])
+        assert rc_err == 1
+        capsys.readouterr()
+
+
+def test_cli_load_and_render_all_seven_v027_models(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify _load_cli_pipeline & _cmd_render for all 7 new v0.0.27 models, model_id preservation, VAE, scheduler, and guards."""
+    from PIL import Image
+
+    import quantfunc.pipelines.fibo2 as fibo2_pipe_mod
+    import quantfunc.pipelines.flux2 as flux2_pipe_mod
+    import quantfunc.pipelines.flux3 as flux3_pipe_mod
+    import quantfunc.pipelines.ideogram46 as ideo_pipe_mod
+    import quantfunc.pipelines.qwen_image as qimg_pipe_mod
+    import quantfunc.pipelines.wan as wan_pipe_mod
+    import quantfunc.pipelines.zimage as zimg_pipe_mod
+
+    fake_xfm_path = tmp_path / "weights.safetensors"
+    fake_xfm_path.write_bytes(b"stub")
+    fake_vae_path = tmp_path / "vae.safetensors"
+    fake_vae_path.write_bytes(b"stub")
+
+    loader_specs = {
+        "qwen_image": (qimg_pipe_mod, "load_qwen_image_pipeline", True),
+        "wan": (wan_pipe_mod, "load_wan_pipeline", True),
+        "flux2": (flux2_pipe_mod, "load_flux2_pipeline", False),
+        "flux3": (flux3_pipe_mod, "load_flux3_pipeline", False),
+        "ideogram46": (ideo_pipe_mod, "load_ideogram46_pipeline", False),
+        "zimage": (zimg_pipe_mod, "load_zimage_pipeline", False),
+        "fibo2": (fibo2_pipe_mod, "load_fibo2_pipeline", True),
+    }
+    captured_loads: dict[str, tuple[tuple[Any, ...], dict[str, Any]]] = {}
+    captured_renders: dict[str, dict[str, Any]] = {}
+    captured_persistent: dict[str, dict[str, Any]] = {}
+
+    for arch, (mod, fn_name, accepts_variant) in loader_specs.items():
+        def _make_loader(a: str, av: bool) -> Any:
+            def _fake_loader(primary: Any, **kw: Any) -> Any:
+                captured_loads[a] = ((primary,), dict(kw))
+                if not av:
+                    assert "variant" not in kw, f"variant leaked into {a} loader"
+
+                class _StubXfm:
+                    def set_ref_latents_method(self, m: str, *, persistent: bool = False) -> None:
+                        captured_persistent.setdefault(a, {})["ref_latents_method"] = (m, persistent)
+
+                    def set_rope_options(self, r: dict[str, float], *, persistent: bool = False) -> None:
+                        captured_persistent.setdefault(a, {})["rope_options"] = (dict(r), persistent)
+
+                class _StubPipe:
+                    transformer = _StubXfm()
+
+                    def __call__(self, **call_kw: Any) -> Any:
+                        captured_renders[a] = dict(call_kw)
+                        if a == "wan":
+                            return SimpleNamespace(frames=[Image.new("RGB", (16, 16), color=(10, 20, 30))])
+                        return SimpleNamespace(images=[Image.new("RGB", (16, 16), color=(10, 20, 30))])
+
+                return _StubPipe()
+
+            return _fake_loader
+
+        monkeypatch.setattr(mod, fn_name, _make_loader(arch, accepts_variant))
+
+    exported_mp4: list[Path] = []
+    monkeypatch.setattr(
+        "quantfunc.pipelines.media.export_av_mp4",
+        lambda frames, audio, output_path, fps=24.0: exported_mp4.append(Path(output_path)),
+    )
+
+    # Positive: _cmd_render for all 7 new models preserves model_id positionally, forwards transformer_path, vae_path, scheduler
+    for arch in loader_specs:
+        out_file = tmp_path / f"out_{arch}.{'mp4' if arch == 'wan' else 'png'}"
+        argv = [
+            "render",
+            "--model",
+            arch,
+            "--model-id",
+            f"org/{arch}-repo",
+            "--transformer-path",
+            str(fake_xfm_path),
+            "--vae-path",
+            str(fake_vae_path),
+            "--sampler",
+            "euler",
+            "--prompt",
+            "test prompt",
+            "--steps",
+            "2",
+            "--output",
+            str(out_file),
+        ]
+        if arch in ("qwen_image", "wan", "fibo2", "zimage"):
+            argv.extend(["--variant", "dev" if arch == "fibo2" else ("t2v" if arch == "wan" else "t2i")])
+        if arch == "flux3":
+            argv.extend(["--ref-latents-method", "index_timestep_zero_isolated"])
+        if arch == "wan":
+            argv.extend(["--rope-scale-x", "1.2"])
+
+        rc = cli.main(argv)
+        assert rc == 0, f"render failed for {arch}: {capsys.readouterr()}"
+        capsys.readouterr()
+
+        args_seen, kw_seen = captured_loads[arch]
+        assert args_seen == (f"org/{arch}-repo",), f"{arch} dropped model_id when transformer_path was passed!"
+        assert kw_seen["transformer_path"] == str(fake_xfm_path)
+        assert kw_seen["vae_path"] == str(fake_vae_path)
+        assert kw_seen["scheduler"] == "euler"
+        if arch == "zimage":
+            assert "variant" not in kw_seen
+        if arch == "flux3":
+            assert captured_persistent["flux3"]["ref_latents_method"] == ("index_timestep_zero_isolated", True)
+            assert captured_renders["flux3"]["ref_latents_method"] == "index_timestep_zero_isolated"
+        if arch == "wan":
+            assert captured_persistent["wan"]["rope_options"] == ({"scale_x": 1.2}, True)
+            assert captured_renders["wan"]["rope_options"] == {"scale_x": 1.2}
+            assert out_file in exported_mp4
+        else:
+            assert out_file.is_file()
+
+    # Negative guards:
+    # 1) qwen_image must reject --rope-scale-x (C++ qf_capi rejects rope_options on qwen_image)
+    assert "qwen_image" not in cli._ROPE_SCALE_MODELS
+    assert cli.main([
+        "render", "--model", "qwen_image", "--model-id", "org/q", "--prompt", "hi", "--rope-scale-x", "1.0"
+    ]) == 1
+    # 2) flux3 allows index_timestep_zero_isolated but rejects offset
+    assert "flux3" in cli._REF_LATENTS_METHOD_MODELS
+    assert cli.main([
+        "render", "--model", "flux3", "--model-id", "org/f3", "--prompt", "hi", "--ref-latents-method", "offset"
+    ]) == 1
+    # 3) ideogram46 rejects --negative-prompt and --guidance-scale fail-closed
+    assert cli.main([
+        "render", "--model", "ideogram46", "--model-id", "org/i", "--prompt", "hi", "--negative-prompt", "bad"
+    ]) == 1
+    assert cli.main([
+        "render", "--model", "ideogram46", "--model-id", "org/i", "--prompt", "hi", "--guidance-scale", "3.0"
+    ]) == 1
+    capsys.readouterr()
+
+
+def test_qwen_image_and_wan_loaders_vae_path_uses_load_vae_without_leaking(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify load_qwen_image_pipeline and load_wan_pipeline accept vae_path via load_vae and never leak it to diffusers."""
+    import quantfunc.models.vae as vae_mod
+    import quantfunc.pipelines.qwen_image as qimg_pipe_mod
+    import quantfunc.pipelines.wan as wan_pipe_mod
+
+    fake_vae_obj = SimpleNamespace(kind="fast_vae")
+    loaded_vae_paths: list[str] = []
+    monkeypatch.setattr(vae_mod, "load_vae", lambda p, **_kw: loaded_vae_paths.append(str(p)) or fake_vae_obj)
+
+    seen_pipe_kwargs: list[dict[str, Any]] = []
+
+    class _FakeDiffusersPipe:
+        @classmethod
+        def from_pretrained(cls, model_id: str, **kw: Any) -> Any:
+            assert "vae_path" not in kw, "vae_path leaked into diffusers from_pretrained!"
+            seen_pipe_kwargs.append({"model_id": model_id, **kw})
+            return SimpleNamespace(transformer=kw.get("transformer"), vae=kw.get("vae"))
+
+    stub_xfm = SimpleNamespace(set_refs_speedup=lambda *_a, **_kw: None)
+    p_vae = tmp_path / "fast_vae.safetensors"
+    p_vae.write_bytes(b"stub")
+
+    q_pipe = qimg_pipe_mod.load_qwen_image_pipeline(
+        "Qwen/Qwen-Image",
+        vae_path=str(p_vae),
+        transformer=stub_xfm,
+        pipeline_cls=_FakeDiffusersPipe,
+        attach_hooks=False,
+        scheduler=None,
+    )
+    assert q_pipe.vae is fake_vae_obj
+    assert seen_pipe_kwargs[-1]["model_id"] == "Qwen/Qwen-Image"
+    assert seen_pipe_kwargs[-1]["vae"] is fake_vae_obj
+
+    w_pipe = wan_pipe_mod.load_wan_pipeline(
+        "Wan-AI/Wan2.2-T2V-A14B",
+        vae_path=str(p_vae),
+        transformer=stub_xfm,
+        pipeline_cls=_FakeDiffusersPipe,
+        attach_hooks=False,
+        scheduler=None,
+    )
+    assert w_pipe.vae is fake_vae_obj
+    assert seen_pipe_kwargs[-1]["model_id"] == "Wan-AI/Wan2.2-T2V-A14B"
+    assert loaded_vae_paths == [str(p_vae), str(p_vae)]
+
+    # Negative: passing both vae and vae_path fails closed
+    with pytest.raises(ValueError, match="Cannot pass both 'vae' and 'vae_path'"):
+        qimg_pipe_mod.load_qwen_image_pipeline(
+            "Qwen/Qwen-Image", vae=fake_vae_obj, vae_path=str(p_vae), transformer=stub_xfm, pipeline_cls=_FakeDiffusersPipe
+        )
+    with pytest.raises(ValueError, match="Cannot pass both 'vae' and 'vae_path'"):
+        wan_pipe_mod.load_wan_pipeline(
+            "Wan-AI/Wan2.2-T2V-A14B", vae=fake_vae_obj, vae_path=str(p_vae), transformer=stub_xfm, pipeline_cls=_FakeDiffusersPipe
+        )
+
+
+def test_load_optional_text_components_real_temp_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Positive & negative tests for _common.load_optional_text_components with a real temp repo directory."""
+    import importlib as il_mod
+
+    from quantfunc.pipelines._common import load_optional_text_components
+
+    repo_dir = tmp_path / "local_model_repo"
+    te_dir = repo_dir / "text_encoder"
+    tok_dir = repo_dir / "tokenizer"
+    te_dir.mkdir(parents=True)
+    tok_dir.mkdir(parents=True)
+    (te_dir / "config.json").write_text("{}", encoding="utf-8")
+    (tok_dir / "tokenizer_config.json").write_text("{}", encoding="utf-8")
+
+    seen_calls: list[tuple[str, str, dict[str, Any]]] = []
+    fake_tok = SimpleNamespace(kind="tok")
+    fake_te = SimpleNamespace(kind="te")
+
+    class _FakeTransformers:
+        class AutoTokenizer:
+            @staticmethod
+            def from_pretrained(path: str, **kw: Any) -> Any:
+                seen_calls.append(("tokenizer", path, dict(kw)))
+                return fake_tok
+
+        class AutoModel:
+            @staticmethod
+            def from_pretrained(path: str, **kw: Any) -> Any:
+                seen_calls.append(("text_encoder", path, dict(kw)))
+                return fake_te
+
+    orig_import = il_mod.import_module
+    monkeypatch.setattr(
+        il_mod,
+        "import_module",
+        lambda name, *a, **kw: _FakeTransformers if name == "transformers" else orig_import(name, *a, **kw),
+    )
+
+    te, tok = load_optional_text_components(repo_dir, torch_dtype=torch.bfloat16)
+    assert te is fake_te
+    assert tok is fake_tok
+    assert seen_calls == [
+        ("tokenizer", str(tok_dir), {}),
+        ("text_encoder", str(te_dir), {"torch_dtype": torch.bfloat16}),
+    ]
+
+    # Standalone combined text_encoder_path dir with config.json + tokenizer.json
+    standalone_dir = tmp_path / "standalone_te"
+    standalone_dir.mkdir()
+    (standalone_dir / "config.json").write_text("{}", encoding="utf-8")
+    (standalone_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+    te2, tok2 = load_optional_text_components(None, text_encoder_path=standalone_dir)
+    assert te2 is fake_te and tok2 is fake_tok
+
+    # Negative: missing directory or empty directory cleanly returns (None, None)
+    assert load_optional_text_components(tmp_path / "does_not_exist") == (None, None)
+    empty_dir = tmp_path / "empty_dir"
+    empty_dir.mkdir()
+    assert load_optional_text_components(empty_dir) == (None, None)
+
+
+# ── S05: All 14 Pipelines Face Refine Integration, Dense Isolation & Adapters ─
+
+
+def test_all_14_pipelines_face_refine_integration_and_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ctypes
+
+    import numpy as np
+    from PIL import Image
+
+    from quantfunc.core.sol import SolConfig
+    from quantfunc.enhance import (
+        FaceRefineConfig,
+        RegionRefineConfig,
+        RegionTrackBundle,
+        SdkRefineBackend,
+    )
+    from quantfunc.native import capi
+    from quantfunc.pipelines import (
+        _common,
+        fibo2,
+        flux2,
+        flux3,
+        ideogram46,
+        krea2,
+        ltx25,
+        minimax_h3,
+        minimax_h3_image,
+        moss_image,
+        qwen_image,
+        qwenimage21,
+        serving,
+        wan,
+        zimage,
+    )
+
+    # 1. temporary_dense_transformers disables ALL acceleration dials and restores even on exception
+    class _DialXfm:
+        _is_quantfunc_transformer = True
+
+        def __init__(self) -> None:
+            self.sol_config: Any = SolConfig(enabled=True)
+            self.step_cache: float = 0.12
+            self.block_cache: float = 0.08
+            self.quality_enhance: bool = True
+            self.refs_speedup: bool = True
+            self.condition_select: Any = {"enabled": True}
+            self.attention_backend: str = "i4xi8"
+            self.sessions_ended: int = 0
+
+        def _end_session_if_open(self) -> None:
+            self.sessions_ended += 1
+
+        def end_session_if_open(self) -> tuple[bool, bool]:
+            self.sessions_ended += 1
+            return (False, True)
+
+    xfm_a = _DialXfm()
+    xfm_b = _DialXfm()
+    with _common.temporary_dense_transformers(xfm_a, xfm_b):
+        for x in (xfm_a, xfm_b):
+            assert x.sol_config is None
+            assert x.step_cache == 0.0 and x.block_cache == 0.0
+            assert x.quality_enhance is False
+            assert x.refs_speedup is False
+            assert x.condition_select is None
+            assert x.attention_backend == "int8"
+    for x in (xfm_a, xfm_b):
+        assert isinstance(x.sol_config, SolConfig) and x.sol_config.enabled is True
+        assert x.step_cache == pytest.approx(0.12) and x.block_cache == pytest.approx(0.08)
+        assert x.quality_enhance is True
+        assert x.refs_speedup is True
+        assert x.condition_select == {"enabled": True}
+        assert x.attention_backend == "i4xi8"
+
+    with pytest.raises(RuntimeError, match="boom"):
+        with _common.temporary_dense_transformers(xfm_a):
+            assert xfm_a.sol_config is None and xfm_a.quality_enhance is False and xfm_a.attention_backend == "int8"
+            raise RuntimeError("boom")
+    assert isinstance(xfm_a.sol_config, SolConfig) and xfm_a.quality_enhance is True
+    assert xfm_a.step_cache == pytest.approx(0.12) and xfm_a.refs_speedup is True
+    assert xfm_a.attention_backend == "i4xi8"
+
+    # 1b. Exact float attention ("fp16") stays "fp16", real Ideogram 4.6 (head_dim=256) never emits "int8",
+    #     and mid-entry setter failure rolls back ALL earlier dials cleanly.
+    xfm_fp16 = _DialXfm()
+    xfm_fp16.attention_backend = "fp16"
+    with _common.temporary_dense_transformers(xfm_fp16):
+        assert xfm_fp16.attention_backend == "fp16"
+    assert xfm_fp16.attention_backend == "fp16"
+
+    from quantfunc.core.config import CacheConfig
+    from quantfunc.models.ideogram46 import QuantFuncIdeogram46Transformer2DModel
+
+    ideo_xfm = object.__new__(QuantFuncIdeogram46Transformer2DModel)
+    torch.nn.Module.__init__(ideo_xfm)
+    ideo_xfm._sol_config = SolConfig(enabled=True)
+    ideo_xfm._sol_sigmas = None
+    ideo_xfm._staged_schedule = None
+    ideo_xfm._default_steps = 12
+    ideo_xfm._cache_config = CacheConfig(block_cache=0.05, step_cache=0.10)
+    ideo_xfm._quality_enhance = True
+    ideo_xfm._refs_speedup = True
+    ideo_xfm._condition_select_config = None
+    ideo_xfm._attention_backend = "auto"
+    ideo_xfm._preset = None
+    ideo_xfm._peer_release_on_last_step = None
+    ideo_xfm._peer_policy = None
+    ideo_xfm._end_session_if_open = lambda: (False, False)  # type: ignore[method-assign]
+    with _common.temporary_dense_transformers(ideo_xfm):
+        assert ideo_xfm.attention_backend == "fp16"
+        opts_inside = ideo_xfm._build_base_session_options()
+        assert opts_inside["attention_backend"] == "fp16"
+        assert ideo_xfm.sol_config is None and ideo_xfm.quality_enhance is False
+    assert ideo_xfm.attention_backend == "auto"
+    assert isinstance(ideo_xfm.sol_config, SolConfig) and ideo_xfm.quality_enhance is True
+    assert ideo_xfm.step_cache == pytest.approx(0.10) and ideo_xfm.block_cache == pytest.approx(0.05)
+
+    class _PartialFailDialXfm(_DialXfm):
+        def set_quality_enhance(self, _enabled: bool) -> None:
+            raise RuntimeError("qe setter boom")
+
+    xfm_partial = _PartialFailDialXfm()
+    with pytest.raises(RuntimeError, match="qe setter boom"):
+        with _common.temporary_dense_transformers(xfm_partial):
+            pass
+    assert isinstance(xfm_partial.sol_config, SolConfig) and xfm_partial.sol_config.enabled is True
+    assert xfm_partial.step_cache == pytest.approx(0.12) and xfm_partial.block_cache == pytest.approx(0.08)
+    assert xfm_partial.quality_enhance is True and xfm_partial.attention_backend == "i4xi8"
+
+    # 2. Validation fail-closed guards (zero overhead on None / disabled; reject latent / invalid type)
+    assert _common.validate_face_refine_args(None) == (None, None)
+    assert _common.validate_face_refine_args(FaceRefineConfig(enabled=False)) == (None, None)
+    with pytest.raises(TypeError, match="FaceRefineConfig"):
+        _common.validate_face_refine_args("invalid")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="output_type='latent'"):
+        _common.validate_face_refine_args(FaceRefineConfig(enabled=True), output_type="latent")
+    with pytest.raises(ValueError, match="region_track"):
+        _common.validate_face_refine_args(RegionRefineConfig(enabled=True), region_track=None)
+
+    # 3. Mock 57-symbol enhance native library for end-to-end closed-loop crop -> backend -> stitch
+    crop_records: list[dict[str, int]] = []
+    stitch_records: list[dict[str, int]] = []
+
+    class _MockEnhanceLib57:
+        def qf_last_error(self) -> bytes:
+            return b""
+
+        def qf_enhance_plan_regions(self, _p: Any) -> int:
+            return capi.QF_OK
+
+        def qf_enhance_crop_regions(self, p_ptr: Any) -> int:
+            p = p_ptr._obj if hasattr(p_ptr, "_obj") else p_ptr.contents
+            out_n = int(p.pad_to_frames) if int(p.pad_to_frames) > 0 else int(p.num_frames)
+            crop_records.append(
+                {
+                    "num_frames": int(p.num_frames),
+                    "pad_to_frames": int(p.pad_to_frames),
+                    "canvas_h": int(p.canvas_height),
+                    "canvas_w": int(p.canvas_width),
+                }
+            )
+            out = np.ctypeslib.as_array(
+                (ctypes.c_float * (out_n * int(p.canvas_height) * int(p.canvas_width) * 3)).from_address(int(p.out_crops))
+            )
+            out[:] = 0.5
+            return capi.QF_OK
+
+        def qf_enhance_stitch_regions(self, p_ptr: Any) -> int:
+            p = p_ptr._obj if hasattr(p_ptr, "_obj") else p_ptr.contents
+            stitch_records.append({"num_frames": int(p.num_frames), "h": int(p.frame_height), "w": int(p.frame_width)})
+            n_el = int(p.num_frames) * int(p.frame_height) * int(p.frame_width) * 3
+            base = np.ctypeslib.as_array((ctypes.c_float * n_el).from_address(int(p.base_frames)))
+            out = np.ctypeslib.as_array((ctypes.c_float * n_el).from_address(int(p.out_frames)))
+            out[:] = np.clip(base + 0.1, 0.0, 1.0)
+            return capi.QF_OK
+
+        def qf_enhance_progressive_step(self, _p: Any) -> int:
+            return capi.QF_OK
+
+    lib57 = _MockEnhanceLib57()
+
+    def _make_track(num_frames: int, w: int = 32, h: int = 32) -> RegionTrackBundle:
+        return RegionTrackBundle(
+            schema_version=1,
+            kind="face",
+            num_frames=num_frames,
+            src_size=(w, h),
+            num_tracks=1,
+            crop_boxes=np.tile(np.array([[[4.0, 4.0, 16.0, 16.0]]], dtype=np.float32), (1, num_frames, 1)),
+            region_rects_norm=np.tile(np.array([[[0.25, 0.25, 0.5, 0.5]]], dtype=np.float32), (1, num_frames, 1)),
+            frame_weights=np.ones((1, num_frames), dtype=np.float32),
+            roll_angles=None,
+            track_areas=(256.0,),
+        )
+
+    # 4. RGBA PIL lossless alpha preservation through apply_optional_face_refine
+    rgba_arr = np.zeros((32, 32, 4), dtype=np.uint8)
+    rgba_arr[..., :3] = 100
+    rgba_arr[..., 3] = 173
+    pil_rgba = Image.fromarray(rgba_arr, mode="RGBA")
+    refined_pil = _common.apply_optional_face_refine(
+        [pil_rgba],
+        face_refine=RegionRefineConfig(enabled=True, steps=0, denoise=0.0, de_shine=0.5),
+        region_track=_make_track(1, 32, 32),
+        lib=lib57,
+        is_video=False,
+    )
+    assert isinstance(refined_pil, list) and refined_pil[0].mode == "RGBA"
+    out_rgba_np = np.asarray(refined_pil[0])
+    assert np.array_equal(out_rgba_np[..., 3], rgba_arr[..., 3])
+
+    # Disabled zero-copy passthrough
+    same_out = _common.apply_optional_face_refine(
+        [pil_rgba],
+        face_refine=FaceRefineConfig(enabled=False),
+        lib=lib57,
+    )
+    assert same_out[0] is pil_rgba
+
+    # 5. Model-family adapters across ALL 13 model pipelines (Protocol conformance, alignment, B=1, dense, concat/AV)
+    class _FakeVAE2D:
+        def __init__(self, *, use_bn: bool = False, latent_ch: int = 16, scale: int = 8) -> None:
+            self.dtype = torch.float32
+            self.device = torch.device("cpu")
+            self.latent_ch = latent_ch
+            self.scale = scale
+            self.encode_batches: list[int] = []
+            self.config = SimpleNamespace(
+                latent_channels=latent_ch,
+                scaling_factor=1.0,
+                shift_factor=0.0,
+                batch_norm_eps=1e-4,
+            )
+            if use_bn:
+                self.bn = SimpleNamespace(
+                    running_mean=torch.zeros(latent_ch * 4),
+                    running_var=torch.ones(latent_ch * 4),
+                    eps=1e-4,
+                )
+
+        def encode(self, x: torch.Tensor) -> SimpleNamespace:
+            self.encode_batches.append(int(x.shape[0]))
+            if x.ndim == 5:
+                b, _, t, h, w = x.shape
+                return SimpleNamespace(latents=torch.full((b, self.latent_ch, t, h // self.scale, w // self.scale), 0.25))
+            b, _, h, w = x.shape
+            return SimpleNamespace(latents=torch.full((b, self.latent_ch, h // self.scale, w // self.scale), 0.25))
+
+        def decode(self, z: torch.Tensor, **_kw: Any) -> SimpleNamespace:
+            if z.ndim == 5:
+                b, _, t, h, w = z.shape
+                return SimpleNamespace(sample=torch.zeros((b, 3, t, h * self.scale, w * self.scale)))
+            b, _, h, w = z.shape
+            return SimpleNamespace(sample=torch.zeros((b, 3, h * self.scale, w * self.scale)))
+
+    class _FakeXfm2D(_DialXfm):
+        def __init__(
+            self,
+            *,
+            in_ch: int = 16,
+            lat_ch: int = 16,
+            scale: int = 16,
+            audio_in_channels: int = 0,
+        ) -> None:
+            super().__init__()
+            self.dtype = torch.float32
+            self.device = torch.device("cpu")
+            self.in_channels = in_ch
+            self.out_channels = lat_ch
+            self.latent_channels = lat_ch
+            self.guidance_embed = False
+            self.config = SimpleNamespace(audio_in_channels=audio_in_channels)
+            self.calls: list[dict[str, Any]] = []
+
+        def _spatial_scale(self) -> int:
+            return 16
+
+        def reset_request_state(self) -> None:
+            pass
+
+        def __call__(self, x: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
+            # Verify dense isolation was enforced during every refine step!
+            assert self.sol_config is None
+            assert self.step_cache == 0.0 and self.block_cache == 0.0
+            assert self.quality_enhance is False
+            self.calls.append({"shape": tuple(x.shape), "kwargs": dict(kwargs)})
+            out = torch.zeros_like(x)
+            if kwargs.get("return_dict", True):
+                return SimpleNamespace(sample=out)
+            return (out,)
+
+    # 5a. Wan 2.2 A14B I2V 36ch (4k+1 padding + non-zero first-frame concat with neutral-zero tail)
+    wan_i2v_xfm = _FakeXfm2D(in_ch=36, lat_ch=16)
+    wan_i2v_xfm2 = _FakeXfm2D(in_ch=36, lat_ch=16)
+    wan_pipe = SimpleNamespace(
+        transformer=wan_i2v_xfm,
+        transformer_2=wan_i2v_xfm2,
+        expert_router=None,
+        vae=_FakeVAE2D(latent_ch=16, scale=8),
+    )
+    wan_be = wan.build_wan_refine_backend(wan_pipe, prompt_embeds=torch.zeros(1, 4, 8))
+    assert isinstance(wan_be, SdkRefineBackend)
+    assert wan_be.align_canvas(64, 4) == (64, 64, 5)
+    crops_wan = np.full((5, 64, 64, 3), 0.5, dtype=np.float32)
+    lat_wan = wan_be.encode_crops(crops_wan)
+    ref_wan = wan_be.sample_crops(lat_wan, steps=2, denoise=0.3, seed=7, cfg=1.0)
+    dec_wan = wan_be.decode_crops(ref_wan, 4)
+    assert dec_wan.shape == (4, 64, 64, 3)
+    assert len(wan_i2v_xfm.calls) == 2
+    cc = wan_i2v_xfm.calls[0]["kwargs"]["concat_latent_image"]
+    assert cc is not None and cc.shape[1] == 20
+    assert float(cc[:, :4, 0].mean()) == pytest.approx(1.0)
+    assert float(cc[:, :4, 1:].abs().max()) == 0.0
+    assert float(cc[:, 4:, 1:].abs().max()) == 0.0
+    assert wan_i2v_xfm.calls[0]["kwargs"]["denoise_mask"] is None
+    assert isinstance(wan_i2v_xfm2.sol_config, SolConfig)
+
+    # 5b. Wan 2.2 TI2V-5B 48ch strips denoise_mask & concat
+    wan_ti2v_xfm = _FakeXfm2D(in_ch=48, lat_ch=48)
+    wan_ti2v_be = wan.build_wan_refine_backend(
+        SimpleNamespace(transformer=wan_ti2v_xfm, transformer_2=None, expert_router=None, vae=_FakeVAE2D(latent_ch=48, scale=16)),
+        prompt_embeds=torch.zeros(1, 4, 8),
+    )
+    lat_t = wan_ti2v_be.encode_crops(np.full((5, 64, 64, 3), 0.5, dtype=np.float32))
+    wan_ti2v_be.sample_crops(lat_t, steps=1, denoise=0.25, seed=1, cfg=1.0)
+    assert wan_ti2v_xfm.calls[0]["kwargs"]["concat_latent_image"] is None
+    assert wan_ti2v_xfm.calls[0]["kwargs"]["denoise_mask"] is None
+
+    # 5c. MiniMax-H3 (32px, 4k+1, AV placeholder audio) & LTX-2.5 (32px, 8k+1, AV placeholder audio + frame_rate)
+    h3_xfm = _FakeXfm2D(in_ch=24, lat_ch=24, audio_in_channels=8)
+    h3_be = minimax_h3.build_minimax_h3_refine_backend(
+        SimpleNamespace(transformer=h3_xfm, vae=_FakeVAE2D(latent_ch=24, scale=16)),
+        prompt_embeds=torch.zeros(1, 4, 8),
+    )
+    assert isinstance(h3_be, SdkRefineBackend)
+    assert h3_be.align_canvas(50, 4) == (64, 64, 5)
+    h3_lat = h3_be.encode_crops(np.full((5, 64, 64, 3), 0.5, dtype=np.float32))
+    h3_ref = h3_be.sample_crops(h3_lat, steps=1, denoise=0.3, seed=0, cfg=1.0)
+    h3_aud = h3_xfm.calls[0]["kwargs"]["audio_hidden_states"]
+    assert h3_aud.ndim == 3 and h3_aud.shape[0] == 1 and h3_aud.shape[-1] == 8 and h3_aud.shape[1] >= 1
+    assert h3_xfm.calls[0]["kwargs"]["data_direction"] is False
+    assert h3_be.decode_crops(h3_ref, 4).shape == (4, 64, 64, 3)
+
+    ltx_xfm = _FakeXfm2D(in_ch=128, lat_ch=128, audio_in_channels=8)
+    ltx_be = ltx25.build_ltx25_refine_backend(
+        SimpleNamespace(transformer=ltx_xfm, vae=_FakeVAE2D(latent_ch=128, scale=32)),
+        prompt_embeds=torch.zeros(1, 4, 8),
+        frame_rate=24.0,
+    )
+    assert isinstance(ltx_be, SdkRefineBackend)
+    assert ltx_be.align_canvas(50, 4) == (64, 64, 9)
+    ltx_lat = ltx_be.encode_crops(np.full((9, 64, 64, 3), 0.5, dtype=np.float32))
+    ltx_ref = ltx_be.sample_crops(ltx_lat, steps=1, denoise=0.3, seed=0, cfg=1.0)
+    assert ltx_xfm.calls[0]["kwargs"]["frame_rate"] == pytest.approx(24.0)
+    ltx_aud = ltx_xfm.calls[0]["kwargs"]["audio_hidden_states"]
+    assert ltx_aud.ndim == 3 and ltx_aud.shape[0] == 1 and ltx_aud.shape[-1] == 8 and ltx_aud.shape[1] >= 1
+    assert ltx_be.decode_crops(ltx_ref, 4).shape == (4, 64, 64, 3)
+
+    # 5d. All 10 2D image pipelines: strict B=1 serial per-frame, Flux2 BN+patchify, MOSS edit crop concat
+    two_frame_crops = np.full((2, 64, 64, 3), 0.5, dtype=np.float32)
+
+    # FLUX.2 (BN + 2x2 patchify -> 32ch * 4 = 128ch)
+    f2_vae = _FakeVAE2D(use_bn=True, latent_ch=32, scale=8)
+    f2_xfm = _FakeXfm2D(in_ch=128, lat_ch=128)
+    f2_be = flux2.build_flux2_refine_backend(
+        SimpleNamespace(transformer=f2_xfm, vae=f2_vae),
+        prompt_embeds=torch.zeros(2, 4, 8),
+    )
+    assert isinstance(f2_be, SdkRefineBackend) and f2_be.align_canvas(64, 2) == (64, 64, 0)
+    f2_ref = f2_be.sample_crops(f2_be.encode_crops(two_frame_crops), steps=1, denoise=0.3, seed=0, cfg=1.0)
+    assert f2_be.decode_crops(f2_ref, 2).shape == (2, 64, 64, 3)
+    assert f2_vae.encode_batches == [1, 1] and all(c["shape"][0] == 1 and c["shape"][1] == 128 for c in f2_xfm.calls)
+
+    # FLUX.3, FIBO 2.0, Ideogram 4.6, Z-Image, Qwen-Image, Qwen-Image-2.1, Krea-2, MiniMax-H3-Image, MOSS-Image (edit)
+    for mod, factory, extra_kw, vae_kw, xfm_kw in (
+        (flux3, flux3.build_flux3_refine_backend, {}, {"use_bn": True, "latent_ch": 32, "scale": 8}, {"in_ch": 128, "lat_ch": 128}),
+        (fibo2, fibo2.build_fibo2_refine_backend, {}, {"use_bn": True, "latent_ch": 32, "scale": 8}, {"in_ch": 128, "lat_ch": 128}),
+        (ideogram46, ideogram46.build_ideogram46_refine_backend, {"encoder_attention_mask": torch.ones(2, 4)}, {"use_bn": True, "latent_ch": 32, "scale": 8}, {"in_ch": 128, "lat_ch": 128}),
+        (zimage, zimage.build_zimage_refine_backend, {}, {"use_bn": False, "latent_ch": 16, "scale": 8}, {"in_ch": 16, "lat_ch": 16}),
+        (qwen_image, qwen_image.build_qwen_image_refine_backend, {"attention_mask": torch.ones(2, 4), "additional_t_cond": 1}, {"use_bn": False, "latent_ch": 16, "scale": 8}, {"in_ch": 16, "lat_ch": 16}),
+        (qwenimage21, qwenimage21.build_qwenimage21_refine_backend, {}, {"use_bn": False, "latent_ch": 16, "scale": 8}, {"in_ch": 16, "lat_ch": 16}),
+        (krea2, krea2.build_krea2_refine_backend, {}, {"use_bn": False, "latent_ch": 16, "scale": 8}, {"in_ch": 16, "lat_ch": 16}),
+        (moss_image, moss_image.build_moss_image_refine_backend, {}, {"use_bn": True, "latent_ch": 32, "scale": 8}, {"in_ch": 256, "lat_ch": 128}),
+    ):
+        v = _FakeVAE2D(**vae_kw)
+        x = _FakeXfm2D(**xfm_kw)
+        be = factory(SimpleNamespace(transformer=x, vae=v), prompt_embeds=torch.zeros(2, 4, 8), **extra_kw)
+        assert isinstance(be, SdkRefineBackend), f"{mod.__name__} backend failed Protocol check"
+        assert be.align_canvas(64, 2) == (64, 64, 0)
+        lats = be.encode_crops(two_frame_crops)
+        refs = be.sample_crops(lats, steps=1, denoise=0.3, seed=0, cfg=1.0)
+        dec = be.decode_crops(refs, 2)
+        assert dec.shape == (2, 64, 64, 3), f"{mod.__name__} decoded wrong shape {dec.shape}"
+        assert v.encode_batches == [1, 1], f"{mod.__name__} must encode B=1 serially"
+        assert all(c["shape"][0] == 1 for c in x.calls), f"{mod.__name__} must sample B=1 serially"
+        if mod is moss_image:
+            # MOSS edit weight MUST inject crop's own encoded latent as concat_latent_image (non-zero!)
+            cc_m = x.calls[0]["kwargs"]["concat_latent_image"]
+            assert cc_m is not None and cc_m.shape[1] == 128 and float(cc_m.abs().sum()) > 0.0
+        if mod is qwen_image:
+            assert x.calls[0]["kwargs"]["additional_t_cond"] == 1
+            assert x.calls[0]["kwargs"]["attention_mask"] is not None
+
+    # MiniMax-H3-Image strict B=1 5D backend
+    h3i_xfm = _FakeXfm2D(in_ch=24, lat_ch=24)
+    h3i_vae = _FakeVAE2D(latent_ch=24, scale=16)
+    h3i_pipe = SimpleNamespace(
+        transformer=h3i_xfm,
+        vae=h3i_vae,
+        _spatial_scale=lambda: 16,
+        _decode_latents_to_01=lambda lat: torch.full((1, 3, int(lat.shape[-2]) * 16, int(lat.shape[-1]) * 16), 0.5),
+    )
+    h3i_be = minimax_h3_image.build_minimax_h3_image_refine_backend(
+        h3i_pipe,
+        prompt_embeds=torch.zeros(1, 4, 8),
+        negative_prompt_embeds=torch.zeros(1, 4, 8),
+        ref_conds=[{"kind": "image", "latent": torch.zeros(1, 24, 1, 2, 2)}],
+    )
+    assert isinstance(h3i_be, SdkRefineBackend) and h3i_be.align_canvas(64, 2) == (64, 64, 0)
+    h3i_lats = h3i_be.encode_crops(two_frame_crops)
+    assert all(t.ndim == 5 and int(t.shape[0]) == 1 for t in h3i_lats)
+    h3i_refs = h3i_be.sample_crops(h3i_lats, steps=1, denoise=0.3, seed=0, cfg=2.0)
+    assert h3i_be.decode_crops(h3i_refs, 2).shape == (2, 64, 64, 3)
+
+    # 6. attach_pipeline_face_refine MUST NOT mutate pipe.__class__, and ServingPipeline integrates cleanly
+    class _DummyPipe:
+        def __init__(self) -> None:
+            self.transformer = _FakeXfm2D()
+            self.vae = _FakeVAE2D()
+            self._enhance_lib = lib57
+
+        def __call__(self, *args: Any, **kwargs: Any) -> SimpleNamespace:
+            del args, kwargs
+            return SimpleNamespace(images=torch.full((1, 3, 32, 32), 0.4))
+
+    dp = _DummyPipe()
+    orig_cls = type(dp)
+    _common.attach_pipeline_face_refine(dp, zimage.build_zimage_refine_backend, is_video=False, label="Dummy")
+    assert type(dp) is orig_cls  # pipe.__class__ immutability invariant!
+    assert hasattr(dp, "_build_refine_backend") and hasattr(dp, "apply_face_refine") and hasattr(dp, "generate")
+
+    srv = serving.ServingPipeline(dp, attach_hooks=False)
+    out_dis = srv.generate(prompt="hello", face_refine=FaceRefineConfig(enabled=False))
+    assert torch.allclose(out_dis.images, torch.full((1, 3, 32, 32), 0.4))
+    with pytest.raises(ValueError, match="output_type='latent'"):
+        srv.generate(prompt="hello", output_type="latent", face_refine=FaceRefineConfig(enabled=True))
+    stitch_before = len(stitch_records)
+    out_en = srv.generate(
+        prompt="hello",
+        face_refine=RegionRefineConfig(enabled=True, steps=0, denoise=0.0, de_shine=0.4),
+        region_track=_make_track(1, 32, 32),
+    )
+    assert len(stitch_records) == stitch_before + 1
+    assert torch.allclose(out_en.images, torch.full((1, 3, 32, 32), 0.5), atol=1e-5)
+
+
+def test_cr_r1_face_refine_contracts_and_cli_defaults() -> None:
+    """Strict contract & mutation suite covering all CR R1 fixes (pure CPU, zero GPU)."""
+    import contextlib
+    import ctypes
+
+    import numpy as np
+
+    from quantfunc.enhance import RegionRefineConfig, RegionTrackBundle
+    from quantfunc.models.minimax_h3_vae import IMAGENET_MEAN, IMAGENET_STD
+    from quantfunc.native import capi
+    from quantfunc.pipelines import (
+        _common,
+        fibo2,
+        flux2,
+        flux3,
+        h3_upscaler,
+        ideogram46,
+        krea2,
+        ltx25,
+        minimax_h3,
+        minimax_h3_image,
+        moss_image,
+        qwen_image,
+        qwenimage21,
+        serving,
+        wan,
+        zimage,
+    )
+
+    # ── Arm A: Bright-crop double-scaling regression & mutation across all 8 encoders + 12 [-1,1] backends ──
+    class _SpyVAE:
+        def __init__(self, *, use_bn: bool = False, latent_ch: int = 16, scale: int = 8) -> None:
+            self.dtype = torch.float32
+            self.device = torch.device("cpu")
+            self.latent_ch = latent_ch
+            self.scale = scale
+            self.encoded_inputs: list[torch.Tensor] = []
+            self.config = SimpleNamespace(
+                latent_channels=latent_ch,
+                scaling_factor=1.0,
+                shift_factor=0.0,
+                batch_norm_eps=1e-4,
+            )
+            if use_bn:
+                self.bn = SimpleNamespace(
+                    running_mean=torch.zeros(latent_ch * 4),
+                    running_var=torch.ones(latent_ch * 4),
+                    eps=1e-4,
+                )
+
+        def encode(self, x: torch.Tensor) -> SimpleNamespace:
+            self.encoded_inputs.append(x.detach().clone().float())
+            if x.ndim == 5:
+                b, _, t, h, w = x.shape
+                return SimpleNamespace(latents=torch.zeros((b, self.latent_ch, t, h // self.scale, w // self.scale)))
+            b, _, h, w = x.shape
+            return SimpleNamespace(latents=torch.zeros((b, self.latent_ch, h // self.scale, w // self.scale)))
+
+        def decode(self, z: torch.Tensor, **_kw: Any) -> SimpleNamespace:
+            if z.ndim == 5:
+                b, _, t, h, w = z.shape
+                return SimpleNamespace(sample=torch.zeros((b, 3, t, h * self.scale, w * self.scale)))
+            b, _, h, w = z.shape
+            return SimpleNamespace(sample=torch.zeros((b, 3, h * self.scale, w * self.scale)))
+
+    bright_4d_01 = torch.linspace(0.55, 0.95, 3 * 16 * 16, dtype=torch.float32).reshape(1, 3, 16, 16)
+    mid_4d_01 = torch.full((1, 3, 16, 16), 0.5, dtype=torch.float32)
+    bright_5d_01 = bright_4d_01.unsqueeze(2)
+    mid_5d_01 = mid_4d_01.unsqueeze(2)
+    want_bright_neg1_1_4d = bright_4d_01 * 2.0 - 1.0  # [0.10, 0.90]
+    want_bright_neg1_1_5d = bright_5d_01 * 2.0 - 1.0
+
+    # Direct tests for all 8 encode_*_latent functions: explicit pixel_range="0_1", "neg1_1", mutation "auto", invalid
+    for enc_fn, is_5d, vae_kw in (
+        (flux2.encode_flux2_latent, False, {"use_bn": True, "latent_ch": 32}),
+        (flux3.encode_flux3_latent, False, {"use_bn": True, "latent_ch": 32}),
+        (fibo2.encode_fibo2_latent, False, {"use_bn": True, "latent_ch": 32}),
+        (ideogram46.encode_ideogram46_latent, False, {"use_bn": True, "latent_ch": 32}),
+        (zimage.encode_zimage_latent, False, {"use_bn": False, "latent_ch": 16}),
+        (moss_image.encode_moss_image_latent, False, {"use_bn": True, "latent_ch": 32}),
+        (qwen_image.encode_qwen_image_latent, True, {"use_bn": False, "latent_ch": 16}),
+        (wan.encode_wan22_latent, True, {"use_bn": False, "latent_ch": 16}),
+    ):
+        spy = _SpyVAE(**vae_kw)
+        src_bright = bright_5d_01 if is_5d else bright_4d_01
+        src_mid = mid_5d_01 if is_5d else mid_4d_01
+        want_bright = want_bright_neg1_1_5d if is_5d else want_bright_neg1_1_4d
+
+        enc_fn(spy, src_bright, pixel_range="0_1")
+        assert torch.allclose(spy.encoded_inputs[-1], want_bright, atol=1e-5), enc_fn.__name__
+        enc_fn(spy, src_mid, pixel_range="0_1")
+        assert torch.allclose(spy.encoded_inputs[-1], torch.zeros_like(src_mid), atol=1e-5), enc_fn.__name__
+        enc_fn(spy, want_bright, pixel_range="neg1_1")
+        assert torch.allclose(spy.encoded_inputs[-1], want_bright, atol=1e-5), enc_fn.__name__
+
+        # Mutation arm: auto heuristic on pre-scaled bright [0.10, 0.90] WOULD double-scale to [-0.80, 0.80]
+        enc_fn(spy, want_bright, pixel_range="auto")
+        assert torch.allclose(spy.encoded_inputs[-1], want_bright * 2.0 - 1.0, atol=1e-5), enc_fn.__name__
+
+        # Negative arm: invalid pixel_range fails closed
+        with pytest.raises(ValueError, match="pixel_range"):
+            enc_fn(spy, src_bright, pixel_range="invalid_range")
+
+    # End-to-end encode_crops check across all 12 [-1, 1]-domain refine backends (bright [0.55..0.95] & pure 0.5)
+    bright_nhwc = np.linspace(0.55, 0.95, 16 * 16 * 3, dtype=np.float32).reshape(1, 16, 16, 3)
+    mid_nhwc = np.full((1, 16, 16, 3), 0.5, dtype=np.float32)
+    want_bright_bchw = torch.from_numpy(bright_nhwc).permute(0, 3, 1, 2) * 2.0 - 1.0
+    want_bright_bcthw = torch.from_numpy(bright_nhwc).permute(3, 0, 1, 2).unsqueeze(0) * 2.0 - 1.0
+    dummy_xfm = SimpleNamespace(
+        dtype=torch.float32,
+        device=torch.device("cpu"),
+        in_channels=128,
+        latent_channels=128,
+        guidance_embed=False,
+        _spatial_scale=lambda: 16,
+    )
+    for factory, is_vid, vae_kw in (
+        (flux2.build_flux2_refine_backend, False, {"use_bn": True, "latent_ch": 32}),
+        (flux3.build_flux3_refine_backend, False, {"use_bn": True, "latent_ch": 32}),
+        (fibo2.build_fibo2_refine_backend, False, {"use_bn": True, "latent_ch": 32}),
+        (ideogram46.build_ideogram46_refine_backend, False, {"use_bn": True, "latent_ch": 32}),
+        (zimage.build_zimage_refine_backend, False, {"use_bn": False, "latent_ch": 16}),
+        (moss_image.build_moss_image_refine_backend, False, {"use_bn": True, "latent_ch": 32}),
+        (qwen_image.build_qwen_image_refine_backend, True, {"use_bn": False, "latent_ch": 16}),
+        (krea2.build_krea2_refine_backend, False, {"use_bn": False, "latent_ch": 16}),
+        (qwenimage21.build_qwenimage21_refine_backend, False, {"use_bn": False, "latent_ch": 16}),
+        (wan.build_wan_refine_backend, True, {"use_bn": False, "latent_ch": 16}),
+        (ltx25.build_ltx25_refine_backend, True, {"use_bn": False, "latent_ch": 16}),
+        (minimax_h3.build_minimax_h3_refine_backend, True, {"use_bn": False, "latent_ch": 16}),
+    ):
+        spy = _SpyVAE(**vae_kw)
+        be = factory(SimpleNamespace(transformer=dummy_xfm, vae=spy), prompt_embeds=torch.zeros(1, 2, 8))
+        be.encode_crops(bright_nhwc)
+        expected = want_bright_bcthw if is_vid else want_bright_bchw
+        assert torch.allclose(spy.encoded_inputs[-1], expected, atol=1e-5), factory.__name__
+        be.encode_crops(mid_nhwc)
+        assert torch.allclose(spy.encoded_inputs[-1], torch.zeros_like(expected), atol=1e-5), factory.__name__
+
+    # ── Arm B: Strict real-model contracts for MiniMax-H3 (ImageNet VAE, data_direction=False, av_conditions, [B, N_aud, C]) & LTX-2.5 ([B, La, packed_ch]) ──
+    im_mean = torch.tensor(IMAGENET_MEAN, dtype=torch.float32).view(1, 3, 1, 1, 1)
+    im_std = torch.tensor(IMAGENET_STD, dtype=torch.float32).view(1, 3, 1, 1, 1)
+
+    class _StrictH3ImageNetVAE:
+        def __init__(self, *, with_helpers: bool = True) -> None:
+            self.dtype = torch.float32
+            self.device = torch.device("cpu")
+            self.pixel_norm_type = "imagenet"
+            self.latents_mean = torch.full((24,), 0.25, dtype=torch.float32)
+            self.latents_std = torch.full((24,), 2.0, dtype=torch.float32)
+            self.config = SimpleNamespace(
+                pixel_norm_type="imagenet",
+                latents_mean=self.latents_mean.tolist(),
+                latents_std=self.latents_std.tolist(),
+            )
+            self._with_helpers = with_helpers
+            self.encoded_px: list[torch.Tensor] = []
+
+        def normalize_pixels(self, px_01: torch.Tensor) -> torch.Tensor:
+            if not self._with_helpers:
+                raise AssertionError("fallback path should not call disabled helper")
+            return (px_01.float() - im_mean) / im_std
+
+        def denormalize_pixels(self, sample: torch.Tensor, *, clamp: bool = True) -> torch.Tensor:
+            out = sample.float() * im_std + im_mean
+            return out.clamp(0.0, 1.0) if clamp else out
+
+        def encode(self, vid_norm: torch.Tensor) -> SimpleNamespace:
+            self.encoded_px.append(vid_norm.detach().clone().float())
+            # Store RGB channels in first 3 latent channels so decode() roundtrips exact pixels!
+            b, _, t, h, w = vid_norm.shape
+            lat = torch.zeros((b, 24, t, h, w), dtype=torch.float32)
+            lat[:, :3] = vid_norm
+            return SimpleNamespace(latents=lat)
+
+        def decode(self, z_denorm: torch.Tensor) -> SimpleNamespace:
+            return SimpleNamespace(sample=z_denorm[:, :3].clone())
+
+    # Test both helper-equipped QuantFuncMiniMaxH3VideoVAE shape and config-only AutoencoderKLMiniMaxH3 shape
+    for with_helpers in (True, False):
+        h3_vae = _StrictH3ImageNetVAE(with_helpers=with_helpers)
+        if not with_helpers:
+            h3_vae.normalize_pixels = None  # type: ignore[assignment]
+            h3_vae.denormalize_pixels = None  # type: ignore[assignment]
+        h3_be_vae = minimax_h3.build_minimax_h3_refine_backend(
+            SimpleNamespace(transformer=dummy_xfm, vae=h3_vae),
+            prompt_embeds=torch.zeros(1, 2, 8),
+        )
+        bright_vid_nhwc = np.broadcast_to(bright_nhwc, (5, 16, 16, 3)).copy()
+        lat_h3 = h3_be_vae.encode_crops(bright_vid_nhwc)
+        want_im_norm = (torch.from_numpy(bright_vid_nhwc).permute(3, 0, 1, 2).unsqueeze(0) - im_mean) / im_std
+        assert torch.allclose(h3_vae.encoded_px[0], want_im_norm, atol=1e-5)
+        rt_h3 = h3_be_vae.decode_crops(lat_h3, 5)
+        assert np.allclose(rt_h3, bright_vid_nhwc, atol=1e-5)
+
+    class _StrictH3Transformer:
+        def __init__(self) -> None:
+            self.dtype = torch.float32
+            self.device = torch.device("cpu")
+            self._data_direction = True
+            self.config = {"audio_in_channels": 16, "audio_channels": 2}
+            self._av_conditions: Any = {"keyframes": [{"kind": "keyframe"}]}
+            self._av_cond_branches: Any = None
+            self._av_branch_has_audio: list[bool] = []
+            self._av_seen_audio_split: bool = False
+            self._audio_cond_noise_aug: float = 1.0
+            self._av_cond_version: int = 0
+            self._av_cond_device_cache: dict[Any, Any] = {}
+            self.calls: list[dict[str, Any]] = []
+
+        def _audio_in_channels(self) -> int:
+            return 16
+
+        def _audio_stereo_channels(self) -> int:
+            return 2
+
+        def clear_av_conditions(self) -> None:
+            self._av_conditions = None
+
+        def forward(
+            self,
+            hidden_states: torch.Tensor,
+            audio_hidden_states: torch.Tensor | None = None,
+            encoder_hidden_states: torch.Tensor | None = None,
+            timestep: Any = None,
+            data_direction: bool | None = None,
+            av_conditions: Any = None,
+            return_dict: bool = True,
+            **kwargs: Any,
+        ) -> Any:
+            if "minimax_refs" in kwargs:
+                raise AssertionError("minimax_refs must NOT be passed to QuantFuncMiniMaxH3Transformer3DModel")
+            if encoder_hidden_states is None:
+                raise ValueError("MiniMax-H3 requires encoder_hidden_states")
+            eff_dir = self._data_direction if data_direction is None else bool(data_direction)
+            if eff_dir is not False:
+                raise ValueError(f"Expected data_direction=False for crop Euler loop, got {eff_dir!r}")
+            if audio_hidden_states is not None:
+                if audio_hidden_states.ndim != 3:
+                    raise ValueError(f"Expected 3D audio_hidden_states, got {audio_hidden_states.ndim}D")
+                ab, n_aud, ca = (int(d) for d in audio_hidden_states.shape)
+                if ab != int(hidden_states.shape[0]) or ca != 16 or n_aud <= 0 or (n_aud % 2) != 0:
+                    raise ValueError(
+                        f"Invalid H3 3D audio shape {tuple(audio_hidden_states.shape)}; expected [B, 2k>0, 16]"
+                    )
+            if av_conditions is not None:
+                assert isinstance(av_conditions, Mapping)
+                assert "keyframes" not in av_conditions
+                refs = av_conditions.get("refs", ())
+                assert len(refs) == 1 and refs[0]["kind"] == "image"
+            elif self._av_conditions is not None:
+                raise AssertionError("Stale full-frame keyframes leaked into face crop!")
+            self.calls.append(
+                {
+                    "data_direction": data_direction,
+                    "audio_shape": tuple(audio_hidden_states.shape) if audio_hidden_states is not None else None,
+                    "av_conditions": av_conditions,
+                }
+            )
+            out_v = torch.zeros_like(hidden_states)
+            if audio_hidden_states is not None:
+                return (out_v, torch.zeros_like(audio_hidden_states))
+            return SimpleNamespace(sample=out_v) if return_dict else (out_v,)
+
+        __call__ = forward
+
+    strict_h3_xfm = _StrictH3Transformer()
+    img_ref_entry = {"kind": "image", "latent": torch.zeros(1, 24, 1, 2, 2)}
+    strict_h3_be = minimax_h3.build_minimax_h3_refine_backend(
+        SimpleNamespace(transformer=strict_h3_xfm, vae=_StrictH3ImageNetVAE()),
+        prompt_embeds=torch.ones(1, 4, 8),
+        negative_prompt_embeds=torch.zeros(1, 4, 8),
+        av_conditions={
+            "keyframes": [{"kind": "keyframe", "frame_index": 0}],
+            "refs": [img_ref_entry, {"kind": "audio", "audio_latent": torch.zeros(1, 16, 2, 4)}],
+        },
+    )
+    h3_sample_lat = torch.zeros((1, 24, 3, 2, 2), dtype=torch.float32)
+    strict_h3_be.sample_crops(h3_sample_lat, steps=2, denoise=0.3, seed=1, cfg=2.0)
+    assert len(strict_h3_xfm.calls) == 4  # 2 steps * 2 CFG branches
+    assert all(c["data_direction"] is False for c in strict_h3_xfm.calls)
+    assert all(c["audio_shape"] == (1, 6, 16) for c in strict_h3_xfm.calls)
+    assert all(c["av_conditions"] == {"refs": [img_ref_entry]} for c in strict_h3_xfm.calls)
+
+    # Empty image_refs isolates stale bound keyframes and restores them in finally
+    strict_h3_xfm.calls.clear()
+    strict_h3_be_empty = minimax_h3.build_minimax_h3_refine_backend(
+        SimpleNamespace(transformer=strict_h3_xfm, vae=_StrictH3ImageNetVAE()),
+        prompt_embeds=torch.ones(1, 4, 8),
+    )
+    strict_h3_be_empty.sample_crops(h3_sample_lat, steps=1, denoise=0.3, seed=1, cfg=1.0)
+    assert strict_h3_xfm._av_conditions == {"keyframes": [{"kind": "keyframe"}]}
+
+    # Strict LTX-2.5 contract: [B, La, packed_ch] and fps
+    class _StrictLTX25Transformer:
+        def __init__(self) -> None:
+            self.dtype = torch.float32
+            self.device = torch.device("cpu")
+            self.config = {"audio_latent_channels": 8, "audio_mel_bins": 16}
+            self.calls: list[dict[str, Any]] = []
+
+        def _audio_packed_channels(self) -> int:
+            return 128
+
+        def forward(
+            self,
+            hidden_states: torch.Tensor,
+            audio_hidden_states: torch.Tensor | None = None,
+            encoder_hidden_states: torch.Tensor | None = None,
+            timestep: Any = None,
+            fps: float | None = None,
+            return_dict: bool = True,
+            **kwargs: Any,
+        ) -> Any:
+            if encoder_hidden_states is None:
+                raise ValueError("LTX-2.5 requires encoder_hidden_states")
+            if audio_hidden_states is None or audio_hidden_states.ndim != 3:
+                raise ValueError("LTX-2.5 expects 3D audio_hidden_states")
+            ab, la, ch = (int(d) for d in audio_hidden_states.shape)
+            if ab != int(hidden_states.shape[0]) or la <= 0 or ch != 128:
+                raise ValueError(
+                    f"LTX-2.5 3D audio_hidden_states shape {tuple(audio_hidden_states.shape)} must be [B, La>0, 128]"
+                )
+            self.calls.append({"audio_shape": (ab, la, ch), "fps": fps, "frame_rate": kwargs.get("frame_rate")})
+            return (torch.zeros_like(hidden_states), torch.zeros_like(audio_hidden_states))
+
+        __call__ = forward
+
+    strict_ltx_xfm = _StrictLTX25Transformer()
+    strict_ltx_be = ltx25.build_ltx25_refine_backend(
+        SimpleNamespace(transformer=strict_ltx_xfm, vae=_SpyVAE(latent_ch=128, scale=32)),
+        prompt_embeds=torch.ones(1, 4, 8),
+        frame_rate=24.0,
+    )
+    strict_ltx_be.sample_crops(torch.zeros((1, 128, 2, 2, 2)), steps=2, denoise=0.3, seed=2, cfg=1.0)
+    assert len(strict_ltx_xfm.calls) == 2
+    assert all(c["audio_shape"] == (1, 2, 128) and c["fps"] == pytest.approx(24.0) for c in strict_ltx_xfm.calls)
+
+    # ── Arm C: minimax_h3_image (pdd_steps > 1) & flux3 (flow_map=True) mandatory sample_sigmas ──
+    class _MockLib57:
+        def qf_last_error(self) -> bytes:
+            return b""
+
+        def qf_enhance_plan_regions(self, _p: Any) -> int:
+            return capi.QF_OK
+
+        def qf_enhance_crop_regions(self, p_ptr: Any) -> int:
+            p = p_ptr._obj if hasattr(p_ptr, "_obj") else p_ptr.contents
+            out_n = int(p.pad_to_frames) if int(p.pad_to_frames) > 0 else int(p.num_frames)
+            out = np.ctypeslib.as_array(
+                (ctypes.c_float * (out_n * int(p.canvas_height) * int(p.canvas_width) * 3)).from_address(int(p.out_crops))
+            )
+            out[:] = 0.7
+            return capi.QF_OK
+
+        def qf_enhance_stitch_regions(self, p_ptr: Any) -> int:
+            p = p_ptr._obj if hasattr(p_ptr, "_obj") else p_ptr.contents
+            n_el = int(p.num_frames) * int(p.frame_height) * int(p.frame_width) * 3
+            base = np.ctypeslib.as_array((ctypes.c_float * n_el).from_address(int(p.base_frames)))
+            out = np.ctypeslib.as_array((ctypes.c_float * n_el).from_address(int(p.out_frames)))
+            out[:] = base
+            return capi.QF_OK
+
+        def qf_enhance_progressive_step(self, _p: Any) -> int:
+            return capi.QF_OK
+
+    lib57 = _MockLib57()
+    track_1f = RegionTrackBundle(
+        schema_version=1,
+        kind="face",
+        num_frames=1,
+        src_size=(32, 32),
+        num_tracks=1,
+        crop_boxes=np.array([[[4.0, 4.0, 16.0, 16.0]]], dtype=np.float32),
+        region_rects_norm=np.array([[[0.25, 0.25, 0.5, 0.5]]], dtype=np.float32),
+        frame_weights=np.ones((1, 1), dtype=np.float32),
+        roll_angles=None,
+        track_areas=(256.0,),
+    )
+
+    class _StrictPDDH3ImageXfm:
+        def __init__(self) -> None:
+            self.dtype = torch.float32
+            self.device = torch.device("cpu")
+            self.pdd_steps = 4
+            self.pdd_sigmas = (1.0, 0.75, 0.5, 0.25, 0.0)
+            self._preset = SimpleNamespace(spatial_compression=16)
+            self._active_sample_sigmas: list[float] | None = None
+            self.reset_count: int = 0
+            self.seen_sigmas: list[list[float]] = []
+
+        def _video_in_channels(self) -> int:
+            return 24
+
+        def _text_dim(self) -> int:
+            return 8
+
+        def _patch_sizes(self) -> tuple[int, int, int]:
+            return (1, 1, 1)
+
+        def set_sample_sigmas(self, sigmas: Any) -> None:
+            self._active_sample_sigmas = [float(s) for s in sigmas]
+
+        def set_image_conditions(self, **_kw: Any) -> None:
+            pass
+
+        def end_session_if_open(self) -> None:
+            pass
+
+        def reset_request_state(self) -> None:
+            self._active_sample_sigmas = None
+            self.reset_count += 1
+
+        def forward(
+            self,
+            hidden_states: torch.Tensor,
+            encoder_hidden_states: torch.Tensor | None = None,
+            timestep: Any = None,
+            *,
+            sample_sigmas: Any = None,
+            data_direction: bool | None = None,
+            return_dict: bool = True,
+        ) -> Any:
+            if encoder_hidden_states is None:
+                raise ValueError("MiniMax-H3-Image requires encoder_hidden_states")
+            eff = sample_sigmas if sample_sigmas is not None else self._active_sample_sigmas
+            if eff is None or len(eff) < 2:
+                raise ValueError("MiniMax-H3-Image PDD checkpoint (pdd_steps=4) requires sample_sigmas")
+            vals = [float(v) for v in eff]
+            assert vals[-1] == 0.0 and all(vals[i] >= vals[i + 1] for i in range(len(vals) - 1))
+            if data_direction is not None:
+                assert data_direction is False
+            self.seen_sigmas.append(vals)
+            out = torch.zeros_like(hidden_states)
+            return SimpleNamespace(sample=out) if return_dict else (out,)
+
+        __call__ = forward
+
+    pdd_xfm = _StrictPDDH3ImageXfm()
+    with pytest.raises(ValueError, match="requires sample_sigmas"):
+        pdd_xfm(torch.zeros(1, 24, 1, 2, 2), encoder_hidden_states=torch.ones(1, 3, 8), timestep=0.5)
+
+    pdd_vae = _SpyVAE(latent_ch=24, scale=16)
+    pdd_pipe = minimax_h3_image.QuantFuncMiniMaxH3ImagePipeline(transformer=pdd_xfm, vae=pdd_vae)
+    pdd_pipe._enhance_lib = lib57  # type: ignore[attr-defined]
+    pdd_out = pdd_pipe(
+        prompt_embeds=torch.ones(1, 3, 8),
+        width=32,
+        height=32,
+        num_inference_steps=2,
+        output_type="pt",
+        face_refine=RegionRefineConfig(enabled=True, steps=2, denoise=0.3, canvas_size=64),
+        region_track=track_1f,
+    )
+    assert pdd_out.images.shape == (1, 3, 32, 32)
+    assert pdd_xfm.reset_count == 1
+    assert pdd_xfm._active_sample_sigmas is None
+    assert pdd_xfm.seen_sigmas[-2:] == [pytest.approx([0.3, 0.15, 0.0]), pytest.approx([0.3, 0.15, 0.0])]
+
+    # Standalone apply_face_refine after reset_request_state cleared _active_sample_sigmas ALSO passes sample_sigmas
+    pdd_xfm.seen_sigmas.clear()
+    pdd_pipe.apply_face_refine(
+        pdd_out.images,
+        face_refine=RegionRefineConfig(enabled=True, steps=2, denoise=0.3, canvas_size=64),
+        region_track=track_1f,
+        prompt_embeds=torch.ones(1, 3, 8),
+    )
+    assert len(pdd_xfm.seen_sigmas) == 2 and pdd_xfm.seen_sigmas[0] == pytest.approx([0.3, 0.15, 0.0])
+
+    # Strict FLUX.3 flow_map=True
+    class _StrictFlowMapFlux3Xfm:
+        def __init__(self) -> None:
+            self.dtype = torch.float32
+            self.device = torch.device("cpu")
+            self.flow_map = True
+            self.seen_sigmas: list[list[float]] = []
+
+        def _spatial_scale(self) -> int:
+            return 16
+
+        def forward(
+            self,
+            hidden_states: torch.Tensor,
+            encoder_hidden_states: torch.Tensor | None = None,
+            timestep: Any = None,
+            *,
+            sample_sigmas: Any = None,
+            encoder_attention_mask: Any = None,
+            return_dict: bool = True,
+        ) -> Any:
+            if encoder_hidden_states is None:
+                raise ValueError("FLUX.3 requires encoder_hidden_states")
+            if self.flow_map and not sample_sigmas:
+                raise ValueError("F3_SSIG_REQ: FLUX.3 Distilled (flow_map=True) requires non-empty sample_sigmas")
+            self.seen_sigmas.append([float(v) for v in sample_sigmas])
+            out = torch.zeros_like(hidden_states)
+            return SimpleNamespace(sample=out) if return_dict else (out,)
+
+        __call__ = forward
+
+    f3_xfm = _StrictFlowMapFlux3Xfm()
+    with pytest.raises(ValueError, match="F3_SSIG_REQ"):
+        f3_xfm(torch.zeros(1, 128, 2, 2), encoder_hidden_states=torch.ones(1, 3, 8), timestep=0.3)
+
+    f3_be = flux3.build_flux3_refine_backend(
+        SimpleNamespace(transformer=f3_xfm, vae=_SpyVAE(use_bn=True, latent_ch=32, scale=8)),
+        prompt_embeds=torch.ones(1, 3, 8),
+    )
+    f3_lats = f3_be.encode_crops(bright_nhwc)
+    f3_be.sample_crops(f3_lats, steps=2, denoise=0.3, seed=3, cfg=1.0)
+    assert len(f3_xfm.seen_sigmas) == 2 and f3_xfm.seen_sigmas[0] == pytest.approx([0.3, 0.15, 0.0])
+
+    # ── Arm D: ServingPipeline.generate(prompt="...", steps>0) + all 7 image loaders + 9 QuantFunc*Pipeline.apply_face_refine ──
+    class _StrictPromptXfm:
+        _is_quantfunc_transformer = True
+
+        def __init__(self, *, latent_ch: int = 16, in_ch: int | None = None) -> None:
+            self.dtype = torch.float32
+            self.device = torch.device("cpu")
+            self.latent_channels = latent_ch
+            self.in_channels = in_ch if in_ch is not None else latent_ch
+            self.guidance_embed = False
+            self.sol_config: Any = None
+            self.step_cache: float = 0.0
+            self.block_cache: float = 0.0
+            self.quality_enhance: bool = False
+            self.refs_speedup: bool = False
+            self.condition_select: Any = None
+            self.calls: list[dict[str, Any]] = []
+
+        def _end_session_if_open(self) -> None:
+            pass
+
+        def end_session_if_open(self) -> tuple[bool, bool]:
+            return (False, True)
+
+        def _spatial_scale(self) -> int:
+            return 16
+
+        def reset_request_state(self) -> None:
+            pass
+
+        def cache_context(self, _name: str) -> Any:
+            return contextlib.nullcontext()
+
+        def forward(self, hidden_states: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
+            ctx = args[0] if args else kwargs.get("encoder_hidden_states")
+            if ctx is None or not torch.is_tensor(ctx):
+                raise ValueError("encoder_hidden_states must be a non-None tensor")
+            self.calls.append({"shape": tuple(hidden_states.shape), "ctx_shape": tuple(ctx.shape)})
+            out = torch.zeros_like(hidden_states)
+            return SimpleNamespace(sample=out) if kwargs.get("return_dict", True) else (out,)
+
+        __call__ = forward
+
+    # D1: Custom QuantFuncZImagePipeline inside ServingPipeline with prompt="..." and steps=2 > 0 (single text encode!)
+    te_calls = 0
+
+    def _dummy_tok(texts: Any, **_kw: Any) -> dict[str, torch.Tensor]:
+        n = 1 if isinstance(texts, str) else len(texts)
+        return {"input_ids": torch.ones((n, 4), dtype=torch.long)}
+
+    def _dummy_te(**_kw: Any) -> SimpleNamespace:
+        nonlocal te_calls
+        te_calls += 1
+        return SimpleNamespace(last_hidden_state=torch.ones((1, 4, 8), dtype=torch.float32))
+
+    zi_xfm = _StrictPromptXfm(latent_ch=16)
+    zi_pipe = zimage.QuantFuncZImagePipeline(
+        transformer=zi_xfm,  # type: ignore[arg-type]
+        vae=_SpyVAE(latent_ch=16, scale=16),
+        text_encoder=_dummy_te,
+        tokenizer=_dummy_tok,
+    )
+    zi_pipe._enhance_lib = lib57  # type: ignore[attr-defined]
+    zi_srv = serving.ServingPipeline(zi_pipe, attach_hooks=False)
+    zi_res = zi_srv.generate(
+        prompt="a portrait",
+        width=32,
+        height=32,
+        num_inference_steps=1,
+        output_type="pt",
+        face_refine=RegionRefineConfig(enabled=True, steps=2, denoise=0.35, canvas_size=64),
+        region_track=track_1f,
+    )
+    assert zi_res.images.shape == (1, 3, 32, 32)
+    assert te_calls == 1  # single prompt encoding shared between main pass & face_refine
+    assert len(zi_xfm.calls) == 3  # 1 base step + 2 refine steps, ALL with non-None encoder_hidden_states
+
+    # D2: All 7 image loaders attach face_refine onto external pipeline_cls without mutating pipe.__class__,
+    #     and both pipe.generate("a portrait", ...) & ServingPipeline.generate(prompt="a portrait", ...) run steps=2 > 0!
+    def _make_external_pipe_cls(default_vae: Any) -> type[Any]:
+        class _ExternalImgPipe:
+            def __init__(self, *, transformer: Any, vae: Any = None, **_kw: Any) -> None:
+                self.transformer = transformer
+                self.vae = vae if vae is not None else default_vae
+                self._enhance_lib = lib57
+                self.encode_prompt_calls: int = 0
+
+            @classmethod
+            def from_pretrained(cls, _path: Any, *, transformer: Any, vae: Any = None, **kw: Any) -> Any:
+                return cls(transformer=transformer, vae=vae, **kw)
+
+            def encode_prompt(self, prompt: Any, **_kw: Any) -> tuple[torch.Tensor, torch.Tensor]:
+                assert prompt == "a portrait"
+                self.encode_prompt_calls += 1
+                return torch.ones((1, 4, 8), dtype=torch.float32), torch.zeros((1, 4, 8), dtype=torch.float32)
+
+            def __call__(self, *args: Any, **kwargs: Any) -> SimpleNamespace:
+                del args, kwargs
+                return SimpleNamespace(images=torch.full((1, 3, 32, 32), 0.6, dtype=torch.float32))
+
+        return _ExternalImgPipe
+
+    loader_specs = (
+        ("fibo2", fibo2.load_fibo2_pipeline, {"use_bn": True, "latent_ch": 32}, 128),
+        ("flux2", flux2.load_flux2_pipeline, {"use_bn": True, "latent_ch": 32}, 128),
+        ("flux3", flux3.load_flux3_pipeline, {"use_bn": True, "latent_ch": 32}, 128),
+        ("ideogram46", ideogram46.load_ideogram46_pipeline, {"use_bn": True, "latent_ch": 32}, 128),
+        ("moss_image", moss_image.load_moss_image_pipeline, {"use_bn": True, "latent_ch": 32}, 128),
+        ("zimage", zimage.load_zimage_pipeline, {"use_bn": False, "latent_ch": 16}, 16),
+        ("minimax_h3_image", minimax_h3_image.load_minimax_h3_image_pipeline, {"use_bn": False, "latent_ch": 24, "scale": 16}, 24),
+    )
+    for name, loader_fn, vae_kw, lat_ch in loader_specs:
+        ext_vae = _SpyVAE(**vae_kw)
+        ext_xfm = _StrictPromptXfm(latent_ch=lat_ch)
+        ext_cls = _make_external_pipe_cls(ext_vae)
+        pipe = loader_fn(
+            "dummy/repo",
+            transformer=ext_xfm,
+            vae=ext_vae,
+            pipeline_cls=ext_cls,
+            attach_hooks=False,
+            scheduler="keep",
+        )
+        assert type(pipe) is ext_cls, f"{name} loader mutated pipe.__class__"
+        assert callable(getattr(pipe, "apply_face_refine", None)), name
+        assert callable(getattr(pipe, "generate", None)), name
+        assert callable(getattr(pipe, "_build_refine_backend", None)), name
+
+        # Positional prompt via attached pipe.generate(..., steps=2 > 0)
+        ext_xfm.calls.clear()
+        out_gen = pipe.generate(
+            "a portrait",
+            face_refine=RegionRefineConfig(enabled=True, steps=2, denoise=0.35, canvas_size=64),
+            region_track=track_1f,
+        )
+        assert out_gen.images.shape == (1, 3, 32, 32), name
+        assert len(ext_xfm.calls) == 2 and pipe.encode_prompt_calls == 1, name
+
+        # Keyword prompt via ServingPipeline.generate(..., steps=2 > 0)
+        ext_xfm.calls.clear()
+        srv_ext = serving.ServingPipeline(pipe, attach_hooks=False)
+        out_srv = srv_ext.generate(
+            prompt="a portrait",
+            face_refine=RegionRefineConfig(enabled=True, steps=2, denoise=0.35, canvas_size=64),
+            region_track=track_1f,
+        )
+        assert out_srv.images.shape == (1, 3, 32, 32), name
+        assert len(ext_xfm.calls) == 2 and pipe.encode_prompt_calls == 2, name
+
+    # D3: All 9 custom QuantFunc*Pipeline classes expose apply_face_refine consistently
+    for pipe_cls in (
+        fibo2.QuantFuncFibo2Pipeline,
+        flux2.QuantFuncFlux2Pipeline,
+        flux3.QuantFuncFlux3Pipeline,
+        ideogram46.QuantFuncIdeogram46Pipeline,
+        moss_image.QuantFuncMOSSImagePipeline,
+        zimage.QuantFuncZImagePipeline,
+        minimax_h3_image.QuantFuncMiniMaxH3ImagePipeline,
+        qwen_image.QuantFuncQwenImagePipeline,
+        wan.QuantFuncWanPipeline,
+    ):
+        assert callable(getattr(pipe_cls, "apply_face_refine", None)), pipe_cls.__name__
+
+    # D4 (Negative arm): External pipe without any text encoder fails closed when steps > 0
+    class _NoEncoderPipe:
+        def __init__(self) -> None:
+            self.transformer = _StrictPromptXfm(latent_ch=16)
+            self.vae = _SpyVAE(latent_ch=16, scale=8)
+            self._enhance_lib = lib57
+
+        def __call__(self, *args: Any, **kwargs: Any) -> SimpleNamespace:
+            del args, kwargs
+            return SimpleNamespace(images=torch.full((1, 3, 32, 32), 0.5))
+
+    no_enc = _common.attach_pipeline_face_refine(_NoEncoderPipe(), zimage.build_zimage_refine_backend)
+    with pytest.raises(ValueError, match="encoder_hidden_states"):
+        serving.ServingPipeline(no_enc, attach_hooks=False).generate(
+            prompt="a portrait",
+            face_refine=RegionRefineConfig(enabled=True, steps=2, denoise=0.35, canvas_size=64),
+            region_track=track_1f,
+        )
+
+    # ── Arm E: CLI --upscaler-sharpness default matches h3_upscaler.SHARPNESS_DEFAULT == 1 ──
+    cli_args = cli.build_parser().parse_args(
+        ["render", "--model", "minimax_h3", "--model-id", "m", "--prompt", "p"]
+    )
+    assert cli_args.upscaler_sharpness == 1
+    assert cli_args.upscaler_sharpness == h3_upscaler.SHARPNESS_DEFAULT
+
+
+# ── S03 + M-S2 (Rev 1.2): All 13 L4 Factories Temporal Spec, Anchor Injection, Cross-Track Clear & ref_images ─
+
+
+def test_all_13_l4_factories_temporal_spec_anchor_clear_and_skips() -> None:
+    import ctypes
+
+    import numpy as np
+
+    from quantfunc.enhance import RegionRefineConfig, RegionTrackBundle, SdkRefineBackend
+    from quantfunc.native.capi import QF_OK
+    from quantfunc.pipelines import (
+        _common,
+        fibo2,
+        flux2,
+        flux3,
+        ideogram46,
+        krea2,
+        ltx25,
+        minimax_h3,
+        minimax_h3_image,
+        moss_image,
+        qwen_image,
+        qwenimage21,
+        wan,
+        zimage,
+    )
+
+    # ── Arm 1: run_dense_euler_crop_loop latent_frame_offset 5D bit-for-bit overlap noise + M-S2 #3 ──
+    seen_x0: list[torch.Tensor] = []
+
+    def _capture_vel(x_cur: torch.Tensor, _s: float, _i: int, _n: int) -> torch.Tensor:
+        seen_x0.append(x_cur.detach().clone())
+        return torch.zeros_like(x_cur)
+
+    _common.run_dense_euler_crop_loop(
+        torch.zeros((1, 4, 17, 2, 2), dtype=torch.float32),
+        predict_velocity=_capture_vel,
+        steps=1,
+        denoise=0.5,
+        seed=42,
+        latent_frame_offset=0,
+    )
+    _common.run_dense_euler_crop_loop(
+        torch.zeros((1, 4, 12, 2, 2), dtype=torch.float32),
+        predict_velocity=_capture_vel,
+        steps=1,
+        denoise=0.5,
+        seed=42,
+        latent_frame_offset=15,
+    )
+    _common.run_dense_euler_crop_loop(
+        torch.zeros((1, 4, 12, 2, 2), dtype=torch.float32),
+        predict_velocity=_capture_vel,
+        steps=1,
+        denoise=0.5,
+        seed=42,
+        latent_frame_offset=0,  # M-S2 mutation: ignoring offset
+    )
+    assert torch.equal(seen_x0[0][:, :, 15:17], seen_x0[1][:, :, 0:2])
+    assert not torch.allclose(seen_x0[0][:, :, 15:17], seen_x0[2][:, :, 0:2])
+
+    # Shared lightweight VAE & crop fixtures
+    class _StubVAE:
+        def __init__(self, *, latent_ch: int = 16, scale: int = 8, use_bn: bool = False, emit_5d: bool = False) -> None:
+            self.dtype = torch.float32
+            self.device = torch.device("cpu")
+            self.latent_ch = latent_ch
+            self.scale = scale
+            self.emit_5d = emit_5d
+            self.config = SimpleNamespace(scaling_factor=1.0, shift_factor=0.0, batch_norm_eps=1e-4)
+            if use_bn:
+                c4 = latent_ch * 4
+                self.bn = SimpleNamespace(
+                    running_mean=torch.zeros(c4),
+                    running_var=torch.ones(c4),
+                    eps=1e-4,
+                )
+
+        def encode(self, x: torch.Tensor) -> SimpleNamespace:
+            if x.ndim == 5:
+                b, _, t, h, w = x.shape
+                z = (
+                    x.mean(dim=(1, 3, 4), keepdim=True)
+                    .expand(b, self.latent_ch, t, max(1, h // self.scale), max(1, w // self.scale))
+                    .clone()
+                )
+            else:
+                b, _, h, w = x.shape
+                z = (
+                    x.mean(dim=(1, 2, 3), keepdim=True)
+                    .expand(b, self.latent_ch, max(1, h // self.scale), max(1, w // self.scale))
+                    .clone()
+                )
+                if self.emit_5d:
+                    z = z.unsqueeze(2)
+            return SimpleNamespace(latent_dist=SimpleNamespace(mode=lambda _z=z: _z, sample=lambda _z=z: _z))
+
+        def decode(self, z: torch.Tensor, **_kw: Any) -> SimpleNamespace:
+            if z.ndim == 5:
+                b, _, t, h, w = z.shape
+                px = z[:, :1].mean(dim=(1, 3, 4), keepdim=True).expand(b, 3, t, h * self.scale, w * self.scale).clone()
+            else:
+                b, _, h, w = z.shape
+                px = z[:, :1].mean(dim=(1, 2, 3), keepdim=True).expand(b, 3, h * self.scale, w * self.scale).clone()
+            return SimpleNamespace(sample=px)
+
+    anchor_crop_a = np.full((1, 64, 64, 3), 0.75, dtype=np.float32)
+
+    # ── Arm 2: All 3 Video L4 Factories (minimax_h3 17k+5 & 5D anchor, wan 4k+1, ltx25 8k+1) ──
+    class _VideoSpyXfm:
+        def __init__(self, *, in_ch: int, audio_ch: int = 0) -> None:
+            self.dtype = torch.float32
+            self.device = torch.device("cpu")
+            self.in_channels = in_ch
+            self._in_channels_val = in_ch
+            self.config = {"audio_in_channels": audio_ch, "audio_channels": 2} if audio_ch else {}
+            self._av_conditions: Any = {"keyframes": [{"kind": "keyframe"}]}
+            self._av_cond_branches: Any = None
+            self._av_branch_has_audio: list[bool] = []
+            self._av_seen_audio_split: bool = False
+            self._audio_cond_noise_aug: float = 1.0
+            self._av_cond_version: int = 0
+            self._av_cond_device_cache: dict[Any, Any] = {}
+            self.calls: list[dict[str, Any]] = []
+
+        def clear_av_conditions(self) -> None:
+            self._av_conditions = None
+
+        def forward(
+            self,
+            hidden_states: torch.Tensor,
+            encoder_hidden_states: torch.Tensor | None = None,
+            *,
+            timestep: Any = None,
+            data_direction: bool | None = None,
+            av_conditions: Any = None,
+            audio_hidden_states: torch.Tensor | None = None,
+            return_dict: bool = True,
+            **kwargs: Any,
+        ) -> Any:
+            _ = encoder_hidden_states, timestep, audio_hidden_states
+            assert "ref_latents" not in kwargs, "Video models must not receive 2D ref_latents"
+            if av_conditions is None:
+                assert self._av_conditions is None, "Stale bound _av_conditions leaked into crop!"
+            self.calls.append(
+                {
+                    "x0": hidden_states.detach().clone(),
+                    "data_direction": data_direction,
+                    "av_conditions": av_conditions,
+                }
+            )
+            out = torch.zeros_like(hidden_states)
+            return SimpleNamespace(sample=out) if return_dict else (out,)
+
+        __call__ = forward
+
+    # 2a. MiniMax-H3: (17, 5, 5), 17k+5 alignment (+ M-S2 #4), 5D anchor_crop & cross-track clear + offset
+    h3_xfm = _VideoSpyXfm(in_ch=24, audio_ch=8)
+    h3_be = minimax_h3.build_minimax_h3_refine_backend(
+        SimpleNamespace(transformer=h3_xfm, vae=_StubVAE(latent_ch=24, scale=16)),
+        prompt_embeds=torch.ones(1, 4, 8),
+        negative_prompt_embeds=torch.zeros(1, 4, 8),
+    )
+    assert isinstance(h3_be, SdkRefineBackend)
+    assert h3_be.temporal_chunk_spec() == (17, 5, 5)
+    assert h3_be.spatial_compression() == 16
+    assert h3_be.align_canvas(512, 20) == (512, 512, 22)
+    assert h3_be.align_canvas(512, 20)[2] != ((20 - 1 + 3) // 4) * 4 + 1  # M-S2 #4: NOT legacy 4k+1 (21)
+    assert h3_be.align_canvas(512, 5) == (512, 512, 5)
+    assert h3_be.align_canvas(512, 24) == (512, 512, 39)
+    assert h3_be.align_canvas(512, 56) == (512, 512, 56)
+    h3_z0 = torch.zeros((1, 24, 17, 2, 2), dtype=torch.float32)
+    h3_z1 = torch.zeros((1, 24, 5, 2, 2), dtype=torch.float32)
+    h3_be.sample_crops(h3_z0, steps=1, denoise=0.4, seed=7, cfg=2.0, anchor_crop=anchor_crop_a, latent_frame_offset=0)
+    assert len(h3_xfm.calls) == 2  # CFG pos + neg both receive 5D anchor ref
+    for c in h3_xfm.calls:
+        assert c["data_direction"] is False
+        refs_c = c["av_conditions"]["refs"]
+        assert len(refs_c) == 1 and refs_c[0]["kind"] == "image"
+        assert refs_c[0]["latent"].ndim == 5 and refs_c[0]["latent"].shape[2] == 1
+    assert h3_xfm._av_conditions == {"keyframes": [{"kind": "keyframe"}]}  # Restored in finally
+    h3_chunk0_x0 = h3_xfm.calls[0]["x0"]
+
+    h3_xfm.calls.clear()
+    h3_be.sample_crops(h3_z1, steps=1, denoise=0.4, seed=7, cfg=1.0, anchor_crop=None, latent_frame_offset=15)
+    assert len(h3_xfm.calls) == 1 and h3_xfm.calls[0]["av_conditions"] is None  # Track 1 zero bleed!
+    assert torch.equal(h3_chunk0_x0[:, :, 15:17], h3_xfm.calls[0]["x0"][:, :, 0:2])
+
+    # 2b. Wan 2.2: (4, 1, 1), ignores anchor_crop safely, propagates latent_frame_offset
+    wan_xfm = _VideoSpyXfm(in_ch=16)
+    wan_xfm._av_conditions = None
+    wan_be = wan.build_wan_refine_backend(
+        SimpleNamespace(transformer=wan_xfm, transformer_2=None, expert_router=None, vae=_StubVAE(latent_ch=16, scale=8)),
+        prompt_embeds=torch.ones(1, 4, 8),
+    )
+    assert wan_be.temporal_chunk_spec() == (4, 1, 1)
+    assert wan_be.spatial_compression() == 8
+    wan5b_xfm = _VideoSpyXfm(in_ch=48)
+    wan5b_xfm._spatial_scale = lambda: 16  # type: ignore[attr-defined]
+    wan5b_be = wan.build_wan_refine_backend(
+        SimpleNamespace(transformer=wan5b_xfm, transformer_2=None, expert_router=None, vae=_StubVAE(latent_ch=48, scale=16)),
+        prompt_embeds=torch.ones(1, 4, 8),
+    )
+    assert wan5b_be.spatial_compression() == 16
+    assert wan_be.align_canvas(512, 20) == (512, 512, 21)
+    wan_be.sample_crops(torch.zeros((1, 16, 17, 2, 2)), steps=1, denoise=0.4, seed=9, cfg=1.0, anchor_crop=anchor_crop_a, latent_frame_offset=0)
+    wan_be.sample_crops(torch.zeros((1, 16, 5, 2, 2)), steps=1, denoise=0.4, seed=9, cfg=1.0, anchor_crop=None, latent_frame_offset=14)
+    assert torch.equal(wan_xfm.calls[0]["x0"][:, :, 14:17], wan_xfm.calls[1]["x0"][:, :, 0:3])
+
+    # 2c. LTX-2.5: (8, 1, 1), ignores anchor_crop safely, propagates latent_frame_offset
+    ltx_xfm = _VideoSpyXfm(in_ch=128, audio_ch=8)
+    ltx_xfm._av_conditions = None
+    ltx_be = ltx25.build_ltx25_refine_backend(
+        SimpleNamespace(transformer=ltx_xfm, vae=_StubVAE(latent_ch=128, scale=32)),
+        prompt_embeds=torch.ones(1, 4, 8),
+        frame_rate=24.0,
+    )
+    assert ltx_be.temporal_chunk_spec() == (8, 1, 1)
+    assert ltx_be.spatial_compression() == 32
+    assert ltx_be.align_canvas(512, 20) == (512, 512, 25)
+    ltx_be.sample_crops(torch.zeros((1, 128, 9, 2, 2)), steps=1, denoise=0.4, seed=11, cfg=1.0, anchor_crop=anchor_crop_a, latent_frame_offset=0)
+    ltx_be.sample_crops(torch.zeros((1, 128, 4, 2, 2)), steps=1, denoise=0.4, seed=11, cfg=1.0, anchor_crop=None, latent_frame_offset=7)
+    assert torch.equal(ltx_xfm.calls[0]["x0"][:, :, 7:9], ltx_xfm.calls[1]["x0"][:, :, 0:2])
+
+    # ── Arm 3: All 8 Anchored 2D L4 Factories (Anchor Injection + Cross-Track Clear + M-S2 #1 & #2) ──
+    # 3a. minimax_h3_image: 5D anchor + unconditional clear with eff_tags_for_step=None (zero dangling vision_ranges!)
+    class _StrictH3ImgCondXfm:
+        def __init__(self) -> None:
+            self.dtype = torch.float32
+            self.device = torch.device("cpu")
+            self._active_image_refs: list[dict[str, Any]] = []
+            self._active_text_token_tags: Any = None
+            self.set_cond_log: list[tuple[list[dict[str, Any]], Any]] = []
+            self.opts_log: list[dict[str, Any]] = []
+
+        def set_image_conditions(self, refs: Any = None, text_token_tags: Any = None) -> None:
+            self._active_image_refs = list(refs or ())
+            self._active_text_token_tags = text_token_tags
+            self.set_cond_log.append((list(self._active_image_refs), text_token_tags))
+
+        def _build_step_opts(self) -> dict[str, Any]:
+            # Mirrors models/minimax_h3_image.py:636-638 & 1028-1031!
+            opts: dict[str, Any] = {}
+            if self._active_image_refs:
+                opts["av_conds"] = list(self._active_image_refs)
+            if self._active_text_token_tags is not None:
+                opts["text_vision_row_ranges"] = [[0, 4]]
+            return opts
+
+        def forward(
+            self,
+            hidden_states: torch.Tensor,
+            encoder_hidden_states: torch.Tensor | None = None,
+            *,
+            timestep: Any = None,
+            sample_sigmas: Any = None,
+            data_direction: bool | None = None,
+            return_dict: bool = True,
+        ) -> SimpleNamespace:
+            _ = encoder_hidden_states, timestep, sample_sigmas, return_dict
+            assert data_direction is False
+            self.opts_log.append(self._build_step_opts())
+            return SimpleNamespace(sample=torch.zeros_like(hidden_states))
+
+        __call__ = forward
+
+    h3i_xfm = _StrictH3ImgCondXfm()
+    stale_tags = [("text", 4), ("vision", 4)]
+    h3i_be = minimax_h3_image.build_minimax_h3_image_refine_backend(
+        SimpleNamespace(transformer=h3i_xfm, vae=_StubVAE(latent_ch=24, scale=16)),
+        prompt_embeds=torch.ones(1, 8, 16),
+        negative_prompt_embeds=torch.zeros(1, 8, 16),
+        ref_conds=[],
+        text_token_tags=stale_tags,
+    )
+    assert h3i_be.temporal_chunk_spec() == (1, 1, 1)
+    assert h3i_be.spatial_compression() == 16
+    h3i_crops = h3i_be.encode_crops(np.full((1, 64, 64, 3), 0.4, dtype=np.float32))
+    # Track 0 with anchor_crop (CFG=2.0) -> 5D ref injected, text_token_tags=None (no dangling vision ranges)
+    h3i_be.sample_crops(h3i_crops, steps=1, denoise=0.3, seed=0, cfg=2.0, anchor_crop=anchor_crop_a)
+    assert len(h3i_xfm.opts_log) == 2
+    for step_opts in h3i_xfm.opts_log:
+        assert len(step_opts["av_conds"]) == 1 and step_opts["av_conds"][0]["latent"].ndim == 5
+        assert "text_vision_row_ranges" not in step_opts
+    # Track 1 with anchor_crop=None -> unconditional clear: refs=[] AND text_token_tags=None!
+    h3i_xfm.set_cond_log.clear()
+    h3i_xfm.opts_log.clear()
+    h3i_be.sample_crops(h3i_crops, steps=1, denoise=0.3, seed=1, cfg=1.0, anchor_crop=None)
+    assert h3i_xfm.set_cond_log == [([], None)]
+    assert h3i_xfm.opts_log == [{}]  # Neither stale av_conds nor dangling text_vision_row_ranges!
+    # M-S2 #1 mutation proof: passing non-None stale_tags with refs=[] WOULD leak dangling text_vision_row_ranges!
+    h3i_xfm.set_image_conditions(refs=[], text_token_tags=stale_tags)
+    mut_opts = h3i_xfm._build_step_opts()
+    assert "av_conds" not in mut_opts and "text_vision_row_ranges" in mut_opts
+
+    # 3b. All 7 4D-ref_latents 2D L4 factories (fibo2, moss_image, flux2, flux3, qwen_image, qwenimage21, zimage)
+    class _Strict2DRefXfm:
+        def __init__(self, *, in_ch: int, stale_ref: torch.Tensor | None = None) -> None:
+            self.dtype = torch.float32
+            self.device = torch.device("cpu")
+            self.in_channels = in_ch
+            self._in_channels_val = in_ch
+            self.latent_channels = in_ch
+            self._latent_channels_val = in_ch
+            self._active_ref_latents: list[torch.Tensor] | None = [stale_ref] if stale_ref is not None else None
+            self.calls: list[dict[str, Any]] = []
+
+        def _spatial_scale(self) -> int:
+            return 16
+
+        def forward(
+            self,
+            hidden_states: torch.Tensor,
+            encoder_hidden_states: torch.Tensor | None = None,
+            *,
+            timestep: Any = None,
+            ref_latents: Any = None,
+            return_dict: bool = True,
+            **kwargs: Any,
+        ) -> Any:
+            _ = encoder_hidden_states, timestep, kwargs
+            # Exact models/fibo2.py:746 & models/moss_image.py:865 fallback semantics!
+            eff_refs = ref_latents if ref_latents is not None else self._active_ref_latents
+            self.calls.append({"raw_ref_latents": ref_latents, "eff_refs": list(eff_refs or ())})
+            out = torch.zeros_like(hidden_states)
+            return SimpleNamespace(sample=out) if return_dict else (out,)
+
+        __call__ = forward
+
+    anchored_2d_specs = (
+        ("fibo2", fibo2.build_fibo2_refine_backend, True, 32, 128, False, True, 16),
+        ("moss_image", moss_image.build_moss_image_refine_backend, True, 32, 128, False, True, 16),
+        ("flux2", flux2.build_flux2_refine_backend, True, 32, 128, False, False, 16),
+        ("flux3", flux3.build_flux3_refine_backend, True, 32, 128, False, False, 16),
+        ("qwen_image", qwen_image.build_qwen_image_refine_backend, False, 16, 16, False, False, 8),
+        ("qwenimage21", qwenimage21.build_qwenimage21_refine_backend, False, 16, 16, True, False, 16),
+        ("zimage", zimage.build_zimage_refine_backend, False, 16, 16, False, False, 8),
+    )
+    for fam, builder, use_bn, vae_ch, xfm_ch, emit_5d, has_stale, exp_sc in anchored_2d_specs:
+        stale_t = torch.full((1, xfm_ch, 4, 4), 9.0, dtype=torch.float32) if has_stale else None
+        xfm_2d = _Strict2DRefXfm(in_ch=xfm_ch, stale_ref=stale_t)
+        vae_2d = _StubVAE(latent_ch=vae_ch, scale=8, use_bn=use_bn, emit_5d=emit_5d)
+        be_2d = builder(
+            SimpleNamespace(transformer=xfm_2d, vae=vae_2d),
+            prompt_embeds=torch.ones(1, 4, 8),
+            negative_prompt_embeds=torch.zeros(1, 4, 8),
+        )
+        assert isinstance(be_2d, SdkRefineBackend), fam
+        assert be_2d.temporal_chunk_spec() == (1, 1, 1), fam
+        assert be_2d.spatial_compression() == exp_sc, fam
+        lats_2d = be_2d.encode_crops(np.full((1, 64, 64, 3), 0.4, dtype=np.float32))
+
+        # Track 0: anchor_crop -> strict 4D [1, C, H, W] ref_latents injected!
+        be_2d.sample_crops(lats_2d, steps=1, denoise=0.3, seed=0, cfg=2.0, anchor_crop=anchor_crop_a)
+        assert len(xfm_2d.calls) == 2, fam
+        for c in xfm_2d.calls:
+            assert len(c["eff_refs"]) == 1, fam
+            assert c["eff_refs"][0].ndim == 4 and c["eff_refs"][0].shape[0] == 1, fam
+            if stale_t is not None:
+                assert not torch.equal(c["eff_refs"][0], stale_t), fam
+
+        # Track 1: anchor_crop=None -> explicit ref_latents=[] overrides _active_ref_latents (0 bleed!)
+        xfm_2d.calls.clear()
+        be_2d.sample_crops(lats_2d, steps=1, denoise=0.3, seed=1, cfg=1.0, anchor_crop=None)
+        assert len(xfm_2d.calls) == 1, fam
+        assert xfm_2d.calls[0]["raw_ref_latents"] == [], fam
+        assert xfm_2d.calls[0]["eff_refs"] == [], fam
+
+        # M-S2 #2 mutation proof on fibo2 & moss_image: passing ref_latents=None WOULD fall back to stale_ref!
+        if has_stale:
+            xfm_2d.calls.clear()
+            xfm_2d(torch.zeros((1, xfm_ch, 4, 4)), encoder_hidden_states=torch.ones(1, 4, 8), timestep=torch.tensor([0.3]), ref_latents=None)
+            assert len(xfm_2d.calls[0]["eff_refs"]) == 1 and torch.equal(xfm_2d.calls[0]["eff_refs"][0], stale_t), fam
+
+    # ── Arm 4: Safe Skips (ideogram46 short-prompt guard & krea2) ──
+    class _StrictNoRefXfm:
+        def __init__(self, *, in_ch: int) -> None:
+            self.dtype = torch.float32
+            self.device = torch.device("cpu")
+            self.in_channels = in_ch
+            self.calls = 0
+
+        def _spatial_scale(self) -> int:
+            return 16
+
+        def forward(
+            self,
+            hidden_states: torch.Tensor,
+            *,
+            encoder_hidden_states: torch.Tensor | None = None,
+            encoder_attention_mask: torch.Tensor | None = None,
+            pooled_projections: torch.Tensor | None = None,
+            timestep: Any = None,
+            return_dict: bool = False,
+        ) -> tuple[torch.Tensor]:
+            _ = encoder_hidden_states, encoder_attention_mask, pooled_projections, timestep, return_dict
+            self.calls += 1
+            return (torch.zeros_like(hidden_states),)
+
+        __call__ = forward
+
+    id46_xfm = _StrictNoRefXfm(in_ch=128)
+    id46_be = ideogram46.build_ideogram46_refine_backend(
+        SimpleNamespace(transformer=id46_xfm, vae=_StubVAE(latent_ch=32, scale=8, use_bn=True)),
+        prompt_embeds=torch.ones(1, 2, 8),  # short prompt — would fail ID46_TXT_SHORT if ref_latents injected!
+    )
+    assert id46_be.temporal_chunk_spec() == (1, 1, 1)
+    assert id46_be.spatial_compression() == 16
+    id46_lats = id46_be.encode_crops(np.full((1, 64, 64, 3), 0.4, dtype=np.float32))
+    id46_be.sample_crops(id46_lats, steps=1, denoise=0.3, seed=0, cfg=1.0, anchor_crop=anchor_crop_a)
+    assert id46_xfm.calls == 1
+
+    krea_xfm = _StrictNoRefXfm(in_ch=16)
+    krea_be = krea2.build_krea2_refine_backend(
+        SimpleNamespace(transformer=krea_xfm, vae=_StubVAE(latent_ch=16, scale=8)),
+        prompt_embeds=torch.ones(1, 4, 8),
+    )
+    assert krea_be.temporal_chunk_spec() == (1, 1, 1)
+    assert krea_be.spatial_compression() == 8
+    krea_lats = krea_be.encode_crops(np.full((1, 64, 64, 3), 0.4, dtype=np.float32))
+    krea_be.sample_crops(krea_lats, steps=1, denoise=0.3, seed=0, cfg=1.0, anchor_crop=anchor_crop_a)
+    assert krea_xfm.calls == 1
+
+    # ── Arm 5: attach_pipeline_face_refine._generate(..., ref_images=...) zero TypeError on plain pipe ──
+    class _MinimalLib57:
+        def qf_last_error(self) -> bytes:
+            return b""
+
+        def qf_enhance_plan_regions(self, _p: Any) -> int:
+            return QF_OK
+
+        def qf_enhance_crop_regions(self, params_ptr: Any) -> int:
+            p = params_ptr._obj if hasattr(params_ptr, "_obj") else params_ptr.contents
+            n = int(p.pad_to_frames) if int(p.pad_to_frames) > 0 else int(p.num_frames)
+            total = n * int(p.canvas_height) * int(p.canvas_width) * 3
+            addr = int(p.out_crops) if isinstance(p.out_crops, int) else int(p.out_crops.value or 0)
+            arr = np.ctypeslib.as_array((ctypes.c_float * total).from_address(addr))
+            arr[:] = 0.5
+            return QF_OK
+
+        def qf_enhance_stitch_regions(self, _p: Any) -> int:
+            return QF_OK
+
+        def qf_enhance_progressive_step(self, _p: Any) -> int:
+            return QF_OK
+
+    class _PlainDiffusersPipe:
+        """Accepts ONLY (prompt, *, output_type='pt') — no ref_images, no **kwargs!"""
+
+        def __init__(self) -> None:
+            self.transformer = _Strict2DRefXfm(in_ch=16)
+            self.vae = _StubVAE(latent_ch=16, scale=8)
+            self._enhance_lib = _MinimalLib57()
+            self.prompts_seen: list[Any] = []
+
+        def encode_prompt(self, prompt: Any, **_kw: Any) -> torch.Tensor:
+            _ = prompt
+            return torch.ones(1, 4, 8)
+
+        def __call__(self, prompt: Any, *, output_type: str = "pt") -> SimpleNamespace:
+            _ = output_type
+            self.prompts_seen.append(prompt)
+            return SimpleNamespace(images=torch.full((1, 3, 64, 64), 0.5))
+
+    plain_pipe = _common.attach_pipeline_face_refine(
+        _PlainDiffusersPipe(), zimage.build_zimage_refine_backend, is_video=False, label="PlainDiffusers"
+    )
+    track_1f = RegionTrackBundle(
+        schema_version=1,
+        kind="face",
+        num_frames=1,
+        src_size=(64, 64),
+        num_tracks=1,
+        crop_boxes=np.array([[[8.0, 8.0, 32.0, 32.0]]], dtype=np.float32),
+        region_rects_norm=np.array([[[0.25, 0.25, 0.5, 0.5]]], dtype=np.float32),
+        frame_weights=np.ones((1, 1), dtype=np.float32),
+        roll_angles=None,
+        track_areas=(256.0,),
+    )
+    valid_ref = torch.full((1, 32, 32, 3), 0.6, dtype=torch.float32)
+    out_plain = plain_pipe.generate(
+        "a portrait",
+        output_type="pt",
+        face_refine=RegionRefineConfig(steps=1, denoise=0.3, canvas_size=64),
+        region_track=track_1f,
+        ref_images=valid_ref,
+    )
+    assert out_plain.images.shape == (1, 3, 64, 64)
+    assert plain_pipe.prompts_seen == ["a portrait"]
+    # Invalid ref_images (C=1) reaches refine_regions and fails closed with ValueError (NOT TypeError on pipe!)
+    with pytest.raises(ValueError, match="channels"):
+        plain_pipe.generate(
+            "a portrait",
+            output_type="pt",
+            face_refine=RegionRefineConfig(steps=1, denoise=0.3, canvas_size=64),
+            region_track=track_1f,
+            ref_images=torch.zeros((1, 32, 32, 1), dtype=torch.float32),
+        )
+
+    # Pipe explicitly declaring ref_images still receives it during generation!
+    class _NativeRefPipe(_PlainDiffusersPipe):
+        def __init__(self) -> None:
+            super().__init__()
+            self.seen_refs: list[Any] = []
+
+        def __call__(self, prompt: Any, *, ref_images: Any = None, output_type: str = "pt") -> SimpleNamespace:
+            self.seen_refs.append(ref_images)
+            return super().__call__(prompt, output_type=output_type)
+
+    native_ref_pipe = _common.attach_pipeline_face_refine(
+        _NativeRefPipe(), zimage.build_zimage_refine_backend, is_video=False, label="NativeRef"
+    )
+    native_ref_pipe.generate("a portrait", ref_images=valid_ref)
+    assert native_ref_pipe.seen_refs == [valid_ref]
+
+
+def test_r4_serving_ideogram46_ref_images_and_anchor_encode_cache() -> None:
+    """R4 CR regression: ServingPipeline & Ideogram 4.6 ref_images routing + 1-entry anchor VAE encode cache."""
+    import asyncio
+    import ctypes
+
+    import numpy as np
+
+    from quantfunc.enhance import RegionRefineConfig, RegionTrackBundle
+    from quantfunc.native.capi import QF_OK
+    from quantfunc.pipelines import _common, ideogram46, minimax_h3, serving, zimage
+    from quantfunc.sampling.runner import StageSpec
+
+    assert "ref_images" in _common._REFINE_CONTEXT_KEYS
+
+    class _SpyStubVAE:
+        def __init__(self, *, latent_ch: int, scale: int, use_bn: bool = False) -> None:
+            self.dtype = torch.float32
+            self.device = torch.device("cpu")
+            self.latent_ch = latent_ch
+            self.scale = scale
+            self.encode_calls = 0
+            self.config = SimpleNamespace(scaling_factor=1.0, shift_factor=0.0, batch_norm_eps=1e-4)
+            if use_bn:
+                c4 = latent_ch * 4
+                self.bn = SimpleNamespace(
+                    running_mean=torch.zeros(c4),
+                    running_var=torch.ones(c4),
+                    eps=1e-4,
+                )
+
+        def encode(self, x: torch.Tensor) -> SimpleNamespace:
+            self.encode_calls += 1
+            if x.ndim == 5:
+                b, _, t, h, w = x.shape
+                z = (
+                    x.mean(dim=(1, 3, 4), keepdim=True)
+                    .expand(b, self.latent_ch, t, max(1, h // self.scale), max(1, w // self.scale))
+                    .clone()
+                )
+            else:
+                b, _, h, w = x.shape
+                z = (
+                    x.mean(dim=(1, 2, 3), keepdim=True)
+                    .expand(b, self.latent_ch, max(1, h // self.scale), max(1, w // self.scale))
+                    .clone()
+                )
+            return SimpleNamespace(latent_dist=SimpleNamespace(mode=lambda _z=z: _z, sample=lambda _z=z: _z))
+
+        def decode(self, z: torch.Tensor, **_kw: Any) -> SimpleNamespace:
+            if z.ndim == 5:
+                b, _, t, h, w = z.shape
+                px = z[:, :1].mean(dim=(1, 3, 4), keepdim=True).expand(b, 3, t, h * self.scale, w * self.scale).clone()
+            else:
+                b, _, h, w = z.shape
+                px = z[:, :1].mean(dim=(1, 2, 3), keepdim=True).expand(b, 3, h * self.scale, w * self.scale).clone()
+            return SimpleNamespace(sample=px)
+
+    class _MinimalLib57:
+        def qf_last_error(self) -> bytes:
+            return b""
+
+        def qf_enhance_plan_regions(self, _p: Any) -> int:
+            return QF_OK
+
+        def qf_enhance_crop_regions(self, params_ptr: Any) -> int:
+            p = params_ptr._obj if hasattr(params_ptr, "_obj") else params_ptr.contents
+            n = int(p.pad_to_frames) if int(p.pad_to_frames) > 0 else int(p.num_frames)
+            total = n * int(p.canvas_height) * int(p.canvas_width) * 3
+            addr = int(p.out_crops) if isinstance(p.out_crops, int) else int(p.out_crops.value or 0)
+            arr = np.ctypeslib.as_array((ctypes.c_float * total).from_address(addr))
+            arr[:] = 0.5
+            return QF_OK
+
+        def qf_enhance_stitch_regions(self, _p: Any) -> int:
+            return QF_OK
+
+        def qf_enhance_progressive_step(self, _p: Any) -> int:
+            return QF_OK
+
+    class _Simple2DXfm:
+        _is_quantfunc_transformer = True
+
+        def __init__(self, *, in_ch: int = 16) -> None:
+            self.dtype = torch.float32
+            self.device = torch.device("cpu")
+            self.in_channels = in_ch
+            self.latent_channels = in_ch
+            self.sol_config: Any = None
+            self.step_cache: float = 0.0
+            self.block_cache: float = 0.0
+            self.quality_enhance: bool = False
+            self.refs_speedup: bool = False
+            self.condition_select: Any = None
+
+        def _spatial_scale(self) -> int:
+            return 16
+
+        def _end_session_if_open(self) -> None:
+            return None
+
+        def end_session_if_open(self) -> tuple[bool, bool]:
+            return (False, True)
+
+        def reset_request_state(self) -> None:
+            return None
+
+        def forward(
+            self,
+            hidden_states: torch.Tensor,
+            encoder_hidden_states: torch.Tensor | None = None,
+            *,
+            timestep: Any = None,
+            encoder_attention_mask: Any = None,
+            ref_latents: Any = None,
+            return_dict: bool = False,
+        ) -> Any:
+            _ = encoder_hidden_states, timestep, encoder_attention_mask, ref_latents
+            out = torch.zeros_like(hidden_states)
+            return SimpleNamespace(sample=out) if return_dict else (out,)
+
+        __call__ = forward
+
+    track_1f = RegionTrackBundle(
+        schema_version=1,
+        kind="face",
+        num_frames=1,
+        src_size=(64, 64),
+        num_tracks=1,
+        crop_boxes=np.array([[[8.0, 8.0, 32.0, 32.0]]], dtype=np.float32),
+        region_rects_norm=np.array([[[0.25, 0.25, 0.5, 0.5]]], dtype=np.float32),
+        frame_weights=np.ones((1, 1), dtype=np.float32),
+        roll_angles=None,
+        track_areas=(256.0,),
+    )
+    valid_ref = torch.full((1, 32, 32, 3), 0.6, dtype=torch.float32)
+    invalid_ref_c1 = torch.zeros((1, 32, 32, 1), dtype=torch.float32)
+    refine_cfg = RegionRefineConfig(steps=1, denoise=0.3, canvas_size=64)
+
+    # ── Arm 1: ServingPipeline single-stage (generate & agenerate) with plain & ref-accepting pipes ──
+    class _PlainDiffusersPipe:
+        """Accepts ONLY (prompt, *, output_type='pt') — no ref_images, no **kwargs."""
+
+        def __init__(self) -> None:
+            self.transformer = _Simple2DXfm(in_ch=16)
+            self.vae = _SpyStubVAE(latent_ch=16, scale=8)
+            self._enhance_lib = _MinimalLib57()
+            self.prompts_seen: list[Any] = []
+
+        def encode_prompt(self, prompt: Any, **_kw: Any) -> torch.Tensor:
+            _ = prompt
+            return torch.ones(1, 4, 8)
+
+        def __call__(self, prompt: Any, *, output_type: str = "pt") -> SimpleNamespace:
+            _ = output_type
+            self.prompts_seen.append(prompt)
+            return SimpleNamespace(images=torch.full((1, 3, 64, 64), 0.5))
+
+    plain_attached = _common.attach_pipeline_face_refine(
+        _PlainDiffusersPipe(), zimage.build_zimage_refine_backend, is_video=False, label="ServingPlain"
+    )
+    srv_plain = serving.ServingPipeline(plain_attached, attach_hooks=False)
+    out_srv = srv_plain.generate(
+        prompt="x",
+        output_type="pt",
+        face_refine=refine_cfg,
+        region_track=track_1f,
+        ref_images=valid_ref,
+    )
+    assert out_srv.images.shape == (1, 3, 64, 64)
+    assert plain_attached.prompts_seen == ["x"]
+    # Prove ref_images actually reached post-refine (fails closed with ValueError, NOT TypeError on pipe!)
+    with pytest.raises(ValueError, match="channels"):
+        srv_plain.generate(
+            prompt="x",
+            output_type="pt",
+            face_refine=refine_cfg,
+            region_track=track_1f,
+            ref_images=invalid_ref_c1,
+        )
+    # agenerate forwards ref_images identically
+    out_async = asyncio.run(
+        srv_plain.agenerate(
+            prompt="async_x",
+            output_type="pt",
+            face_refine=refine_cfg,
+            region_track=track_1f,
+            ref_images=valid_ref,
+        )
+    )
+    assert out_async.images.shape == (1, 3, 64, 64)
+    with pytest.raises(ValueError, match="channels"):
+        asyncio.run(
+            srv_plain.agenerate(
+                prompt="async_x",
+                output_type="pt",
+                face_refine=refine_cfg,
+                region_track=track_1f,
+                ref_images=invalid_ref_c1,
+            )
+        )
+
+    # Also test ServingPipeline._apply_on_out fallback branch (only _build_refine_backend, no apply_face_refine)
+    plain_build_only = _PlainDiffusersPipe()
+    plain_build_only._build_refine_backend = lambda **kw: zimage.build_zimage_refine_backend(plain_build_only, **kw)
+    srv_build_only = serving.ServingPipeline(plain_build_only, attach_hooks=False)
+    out_bo = srv_build_only.generate(
+        prompt="bo",
+        output_type="pt",
+        face_refine=refine_cfg,
+        region_track=track_1f,
+        ref_images=valid_ref,
+    )
+    assert out_bo.images.shape == (1, 3, 64, 64)
+    with pytest.raises(ValueError, match="channels"):
+        srv_build_only.generate(
+            prompt="bo",
+            output_type="pt",
+            face_refine=refine_cfg,
+            region_track=track_1f,
+            ref_images=invalid_ref_c1,
+        )
+
+    # Pipe declaring ref_images receives it directly through ServingPipeline.generate
+    class _RefAcceptingPipe(_PlainDiffusersPipe):
+        def __init__(self) -> None:
+            super().__init__()
+            self.seen_refs: list[Any] = []
+
+        def __call__(self, prompt: Any, *, ref_images: Any = None, output_type: str = "pt") -> SimpleNamespace:
+            self.seen_refs.append(ref_images)
+            return super().__call__(prompt, output_type=output_type)
+
+    acc_pipe = _RefAcceptingPipe()
+    serving.ServingPipeline(acc_pipe, attach_hooks=False).generate(
+        prompt="x",
+        output_type="pt",
+        ref_images=valid_ref,
+    )
+    assert acc_pipe.seen_refs == [valid_ref]
+
+    # ── Arm 2: ServingPipeline multi-stage (stages=) + face_refine + ref_images (zero TypeError) ──
+    class _MultiStagePlainPipe:
+        """Accepts ONLY stage args — no ref_images, no **kwargs."""
+
+        def __init__(self) -> None:
+            self.transformer = _Simple2DXfm(in_ch=16)
+            self.vae = _SpyStubVAE(latent_ch=16, scale=8)
+            self._enhance_lib = _MinimalLib57()
+            self.stage_calls = 0
+
+        def encode_prompt(self, prompt: Any, **_kw: Any) -> torch.Tensor:
+            _ = prompt
+            return torch.ones(1, 4, 8)
+
+        def __call__(
+            self,
+            prompt: Any,
+            *,
+            width: int = 64,
+            height: int = 64,
+            num_inference_steps: int = 1,
+            latents: torch.Tensor | None = None,
+            output_type: str = "pt",
+        ) -> Any:
+            _ = prompt, width, height, num_inference_steps, latents
+            self.stage_calls += 1
+            if output_type == "latent":
+                return torch.zeros((1, 16, 8, 8))
+            return SimpleNamespace(images=torch.full((1, 3, 64, 64), 0.5))
+
+    ms_pipe = _common.attach_pipeline_face_refine(
+        _MultiStagePlainPipe(), zimage.build_zimage_refine_backend, is_video=False, label="MultiStagePlain"
+    )
+    stages = [
+        StageSpec(name="draft", width=64, height=64, num_inference_steps=1, output_type="latent"),
+        StageSpec(name="refine", width=64, height=64, num_inference_steps=1, output_type="pt"),
+    ]
+    srv_ms = serving.ServingPipeline(ms_pipe, attach_hooks=False)
+    out_ms = srv_ms.generate(
+        prompt="multi",
+        stages=stages,
+        face_refine=refine_cfg,
+        region_track=track_1f,
+        ref_images=valid_ref,
+    )
+    assert ms_pipe.stage_calls == 2
+    assert out_ms.images.shape == (1, 3, 64, 64)
+    with pytest.raises(ValueError, match="channels"):
+        srv_ms.generate(
+            prompt="multi",
+            stages=stages,
+            face_refine=refine_cfg,
+            region_track=track_1f,
+            ref_images=invalid_ref_c1,
+        )
+
+    # ── Arm 3: QuantFuncIdeogram46Pipeline.__call__ & apply_face_refine accept & forward ref_images ──
+    id46_pipe = ideogram46.QuantFuncIdeogram46Pipeline(
+        transformer=_Simple2DXfm(in_ch=128),  # type: ignore[arg-type]
+        vae=_SpyStubVAE(latent_ch=32, scale=8, use_bn=True),
+    )
+    id46_pipe._enhance_lib = _MinimalLib57()
+    out_id46 = id46_pipe(
+        prompt_embeds=torch.ones(1, 4, 8),
+        width=64,
+        height=64,
+        sigmas=[0.5, 0.0],
+        output_type="pt",
+        face_refine=refine_cfg,
+        region_track=track_1f,
+        ref_images=valid_ref,
+    )
+    assert out_id46.images.shape == (1, 3, 64, 64)
+    with pytest.raises(ValueError, match="channels"):
+        id46_pipe(
+            prompt_embeds=torch.ones(1, 4, 8),
+            width=64,
+            height=64,
+            sigmas=[0.5, 0.0],
+            output_type="pt",
+            face_refine=refine_cfg,
+            region_track=track_1f,
+            ref_images=invalid_ref_c1,
+        )
+    out_id46_ref = id46_pipe.apply_face_refine(
+        out_id46,
+        face_refine=refine_cfg,
+        region_track=track_1f,
+        ref_images=valid_ref,
+        prompt_embeds=torch.ones(1, 4, 8),
+    )
+    assert out_id46_ref.images.shape == (1, 3, 64, 64)
+
+    # ── Arm 4: 1-Entry Anchor VAE Encode Cache (H3 Video + 2D Serial) ──
+    anchor_a = np.full((1, 64, 64, 3), 0.75, dtype=np.float32)
+    anchor_b = np.full((1, 64, 64, 3), 0.25, dtype=np.float32)
+
+    class _H3CacheSpyXfm:
+        def __init__(self) -> None:
+            self.dtype = torch.float32
+            self.device = torch.device("cpu")
+            self.in_channels = 24
+            self.config = {"audio_in_channels": 8, "audio_channels": 2}
+            self._av_conditions: Any = None
+
+        def forward(
+            self,
+            hidden_states: torch.Tensor,
+            encoder_hidden_states: torch.Tensor | None = None,
+            *,
+            timestep: Any = None,
+            data_direction: bool | None = None,
+            av_conditions: Any = None,
+            audio_hidden_states: torch.Tensor | None = None,
+            return_dict: bool = True,
+        ) -> SimpleNamespace:
+            _ = encoder_hidden_states, timestep, data_direction, av_conditions, audio_hidden_states, return_dict
+            return SimpleNamespace(sample=torch.zeros_like(hidden_states))
+
+        __call__ = forward
+
+    h3_vae = _SpyStubVAE(latent_ch=24, scale=16)
+    h3_be = minimax_h3.build_minimax_h3_refine_backend(
+        SimpleNamespace(transformer=_H3CacheSpyXfm(), vae=h3_vae),
+        prompt_embeds=torch.ones(1, 4, 8),
+    )
+    h3_z = torch.zeros((1, 24, 5, 2, 2), dtype=torch.float32)
+    h3_be.sample_crops(h3_z, steps=1, denoise=0.4, seed=0, cfg=1.0, anchor_crop=anchor_a, latent_frame_offset=0)
+    assert h3_vae.encode_calls == 1
+    h3_be.sample_crops(h3_z, steps=1, denoise=0.4, seed=0, cfg=1.0, anchor_crop=anchor_a.copy(), latent_frame_offset=5)
+    assert h3_vae.encode_calls == 1  # Same anchor -> cache hit (0 redundant VAE encodes!)
+    h3_be.sample_crops(h3_z, steps=1, denoise=0.4, seed=0, cfg=1.0, anchor_crop=anchor_b, latent_frame_offset=10)
+    assert h3_vae.encode_calls == 2  # Different anchor -> re-encodes
+    h3_be.sample_crops(h3_z, steps=1, denoise=0.4, seed=1, cfg=1.0, anchor_crop=None, latent_frame_offset=0)
+    assert h3_vae.encode_calls == 2  # anchor_crop=None clears cache
+    h3_be.sample_crops(h3_z, steps=1, denoise=0.4, seed=2, cfg=1.0, anchor_crop=anchor_a, latent_frame_offset=0)
+    assert h3_vae.encode_calls == 3  # Subsequent call with anchor_a re-encodes after clear
+
+    z_vae = _SpyStubVAE(latent_ch=16, scale=8)
+    z_be = zimage.build_zimage_refine_backend(
+        SimpleNamespace(transformer=_Simple2DXfm(in_ch=16), vae=z_vae),
+        prompt_embeds=torch.ones(1, 4, 8),
+    )
+    z_lats = [torch.zeros((1, 16, 8, 8), dtype=torch.float32)]
+    z_be.sample_crops(z_lats, steps=1, denoise=0.3, seed=0, cfg=1.0, anchor_crop=anchor_a)
+    assert z_vae.encode_calls == 1
+    z_be.sample_crops(z_lats, steps=1, denoise=0.3, seed=0, cfg=1.0, anchor_crop=anchor_a.copy())
+    assert z_vae.encode_calls == 1  # Same anchor -> cache hit (0 redundant VAE encodes!)
+    z_be.sample_crops(z_lats, steps=1, denoise=0.3, seed=0, cfg=1.0, anchor_crop=anchor_b)
+    assert z_vae.encode_calls == 2  # Different anchor -> re-encodes
+    z_be.sample_crops(z_lats, steps=1, denoise=0.3, seed=1, cfg=1.0, anchor_crop=None)
+    assert z_vae.encode_calls == 2  # anchor_crop=None clears cache
+    z_be.sample_crops(z_lats, steps=1, denoise=0.3, seed=2, cfg=1.0, anchor_crop=anchor_a)
+    assert z_vae.encode_calls == 3  # Subsequent call with anchor_a re-encodes after clear
+
+    # ── Arm 5: High-Shift Low-Denoise Sigma-Space Schedule (Zero Shift Inflation!) ──
+    seen_h3_t: list[float] = []
+    seen_h3_sigmas: list[list[float]] = []
+
+    def _spy_vel(
+        x_cur: torch.Tensor,
+        sigma: float,
+        _step_i: int,
+        _total_s: int,
+        *,
+        sample_sigmas: Any,
+    ) -> torch.Tensor:
+        seen_h3_t.append(float(sigma))
+        seen_h3_sigmas.append([float(v) for v in sample_sigmas])
+        return torch.zeros_like(x_cur)
+
+    _common.run_dense_euler_crop_loop(
+        torch.zeros((1, 24, 5, 2, 2), dtype=torch.float32),
+        predict_velocity=_spy_vel,
+        steps=2,
+        denoise=0.35,
+        seed=0,
+        shift=12.0,
+    )
+    assert seen_h3_t == pytest.approx([0.60, 0.288])
+    assert seen_h3_sigmas[0] == pytest.approx([0.60, 0.288, 0.0])
+
+    seen_h3_t.clear()
+    seen_h3_sigmas.clear()
+    _common.run_dense_euler_crop_loop(
+        torch.zeros((1, 24, 5, 2, 2), dtype=torch.float32),
+        predict_velocity=_spy_vel,
+        steps=2,
+        denoise=0.30,
+        seed=0,
+        shift=12.0,
+    )
+    s0_h3 = min(0.60, (3.0 * 0.30) / (1.0 + 2.0 * 0.30))
+    assert seen_h3_t == pytest.approx([s0_h3, s0_h3 * 0.48])
+    assert seen_h3_sigmas[0] == pytest.approx([s0_h3, s0_h3 * 0.48, 0.0])
+    assert seen_h3_t[0] <= 0.60 + 1e-6
+
+    # General steps=4 on shift=12.0 uses power-1.25 monotone true-flow sigma decay [s0, ..., 0.0]
+    seen_h3_t.clear()
+    seen_h3_sigmas.clear()
+    _common.run_dense_euler_crop_loop(
+        torch.zeros((1, 24, 5, 2, 2), dtype=torch.float32),
+        predict_velocity=_spy_vel,
+        steps=4,
+        denoise=0.30,
+        seed=0,
+        shift=12.0,
+    )
+    expected_4 = [s0_h3 * (((4 - i) / 4.0) ** 1.25) for i in range(4)] + [0.0]
+    assert seen_h3_sigmas[0] == pytest.approx(expected_4)
+    assert seen_h3_t[0] == pytest.approx(s0_h3) and max(seen_h3_t) <= 0.60 + 1e-6
+
+    # Low shift=1.0 preserves linear [0.30, 0.15, 0.0]
+    seen_h3_sigmas.clear()
+    _common.run_dense_euler_crop_loop(
+        torch.zeros((1, 16, 4, 4), dtype=torch.float32),
+        predict_velocity=_spy_vel,
+        steps=2,
+        denoise=0.30,
+        seed=0,
+        shift=1.0,
+    )
+    assert seen_h3_sigmas[0] == pytest.approx([0.30, 0.15, 0.0])
+
+    # End-to-end MiniMax-H3 refine backend (default shift=12.0, spatial_compression=16) passes [0.60, 0.288] at denoise=0.35
+    h3_sig_log: list[float] = []
+
+    class _H3TimestepSpyXfm(_H3CacheSpyXfm):
+        def forward(
+            self,
+            hidden_states: torch.Tensor,
+            encoder_hidden_states: torch.Tensor | None = None,
+            *,
+            timestep: Any = None,
+            data_direction: bool | None = None,
+            av_conditions: Any = None,
+            audio_hidden_states: torch.Tensor | None = None,
+            return_dict: bool = True,
+        ) -> SimpleNamespace:
+            h3_sig_log.append(float(timestep.item() if torch.is_tensor(timestep) else timestep))
+            return super().forward(
+                hidden_states,
+                encoder_hidden_states,
+                timestep=timestep,
+                data_direction=data_direction,
+                av_conditions=av_conditions,
+                audio_hidden_states=audio_hidden_states,
+                return_dict=return_dict,
+            )
+
+        __call__ = forward
+
+    h3_ts_be = minimax_h3.build_minimax_h3_refine_backend(
+        SimpleNamespace(transformer=_H3TimestepSpyXfm(), vae=_SpyStubVAE(latent_ch=24, scale=16)),
+        prompt_embeds=torch.ones(1, 4, 8),
+    )
+    assert h3_ts_be.spatial_compression() == 16
+    assert z_be.spatial_compression() == 8
+    h3_ts_be.sample_crops(h3_z, steps=2, denoise=0.35, seed=0, cfg=1.0)
+    assert h3_sig_log == pytest.approx([0.60, 0.288])
+
+

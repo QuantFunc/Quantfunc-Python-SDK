@@ -1,0 +1,79 @@
+{
+  "arch": "flux3",
+  "display_name": "FLUX.3 Image (5.6B Base & Distilled)",
+  "modality": "image",
+  "vae_scale_factors": [1, 16, 16],
+  "spatial_compression": 16,
+  "temporal_compression": 1,
+  "default_quality_ratio": 0.85,
+  "audio_latent_channels": 0,
+  "audio_mel_bins": 0,
+  "audio_stereo_channels": 0,
+  "frame_grid": null,
+  "default_fps": null,
+  "detect_priority": 20,
+  "min_engine_version": "0.0.27",
+  "require_header_check": true,
+  "tensor_hints": [],
+  "all_tensor_hints": [
+    [
+      "content_mode_blocks.image.0."
+    ],
+    [
+      "txt_mode_blocks.0."
+    ],
+    [
+      "single_stream_modulations.txt."
+    ]
+  ],
+  "exclude_tensor_hints": [
+    "vector_in.",
+    ".img_mod.",
+    ".txt_mod.",
+    "double_stream_modulation_img."
+  ],
+  "pipeline_classes": [
+    "Flux3Pipeline",
+    "QuantFuncFlux3Pipeline"
+  ],
+  "transformer_classes": [
+    "Flux3Transformer2DModel",
+    "QuantFuncFlux3Transformer2DModel"
+  ],
+  "file_hints": [
+    "*flux3*convrot*",
+    "*flux3*a8w4*",
+    "*flux3*mixed*",
+    "*flux3*quantfunc*",
+    "*flux3*nvfp4*",
+    "*flux-3*convrot*",
+    "*flux-3*a8w4*",
+    "*flux-3*mixed*",
+    "*flux-3*quantfunc*",
+    "*flux-3*nvfp4*",
+    "*flux_3*convrot*",
+    "*flux_3*a8w4*",
+    "*flux_3*mixed*",
+    "*flux_3*quantfunc*",
+    "*flux_3*nvfp4*"
+  ],
+  "exclude_file_hints": [
+    "*vae*",
+    "*text_encoder*",
+    "*clip*",
+    "*t5*",
+    "*qwen3*",
+    "*lora*",
+    "*flux1*",
+    "*flux-1*",
+    "*flux_1*",
+    "*flux2*",
+    "*flux-2*",
+    "*flux_2*"
+  ],
+  "sampling_settings": {
+    "mu": 1.93586,
+    "base_steps": 28,
+    "distilled_steps": 4
+  }
+}

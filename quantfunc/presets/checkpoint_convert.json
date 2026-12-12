@@ -7,7 +7,17 @@
     "minimax-h3-image",
     "qwenimage21",
     "moss-image",
-    "h3-video-vae"
+    "h3-video-vae",
+    "flux2",
+    "flux3",
+    "qwen-image",
+    "wan",
+    "ideogram46",
+    "zimage",
+    "fibo2",
+    "flux2-vae",
+    "flux1-vae",
+    "wan-vae"
   ],
   "transformer_families": [
     "krea2",
@@ -15,7 +25,19 @@
     "minimax-h3",
     "minimax-h3-image",
     "qwenimage21",
-    "moss-image"
+    "moss-image",
+    "flux2",
+    "flux3",
+    "qwen-image",
+    "wan",
+    "ideogram46",
+    "zimage",
+    "fibo2"
+  ],
+  "conv_vae_families": [
+    "flux2-vae",
+    "flux1-vae",
+    "wan-vae"
   ],
   "connector_family": "ltx2-connectors",
   "connector_wrapper_families": [
@@ -83,6 +105,70 @@
     "h3-video-vae": {
       "main": [
         "^(decoder\\.|dwd_pixel_refiner\\.|)(blocks|transformer_blocks)\\.\\d+\\.(attn\\.(to_qkv|to_out)|ff\\.(w1|w2))$"
+      ]
+    },
+    "flux2": {
+      "main": [
+        "^double_blocks\\.\\d+\\.((img_attn|txt_attn)\\.(qkv|proj)|(img_mlp|txt_mlp)\\.(0|2))$",
+        "^single_blocks\\.\\d+\\.(linear1|linear2)$",
+        "^transformer_blocks\\.\\d+\\.(attn\\.(to_q|to_k|to_v|to_qkv|add_q_proj|add_k_proj|add_v_proj|to_added_qkv|to_out\\.0|to_out_0|to_add_out)|(ff|ff_context)\\.(linear_in|linear_out))$",
+        "^single_transformer_blocks\\.\\d+\\.attn\\.(to_qkv_mlp_proj|to_out)$"
+      ]
+    },
+    "flux3": {
+      "main": [
+        "^content_mode_blocks\\.(image|image_cond)\\.\\d+\\.(qkv|q_proj|k_proj|v_proj|mlp_in|attn_out|mlp_out)$",
+        "^txt_mode_blocks\\.\\d+\\.(qkv|q_proj|k_proj|v_proj|mlp_in|attn_out|mlp_out)$",
+        "^single_blocks\\.\\d+\\.(qkv|q_proj|k_proj|v_proj|mlp_in|attn_out|mlp_out)$",
+        "^double_blocks\\.\\d+\\.((img_attn|txt_attn)\\.(qkv|proj)|(img_mlp|txt_mlp)\\.(0|2))$",
+        "^single_blocks\\.\\d+\\.(linear1|linear2)$",
+        "^transformer_blocks\\.\\d+\\.(attn\\.(to_q|to_k|to_v|to_qkv|add_q_proj|add_k_proj|add_v_proj|to_added_qkv|to_out\\.0|to_out_0|to_add_out)|(ff|ff_context)\\.(linear_in|linear_out))$",
+        "^single_transformer_blocks\\.\\d+\\.attn\\.(to_qkv_mlp_proj|to_out)$",
+        "^content_mode_blocks\\.image\\.\\d+\\.(attn\\.(qkv|proj)|mlp\\.(0|2))$",
+        "^txt_mode_blocks\\.\\d+\\.(attn\\.(qkv|proj)|mlp\\.(0|2))$"
+      ]
+    },
+    "qwen-image": {
+      "main": [
+        "^transformer_blocks\\.\\d+\\.(attn\\.(to_qkv|add_qkv_proj|to_q|to_k|to_v|add_q_proj|add_k_proj|add_v_proj|to_out\\.0|to_add_out)|(img_mlp|txt_mlp)\\.net\\.(0\\.proj|2)|(img_mod|txt_mod)\\.1)$"
+      ]
+    },
+    "wan": {
+      "main": [
+        "^blocks\\.\\d+\\.((self_attn|cross_attn)\\.(q|k|v|o)|ffn\\.(0|2))$",
+        "^blocks\\.\\d+\\.((attn1|attn2)\\.(to_q|to_k|to_v|to_out\\.0)|ffn\\.net\\.(0\\.proj|2))$"
+      ]
+    },
+    "ideogram46": {
+      "main": [
+        "^(layers|blocks|transformer_blocks)\\.\\d+\\.(attention\\.(qkv|o|out|to_q|to_k|to_v|to_out\\.0)|attn\\.(qkv|o|out|to_q|to_k|to_v|to_out\\.0)|(feed_forward|ff|mlp)\\.(w1|w2|w3|w13|fc1|fc2|gate_proj|up_proj|down_proj|net\\.0\\.proj|net\\.2))$"
+      ]
+    },
+    "zimage": {
+      "main": [
+        "^(layers|noise_refiner|context_refiner)\\.\\d+\\.(attention\\.(qkv|out|to_q|to_k|to_v|to_out\\.0)|feed_forward\\.(w1|w2|w3|w13|net\\.0\\.proj|net\\.2)|adaLN_modulation\\.0)$"
+      ]
+    },
+    "fibo2": {
+      "main": [
+        "^(layers|noise_refiner)\\.\\d+\\.(attention\\.(qkv|out|to_q|to_k|to_v|to_out\\.0)|cross_attention\\.(to_q|to_k|to_v|to_kv|to_out\\.0|out)|feed_forward\\.(w1|w2|w3|w13|net\\.0\\.proj|net\\.2))$",
+        "^perceiver\\.(layers|blocks)\\.\\d+\\.((self_attention|cross_attention|attn)\\.(qkv|to_q|to_k|to_v|to_kv|to_out\\.0|out)|(feed_forward|ff|mlp)\\.(w1|w2|w3|w13|fc1|fc2|net\\.0\\.proj|net\\.2))$"
+      ]
+    },
+    "flux2-vae": {
+      "main": [
+        "^(decoder\\.(up_blocks\\.\\d+\\.resnets\\.\\d+|mid_block\\.resnets\\.\\d+|up\\.\\d+\\.block\\.\\d+|mid\\.block_\\d+)|encoder\\.(down_blocks\\.\\d+\\.resnets\\.\\d+|mid_block\\.resnets\\.\\d+|down\\.\\d+\\.block\\.\\d+|mid\\.block_\\d+))\\.(conv1|conv2)$"
+      ]
+    },
+    "flux1-vae": {
+      "main": [
+        "^(decoder\\.(up_blocks\\.\\d+\\.resnets\\.\\d+|mid_block\\.resnets\\.\\d+|up\\.\\d+\\.block\\.\\d+|mid\\.block_\\d+)|encoder\\.(down_blocks\\.\\d+\\.resnets\\.\\d+|mid_block\\.resnets\\.\\d+|down\\.\\d+\\.block\\.\\d+|mid\\.block_\\d+))\\.(conv1|conv2)$"
+      ]
+    },
+    "wan-vae": {
+      "main": [
+        "^(decoder|encoder)\\.(middle\\.\\d+|upsamples\\.\\d+|upsamples\\.\\d+\\.upsamples\\.\\d+|downsamples\\.\\d+|downsamples\\.\\d+\\.downsamples\\.\\d+)\\.residual\\.(2|6)$",
+        "^(decoder|encoder)\\.(up_blocks\\.\\d+\\.resnets\\.\\d+|down_blocks\\.\\d+\\.resnets\\.\\d+|mid_block\\.resnets\\.\\d+)\\.(conv1|conv2)$"
       ]
     }
   },
@@ -196,6 +282,152 @@
       }
     },
     {
+      "family": "fibo2",
+      "rule": {
+        "all": [
+          {"exact": "perceiver.latent_queries"},
+          {
+            "any": [
+              {"prefix": "layers.0.attention.qkv."},
+              {"prefix": "layers.0.attention.to_q."}
+            ]
+          },
+          {"prefix": "final_layer.linear."},
+          {"not": {"prefix": "cap_embedder."}},
+          {"not": {"exact": "cap_pad_token"}},
+          {"not": {"exact": "x_pad_token"}},
+          {"not": {"prefix": "context_refiner."}}
+        ]
+      }
+    },
+    {
+      "family": "zimage",
+      "rule": {
+        "all": [
+          {"exact": "cap_pad_token"},
+          {"exact": "x_pad_token"},
+          {"not": {"exact": "dec_net.cond_embed.weight"}},
+          {"not": {"exact": "clip_text_pooled_proj.0.weight"}},
+          {"not": {"prefix": "__ming_image__"}}
+        ]
+      }
+    },
+    {
+      "family": "ideogram46",
+      "rule": {
+        "all": [
+          {"exact": "ref_latent_proj.weight"},
+          {"exact": "reference_latent_indicator.weight"},
+          {"exact": "embed_image_indicator.weight"},
+          {"exact": "input_proj.weight"}
+        ]
+      }
+    },
+    {
+      "family": "flux3",
+      "rule": {
+        "all": [
+          {"prefix": "content_mode_blocks.image.0."},
+          {"prefix": "txt_mode_blocks.0."},
+          {"prefix": "single_stream_modulations.txt."},
+          {"not": {"prefix": "vector_in."}},
+          {"not": {"substr": ".img_mod."}},
+          {"not": {"substr": ".txt_mod."}},
+          {"not": {"prefix": "double_stream_modulation_img."}}
+        ]
+      }
+    },
+    {
+      "family": "flux2",
+      "rule": {
+        "all": [
+          {
+            "any": [
+              {"prefix": "double_stream_modulation_img.lin."},
+              {"prefix": "double_stream_modulation_img.linear."}
+            ]
+          },
+          {
+            "any": [
+              {"prefix": "double_stream_modulation_txt.lin."},
+              {"prefix": "double_stream_modulation_txt.linear."}
+            ]
+          },
+          {
+            "any": [
+              {"prefix": "single_stream_modulation.lin."},
+              {"prefix": "single_stream_modulation.linear."}
+            ]
+          },
+          {"not": {"prefix": "vector_in."}},
+          {"not": {"substr": ".img_mod."}},
+          {"not": {"substr": ".txt_mod."}},
+          {"not": {"prefix": "single_blocks.0.modulation."}},
+          {"not": {"substr": ".norm1.linear."}},
+          {"not": {"prefix": "single_transformer_blocks.0.norm.linear."}},
+          {"not": {"prefix": "time_text_embed."}}
+        ]
+      }
+    },
+    {
+      "family": "qwenimage21",
+      "rule": {
+        "all": [
+          {"prefix": "txt_in.text_norm."},
+          {
+            "any": [
+              {"prefix": "modulation.1."},
+              {"prefix": "transformer_blocks.0.img_mlp.gate_up."}
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "family": "qwen-image",
+      "rule": {
+        "all": [
+          {"prefix": "transformer_blocks.0."},
+          {
+            "any": [
+              {"substr": ".img_mod.1."},
+              {"substr": ".txt_mod.1."},
+              {"exact": "txt_norm.weight"}
+            ]
+          },
+          {"not": {"prefix": "txt_in.text_norm."}},
+          {"not": {"prefix": "modulation.1."}}
+        ]
+      }
+    },
+    {
+      "family": "wan",
+      "rule": {
+        "any": [
+          {
+            "all": [
+              {"prefix": "blocks.0.self_attn."},
+              {"prefix": "blocks.0.cross_attn."},
+              {
+                "any": [
+                  {"exact": "head.modulation"},
+                  {"prefix": "patch_embedding."}
+                ]
+              }
+            ]
+          },
+          {
+            "all": [
+              {"prefix": "blocks.0.attn1."},
+              {"prefix": "blocks.0.attn2."},
+              {"exact": "scale_shift_table"},
+              {"prefix": "proj_out."}
+            ]
+          }
+        ]
+      }
+    },
+    {
       "family": "krea2",
       "rule": {
         "any": [
@@ -222,28 +454,203 @@
           }
         ]
       }
-    },
+    }
+  ],
+  "conv_vae_detect_rules": [
     {
-      "family": "qwenimage21",
+      "family": "flux2-vae",
       "rule": {
         "all": [
-          {"prefix": "txt_in.text_norm."},
+          {"exact": "decoder.conv_in.weight"},
+          {"exact": "decoder.conv_out.weight"},
+          {"exact": "bn.running_mean"},
+          {"exact": "bn.running_var"},
           {
             "any": [
-              {"prefix": "modulation.1."},
-              {"prefix": "transformer_blocks.0.img_mlp.gate_up."}
+              {"prefix": "decoder.up_blocks.0.resnets.0."},
+              {"prefix": "decoder.up.0.block.0."}
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "family": "wan-vae",
+      "rule": {
+        "any": [
+          {
+            "all": [
+              {"exact": "decoder.conv1.weight"},
+              {"exact": "decoder.head.2.weight"},
+              {
+                "any": [
+                  {"prefix": "decoder.middle.0.residual.0."},
+                  {"prefix": "decoder.upsamples.0.upsamples.0."}
+                ]
+              }
+            ]
+          },
+          {
+            "all": [
+              {"exact": "decoder.conv_in.weight"},
+              {"exact": "decoder.conv_out.weight"},
+              {"exact": "decoder.up_blocks.0.resnets.0.norm1.gamma"}
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "family": "flux1-vae",
+      "rule": {
+        "all": [
+          {"exact": "decoder.conv_in.weight"},
+          {"exact": "decoder.conv_out.weight"},
+          {"not": {"exact": "bn.running_mean"}},
+          {"not": {"exact": "decoder.up_blocks.0.resnets.0.norm1.gamma"}},
+          {"not": {"prefix": "per_channel_statistics."}},
+          {"not": {"exact": "decoder.up_blocks.0.resnets.0.conv1.conv.weight"}},
+          {"not": {"substr": ".time_mix_"}},
+          {
+            "any": [
+              {"prefix": "decoder.up_blocks.0.resnets.0."},
+              {"prefix": "decoder.up.0.block.0."}
             ]
           }
         ]
       }
     }
   ],
+  "forbidden_key_rules": {
+    "h3-video-vae": [
+      {
+        "reason": "convolutional/non-ViT VAE checkpoints (up_blocks/down_blocks/decoder.mid) are not supported for h3-video-vae",
+        "rule": {
+          "any": [
+            {"prefix": "decoder.up_blocks."},
+            {"prefix": "up_blocks."},
+            {"prefix": "encoder.down_blocks."},
+            {"prefix": "down_blocks."},
+            {"prefix": "decoder.mid."}
+          ]
+        }
+      }
+    ],
+    "wan": [
+      {
+        "reason": "unsupported Wan variant keys (CLIP image embedder, VACE, audio, or control adapter) detected",
+        "rule": {
+          "any": [
+            {"prefix": "img_emb."},
+            {"substr": ".k_img."},
+            {"substr": ".v_img."},
+            {"substr": ".norm_k_img."},
+            {"prefix": "condition_embedder.image_embedder."},
+            {"substr": ".attn2.add_k_proj."},
+            {"substr": ".attn2.add_v_proj."},
+            {"substr": ".attn2.norm_added_k."},
+            {"prefix": "vace_"},
+            {"prefix": "control_adapter."},
+            {"prefix": "casual_audio_encoder."},
+            {"prefix": "audio_proj."},
+            {"prefix": "face_adapter."},
+            {"prefix": "patch_embedding_pose."},
+            {"prefix": "patch_embedding_mask."},
+            {"prefix": "patch_embedding_global."},
+            {"prefix": "lq_proj_in."},
+            {"prefix": "ref_conv."}
+          ]
+        }
+      }
+    ],
+    "flux2-vae": [
+      {
+        "reason": "unsupported temporal or external VAE keys detected in 2D VAE checkpoint",
+        "rule": {
+          "any": [
+            {"prefix": "per_channel_statistics."},
+            {"exact": "decoder.up_blocks.0.resnets.0.conv1.conv.weight"},
+            {"substr": ".time_mix_"}
+          ]
+        }
+      }
+    ],
+    "flux1-vae": [
+      {
+        "reason": "unsupported temporal or external VAE keys detected in 2D VAE checkpoint",
+        "rule": {
+          "any": [
+            {"prefix": "per_channel_statistics."},
+            {"exact": "decoder.up_blocks.0.resnets.0.conv1.conv.weight"},
+            {"substr": ".time_mix_"}
+          ]
+        }
+      }
+    ],
+    "wan-vae": [
+      {
+        "reason": "unsupported external VAE keys detected in 3D VAE checkpoint",
+        "rule": {
+          "any": [
+            {"prefix": "per_channel_statistics."},
+            {"exact": "decoder.up_blocks.0.resnets.0.conv1.conv.weight"}
+          ]
+        }
+      }
+    ]
+  },
+  "allowed_hidden_dims": {
+    "wan": {
+      "keys": [
+        "blocks.0.self_attn.q.weight",
+        "blocks.0.attn1.to_q.weight"
+      ],
+      "dim": 0,
+      "allowed": [3072, 5120]
+    }
+  },
+  "conv_vae_shape_guards": {
+    "flux2-vae": [
+      {"key": "decoder.conv_in.weight", "require_rank": 4}
+    ],
+    "flux1-vae": [
+      {"key": "decoder.conv_in.weight", "require_rank": 4, "forbid_dims": {"1": [64]}}
+    ]
+  },
   "key_style_rules": {
     "krea2": {
       "default": "default",
       "cases": [
         {"style": "bfl_comfy", "rule": {"prefix": "blocks."}},
         {"style": "diffusers", "rule": {"prefix": "transformer_blocks."}}
+      ]
+    },
+    "flux2": {
+      "default": "default",
+      "cases": [
+        {"style": "bfl_comfy", "rule": {"prefix": "double_blocks."}},
+        {"style": "diffusers", "rule": {"prefix": "transformer_blocks."}}
+      ]
+    },
+    "flux3": {
+      "default": "default",
+      "cases": [
+        {"style": "bfl_comfy", "rule": {"prefix": "double_blocks."}},
+        {"style": "diffusers", "rule": {"prefix": "transformer_blocks."}}
+      ]
+    },
+    "wan": {
+      "default": "default",
+      "cases": [
+        {"style": "comfy", "rule": {"prefix": "blocks.0.self_attn."}},
+        {"style": "diffusers", "rule": {"prefix": "blocks.0.attn1."}}
+      ]
+    },
+    "fibo2": {
+      "default": "default",
+      "cases": [
+        {"style": "comfy", "rule": {"prefix": "layers.0.attention.qkv."}},
+        {"style": "diffusers", "rule": {"prefix": "layers.0.attention.to_q."}}
       ]
     },
     "moss-image": {
@@ -274,6 +681,27 @@
             ]
           }
         }
+      ]
+    },
+    "flux2-vae": {
+      "default": "diffusers",
+      "cases": [
+        {"style": "comfy", "rule": {"prefix": "decoder.up."}},
+        {"style": "diffusers", "rule": {"prefix": "decoder.up_blocks."}}
+      ]
+    },
+    "flux1-vae": {
+      "default": "comfy",
+      "cases": [
+        {"style": "comfy", "rule": {"prefix": "decoder.up."}},
+        {"style": "diffusers", "rule": {"prefix": "decoder.up_blocks."}}
+      ]
+    },
+    "wan-vae": {
+      "default": "wan21",
+      "cases": [
+        {"style": "diffusers", "rule": {"exact": "decoder.up_blocks.0.resnets.0.norm1.gamma"}},
+        {"style": "nested", "rule": {"prefix": "decoder.upsamples.0.upsamples.0."}}
       ]
     }
   }

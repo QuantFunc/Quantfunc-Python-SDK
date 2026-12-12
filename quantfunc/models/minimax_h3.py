@@ -11,10 +11,16 @@ from typing import Any
 import torch
 
 from quantfunc.core.cond_select import (
+    MAX_COND_KEEP_TOKENS,
+    AudioSelectConfig,
     ConditionKeepPlan,
     ConditionSelectConfig,
 )
-from quantfunc.core.cond_select_providers import compute_condition_masks_parallel
+from quantfunc.core.cond_select_providers import (
+    CustomAudioMaskProvider,
+    compute_audio_condition_masks_parallel,
+    compute_condition_masks_parallel,
+)
 from quantfunc.core.registry import register_model
 from quantfunc.models.base import (
     QuantFuncBaseTransformer,
@@ -26,6 +32,8 @@ from quantfunc.models.base import (
     _validate_text_keep_plan_wire,
 )
 from quantfunc.native.errors import UnsupportedError
+from quantfunc.native.handle import MIN_ENGINE_VERSION_FOR_V027_FEATURES
+from quantfunc.native.loader import resolve_effective_engine_version
 
 logger = logging.getLogger(__name__)
 
@@ -118,16 +126,17 @@ def _av_condition_sigs(
         if e.get("latent") is not None
     )
     vis_refs: list[tuple[Any, Any, Any]] = []
-    full_refs: list[tuple[Any, Any, Any, Any]] = []
+    full_refs: list[tuple[Any, Any, Any, Any, Any]] = []
     has_aud = False
     for r in (pl.get("refs") or ()):
         kind = r.get("kind")
         lat = r.get("latent")
         alat = r.get("audio_latent")
         km = r.get("keep_mask_b64")
+        akm = r.get("audio_keep_mask_b64")
         lat_sig = (tuple(int(d) for d in lat.shape), lat.dtype) if lat is not None else None
         alat_sig = (tuple(int(d) for d in alat.shape), alat.dtype) if alat is not None else None
-        full_refs.append((kind, lat_sig, alat_sig, km))
+        full_refs.append((kind, lat_sig, alat_sig, km, akm))
         if kind in ("audio", "video_audio"):
             has_aud = True
         if kind != "audio":
@@ -187,19 +196,168 @@ def _spec_source_cache_key(spec: Mapping[str, Any]) -> tuple[Any, ...]:
             _tensor_cache_identity(e["audio_latent"]) if "audio_latent" in e else None,
             e.get("keep_mask_b64"),
             bool(e.get("_auto_keep_mask", False)),
+            e.get("audio_keep_mask_b64"),
+            bool(e.get("_auto_audio_keep_mask", False)),
         )
         for e in spec.get("refs", ())
     )
     return (kf_key, ref_key)
 
 
-def _spec_auto_mask_flags(spec: Mapping[str, Any] | None) -> tuple[tuple[bool, ...], tuple[bool, ...]]:
+def _spec_auto_mask_flags(
+    spec: Mapping[str, Any] | None,
+) -> tuple[tuple[bool, ...], tuple[bool, ...], tuple[bool, ...]]:
     if not spec:
-        return (), ()
+        return (), (), ()
     return (
         tuple(bool(e.get("_auto_keep_mask", False)) for e in spec.get("keyframes", ())),
         tuple(bool(e.get("_auto_keep_mask", False)) for e in spec.get("refs", ()) if e.get("kind") != "audio"),
+        tuple(
+            bool(e.get("_auto_audio_keep_mask", False))
+            for e in spec.get("refs", ())
+            if e.get("kind") in ("audio", "video_audio")
+        ),
     )
+
+
+def _extract_audio_waveform_and_sr(entry: Mapping[str, Any]) -> tuple[Any, Any]:
+    wf = entry.get("audio_waveform")
+    if wf is None:
+        wf = entry.get("waveform")
+    sr = entry.get("audio_sample_rate")
+    if sr is None:
+        sr = entry.get("sample_rate")
+    aud_obj = entry.get("audio")
+    if isinstance(aud_obj, Mapping):
+        if wf is None:
+            wf = aud_obj.get("waveform")
+        if sr is None:
+            sr = aud_obj.get("sample_rate")
+    return wf, sr
+
+
+def _resolve_audio_keep_masks_map(
+    audio_keep_masks: Mapping[int, Any] | Sequence[Any] | None,
+    refs_list: Sequence[Mapping[str, Any]],
+    kf_count: int,
+) -> dict[int, Any]:
+    """Align ``audio_keep_masks`` strictly onto ref indices (fail-closed on any ambiguity or non-audio slot)."""
+    if audio_keep_masks is None:
+        return {}
+    n_refs = len(refs_list)
+    audio_positions = [
+        i
+        for i, r in enumerate(refs_list)
+        if isinstance(r, Mapping) and r.get("kind") in ("audio", "video_audio")
+    ]
+    audio_pos_set = set(audio_positions)
+
+    if isinstance(audio_keep_masks, Mapping):
+        if not audio_keep_masks:
+            return {}
+        keys: list[int] = []
+        for k in audio_keep_masks:
+            if isinstance(k, bool) or not isinstance(k, int):
+                raise ValueError(
+                    f"MiniMax-H3 audio_keep_masks mapping keys must be int, got {k!r}"
+                )
+            keys.append(int(k))
+        if all(0 <= k < n_refs for k in keys):
+            offset = 0
+        elif kf_count > 0 and all(kf_count <= k < kf_count + n_refs for k in keys) and any(k >= n_refs for k in keys):
+            offset = kf_count
+        else:
+            raise ValueError(
+                f"MiniMax-H3 audio_keep_masks keys {sorted(keys)} out of bounds for "
+                f"{n_refs} refs (keyframes={kf_count})"
+            )
+        resolved: dict[int, Any] = {}
+        for k, val in audio_keep_masks.items():
+            ref_idx = int(k) - offset
+            if val is None:
+                continue
+            if ref_idx not in audio_pos_set:
+                kind = refs_list[ref_idx].get("kind") if isinstance(refs_list[ref_idx], Mapping) else None
+                raise ValueError(
+                    f"MiniMax-H3 audio_keep_masks[{k}] cannot target non-audio ref (kind={kind!r})"
+                )
+            resolved[ref_idx] = val
+        return resolved
+
+    if isinstance(audio_keep_masks, Sequence) and not isinstance(audio_keep_masks, str | bytes | bytearray):
+        len_seq = len(audio_keep_masks)
+        n_aud = len(audio_positions)
+        if len_seq == 0:
+            if n_refs == 0 or n_aud == 0:
+                return {}
+            raise ValueError(
+                f"MiniMax-H3 audio_keep_masks sequence is empty but refs contain {n_aud} audio entries"
+            )
+        resolved = {}
+        if len_seq == n_refs:
+            for i, val in enumerate(audio_keep_masks):
+                if val is None:
+                    continue
+                if i not in audio_pos_set:
+                    kind = refs_list[i].get("kind") if isinstance(refs_list[i], Mapping) else None
+                    raise ValueError(
+                        f"MiniMax-H3 audio_keep_masks[{i}] must be None for non-audio ref (kind={kind!r})"
+                    )
+                resolved[i] = val
+            return resolved
+        if len_seq == n_aud and n_aud > 0:
+            for slot_pos, ref_i in enumerate(audio_positions):
+                val = audio_keep_masks[slot_pos]
+                if val is not None:
+                    resolved[ref_i] = val
+            return resolved
+        raise ValueError(
+            f"MiniMax-H3 audio_keep_masks sequence length ({len_seq}) must match len(refs) ({n_refs}) "
+            f"or audio ref count ({n_aud})"
+        )
+
+    raise ValueError(
+        f"MiniMax-H3 audio_keep_masks must be a Mapping, Sequence, or None, got {type(audio_keep_masks).__name__}"
+    )
+
+
+def _normalize_single_audio_keep_mask(
+    entry: Mapping[str, Any],
+    extra_mask: Any,
+    *,
+    orig_frames: int,
+    cond_index: int,
+    aud_cfg: AudioSelectConfig | None,
+    stereo: int,
+) -> str | None:
+    """Validate and canonicalize explicit audio keep mask inputs for a 4D audio ref."""
+    raw_b64 = entry.get("audio_keep_mask_b64")
+    raw_mask = entry.get("audio_keep_mask")
+    sources = [m for m in (raw_b64, raw_mask, extra_mask) if m is not None]
+    if not sources:
+        return None
+    max_audio_t = MAX_COND_KEEP_TOKENS // max(1, stereo)
+    if orig_frames > max_audio_t:
+        raise ValueError(
+            f"MiniMax-H3 audio_latent Ta={orig_frames} exceeds maximum {max_audio_t} for audio_keep_mask"
+        )
+    provider = CustomAudioMaskProvider()
+    eff_aud_cfg = aud_cfg if aud_cfg is not None else AudioSelectConfig()
+    packed_vals = [
+        provider.compute_entry(
+            src,
+            cond_index=cond_index,
+            orig_frames=orig_frames,
+            config=eff_aud_cfg,
+        ).audio_keep_mask_b64
+        for src in sources
+    ]
+    first = packed_vals[0]
+    if any(p != first for p in packed_vals[1:]):
+        raise ValueError(
+            f"MiniMax-H3 conflicting audio keep mask specifications on condition index {cond_index}"
+        )
+    return first
 
 
 @register_model(
@@ -235,6 +393,7 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
         )
         self._audio_enhance: bool = False
         self._audio_enhance_warned: bool = False
+        self._audio_cond_select_downgrade_warned: bool = False
         self._audio_cond_noise_aug: float = _validate_audio_cond_noise_aug(audio_cond_noise_aug)
         self._av_conditions: dict[str, Any] | None = None
         self._av_cond_branches: list[dict[str, Any] | None] | None = None
@@ -417,6 +576,23 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
         lib = getattr(self._handle, "lib", None) or self._lib
         return callable(getattr(lib, "qf_set_host_oom_reclaim_cb", None))
 
+    def _engine_supports_audio_cond_select(self) -> bool:
+        lib = getattr(self._handle, "lib", None) or self._lib
+        if lib is None:
+            return False
+        eff_ver = resolve_effective_engine_version(lib)
+        return eff_ver is not None and eff_ver >= MIN_ENGINE_VERSION_FOR_V027_FEATURES
+
+    def _warn_audio_cond_select_downgrade_once(self) -> None:
+        if not self._audio_cond_select_downgrade_warned:
+            self._audio_cond_select_downgrade_warned = True
+            msg = (
+                "MiniMax-H3 refs_speedup=True: skipping automatic audio reference pruning because "
+                "the loaded QuantFunc PC Engine is older than v0.0.27 (visual refs_speedup remains active)."
+            )
+            warnings.warn(msg, UserWarning, stacklevel=3)
+            logger.warning(msg)
+
     @property
     def audio_cond_noise_aug(self) -> float:
         return self._audio_cond_noise_aug
@@ -446,6 +622,7 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
         text_keep_plan: Mapping[str, Any] | None = None,
         condition_keep_plan: ConditionKeepPlan | None = None,
         condition_select: ConditionSelectConfig | Mapping[str, Any] | None = None,
+        audio_keep_masks: Mapping[int, Any] | Sequence[Any] | None = None,
     ) -> dict[str, Any] | None:
         in_ch = self._video_in_channels()
         aud_ch = self._audio_in_channels()
@@ -453,21 +630,44 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
         pt, ph, pw = self._patch_sizes()
 
         eff_cfg, is_auto = self._resolve_effective_condition_select(condition_select)
+        eff_aud_cfg = eff_cfg.audio if (eff_cfg is not None and isinstance(eff_cfg.audio, AudioSelectConfig)) else None
 
         eff_plan = condition_keep_plan if condition_keep_plan is not None else self._active_condition_keep_plan
         plan_by_idx = {e.cond_index: e for e in eff_plan.entries} if eff_plan is not None else {}
+        audio_plan_by_idx = {e.cond_index: e for e in eff_plan.audio_entries} if eff_plan is not None else {}
+
+        kf_list = list(keyframes) if keyframes is not None else []
+        refs_list = list(refs) if refs is not None else []
+        explicit_audio_masks = _resolve_audio_keep_masks_map(audio_keep_masks, refs_list, len(kf_list))
+
+        total_cond_count = len(kf_list) + len(refs_list)
+        for a_idx in audio_plan_by_idx:
+            if a_idx >= total_cond_count:
+                raise ValueError(
+                    f"MiniMax-H3 condition_keep_plan audio entry {a_idx} out of bounds for {total_cond_count} conditions"
+                )
 
         pixel_tasks: list[dict[str, Any]] = []
         pixel_targets: list[tuple[str, int, int]] = []
+        audio_tasks: list[dict[str, Any]] = []
+        audio_targets: list[int] = []
         vlm_masks: list[Sequence[bool] | None] = []
         temporal_grid = self._temporal_grid_spec()
 
         validated_kf: list[dict[str, Any]] = []
         flat_idx = 0
         if keyframes is not None:
-            for idx, entry in enumerate(keyframes):
+            for idx, entry in enumerate(kf_list):
                 if not isinstance(entry, Mapping):
                     raise ValueError(f"MiniMax-H3 keyframes[{idx}] must be a mapping")
+                if (
+                    ("audio_keep_mask_b64" in entry and entry["audio_keep_mask_b64"] is not None)
+                    or ("audio_keep_mask" in entry and entry["audio_keep_mask"] is not None)
+                    or flat_idx in audio_plan_by_idx
+                ):
+                    raise ValueError(
+                        f"MiniMax-H3 keyframes[{idx}] cannot specify audio_keep_mask"
+                    )
                 lat = entry.get("latent")
                 if not torch.is_tensor(lat) or lat.ndim not in (_RANK_4D, _RANK_5D):
                     raise ValueError(
@@ -530,8 +730,9 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
                 flat_idx += 1
 
         validated_refs: list[dict[str, Any]] = []
+        audio_slot_counter = 0
         if refs is not None:
-            for idx, entry in enumerate(refs):
+            for idx, entry in enumerate(refs_list):
                 if not isinstance(entry, Mapping):
                     raise ValueError(f"MiniMax-H3 refs[{idx}] must be a mapping")
                 kind = entry.get("kind")
@@ -546,7 +747,17 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
                         or flat_idx in plan_by_idx
                     ):
                         raise ValueError(
-                            f"MiniMax-H3 refs[{idx}] with kind='audio' cannot be compacted (ref_audio is never compacted)"
+                            f"MiniMax-H3 refs[{idx}] with kind='audio' cannot specify visual keep_mask_b64 "
+                            "(use audio_keep_mask_b64 for audio)"
+                        )
+                if kind not in ("audio", "video_audio"):
+                    if (
+                        ("audio_keep_mask_b64" in entry and entry["audio_keep_mask_b64"] is not None)
+                        or ("audio_keep_mask" in entry and entry["audio_keep_mask"] is not None)
+                        or flat_idx in audio_plan_by_idx
+                    ):
+                        raise ValueError(
+                            f"MiniMax-H3 refs[{idx}] with kind={kind!r} cannot specify audio_keep_mask"
                         )
                 item: dict[str, Any] = {"kind": str(kind)}
                 if kind in ("image", "video", "video_audio"):
@@ -636,6 +847,68 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
                             f"got {tuple(alat.shape)}"
                         )
                     item["audio_latent"] = alat
+
+                    cur_audio_slot = audio_slot_counter
+                    audio_slot_counter += 1
+                    extra_amask = explicit_audio_masks.get(idx)
+                    has_explicit_amask = (
+                        ("audio_keep_mask_b64" in entry and entry["audio_keep_mask_b64"] is not None)
+                        or ("audio_keep_mask" in entry and entry["audio_keep_mask"] is not None)
+                        or extra_amask is not None
+                        or flat_idx in audio_plan_by_idx
+                    )
+                    if has_explicit_amask and alat.ndim != _RANK_4D:
+                        raise ValueError(
+                            f"MiniMax-H3 refs[{idx}] audio_keep_mask requires 4D audio_latent "
+                            f"[1, {aud_ch}, {stereo}, Ta], got {alat.ndim}D"
+                        )
+                    if alat.ndim == _RANK_4D:
+                        ta = int(alat.shape[3])
+                        akm_b64 = _normalize_single_audio_keep_mask(
+                            entry,
+                            extra_amask,
+                            orig_frames=ta,
+                            cond_index=flat_idx,
+                            aud_cfg=eff_aud_cfg,
+                            stereo=stereo,
+                        )
+                        if flat_idx in audio_plan_by_idx:
+                            aent = audio_plan_by_idx[flat_idx]
+                            if aent.orig_frames != ta:
+                                raise ValueError(
+                                    f"MiniMax-H3 condition_keep_plan audio entry {flat_idx} "
+                                    f"orig_frames ({aent.orig_frames}) != {ta}"
+                                )
+                            if akm_b64 is None:
+                                akm_b64 = aent.audio_keep_mask_b64
+                            elif akm_b64 != aent.audio_keep_mask_b64:
+                                raise ValueError(
+                                    f"MiniMax-H3 conflicting explicit audio_keep_mask and condition_keep_plan at index {flat_idx}"
+                                )
+                        if akm_b64 is not None:
+                            item["audio_keep_mask_b64"] = akm_b64
+                        elif (
+                            eff_cfg is not None
+                            and eff_cfg.enabled
+                            and eff_aud_cfg is not None
+                            and eff_aud_cfg.enabled
+                        ):
+                            wf, sr = _extract_audio_waveform_and_sr(entry)
+                            has_wf = wf is not None and sr is not None
+                            is_custom_aud = (
+                                eff_cfg.provider == "custom_mask" and eff_aud_cfg.custom_masks is not None
+                            )
+                            if has_wf or is_custom_aud:
+                                a_task: dict[str, Any] = {
+                                    "cond_index": flat_idx,
+                                    "orig_frames": ta,
+                                    "audio_slot": cur_audio_slot,
+                                }
+                                if has_wf:
+                                    a_task["waveform"] = wf
+                                    a_task["sample_rate"] = sr
+                                audio_tasks.append(a_task)
+                                audio_targets.append(len(validated_refs))
                 validated_refs.append(item)
                 flat_idx += 1
 
@@ -647,6 +920,23 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
                 if is_auto:
                     target_rec["_auto_keep_mask"] = True
                 vlm_masks[vis_slot] = ent.vlm_keep_mask
+
+        if (
+            audio_tasks
+            and eff_cfg is not None
+            and eff_cfg.enabled
+            and eff_aud_cfg is not None
+            and eff_aud_cfg.enabled
+        ):
+            if is_auto and not self._engine_supports_audio_cond_select():
+                self._warn_audio_cond_select_downgrade_once()
+            else:
+                computed_audio = compute_audio_condition_masks_parallel(audio_tasks, config=eff_cfg)
+                for pos, aent in zip(audio_targets, computed_audio, strict=True):
+                    target_rec = validated_refs[pos]
+                    target_rec["audio_keep_mask_b64"] = aent.audio_keep_mask_b64
+                    if is_auto:
+                        target_rec["_auto_audio_keep_mask"] = True
 
         vision_ranges = _derive_text_vision_row_ranges(text_token_tags)
 
@@ -661,7 +951,7 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
 
         has_any_mask = (
             any("keep_mask_b64" in e for e in validated_kf)
-            or any("keep_mask_b64" in e for e in validated_refs)
+            or any("keep_mask_b64" in e or "audio_keep_mask_b64" in e for e in validated_refs)
             or eff_tkp is not None
         )
         eff_schedule: dict[str, Any] | None = None
@@ -708,6 +998,7 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
             text_keep_plan=raw.get("text_keep_plan"),
             condition_keep_plan=raw.get("condition_keep_plan"),
             condition_select=eff_cs,
+            audio_keep_masks=raw.get("audio_keep_masks"),
         )
         return spec, aug
 
@@ -778,6 +1069,7 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
         text_keep_plan: Mapping[str, Any] | None = None,
         condition_keep_plan: ConditionKeepPlan | None = None,
         condition_select: ConditionSelectConfig | Mapping[str, Any] | None = None,
+        audio_keep_masks: Mapping[int, Any] | Sequence[Any] | None = None,
     ) -> None:
         """Bind clean (un-noised) visual/audio conditions and optional condition selection plans."""
         if audio_cond_noise_aug is not None:
@@ -789,6 +1081,7 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
             text_keep_plan=text_keep_plan,
             condition_keep_plan=condition_keep_plan,
             condition_select=condition_select,
+            audio_keep_masks=audio_keep_masks,
         )
         self._av_cond_version += 1
         self._av_cond_device_cache.clear()
@@ -871,6 +1164,7 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
         spec: Mapping[str, Any] | None = ...,  # type: ignore[assignment]
         *,
         include_auto_masks: bool = True,
+        include_auto_audio_masks: bool | None = None,
     ) -> tuple[list[dict[str, Any]], list[list[int]]]:
         eff_spec = self._av_conditions if spec is ... else spec
         if not eff_spec:
@@ -880,11 +1174,16 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
         has_auto_masks = any(
             bool(e.get("_auto_keep_mask", False)) for e in (*eff_spec.get("keyframes", ()), *eff_spec.get("refs", ()))
         )
+        has_auto_audio_masks = any(
+            bool(e.get("_auto_audio_keep_mask", False)) for e in eff_spec.get("refs", ())
+        )
         inc_auto = bool(include_auto_masks) and has_auto_masks
+        eff_inc_aud = include_auto_masks if include_auto_audio_masks is None else include_auto_audio_masks
+        inc_auto_aud = bool(eff_inc_aud) and has_auto_audio_masks
         cache_key: tuple[Any, ...] = (
-            (str(device), "explicit", inc_auto, _spec_source_cache_key(eff_spec))
+            (str(device), "explicit", inc_auto, inc_auto_aud, _spec_source_cache_key(eff_spec))
             if is_explicit
-            else (str(device), self._av_cond_version, inc_auto)
+            else (str(device), self._av_cond_version, inc_auto, inc_auto_aud)
         )
         cached = self._av_cond_device_cache.get(cache_key)
         if cached is None:
@@ -930,6 +1229,12 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
                     rec["audio_latent_ptr"] = hex(alat.data_ptr())
                     rec["audio_latent_dims"] = [int(d) for d in alat.shape]
                     rec["audio_latent_dtype"] = int(_torch_dtype_to_qf(alat.dtype))
+                if (
+                    "audio_keep_mask_b64" in entry
+                    and entry["kind"] in ("audio", "video_audio")
+                    and (inc_auto_aud or not entry.get("_auto_audio_keep_mask"))
+                ):
+                    rec["audio_keep_mask_b64"] = entry["audio_keep_mask_b64"]
                 conds.append(rec)
 
             if is_explicit:
@@ -1316,11 +1621,18 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
                     per_batch_has_audio = [has_aud] * batch
                 else:
                     bound_vis_sig, bound_full_sig, bound_has_aud = _av_condition_sigs(self._av_conditions)
+                    single_auto_flags = _spec_auto_mask_flags(single_spec)
+                    bound_auto_flags = _spec_auto_mask_flags(self._av_conditions)
+                    auto_flags_match = (
+                        single_auto_flags == bound_auto_flags
+                        if has_aud == bound_has_aud
+                        else single_auto_flags[:2] == bound_auto_flags[:2]
+                    )
                     can_reuse_bound = (
                         self._av_conditions is not None
                         and vis_sig == bound_vis_sig
                         and condition_select is None
-                        and _spec_auto_mask_flags(single_spec) == _spec_auto_mask_flags(self._av_conditions)
+                        and auto_flags_match
                     )
                     if can_reuse_bound:
                         assert self._av_conditions is not None
@@ -1453,21 +1765,34 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
 
         fwd_cfg, fwd_is_auto = self._resolve_effective_condition_select(condition_select)
         include_auto_masks = bool(fwd_cfg is not None and fwd_cfg.enabled and fwd_is_auto)
+        include_auto_audio_masks = include_auto_masks and self._engine_supports_audio_cond_select()
+        if include_auto_masks and not include_auto_audio_masks:
+            chk_spec = self._av_conditions if spec_is_bound else template_cond
+            if chk_spec and any(bool(e.get("_auto_audio_keep_mask", False)) for e in chk_spec.get("refs", ())):
+                self._warn_audio_cond_select_downgrade_once()
         if spec_is_bound:
             cond_list, vision_ranges = self._serialize_av_conditions(
-                dev, include_auto_masks=include_auto_masks
+                dev,
+                include_auto_masks=include_auto_masks,
+                include_auto_audio_masks=include_auto_audio_masks,
             )
             eff_spec_meta = self._av_conditions or {}
         else:
             cond_list, vision_ranges = self._serialize_av_conditions(
-                dev, template_cond, include_auto_masks=include_auto_masks
+                dev,
+                template_cond,
+                include_auto_masks=include_auto_masks,
+                include_auto_audio_masks=include_auto_audio_masks,
             )
             eff_spec_meta = template_cond or {}
         spec_tkp = eff_spec_meta.get("text_keep_plan")
         spec_cps = eff_spec_meta.get("cond_select_schedule")
         if spec_tkp is None and self._active_condition_keep_plan is not None:
             spec_tkp = self._active_condition_keep_plan.text_keep_plan_wire_dict()
-        has_wire_select = any("keep_mask_b64" in c for c in cond_list) or spec_tkp is not None
+        has_wire_select = (
+            any("keep_mask_b64" in c or "audio_keep_mask_b64" in c for c in cond_list)
+            or spec_tkp is not None
+        )
         if has_wire_select:
             if condition_select is not None and fwd_cfg is not None and fwd_cfg.enabled:
                 spec_cps = self._active_cond_select_schedule_wire(condition_select=condition_select)
@@ -1486,6 +1811,7 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
                     c.get("latent_ptr"),
                     c.get("audio_latent_ptr"),
                     c.get("keep_mask_b64"),
+                    c.get("audio_keep_mask_b64"),
                 )
                 for c in cond_list
             ),

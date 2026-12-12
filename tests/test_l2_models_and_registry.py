@@ -184,19 +184,82 @@ def test_base_transformer_lifecycle_meta_dtype_and_cross_gpu(tmp_path: Path) -> 
         m_single.close()
 
 
-def test_from_pretrained_default_auto_install_true(
+def test_from_pretrained_default_auto_install_false(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    sig = inspect.signature(QuantFuncBaseTransformer.from_pretrained)
-    assert sig.parameters["auto_install"].default is True
+    """Track D5 S04 + M-S1: All model classes default to auto_install=False; explicit True warns."""
+    import importlib
+    import pkgutil
+    import warnings
 
+    import quantfunc.models as models_pkg
     import quantfunc.models.base as base_mod
+    from quantfunc.core import registry as reg_mod
+    from quantfunc.models.auto import _ensure_builtin_models_registered
+
+    _ensure_builtin_models_registered()
+
+    # Check QuantFuncBaseTransformer + all registered model classes + every module in quantfunc.models
+    sig = inspect.signature(QuantFuncBaseTransformer.from_pretrained)
+    assert sig.parameters["auto_install"].default is False
+
+    checked_classes: set[type[Any]] = set()
+    for arch in reg_mod.list_registered_models():
+        cls = reg_mod.get_model_class(arch)
+        checked_classes.add(cls)
+        for meth_name in ("from_pretrained", "from_single_file"):
+            meth = getattr(cls, meth_name, None)
+            if meth is not None:
+                msig = inspect.signature(meth)
+                if "auto_install" in msig.parameters:
+                    assert msig.parameters["auto_install"].default is False, (
+                        f"{cls.__name__}.{meth_name} default auto_install must be False"
+                    )
+    assert len(checked_classes) >= 13
+
+    for mod_info in pkgutil.iter_modules(models_pkg.__path__):
+        mod = importlib.import_module(f"quantfunc.models.{mod_info.name}")
+        for attr_name in dir(mod):
+            obj = getattr(mod, attr_name)
+            if isinstance(obj, type):
+                for meth_name in ("from_pretrained", "from_single_file"):
+                    meth = getattr(obj, meth_name, None)
+                    if callable(meth):
+                        try:
+                            msig = inspect.signature(meth)
+                        except (TypeError, ValueError):
+                            continue
+                        if "auto_install" in msig.parameters:
+                            assert msig.parameters["auto_install"].default is False, (
+                                f"{mod_info.name}.{obj.__name__}.{meth_name} default auto_install must be False"
+                            )
+            elif callable(obj) and getattr(obj, "__module__", "") == mod.__name__:
+                try:
+                    fsig = inspect.signature(obj)
+                except (TypeError, ValueError):
+                    continue
+                if "auto_install" in fsig.parameters:
+                    assert fsig.parameters["auto_install"].default is False, (
+                        f"{mod_info.name}.{attr_name} default auto_install must be False"
+                    )
+
+    # Also verify QwenImagePipeline routes to qwen_image, while QwenImage21Pipeline routes to qwenimage21
+    assert reg_mod.get_model_class("qwen_image").__name__ == "QuantFuncQwenImageTransformer2DModel"
+    assert reg_mod.get_model_class("qwenimage21").__name__ == "QuantFuncQwenImage21Transformer2DModel"
+    qwen_dir = tmp_path / "qwen_60l_route"
+    qwen_dir.mkdir()
+    (qwen_dir / "model_index.json").write_text(json.dumps({"_class_name": "QwenImagePipeline"}), encoding="utf-8")
+    assert reg_mod.detect_model_arch(qwen_dir) == "qwen_image"
+    qwen21_dir = tmp_path / "qwen21_route"
+    qwen21_dir.mkdir()
+    (qwen21_dir / "model_index.json").write_text(json.dumps({"_class_name": "QwenImage21Pipeline"}), encoding="utf-8")
+    assert reg_mod.detect_model_arch(qwen21_dir) == "qwenimage21"
 
     lib = FakeQFLib()
     calls: list[dict[str, Any]] = []
 
-    def _spy_load_lib(*, device_id: int = 0, so_path: str | None = None, auto_install: bool = True) -> FakeQFLib:
+    def _spy_load_lib(*, device_id: int = 0, so_path: str | None = None, auto_install: bool = False) -> FakeQFLib:
         calls.append({"device_id": device_id, "so_path": so_path, "auto_install": auto_install})
         return lib
 
@@ -205,13 +268,14 @@ def test_from_pretrained_default_auto_install_true(
 
     m_default = QuantFuncKrea2Transformer2DModel.from_pretrained(ckpt, torch_dtype=torch.float32)
     m_single = QuantFuncKrea2Transformer2DModel.from_single_file(ckpt, torch_dtype=torch.float32)
-    m_opt_out = QuantFuncKrea2Transformer2DModel.from_pretrained(ckpt, auto_install=False, torch_dtype=torch.float32)
+    with warnings.catch_warnings(record=True):
+        m_opt_in = QuantFuncKrea2Transformer2DModel.from_pretrained(ckpt, auto_install=True, torch_dtype=torch.float32)
     try:
-        assert [c["auto_install"] for c in calls] == [True, True, False]
+        assert [c["auto_install"] for c in calls] == [False, False, True]
     finally:
         m_default.close()
         m_single.close()
-        m_opt_out.close()
+        m_opt_in.close()
 
 
 def test_timestep_normalization_flowmatch_cursor_and_minimax_scale(tmp_path: Path) -> None:

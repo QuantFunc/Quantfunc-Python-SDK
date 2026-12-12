@@ -1087,3 +1087,204 @@ def test_krea2_two_stage_defaults() -> None:
     old_stages = make_krea2_two_stage_stages(denoise=0.55)
     with pytest.raises(AssertionError):
         assert old_stages[1].denoise == pytest.approx(0.3)
+
+
+# ── S04 & S05: v0.0.27 H3 4-step/sharpness=1/progressive & H3/LTX/Krea2 face_refine ─
+
+
+def test_h3_v027_4step_sharpness_progressive_and_two_stage_face_refine() -> None:
+    import ctypes
+
+    import numpy as np
+
+    from quantfunc.enhance import FaceRefineConfig, RegionRefineConfig, RegionTrackBundle
+    from quantfunc.native import capi
+    from quantfunc.native.errors import UnsupportedError
+    from quantfunc.pipelines import krea2 as krea2_mod
+    from quantfunc.pipelines import ltx25 as ltx25_mod
+    from quantfunc.pipelines import minimax_h3 as h3_mod
+    from quantfunc.pipelines.h3_upscaler import SHARPNESS_DEFAULT
+
+    # 1. S04: upscaler_sharpness default lowered to SHARPNESS_DEFAULT == 1
+    assert SHARPNESS_DEFAULT == 1
+    stages_neural = h3_mod.make_minimax_h3_two_stage_stages(
+        width=256,
+        height=256,
+        num_frames=5,
+        upscaler="neural",
+    )
+    assert stages_neural[1].upscaler.sharpness == 1
+    # Mutation arm: old default 3 fails == 1
+    old_sharp = h3_mod.make_minimax_h3_two_stage_stages(
+        width=256,
+        height=256,
+        num_frames=5,
+        upscaler="neural",
+        upscaler_sharpness=3,
+    )
+    with pytest.raises(AssertionError):
+        assert old_sharp[1].upscaler.sharpness == 1
+
+    # 2. S04: H3 Flex 4-step curved_4step exact shifted sigmas
+    assert 4 in h3_mod.H3_FLEX_STEP_CHOICES
+    assert "curved_4step" in h3_mod.H3_FLEX_SCHEDULES
+    s4 = h3_mod.build_h3_flex_sigmas(4, schedule="curved_4step", shift=12.0)
+    assert s4 == pytest.approx([1.0, 0.968610, 0.880309, 0.620690, 0.0], abs=1e-5)
+
+    # 3. S04: build_h3_progressive_sigmas & handoff_h3_progressive_av (audio_scale=4.0 default)
+    captured_prog: list[dict[str, Any]] = []
+
+    class _MockProgLib:
+        def qf_last_error(self) -> bytes:
+            return b""
+
+        def qf_enhance_plan_regions(self, _p: Any) -> int:
+            return capi.QF_OK
+
+        def qf_enhance_crop_regions(self, _p: Any) -> int:
+            return capi.QF_OK
+
+        def qf_enhance_stitch_regions(self, _p: Any) -> int:
+            return capi.QF_OK
+
+        def qf_enhance_progressive_step(self, p_ptr: Any) -> int:
+            p = p_ptr._obj if hasattr(p_ptr, "_obj") else p_ptr.contents
+            captured_prog.append({"mode": int(p.mode), "audio_scale": float(p.audio_scale)})
+            if int(p.mode) == capi.QF_ENHANCE_PROGRESSIVE_MODE_SOLVE_SIGMAS:
+                n = int(p.num_steps)
+                anchors = (1.0, 0.72, 0.38, 0.12, 0.0)
+                sv, sa = float(p.shift_video), float(p.shift_audio)
+                for idx in range(n + 1):
+                    t = anchors[idx] if n == 4 else 1.0 - idx / n
+                    p.out_video_sigmas[idx] = 0.0 if t <= 0.0 else (sv * t) / (1.0 + (sv - 1.0) * t)
+                    if p.out_audio_sigmas:
+                        p.out_audio_sigmas[idx] = 0.0 if t <= 0.0 else (sa * t) / (1.0 + (sa - 1.0) * t)
+                return capi.QF_OK
+            skm1, sk, ns, asc = float(p.sigma_km1), float(p.sigma_k), float(p.noise_scale), float(p.audio_scale)
+            v_x0 = np.ctypeslib.as_array((ctypes.c_float * int(p.video_numel)).from_address(int(p.video_x0_high)))
+            v_n = np.ctypeslib.as_array((ctypes.c_float * int(p.video_numel)).from_address(int(p.video_noise_high)))
+            v_out = np.ctypeslib.as_array((ctypes.c_float * int(p.video_numel)).from_address(int(p.out_video_resume)))
+            v_out[:] = (1.0 - sk) * v_x0 + (sk * ns) * v_n
+            if int(p.audio_numel) > 0:
+                ax = np.ctypeslib.as_array((ctypes.c_float * int(p.audio_numel)).from_address(int(p.audio_x_km1)))
+                ax0 = np.ctypeslib.as_array((ctypes.c_float * int(p.audio_numel)).from_address(int(p.audio_x0_km1)))
+                ao = np.ctypeslib.as_array((ctypes.c_float * int(p.audio_numel)).from_address(int(p.out_audio_resume)))
+                ratio = sk / skm1
+                a_xk = ratio * ax + (1.0 - ratio) * ax0
+                ao[:] = a_xk / ((1.0 - sk) * asc)
+            return capi.QF_OK
+
+    mock_lib = _MockProgLib()
+    v_sig, a_sig = h3_mod.build_h3_progressive_sigmas(4, lib=mock_lib)
+    assert list(v_sig) == pytest.approx([1.0, 0.968610, 0.880309, 0.620690, 0.0], abs=1e-5)
+    assert list(a_sig) == pytest.approx([1.0, 0.885246, 0.647727, 0.290323, 0.0], abs=1e-5)
+
+    vx0 = np.ones((1, 4, 2, 2), dtype=np.float32) * 0.5
+    vn = np.zeros_like(vx0)
+    ax = np.full((1, 4, 8), 0.7, dtype=np.float32)
+    ax0 = np.full((1, 4, 8), 0.2, dtype=np.float32)
+    v_res, a_res = h3_mod.handoff_h3_progressive_av(
+        vx0,
+        vn,
+        sigma_km1=float(a_sig[1]),
+        sigma_k=float(a_sig[2]),
+        audio_x_km1=ax,
+        audio_x0_km1=ax0,
+        lib=mock_lib,
+    )
+    assert captured_prog[-1]["audio_scale"] == pytest.approx(4.0)
+    assert v_res.shape == vx0.shape and a_res is not None
+    expected_xk = (float(a_sig[2]) / float(a_sig[1])) * ax + (1.0 - float(a_sig[2]) / float(a_sig[1])) * ax0
+    restored = a_res * 4.0 * (1.0 - float(a_sig[2]))
+    assert np.max(np.abs(restored - expected_xk)) < 1e-5
+
+    # Legacy 53-sym lib without qf_enhance_* fails closed with UnsupportedError
+    legacy_lib = SimpleNamespace(qf_last_error=lambda: b"")
+    with pytest.raises(UnsupportedError):
+        h3_mod.build_h3_progressive_sigmas(4, lib=legacy_lib)
+
+    # 4. S05: Two-stage face_refine disabled zero-regression & latent fail-closed across H3/LTX25/Krea2
+    h3_dis = h3_mod.make_minimax_h3_two_stage_stages(
+        width=256, height=256, num_frames=5, face_refine=FaceRefineConfig(enabled=False)
+    )
+    assert len(h3_dis) == 2
+
+    class _UpNoop:
+        def __call__(self, b: Any, **_kw: Any) -> Any:
+            return b
+
+    ltx_dis = ltx25_mod.make_ltx25_two_stage_stages(
+        upscaler=_UpNoop(), face_refine=FaceRefineConfig(enabled=False)
+    )
+    assert ltx_dis[1].post_decode is None
+    krea_dis = krea2_mod.make_krea2_two_stage_stages(face_refine=FaceRefineConfig(enabled=False))
+    assert krea_dis[1].post_decode is None and krea_dis[1].stage_call_adapter is None
+
+    with pytest.raises(ValueError, match="output_type='latent'"):
+        h3_mod.make_minimax_h3_two_stage_stages(
+            width=256, height=256, num_frames=5, output_type="latent", face_refine=FaceRefineConfig(enabled=True)
+        )
+    with pytest.raises(ValueError, match="output_type='latent'"):
+        ltx25_mod.make_ltx25_two_stage_stages(
+            upscaler=_UpNoop(), output_type="latent", face_refine=FaceRefineConfig(enabled=True)
+        )
+    with pytest.raises(ValueError, match="output_type='latent'"):
+        krea2_mod.make_krea2_two_stage_stages(
+            output_type="latent", face_refine=FaceRefineConfig(enabled=True)
+        )
+
+    # 5. S05: Enabled face_refine in two-stage H3/LTX25 preserves audio untouched
+    track_1 = RegionTrackBundle(
+        schema_version=1,
+        kind="face",
+        num_frames=1,
+        src_size=(32, 32),
+        num_tracks=1,
+        crop_boxes=np.array([[[4.0, 4.0, 16.0, 16.0]]], dtype=np.float32),
+        region_rects_norm=np.array([[[0.25, 0.25, 0.5, 0.5]]], dtype=np.float32),
+        frame_weights=np.ones((1, 1), dtype=np.float32),
+        roll_angles=None,
+        track_areas=(256.0,),
+    )
+    stitch_seen: list[int] = []
+
+    class _MockCropStitchLib(_MockProgLib):
+        def qf_enhance_crop_regions(self, p_ptr: Any) -> int:
+            p = p_ptr._obj if hasattr(p_ptr, "_obj") else p_ptr.contents
+            out_n = int(p.pad_to_frames) if int(p.pad_to_frames) > 0 else int(p.num_frames)
+            out = np.ctypeslib.as_array(
+                (ctypes.c_float * (out_n * int(p.canvas_height) * int(p.canvas_width) * 3)).from_address(int(p.out_crops))
+            )
+            out[:] = 0.5
+            return capi.QF_OK
+
+        def qf_enhance_stitch_regions(self, p_ptr: Any) -> int:
+            p = p_ptr._obj if hasattr(p_ptr, "_obj") else p_ptr.contents
+            stitch_seen.append(int(p.num_frames))
+            base = np.ctypeslib.as_array(
+                (ctypes.c_float * (int(p.num_frames) * int(p.frame_height) * int(p.frame_width) * 3)).from_address(int(p.base_frames))
+            )
+            out = np.ctypeslib.as_array(
+                (ctypes.c_float * (int(p.num_frames) * int(p.frame_height) * int(p.frame_width) * 3)).from_address(int(p.out_frames))
+            )
+            out[:] = np.clip(base + 0.05, 0.0, 1.0)
+            return capi.QF_OK
+
+    audio_sentinel = torch.randn(1, 2, 16)
+    h3_stages_en = h3_mod.make_minimax_h3_two_stage_stages(
+        width=32,
+        height=32,
+        num_frames=1,
+        output_type="np",
+        cas_strength=0.0,
+        face_refine=RegionRefineConfig(enabled=True, steps=0, denoise=0.0, de_shine=0.5),
+        region_track=track_1,
+        enhance_lib=_MockCropStitchLib(),
+    )
+    frames_in = np.full((1, 1, 32, 32, 3), 0.4, dtype=np.float32)
+    out_obj = SimpleNamespace(frames=frames_in.copy(), audio=audio_sentinel)
+    out_refined = h3_stages_en[1].post_decode(out_obj, h3_stages_en[1])
+    assert out_refined.audio is audio_sentinel
+    assert stitch_seen == [1]
+    assert np.allclose(out_refined.frames, 0.45, atol=1e-5)
+

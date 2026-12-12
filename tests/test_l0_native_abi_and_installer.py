@@ -704,24 +704,29 @@ def test_pe_guard_windows_dll_dir_dlinfo_and_log_level(
 
 
 def test_allowlists_legacy_rejection_and_json_bounds(fake_qf_lib: FakeQFLib) -> None:
-    assert len(handle.CREATE_CONFIG_ALLOWLIST) == 12
+    assert len(handle.CREATE_CONFIG_ALLOWLIST) == 13
+    assert "keep_host_backup" in handle.CREATE_CONFIG_ALLOWLIST
     assert len(handle.FORBIDDEN_CREATE_KEYS) == 25
-    assert len(handle.SESSION_OPTIONS_ALLOWLIST) == 28
+    assert len(handle.SESSION_OPTIONS_ALLOWLIST) == 33
+    assert "attn_head_chunks" in handle.SESSION_OPTIONS_ALLOWLIST
     assert handle.TRACK2_IMAGE_SESSION_KEYS.issubset(handle.SESSION_OPTIONS_ALLOWLIST)
     assert handle.T16_COND_SELECT_SESSION_KEYS.issubset(handle.SESSION_OPTIONS_ALLOWLIST)
+    assert handle.V027_FLUX_SESSION_KEYS.issubset(handle.SESSION_OPTIONS_ALLOWLIST)
+    assert handle.V027_QWEN_IMAGE_SESSION_KEYS.issubset(handle.SESSION_OPTIONS_ALLOWLIST)
+    assert handle.DUAL_XFM_SESSION_KEYS.issubset(handle.SESSION_OPTIONS_ALLOWLIST)
     assert (
         len(
             handle.SESSION_OPTIONS_ALLOWLIST
             - handle.TRACK2_IMAGE_SESSION_KEYS
             - handle.T16_COND_SELECT_SESSION_KEYS
         )
-        == 21
+        == 26
     )
     assert len(handle.REJECTED_LEGACY_OPTION_KEYS) == 11
     assert WIRE_QUALITY_RATIO_KEY in handle.FORBIDDEN_CREATE_KEYS
     assert WIRE_QUALITY_RATIO_KEY in handle.SESSION_OPTIONS_ALLOWLIST
 
-    # All 12 valid create keys pass
+    # All 13 valid create keys pass
     valid_create = {
         "model_arch": "krea2",
         "config_path": "/tmp/config.json",
@@ -735,6 +740,7 @@ def test_allowlists_legacy_rejection_and_json_bounds(fake_qf_lib: FakeQFLib) -> 
         "server_url": "https://service.quantfunc.com",
         "api_key": "",
         "cache_dir": "/tmp/cache",
+        "keep_host_backup": "auto",
     }
     encoded = handle.validate_create_config(valid_create)
     assert encoded is not None
@@ -1295,10 +1301,15 @@ def test_install_addons_and_reserved_name_rejection(
     assert (pair_dir / "libquantfunc.so").read_bytes() == host_bytes
 
 
-def test_reinstalled_oneshot_self_heal_and_disk_corruption(
+def test_zero_auto_pull_no_self_heal_and_disk_corruption(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Track D5 S02/S05: Zero automatic reinstall on load failure or disk corruption; _ENGINE_REINSTALLED removed."""
+    import warnings
+
+    assert not hasattr(installer, "_ENGINE_REINSTALLED")
+
     base_url = "https://releases.quantfunc.example/engine"
     monkeypatch.setattr(installer, "_BIN_SUBDIR", "linux")
     monkeypatch.setattr(installer, "_torch_cuda_major", lambda: 13)
@@ -1308,38 +1319,43 @@ def test_reinstalled_oneshot_self_heal_and_disk_corruption(
     monkeypatch.delenv("QF_NATIVE_SO_PATH", raising=False)
 
     routes, _, _ = _make_mock_release(base_url=base_url)
-    monkeypatch.setattr(installer, "_engine_http_open", lambda url: _FakeHttpResponse(url, routes[url]))
+    http_calls: list[str] = []
 
-    eng_dir = tmp_path / "self_heal"
+    def _spy_open(url: str, **_kw: Any) -> Any:
+        http_calls.append(url)
+        return _FakeHttpResponse(url, routes[url])
+
+    monkeypatch.setattr(installer, "_engine_http_open", _spy_open)
+
+    eng_dir = tmp_path / "no_self_heal"
     installer.install_engine(engine_dir=eng_dir, base_url=base_url)
     so_path = installer.resolve_so_path(engine_dir=eng_dir)
+    http_before = len(http_calls)
 
-    # First CDLL load failure writes .reinstalled, removes marker, triggers one-shot reinstall
-    reinstall_calls = {"n": 0}
-    monkeypatch.setattr(installer, "start_engine_install", lambda **kw: reinstall_calls.__setitem__("n", reinstall_calls["n"] + 1))
-
+    # CDLL load failure MUST NOT trigger any reinstall and MUST mention `quantfunc update`
     msg1 = installer._engine_load_failed(so_path, OSError("missing libcudart"), engine_dir=eng_dir)
-    assert "re-downloaded once" in msg1
-    assert reinstall_calls["n"] == 1
-    flag = Path(so_path).parent / installer._ENGINE_REINSTALLED
-    assert flag.is_file()
+    assert "quantfunc update" in msg1
+    assert len(http_calls) == http_before
 
-    # Re-create marker to simulate post-reinstall second failure -> .reinstalled stops infinite retry!
-    installer.install_engine(engine_dir=eng_dir, base_url=base_url)
-    assert flag.is_file()
-    msg2 = installer._engine_load_failed(so_path, OSError("still broken"), engine_dir=eng_dir)
-    assert "not be re-downloaded again" in msg2
-    assert reinstall_calls["n"] == 1  # NO second reinstall!
+    # Windows double PermissionError (in-use DLL) surfaces actionable close-process guidance
+    win_msg = installer._engine_load_failed(
+        so_path,
+        PermissionError("WinError 5"),
+        engine_dir=eng_dir,
+    )
+    assert "quantfunc update" in win_msg
 
-    # Successful load clears .reinstalled sentinel
+    # _engine_load_ok is a clean no-op
     installer._engine_load_ok(so_path, engine_dir=eng_dir)
-    assert not flag.exists()
 
-    # Disk corruption triggers marker removal & self-heal refusal
+    # Disk corruption fails closed with SHA-256 mismatch and zero automatic download (even if deprecated kwarg passed)
     Path(so_path).write_bytes(b"tampered-on-disk")
-    with pytest.raises(RuntimeError, match="SHA-256"):
-        installer.resolve_so_path(engine_dir=eng_dir, trigger_self_heal=True)
-    assert reinstall_calls["n"] == 2
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(RuntimeError, match="SHA-256"):
+            installer.resolve_so_path(engine_dir=eng_dir, trigger_self_heal=True)
+    assert any(issubclass(w.category, DeprecationWarning) for w in caught)
+    assert len(http_calls) == http_before
     assert not installer.has_ready_so(engine_dir=eng_dir)
 
 
@@ -1357,7 +1373,7 @@ def test_check_engine_update_readonly_and_drift(
 
     eng_dir = tmp_path / "update_check"
     r18, _, _ = _make_mock_release(version="0.0.18", base_url=base_url)
-    monkeypatch.setattr(installer, "_engine_http_open", lambda url: _FakeHttpResponse(url, r18[url]))
+    monkeypatch.setattr(installer, "_engine_http_open", lambda url, **_kw: _FakeHttpResponse(url, r18[url]))
 
     # Before install: read-only check reports update available and creates no files
     info0 = installer.check_engine_update(engine_dir=eng_dir, base_url=base_url)
@@ -1375,17 +1391,20 @@ def test_check_engine_update_readonly_and_drift(
 
     # Newer remote release -> update_available True
     r19, _, _ = _make_mock_release(version="0.0.19", base_url=base_url)
-    monkeypatch.setattr(installer, "_engine_http_open", lambda url: _FakeHttpResponse(url, r19[url]))
+    monkeypatch.setattr(installer, "_engine_http_open", lambda url, **_kw: _FakeHttpResponse(url, r19[url]))
     info2 = installer.check_engine_update(engine_dir=eng_dir, base_url=base_url)
     assert info2.installed_version == "0.0.18"
     assert info2.latest_version == "0.0.19"
     assert info2.update_available is True
 
 
-def test_start_engine_install_offline_keeps_existing_and_dev_lib_lock(
+def test_start_engine_install_deprecated_noop_and_preflight_zero_side_effect(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Track D5 S03/M-S4: start_engine_install is deprecated 0-download no-op; invalid args fail BEFORE mkdir."""
+    import warnings
+
     base_url = "https://releases.quantfunc.example/engine"
     monkeypatch.setattr(installer, "_BIN_SUBDIR", "linux")
     monkeypatch.setattr(installer, "_torch_cuda_major", lambda: 13)
@@ -1394,20 +1413,52 @@ def test_start_engine_install_offline_keeps_existing_and_dev_lib_lock(
     monkeypatch.setattr(installer.platform, "machine", lambda: "x86_64")
     monkeypatch.delenv("QF_NATIVE_SO_PATH", raising=False)
 
+    # Pre-FS validation: invalid device_idx / base_url / source MUST fail BEFORE creating engine_dir or network I/O
+    net_called = False
+
+    def _boom_net(url: str, **_kw: Any) -> Any:
+        nonlocal net_called
+        net_called = True
+        raise AssertionError(f"Network must not be called for invalid args: {url}")
+
+    monkeypatch.setattr(installer, "_engine_http_open", _boom_net)
+    nonexistent_dir = tmp_path / "must_not_be_created"
+    with pytest.raises(ValueError, match="device_idx"):
+        installer.install_engine(device_idx=-1, engine_dir=nonexistent_dir)
+    assert not nonexistent_dir.exists()
+    assert not net_called
+
+    with pytest.raises(ValueError, match="HTTPS"):
+        installer.install_engine(engine_dir=nonexistent_dir, base_url="http://insecure.example/engine")
+    assert not nonexistent_dir.exists()
+    assert not net_called
+
+    with pytest.raises(ValueError, match="source"):
+        installer.install_engine(engine_dir=nonexistent_dir, source="bogus_mirror")
+    assert not nonexistent_dir.exists()
+    assert not net_called
+
+    # Unsupported architecture (aarch64) fails closed with zero network
+    monkeypatch.setattr(installer.platform, "machine", lambda: "aarch64")
+    with pytest.raises(RuntimeError, match="x86_64|AMD64|aarch64"):
+        installer.install_engine(engine_dir=nonexistent_dir)
+    assert not nonexistent_dir.exists()
+    assert not net_called
+    monkeypatch.setattr(installer.platform, "machine", lambda: "x86_64")
+
+    # Deprecated start_engine_install emits DeprecationWarning, starts no network call, keeps existing pair
     eng_dir = tmp_path / "offline_test"
     r18, _, _ = _make_mock_release(version="0.0.18", base_url=base_url)
-    monkeypatch.setattr(installer, "_engine_http_open", lambda url: _FakeHttpResponse(url, r18[url]))
+    monkeypatch.setattr(installer, "_engine_http_open", lambda url, **_kw: _FakeHttpResponse(url, r18[url]))
     installer.install_engine(engine_dir=eng_dir, base_url=base_url)
 
-    # Simulate network offline -> background start_engine_install sets status "offline" and keeps installed pair
-    def _fail_net(url: str) -> Any:
-        raise OSError("network unreachable")
-
-    monkeypatch.setattr(installer, "_engine_http_open", _fail_net)
-    t = installer.start_engine_install(device_idx=0, engine_dir=eng_dir, base_url=base_url)
-    t.join(timeout=5.0)
-    state, _detail = installer.engine_install_status()
-    assert state == "offline"
+    monkeypatch.setattr(installer, "_engine_http_open", _boom_net)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        t = installer.start_engine_install(device_idx=0, engine_dir=eng_dir, base_url=base_url)
+    assert any(issubclass(w.category, DeprecationWarning) for w in caught)
+    t.join(timeout=2.0)
+    assert not net_called
     assert installer.has_ready_so(engine_dir=eng_dir) is True
 
     # Local override lock file skips download with status "local"
@@ -1418,11 +1469,14 @@ def test_start_engine_install_offline_keeps_existing_and_dev_lib_lock(
     assert installer.engine_install_status()[0] == "local"
 
 
-def test_load_lib_auto_update_background_and_opt_out(
+def test_load_lib_zero_auto_pull_and_explicit_auto_install_compat(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     fake_qf_lib: FakeQFLib,
 ) -> None:
+    """Track D5 S02/M-S1: load_lib defaults to auto_install=False & zero background pull even with QF_AUTO_UPDATE=1."""
+    import warnings
+
     base_url = "https://releases.quantfunc.example/engine"
     monkeypatch.setattr(installer, "_BIN_SUBDIR", "linux")
     monkeypatch.setattr(installer, "_torch_cuda_major", lambda: 13)
@@ -1431,13 +1485,26 @@ def test_load_lib_auto_update_background_and_opt_out(
     monkeypatch.setattr(installer.platform, "machine", lambda: "x86_64")
     monkeypatch.delenv("QF_NATIVE_SO_PATH", raising=False)
 
-    eng_dir = tmp_path / "load_auto_upd"
+    # 1. Missing engine with default auto_install=False fails closed with actionable `quantfunc update` hint
+    empty_dir = tmp_path / "empty_engine_dir"
+    monkeypatch.setenv("QF_ENGINE_DIR", str(empty_dir))
+    monkeypatch.setattr(loader, "_LIB", None)
+    monkeypatch.setattr(loader, "_LIB_PATH", None)
+    monkeypatch.setattr(loader, "_engine_local_choice", lambda: None)
+    net_calls: list[str] = []
+    monkeypatch.setattr(installer, "_engine_http_open", lambda url, **_kw: net_calls.append(url))
+    with pytest.raises(RuntimeError, match="quantfunc update"):
+        loader.load_lib(device_id=0)
+    assert net_calls == []
+
+    # 2. Installed engine loads cleanly with ZERO network calls even if legacy QF_AUTO_UPDATE=1 is set
+    eng_dir = tmp_path / "load_zero_pull"
     monkeypatch.setenv("QF_ENGINE_DIR", str(eng_dir))
     routes, _, _ = _make_mock_release(base_url=base_url)
-    monkeypatch.setattr(installer, "_engine_http_open", lambda url: _FakeHttpResponse(url, routes[url]))
+    monkeypatch.setattr(installer, "_engine_http_open", lambda url, **_kw: _FakeHttpResponse(url, routes[url]))
     installer.install_engine(engine_dir=eng_dir, base_url=base_url)
 
-    bg_calls: list[Any] = []
+    monkeypatch.setattr(installer, "_engine_http_open", lambda url, **_kw: (_ for _ in ()).throw(AssertionError(url)))
     monkeypatch.setattr(loader, "_LIB", None)
     monkeypatch.setattr(loader, "_LIB_PATH", None)
     monkeypatch.setattr(loader, "_IS_WINDOWS", False)
@@ -1445,22 +1512,34 @@ def test_load_lib_auto_update_background_and_opt_out(
     monkeypatch.setattr(loader, "_torch_cuda_plan", lambda *a: (set(), set(), []))
     monkeypatch.setattr(loader, "_sidecar_preloads", lambda p: [])
     monkeypatch.setattr(loader, "_assert_torch_cuda_family", lambda *a: None)
-    monkeypatch.setattr(loader, "start_engine_install", lambda **kw: bg_calls.append(kw))
     monkeypatch.setattr(ctypes, "CDLL", lambda path, **kw: fake_qf_lib)
 
-    # QF_AUTO_UPDATE=0 disables background update check
-    monkeypatch.setenv("QF_AUTO_UPDATE", "0")
-    loaded = loader.load_lib(device_id=0)
-    assert loaded is fake_qf_lib
-    assert bg_calls == []
+    for env_val in ("0", "1"):
+        monkeypatch.setattr(loader, "_LIB", None)
+        monkeypatch.setattr(loader, "_LIB_PATH", None)
+        monkeypatch.setenv("QF_AUTO_UPDATE", env_val)
+        loaded = loader.load_lib(device_id=0)
+        assert loaded is fake_qf_lib
 
-    # QF_AUTO_UPDATE=1 spawns non-blocking background update check after loading existing intact pair
+    # 3. Explicit auto_install=True emits DeprecationWarning and synchronously installs when missing
+    compat_dir = tmp_path / "compat_auto_install"
+    monkeypatch.setenv("QF_ENGINE_DIR", str(compat_dir))
     monkeypatch.setattr(loader, "_LIB", None)
     monkeypatch.setattr(loader, "_LIB_PATH", None)
-    monkeypatch.setenv("QF_AUTO_UPDATE", "1")
-    loaded2 = loader.load_lib(device_id=0)
-    assert loaded2 is fake_qf_lib
-    assert len(bg_calls) == 1
+    install_called: list[dict[str, Any]] = []
+
+    def _spy_install(**kw: Any) -> str:
+        install_called.append(kw)
+        monkeypatch.setattr(installer, "_engine_http_open", lambda url, **_k: _FakeHttpResponse(url, routes[url]))
+        return installer.install_engine(engine_dir=compat_dir, base_url=base_url) or ""
+
+    monkeypatch.setattr(loader, "install_engine", _spy_install)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        loaded3 = loader.load_lib(device_id=0, auto_install=True)
+    assert loaded3 is fake_qf_lib
+    assert len(install_called) == 1
+    assert any(issubclass(w.category, DeprecationWarning) for w in caught)
 
 
 # ── Track 3 (SDK 0.1.1): Handle WeakSet, atexit Drain & 0.0.19 Matrix (S01-S08, S-M1-S-M3) ──
@@ -2097,7 +2176,7 @@ def test_s08_version_bump_l0_zero_torch_and_0_0_19_compat_matrix(
 ) -> None:
     import quantfunc
 
-    assert quantfunc.__version__ == "0.1.7"
+    assert quantfunc.__version__ == "0.1.8"
     assert installer.ENGINE_COMPAT_VERSION == "0.0.08"
 
     # L0 pure-stdlib direct import check with torch + all 7 optional deps blocked
@@ -3078,7 +3157,6 @@ def test_legacy_v0024_and_loader_version_resolution(
     monkeypatch.delenv("QF_NATIVE_SO_PATH", raising=False)
     monkeypatch.setattr(loader, "_engine_local_choice", lambda: None)
     monkeypatch.setattr(loader, "has_ready_so", lambda *a, **kw: False)
-    monkeypatch.setattr(loader, "_auto_update_enabled", lambda: False)
     monkeypatch.setattr(loader, "assert_toolchain_compatible", lambda *a, **kw: None)
     monkeypatch.setattr(loader, "_register_windows_dll_dirs", lambda *a, **kw: None)
     monkeypatch.setattr(loader, "_engine_cuda_needs", lambda *a, **kw: None)
@@ -4127,3 +4205,543 @@ def test_engine_0025_manifest_and_cublaslt_sidecar_resolution(
     monkeypatch.setattr(installer.os, "name", "nt")
     with pytest.raises(RuntimeError, match="missing or conflicting CUDA PE imports"):
         installer.validate_plugin_dir(pe_mixed_dir)
+
+
+# ── v0.0.27 Tests: Anti-SSRF / Dual-Stack / Proxy Tunnel / Per-Arch Options / VAE Encode ABI ──
+
+
+def test_installer_anti_ssrf_dual_stack_proxy_tunnel_and_private_mirror(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Track D5 S05 + M-S2: validate_https_url, dual-stack [AAAA,A] fallback, HTTPS_PROXY tunnel & allow_private_mirror."""
+    import socket
+
+    # 1. URL scheme, userinfo, and private literal IP rejections
+    with pytest.raises(ValueError, match="HTTPS"):
+        installer.validate_https_url("http://releases.example.com/manifest.json")
+    with pytest.raises(ValueError, match="credentials|userinfo"):
+        installer.validate_https_url("https://user:pass@releases.example.com/manifest.json")
+    for priv in (
+        "https://127.0.0.1/m.json",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://10.0.0.1/m.json",
+        "https://192.168.1.10/m.json",
+        "https://[::1]/m.json",
+        "https://localhost/m.json",
+    ):
+        with pytest.raises(ValueError, match="private|local|non-public|loopback|metadata|non-routable"):
+            installer.validate_https_url(priv, allow_private_mirror=False)
+
+    # allow_private_mirror=True permits private HTTPS mirror, still rejects HTTP & userinfo
+    assert installer.validate_https_url("https://10.0.0.5/engine", allow_private_mirror=True) == "https://10.0.0.5/engine"
+    with pytest.raises(ValueError, match="HTTPS"):
+        installer.validate_https_url("http://10.0.0.5/engine", allow_private_mirror=True)
+
+    # 2. DNS rebinding / mixed public+private A/AAAA answers rejected fail-closed
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", port)),
+        ],
+    )
+    with pytest.raises((ValueError, RuntimeError), match="non-public|private|169\\.254\\.169\\.254|metadata|non-routable"):
+        installer._resolve_and_validate_host_ips("rebind.example.com", 443, allow_private_mirror=False)
+
+    # 3. _SafeHTTPSConnection dual-stack fallback: unreachable IPv6 [AAAA] falls back to reachable IPv4 [A]
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2606:2800:220:1::1", port, 0, 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port)),
+        ],
+    )
+    attempted_addrs: list[tuple[str, int]] = []
+
+    class _FakeSock:
+        def __init__(self, af: int, _st: int, _proto: int) -> None:
+            self.af = af
+
+        def settimeout(self, _t: Any) -> None:
+            pass
+
+        def setsockopt(self, *_a: Any) -> None:
+            pass
+
+        def connect(self, sa: tuple[Any, ...]) -> None:
+            attempted_addrs.append((str(sa[0]), int(sa[1])))
+            if ":" in str(sa[0]):
+                raise OSError("IPv6 unreachable")
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(socket, "socket", _FakeSock)
+    conn = installer._SafeHTTPSConnection("mirror.example.com", 443, allow_private_mirror=False)
+    monkeypatch.setattr(conn._context, "wrap_socket", lambda sock, server_hostname=None: (sock, server_hostname))
+    conn.connect()
+    assert attempted_addrs == [("2606:2800:220:1::1", 443), ("93.184.216.34", 443)]
+    assert conn.sock[1] == "mirror.example.com"  # SNI preserves hostname
+
+    # 4. HTTPS_PROXY CONNECT tunnel still validates _tunnel_host (both .local hostname and DNS -> loopback)
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))],
+    )
+    proxy_conn = installer._SafeHTTPSConnection("93.184.216.34", 8443, allow_private_mirror=False)
+    proxy_conn.set_tunnel("internal.corp.local", 443)
+    with pytest.raises((ValueError, RuntimeError), match="HTTPS_PROXY tunnel|local/internal"):
+        proxy_conn.connect()
+    proxy_conn2 = installer._SafeHTTPSConnection("93.184.216.34", 8443, allow_private_mirror=False)
+    proxy_conn2.set_tunnel("rebind.example.com", 443)
+    with pytest.raises((ValueError, RuntimeError), match="127\\.0\\.0\\.1|loopback|non-public"):
+        proxy_conn2.connect()
+
+    # 5. allow_private_mirror=True passes ProxyHandler({}) to build_opener to bypass corporate HTTPS_PROXY
+    import urllib.request as _ur
+
+    seen_handlers: list[tuple[Any, ...]] = []
+
+    class _DummyOpener:
+        def open(self, url: str, timeout: Any = None) -> Any:
+            return _FakeHttpResponse(url, b"{}")
+
+    monkeypatch.setattr(_ur, "build_opener", lambda *hs: seen_handlers.append(hs) or _DummyOpener())
+    tok = installer._ALLOW_PRIVATE_MIRROR_CTX.set(True)
+    try:
+        installer._engine_http_open("https://10.0.0.5/manifest.json")
+    finally:
+        installer._ALLOW_PRIVATE_MIRROR_CTX.reset(tok)
+    proxy_handlers = [h for h in seen_handlers[-1] if isinstance(h, _ur.ProxyHandler)]
+    assert proxy_handlers and proxy_handlers[0].proxies == {}
+
+
+def test_v027_per_arch_session_validation_and_version_gate(fake_qf_lib: FakeQFLib) -> None:
+    """Track D1/D2/D4/D6 U22 + M8: Global allowlists preserved; per-arch extensions & < (0,0,27) fail-closed."""
+    # Global constants strictly preserved (backward-compatible)
+    assert "offset" not in handle.REF_LATENTS_METHODS
+    assert "uxo" not in handle.REF_LATENTS_METHODS
+    assert "negative_index" not in handle.REF_LATENTS_METHODS
+    assert "scale_t" not in handle.ROPE_OPTIONS_SUBKEY_ALLOWLIST
+
+    # Per-arch acceptance on >= (0, 0, 27)
+    assert handle.validate_session_options({"ref_latents_method": "offset", "guidance": 3.5}, model_arch="flux2", engine_version=(0, 0, 27))
+    assert handle.validate_session_options({"ref_latents_method": "uxo"}, model_arch="flux2", engine_version=(0, 0, 27))
+    assert handle.validate_session_options({"ref_latents_method": "negative_index", "additional_t_cond": 1}, model_arch="qwen_image", engine_version=(0, 0, 27))
+    assert handle.validate_session_options({"rope_options": {"scale_t": 0.5, "scale_x": 1.0}}, model_arch="wan", engine_version=(0, 0, 27))
+    assert handle.validate_session_options({"rope_options": {"shift_t": 0.0, "scale_x": 1.0}}, model_arch="fibo2", engine_version=(0, 0, 27))
+    assert handle.validate_session_options({"release_on_last_step": True, "peer_policy": "co_resident_pair"}, engine_version=(0, 0, 27))
+
+    # Cross-arch rejections
+    with pytest.raises(errors.InvalidArgError):
+        handle.validate_session_options({"ref_latents_method": "negative_index"}, model_arch="flux2", engine_version=(0, 0, 27))
+    with pytest.raises(errors.InvalidArgError):
+        handle.validate_session_options({"ref_latents_method": "offset"}, model_arch="moss_image", engine_version=(0, 0, 27))
+    with pytest.raises(errors.InvalidArgError):
+        handle.validate_session_options({"rope_options": {"scale_t": 0.5}}, model_arch="moss_image", engine_version=(0, 0, 27))
+    with pytest.raises(errors.InvalidArgError):
+        handle.validate_session_options({"rope_options": {"shift_t": 1.0}}, model_arch="fibo2", engine_version=(0, 0, 27))
+    with pytest.raises(errors.InvalidArgError):
+        handle.validate_session_options({"additional_t_cond": True}, model_arch="qwen_image", engine_version=(0, 0, 27))
+    with pytest.raises(errors.InvalidArgError):
+        handle.validate_session_options({"peer_policy": "invalid"}, engine_version=(0, 0, 27))
+
+    # < (0, 0, 27) engine version fail-closed with UnsupportedError
+    for opts, arch in (
+        ({"guidance": 2.5}, "flux2"),
+        ({"ref_latents_method": "offset"}, "flux2"),
+        ({"ref_latents_method": "negative_index"}, "qwen_image"),
+        ({"additional_t_cond": 0}, "qwen_image"),
+        ({"rope_options": {"scale_t": 1.0}}, "wan"),
+        ({"release_on_last_step": True}, "krea2"),
+        ({"peer_policy": "co_resident_pair"}, "krea2"),
+    ):
+        with pytest.raises(errors.UnsupportedError, match="0\\.0\\.27"):
+            handle.validate_session_options(opts, model_arch=arch, engine_version=(0, 0, 26))
+
+    # keep_host_backup rejected on < (0, 0, 27) engine handle BEFORE C-API create
+    lib26 = FakeQFLib(engine_version=(0, 0, 26))
+    loader._bind(lib26)
+    with pytest.raises(errors.UnsupportedError, match="0\\.0\\.27"):
+        handle.QFEngineHandle.create(
+            lib26,
+            "/tmp/fake.safetensors",
+            create_cfg={"model_arch": "krea2", "keep_host_backup": "auto"},
+        )
+    assert lib26.created_configs == []
+
+
+def test_v027_optional_vae_encode_capi_and_device_bf16_query(fake_qf_lib: FakeQFLib) -> None:
+    """Track D7: 4 optional qf_vae_encode* bindings, QFVaeEncodeParams layout, and device_supports_native_bf16."""
+    assert len(capi._OPTIONAL_VAE_ENCODE_CAPI_SIGNATURES) == 4
+    assert capi.QF_VAE_COLOR_RGB_NEG1_1 == 3
+    assert capi.QF_VAE_ENC_FLAGS_KNOWN_MASK == 0x0F
+
+    enc_params = capi.QFVaeEncodeParams(struct_size=ctypes.sizeof(capi.QFVaeEncodeParams))
+    assert enc_params.struct_size == ctypes.sizeof(capi.QFVaeEncodeParams)
+
+    # FakeQFLib has the 4 encode symbols, lacks the 11 decode symbols -> has_native_vae_encode_api False until decode symbols exist
+    loader._bind(fake_qf_lib)
+    assert loader.has_native_vae_api(fake_qf_lib) is False
+    assert loader.has_native_vae_encode_api(fake_qf_lib) is False
+
+    # Add dummy decode symbols and re-bind to verify has_native_vae_encode_api turns True iff ALL 4 encode symbols exist
+    for sym_name, _, _ in capi._OPTIONAL_VAE_CAPI_SIGNATURES:
+        setattr(fake_qf_lib, sym_name, lambda *a, **kw: 0)
+    loader._bind(fake_qf_lib)
+    assert loader.has_native_vae_api(fake_qf_lib) is True
+    assert loader.has_native_vae_encode_api(fake_qf_lib) is True
+    delattr(fake_qf_lib, "qf_vae_encode")
+    assert loader.has_native_vae_encode_api(fake_qf_lib) is False
+
+    # device_supports_native_bf16 uses qf_device_query_caps arch_code (SM89 -> True; SM75 -> False)
+    assert loader.device_supports_native_bf16(0, lib=fake_qf_lib) is True
+
+    def _sm75_caps(dev_id: int, out_ptr: Any) -> int:
+        out = out_ptr._obj if hasattr(out_ptr, "_obj") else out_ptr.contents
+        out.device_id = int(dev_id)
+        out.arch_code = 75
+        return capi.QF_OK
+
+    fake_qf_lib.qf_device_query_caps = _sm75_caps
+    assert loader.device_supports_native_bf16(0, lib=fake_qf_lib) is False
+
+
+def test_native_exports_superset_and_exact_cpp_session_parity(fake_qf_lib: FakeQFLib) -> None:
+    """Verify quantfunc.native exports all capi.__all__ symbols and exact per-arch C++ session parity."""
+    import quantfunc.native as qf_native
+
+    assert set(capi.__all__).issubset(set(qf_native.__all__))
+    assert qf_native.QF_DTYPE_UINT8 == 9
+    assert qf_native.QFVaeEncodeParams is capi.QFVaeEncodeParams
+    assert qf_native.QFVaeDecodeParams is capi.QFVaeDecodeParams
+    assert qf_native.QFVaeCreateParams is capi.QFVaeCreateParams
+    assert qf_native.FLUX3_REF_LATENTS_METHODS == frozenset({"index", "index_timestep_zero_isolated"})
+    assert "qwen_image" in qf_native.VALID_MODEL_ARCHES
+    assert "qwen_image_edit" not in qf_native.VALID_MODEL_ARCHES
+
+    # 0. Engine model_arch validation: "qwen_image" accepted, "qwen_image_edit" rejected in BOTH create & session
+    assert handle.validate_create_config({"model_arch": "qwen_image"}) is not None
+    with pytest.raises(errors.InvalidArgError, match="model_arch"):
+        handle.validate_create_config({"model_arch": "qwen_image_edit"})
+    with pytest.raises(errors.InvalidArgError, match="Unsupported model_arch"):
+        handle.validate_session_options({"attention_backend": "auto"}, model_arch="qwen_image_edit", engine_version=(0, 0, 27))
+
+    # 1. rope_options: ONLY allowed on moss_image, wan, flux2, fibo2; rejected (even {}) on all other specific archs
+    for ok_arch, ok_rope in (
+        ("moss_image", {"scale_x": 1.0, "scale_y": 1.0, "shift_t": 0.5}),
+        ("wan", {"scale_x": 1.0, "scale_y": 1.0, "scale_t": 1.2, "shift_t": 0.25}),
+        ("flux2", {"scale_x": 1.5, "scale_y": 0.5}),
+        ("fibo2", {"scale_x": 1.0, "scale_y": 1.0, "shift_t": 0.0}),
+    ):
+        raw = handle.validate_session_options({"rope_options": ok_rope}, model_arch=ok_arch, engine_version=(0, 0, 27))
+        assert raw is not None
+
+    for bad_arch in (
+        "qwen_image",
+        "flux3",
+        "ideogram46",
+        "zimage",
+        "minimax_h3",
+        "minimax_h3_image",
+        "krea2",
+        "ltx25",
+        "qwenimage21",
+    ):
+        for bad_rope in ({}, {"scale_x": 1.0}):
+            with pytest.raises(errors.InvalidArgError, match="rope_options"):
+                handle.validate_session_options({"rope_options": bad_rope}, model_arch=bad_arch, engine_version=(0, 0, 27))
+
+    # scale_t only on wan; shift_t != 0 rejected on fibo2
+    for no_scale_t_arch in ("moss_image", "flux2", "fibo2"):
+        with pytest.raises(errors.InvalidArgError, match="scale_t"):
+            handle.validate_session_options(
+                {"rope_options": {"scale_t": 1.0}}, model_arch=no_scale_t_arch, engine_version=(0, 0, 27)
+            )
+    with pytest.raises(errors.InvalidArgError, match="shift_t"):
+        handle.validate_session_options(
+            {"rope_options": {"shift_t": 0.5}}, model_arch="fibo2", engine_version=(0, 0, 27)
+        )
+
+    # 2. ref_latents_method: exact per-arch sets
+    exact_ref_sets = {
+        "moss_image": {"index", "index_timestep_zero", "index_timestep_zero_isolated", "index_timestep_zero_text_start"},
+        "qwen_image": {"index", "index_timestep_zero", "negative_index", "offset"},
+        "flux2": {"index", "index_timestep_zero", "offset", "uxo"},
+        "flux3": {"index", "index_timestep_zero_isolated"},
+    }
+    all_methods = {
+        "index",
+        "index_timestep_zero",
+        "index_timestep_zero_isolated",
+        "index_timestep_zero_text_start",
+        "negative_index",
+        "offset",
+        "uxo",
+    }
+    for arch, allowed in exact_ref_sets.items():
+        for m in allowed:
+            assert handle.validate_session_options({"ref_latents_method": m}, model_arch=arch, engine_version=(0, 0, 27)) is not None
+        for m in all_methods - allowed:
+            with pytest.raises(errors.InvalidArgError, match="ref_latents_method"):
+                handle.validate_session_options({"ref_latents_method": m}, model_arch=arch, engine_version=(0, 0, 27))
+
+    for refused_arch in ("wan", "ideogram46", "zimage", "fibo2", "minimax_h3", "minimax_h3_image", "krea2", "ltx25", "qwenimage21"):
+        with pytest.raises(errors.InvalidArgError, match="ref_latents_method"):
+            handle.validate_session_options({"ref_latents_method": "index"}, model_arch=refused_arch, engine_version=(0, 0, 27))
+
+    # 3. attn_head_chunks: ONLY flux2/flux3 on >=0.0.27, strict non-neg int32
+    for ok_arch in ("flux2", "flux3"):
+        assert handle.validate_session_options({"attn_head_chunks": 0}, model_arch=ok_arch, engine_version=(0, 0, 27)) is not None
+        assert handle.validate_session_options({"attn_head_chunks": 4}, model_arch=ok_arch, engine_version=(0, 0, 27)) is not None
+        with pytest.raises(errors.UnsupportedError, match="0\\.0\\.27"):
+            handle.validate_session_options({"attn_head_chunks": 4}, model_arch=ok_arch, engine_version=(0, 0, 26))
+        for bad_val in (-1, True, 2.5, "4", 0x80000000):
+            with pytest.raises(errors.InvalidArgError, match="attn_head_chunks"):
+                handle.validate_session_options({"attn_head_chunks": bad_val}, model_arch=ok_arch, engine_version=(0, 0, 27))
+    for bad_arch in ("moss_image", "qwen_image", "wan", "ideogram46", "zimage", "fibo2", "krea2"):
+        with pytest.raises(errors.InvalidArgError, match="attn_head_chunks"):
+            handle.validate_session_options({"attn_head_chunks": 2}, model_arch=bad_arch, engine_version=(0, 0, 27))
+
+    # 4. guidance (flux2 only) & additional_t_cond (qwen_image only)
+    assert handle.validate_session_options({"guidance": 3.5}, model_arch="flux2", engine_version=(0, 0, 27)) is not None
+    for bad_arch in ("flux3", "wan", "fibo2", "qwen_image"):
+        with pytest.raises(errors.InvalidArgError, match="guidance"):
+            handle.validate_session_options({"guidance": 3.5}, model_arch=bad_arch, engine_version=(0, 0, 27))
+    assert handle.validate_session_options({"additional_t_cond": 1}, model_arch="qwen_image", engine_version=(0, 0, 27)) is not None
+    for bad_arch in ("flux2", "flux3", "wan", "moss_image"):
+        with pytest.raises(errors.InvalidArgError, match="additional_t_cond"):
+            handle.validate_session_options({"additional_t_cond": 1}, model_arch=bad_arch, engine_version=(0, 0, 27))
+
+    # 5. All remaining native C-API per-arch capability gates (positive & negative across full concrete arch set)
+    concrete_arches = sorted(qf_native.VALID_MODEL_ARCHES - {"auto"})
+    assert len(concrete_arches) == 13
+    valid_b64_4 = "BQ=="  # 4 tokens: bits 1,0,1,0 (canonical base64, non-zero)
+    per_arch_matrix: list[tuple[str, dict[str, Any], set[str]]] = [
+        ("sample_sigmas", {"sample_sigmas": [1.0, 0.0]}, {"minimax_h3", "minimax_h3_image", "flux3"}),
+        (
+            "context_attention_biases",
+            {"context_attention_biases": [{"cfg_context_key": 1, "bias": [0.0]}]},
+            {"moss_image", "qwen_image"},
+        ),
+        (
+            "text_keep_plan",
+            {"text_keep_plan": {"orig_len": 4, "keep_mask_b64": valid_b64_4}},
+            {"minimax_h3", "minimax_h3_image"},
+        ),
+        ("audio_ref_step_gating", {"audio_ref_step_gating": True}, {"minimax_h3"}),
+        ("audio_cond_noise_aug", {"audio_cond_noise_aug": 0.25}, {"minimax_h3"}),
+        ("audio_dims", {"audio_dims": [1, 32, 2, 10]}, {"minimax_h3", "ltx25"}),
+        ("audio_frame_t_scales", {"audio_frame_t_scales": [1.0]}, {"minimax_h3", "ltx25"}),
+        ("frame_t_scales", {"frame_t_scales": [1.0]}, {"minimax_h3", "ltx25", "wan"}),
+        (
+            "step_ref_keep_masks",
+            {"step_ref_keep_masks": [{"orig_tokens": 4, "keep_mask_b64": valid_b64_4}]},
+            {"qwenimage21", "moss_image", "qwen_image", "flux2", "flux3", "ideogram46", "zimage", "fibo2"},
+        ),
+        (
+            "cond_select_schedule",
+            {"cond_select_schedule": {"mode": "static", "dense_tail_steps": 0}},
+            {
+                "minimax_h3",
+                "minimax_h3_image",
+                "qwenimage21",
+                "moss_image",
+                "qwen_image",
+                "flux2",
+                "flux3",
+                "ideogram46",
+                "zimage",
+                "fibo2",
+            },
+        ),
+        ("av_conds", {"av_conds": []}, set(concrete_arches) - {"moss_image"}),
+        ("text_vision_row_ranges", {"text_vision_row_ranges": [[0, 4]]}, set(concrete_arches) - {"moss_image"}),
+    ]
+    for opt_key, payload, allowed_arches in per_arch_matrix:
+        for arch in concrete_arches:
+            if arch in allowed_arches:
+                assert (
+                    handle.validate_session_options(payload, model_arch=arch, engine_version=(0, 0, 27)) is not None
+                ), f"Expected {opt_key} accepted on {arch}"
+            else:
+                with pytest.raises(errors.InvalidArgError, match=opt_key):
+                    handle.validate_session_options(payload, model_arch=arch, engine_version=(0, 0, 27))
+        # Permissive when model_arch is None or "auto"
+        assert handle.validate_session_options(payload, model_arch=None, engine_version=(0, 0, 27)) is not None
+        assert handle.validate_session_options(payload, model_arch="auto", engine_version=(0, 0, 27)) is not None
+
+
+def test_fake_qf_lib_vae_encode_exact_4arg_abi(fake_qf_lib: FakeQFLib) -> None:
+    """Direct ABI check: FakeQFLib.qf_vae_query_encode_output_shape (4-arg) and qf_vae_encode with real QFVaeEncodeParams."""
+    vae_ptr = ctypes.c_void_p(0xBEEF)
+    params = fake_qf_lib.qf_default_vae_encode_params()
+    assert isinstance(params, capi.QFVaeEncodeParams)
+    assert params.struct_size == ctypes.sizeof(capi.QFVaeEncodeParams)
+    params.dims[0] = 1
+    params.dims[1] = 3
+    params.dims[2] = 5
+    params.dims[3] = 64
+    params.dims[4] = 80
+    params.pixels_dtype = capi.QF_DTYPE_FP16
+    params.out_dtype = capi.QF_DTYPE_FP32
+    params.in_layout = capi.QF_VAE_LAYOUT_BCTHW
+    params.color_space = capi.QF_VAE_COLOR_RGB_NEG1_1
+    params.flags = capi.QF_VAE_ENC_FLAG_RETURN_MOMENTS
+    params.tile_h = 32
+    params.tile_w = 32
+    params.tile_overlap = 8
+
+    out_dims = (ctypes.c_int32 * 5)()
+    out_bytes = ctypes.c_uint64(0)
+    st = fake_qf_lib.qf_vae_query_encode_output_shape(
+        vae_ptr, ctypes.byref(params), out_dims, ctypes.byref(out_bytes)
+    )
+    assert st == capi.QF_OK
+    assert list(out_dims) == [1, 32, 2, 8, 10]
+    assert out_bytes.value == 1 * 32 * 2 * 8 * 10 * 4
+
+    st_enc = fake_qf_lib.qf_vae_encode(vae_ptr, ctypes.byref(params))
+    assert st_enc == capi.QF_OK
+    assert len(fake_qf_lib.vae_encode_calls) == 1
+    rec = fake_qf_lib.vae_encode_calls[-1]
+    assert rec["dims"] == [1, 3, 5, 64, 80]
+    assert rec["pixels_dtype"] == capi.QF_DTYPE_FP16
+    assert rec["out_dtype"] == capi.QF_DTYPE_FP32
+    assert rec["color_space"] == capi.QF_VAE_COLOR_RGB_NEG1_1
+    assert rec["flags"] == capi.QF_VAE_ENC_FLAG_RETURN_MOMENTS
+    assert rec["tile_h"] == 32 and rec["tile_w"] == 32 and rec["tile_overlap"] == 8
+
+    # Negative: bad struct_size and unknown flags rejected
+    bad_params = capi.QFVaeEncodeParams(struct_size=8)
+    assert (
+        fake_qf_lib.qf_vae_query_encode_output_shape(
+            vae_ptr, ctypes.byref(bad_params), out_dims, ctypes.byref(out_bytes)
+        )
+        == capi.QF_ERR_INVALID_ARG
+    )
+    assert fake_qf_lib.qf_vae_encode(vae_ptr, ctypes.byref(bad_params)) == capi.QF_ERR_INVALID_ARG
+
+    bad_flag_params = fake_qf_lib.qf_default_vae_encode_params()
+    bad_flag_params.dims[:] = [1, 3, 1, 16, 16]
+    bad_flag_params.flags = 0x100
+    assert fake_qf_lib.qf_vae_encode(vae_ptr, ctypes.byref(bad_flag_params)) == capi.QF_ERR_INVALID_ARG
+
+
+# ── S01 & M-S1: Optional 4-symbol Enhance C-API ABI & Legacy Compatibility ───
+
+
+def test_optional_enhance_4_symbol_abi_and_mutation_ms1(
+    fake_qf_lib: FakeQFLib,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S01 + M-S1: Core 25-symbol freeze intact, 4 optional enhance symbols + exact 5 struct layouts."""
+    from types import SimpleNamespace
+
+    import quantfunc
+    import quantfunc.native as qf_native
+
+    # 1. Core 25-symbol table strictly frozen; enhance symbols live ONLY in optional group
+    assert len(capi._CAPI_SIGNATURES) == 25
+    core_names = {name for name, _, _ in capi._CAPI_SIGNATURES}
+    opt_names = [name for name, _, _ in capi._OPTIONAL_ENHANCE_CAPI_SIGNATURES]
+    assert opt_names == [
+        "qf_enhance_plan_regions",
+        "qf_enhance_crop_regions",
+        "qf_enhance_stitch_regions",
+        "qf_enhance_progressive_step",
+    ]
+    assert core_names.isdisjoint(opt_names)
+    for _name, restype, argtypes in capi._OPTIONAL_ENHANCE_CAPI_SIGNATURES:
+        assert restype is ctypes.c_int
+        assert len(argtypes) == 1
+
+    # 2. Exact C-API struct byte sizes & field layouts matching engine Track E2 / Design §2.1
+    assert ctypes.sizeof(capi.QFRegionDet) == 68
+    assert ctypes.sizeof(capi.QFEnhancePlanRegionsParams) == 160
+    assert ctypes.sizeof(capi.QFEnhanceCropRegionsParams) == 104
+    assert ctypes.sizeof(capi.QFEnhanceStitchRegionsParams) == 144
+    assert ctypes.sizeof(capi.QFEnhanceProgressiveStepParams) == 144
+
+    assert [f[0] for f in capi.QFRegionDet._fields_] == [
+        "x0", "y0", "x1", "y1", "confidence", "frame_index", "has_kpts", "kpts",
+    ]
+    plan_fields = [f[0] for f in capi.QFEnhancePlanRegionsParams._fields_]
+    assert plan_fields[-1] == "out_num_tracks"
+    for cap_field in (
+        "out_crop_boxes_capacity",
+        "out_region_rects_capacity",
+        "out_frame_weights_capacity",
+        "out_roll_angles_capacity",
+        "out_track_areas_capacity",
+    ):
+        assert cap_field in plan_fields
+    prog_fields = [f[0] for f in capi.QFEnhanceProgressiveStepParams._fields_]
+    assert "audio_scale" in prog_fields
+
+    # Superset & top-level lazy exports
+    assert set(capi.__all__).issubset(set(qf_native.__all__))
+    assert quantfunc.has_native_enhance_api is loader.has_native_enhance_api
+    assert qf_native.bind_optional_enhance is loader.bind_optional_enhance
+
+    # 3. Legacy 53-symbol library (no qf_enhance_* symbols) loads cleanly with has_native_enhance_api()==False
+    legacy_lib = SimpleNamespace()
+    for name, _, _ in capi._CAPI_SIGNATURES:
+        setattr(legacy_lib, name, getattr(fake_qf_lib, name))
+    bound_legacy = loader._bind(legacy_lib)
+    assert bound_legacy is legacy_lib
+    assert loader.has_native_enhance_api(legacy_lib) is False
+    assert getattr(legacy_lib, "_qf_has_enhance_api", None) is False
+    assert loader.bind_optional_enhance(legacy_lib) is False
+
+    # 4. Full 57-symbol library (all 4 enhance symbols present) binds all 4 & reports True
+    def _make_stub():
+        class _Fn:
+            restype = None
+            argtypes = None
+
+            def __call__(self, *_a: Any, **_kw: Any) -> int:
+                return capi.QF_OK
+
+        return _Fn()
+
+    full_lib = SimpleNamespace()
+    for name, _, _ in capi._CAPI_SIGNATURES:
+        setattr(full_lib, name, getattr(fake_qf_lib, name))
+    for name in opt_names:
+        setattr(full_lib, name, _make_stub())
+    loader._bind(full_lib)
+    assert loader.has_native_enhance_api(full_lib) is True
+    assert getattr(full_lib, "_qf_has_enhance_api", None) is True
+    for name, restype, argtypes in capi._OPTIONAL_ENHANCE_CAPI_SIGNATURES:
+        fn = getattr(full_lib, name)
+        assert fn.restype == restype
+        assert fn.argtypes == argtypes
+
+    # 5. Missing ANY 1 of the 4 symbols -> loads cleanly, binds none atomically, reports False
+    for drop_name in opt_names:
+        partial_lib = SimpleNamespace()
+        for name, _, _ in capi._CAPI_SIGNATURES:
+            setattr(partial_lib, name, getattr(fake_qf_lib, name))
+        for name in opt_names:
+            if name != drop_name:
+                setattr(partial_lib, name, _make_stub())
+        loader._bind(partial_lib)
+        assert loader.has_native_enhance_api(partial_lib) is False
+        assert getattr(partial_lib, "_qf_has_enhance_api", None) is False
+        for name in opt_names:
+            if name != drop_name:
+                assert getattr(partial_lib, name).argtypes is None
+
+    # 6. Mutation arm M-S1: adding qf_enhance_plan_regions into core _CAPI_SIGNATURES MUST break
+    #    both the 25-symbol freeze and legacy 53-symbol _bind compatibility!
+    mutated_core = capi._CAPI_SIGNATURES + (capi._OPTIONAL_ENHANCE_CAPI_SIGNATURES[0],)
+    with monkeypatch.context() as mp:
+        mp.setattr(loader, "_CAPI_SIGNATURES", mutated_core)
+        with pytest.raises(RuntimeError, match="qf_enhance_plan_regions"):
+            loader._bind(legacy_lib)
+
+

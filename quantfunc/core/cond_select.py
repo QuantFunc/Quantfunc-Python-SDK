@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, runtime_checkable
 
 NATIVE_MB_ALGO_VERSION: int = 1
+NATIVE_AUDIO_ALGO_VERSION: int = 1
 
 DEFAULT_REFS_SPEEDUP_TAU_M: float = 5.0
 DEFAULT_REFS_SPEEDUP_TAU_R: float = 1.5
@@ -26,8 +27,17 @@ MAX_STEP_REF_MASK_TOKENS: int = 65536
 MAX_STEP_REFS: int = 16
 MAX_DENSE_TAIL_STEPS: int = 1024
 MAX_TARGET_DROP_RATIO: float = 0.99
+MAX_AUDIO_DROP_RATIO: float = 0.60
 MIN_KEEP_RATIO: float = 0.01
 MAX_WORKERS_LIMIT: int = 32
+
+DEFAULT_AUDIO_TAU_R: float = 0.65
+DEFAULT_AUDIO_MAX_DROP_RATIO: float = 0.35
+DEFAULT_AUDIO_SILENCE_DB_FLOOR: float = -55.0
+DEFAULT_AUDIO_SILENCE_DB_MARGIN: float = 35.0
+DEFAULT_AUDIO_BOUNDARY_PAD: int = 2
+DEFAULT_AUDIO_ANCHOR_STRIDE: int = 8
+DEFAULT_AUDIO_MIN_KEEP_FRAMES: int = 16
 
 VALID_PROVIDERS: tuple[str, ...] = ("native_mb", "custom_mask")
 VALID_MODES: tuple[str, ...] = ("threshold", "priority", "hybrid")
@@ -38,10 +48,26 @@ VALID_PLAN_PROVIDERS: tuple[str, ...] = ("native_mb", "custom_mask", "off")
 _FNV1A_64_OFFSET_BASIS: int = 0xCBF29CE484222325
 _FNV1A_64_PRIME: int = 0x100000001B3
 _UINT64_MASK: int = (1 << 64) - 1
+_AUDIO_PLAN_HASH_DOMAIN_TAG: int = 0xA0D10C0DEC5A1701
 
 _RESCALE_BASE_AREA: float = 480.0 * 640.0
 
 _SCHEDULE_ALLOWED_KEYS: frozenset[str] = frozenset({"mode", "dense_tail_steps", "step_table"})
+_AUDIO_CONFIG_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        "enabled",
+        "mode",
+        "tau_r",
+        "max_drop_ratio",
+        "target_drop_ratio",
+        "silence_db_floor",
+        "silence_db_margin",
+        "boundary_pad",
+        "anchor_stride",
+        "min_keep_frames",
+        "custom_masks",
+    }
+)
 _CONFIG_ALLOWED_KEYS: frozenset[str] = frozenset(
     {
         "enabled",
@@ -64,6 +90,7 @@ _CONFIG_ALLOWED_KEYS: frozenset[str] = frozenset(
         "skip_sad",
         "max_workers",
         "custom_masks",
+        "audio",
     }
 )
 
@@ -317,6 +344,7 @@ def project_contiguous_ranges(
 def compute_cond_plan_hash(
     *,
     entries: Sequence[CondKeepEntry] = (),
+    audio_entries: Sequence[AudioCondKeepEntry] = (),
     text_orig_len: int | None = None,
     text_keep_mask_b64: str | None = None,
     already_compacted: bool = False,
@@ -343,6 +371,13 @@ def compute_cond_plan_hash(
         if schedule.step_table is not None:
             h = _fnv1a_64_u64(h, len(schedule.step_table))
             h = _fnv1a_64_update(h, bytes(1 if f else 0 for f in schedule.step_table))
+    if audio_entries:
+        h = _fnv1a_64_u64(h, _AUDIO_PLAN_HASH_DOMAIN_TAG)
+        h = _fnv1a_64_u64(h, len(audio_entries))
+        for aent in audio_entries:
+            h = _fnv1a_64_u64(h, aent.cond_index)
+            h = _fnv1a_64_u64(h, aent.orig_frames)
+            h = _fnv1a_64_update(h, aent.audio_keep_mask_b64.encode("ascii"))
     return h
 
 
@@ -447,6 +482,131 @@ class ConditionSelectionSchedule:
 
 
 @dataclass(frozen=True)
+class AudioSelectConfig:
+    """Model-agnostic configuration for reference-audio token selection."""
+
+    enabled: bool = True
+    mode: Literal["threshold", "priority", "hybrid"] = "threshold"
+    tau_r: float = DEFAULT_AUDIO_TAU_R
+    max_drop_ratio: float = DEFAULT_AUDIO_MAX_DROP_RATIO
+    target_drop_ratio: float | None = None
+    silence_db_floor: float = DEFAULT_AUDIO_SILENCE_DB_FLOOR
+    silence_db_margin: float = DEFAULT_AUDIO_SILENCE_DB_MARGIN
+    boundary_pad: int = DEFAULT_AUDIO_BOUNDARY_PAD
+    anchor_stride: int = DEFAULT_AUDIO_ANCHOR_STRIDE
+    min_keep_frames: int = DEFAULT_AUDIO_MIN_KEEP_FRAMES
+    custom_masks: Any = None
+
+    def __post_init__(self) -> None:
+        _require_bool(self.enabled, "AudioSelectConfig.enabled")
+        if not isinstance(self.mode, str) or self.mode not in VALID_MODES:
+            raise ValueError(
+                f"AudioSelectConfig.mode must be one of {VALID_MODES}, got {self.mode!r}"
+            )
+        object.__setattr__(
+            self,
+            "tau_r",
+            _require_finite_float(self.tau_r, "AudioSelectConfig.tau_r", min_val=0.0),
+        )
+        object.__setattr__(
+            self,
+            "max_drop_ratio",
+            _require_finite_float(
+                self.max_drop_ratio,
+                "AudioSelectConfig.max_drop_ratio",
+                min_val=0.0,
+                max_val=MAX_AUDIO_DROP_RATIO,
+            ),
+        )
+        if self.target_drop_ratio is not None:
+            object.__setattr__(
+                self,
+                "target_drop_ratio",
+                _require_finite_float(
+                    self.target_drop_ratio,
+                    "AudioSelectConfig.target_drop_ratio",
+                    min_val=0.0,
+                    max_val=MAX_TARGET_DROP_RATIO,
+                ),
+            )
+        object.__setattr__(
+            self,
+            "silence_db_floor",
+            _require_finite_float(self.silence_db_floor, "AudioSelectConfig.silence_db_floor"),
+        )
+        object.__setattr__(
+            self,
+            "silence_db_margin",
+            _require_finite_float(
+                self.silence_db_margin,
+                "AudioSelectConfig.silence_db_margin",
+                min_val=1e-3,
+            ),
+        )
+        object.__setattr__(
+            self,
+            "boundary_pad",
+            _require_int(
+                self.boundary_pad,
+                "AudioSelectConfig.boundary_pad",
+                min_val=0,
+                max_val=MAX_COND_KEEP_TOKENS,
+            ),
+        )
+        object.__setattr__(
+            self,
+            "anchor_stride",
+            _require_int(
+                self.anchor_stride,
+                "AudioSelectConfig.anchor_stride",
+                min_val=1,
+                max_val=MAX_COND_KEEP_TOKENS,
+            ),
+        )
+        object.__setattr__(
+            self,
+            "min_keep_frames",
+            _require_int(
+                self.min_keep_frames,
+                "AudioSelectConfig.min_keep_frames",
+                min_val=1,
+                max_val=MAX_COND_KEEP_TOKENS,
+            ),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize audio selection configuration to a JSON-compatible dictionary."""
+        out: dict[str, Any] = {
+            "enabled": bool(self.enabled),
+            "mode": self.mode,
+            "tau_r": float(self.tau_r),
+            "max_drop_ratio": float(self.max_drop_ratio),
+            "silence_db_floor": float(self.silence_db_floor),
+            "silence_db_margin": float(self.silence_db_margin),
+            "boundary_pad": int(self.boundary_pad),
+            "anchor_stride": int(self.anchor_stride),
+            "min_keep_frames": int(self.min_keep_frames),
+        }
+        if self.target_drop_ratio is not None:
+            out["target_drop_ratio"] = float(self.target_drop_ratio)
+        if self.custom_masks is not None:
+            out["custom_masks"] = self.custom_masks
+        return out
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> AudioSelectConfig:
+        """Parse a strict mapping into ``AudioSelectConfig``."""
+        if not isinstance(data, Mapping):
+            raise ValueError(
+                f"AudioSelectConfig.from_dict requires a mapping, got {type(data).__name__}"
+            )
+        unknown = sorted(k for k in data if not isinstance(k, str) or k not in _AUDIO_CONFIG_ALLOWED_KEYS)
+        if unknown:
+            raise ValueError(f"Unknown AudioSelectConfig key(s): {unknown}")
+        return cls(**dict(data))
+
+
+@dataclass(frozen=True)
 class ConditionSelectConfig:
     """Model-agnostic configuration for static/scheduled condition token selection."""
 
@@ -470,6 +630,7 @@ class ConditionSelectConfig:
     skip_sad: float = 2.0
     max_workers: int = 2
     custom_masks: Any = None
+    audio: AudioSelectConfig | Mapping[str, Any] | None = None
 
     def __post_init__(self) -> None:
         _require_bool(self.enabled, "ConditionSelectConfig.enabled")
@@ -597,6 +758,18 @@ class ConditionSelectConfig:
             object.__setattr__(self, "schedule_mode", sched.mode)
             object.__setattr__(self, "dense_tail_steps", sched.dense_tail_steps)
 
+        if self.audio is not None:
+            if isinstance(self.audio, AudioSelectConfig):
+                aud_cfg = self.audio
+            elif isinstance(self.audio, Mapping):
+                aud_cfg = AudioSelectConfig.from_dict(self.audio)
+            else:
+                raise ValueError(
+                    f"ConditionSelectConfig.audio must be AudioSelectConfig, mapping, or None, "
+                    f"got {type(self.audio).__name__}"
+                )
+            object.__setattr__(self, "audio", aud_cfg)
+
     @property
     def effective_drop_ratio(self) -> float | None:
         """Resolved target drop ratio from ``target_drop_ratio`` or ``1.0 - keep_ratio``."""
@@ -636,6 +809,9 @@ class ConditionSelectConfig:
             out["keep_ratio"] = float(self.keep_ratio)
         if self.custom_masks is not None:
             out["custom_masks"] = self.custom_masks
+        if self.audio is not None:
+            assert isinstance(self.audio, AudioSelectConfig)
+            out["audio"] = self.audio.to_dict()
         return out
 
     @classmethod
@@ -719,6 +895,7 @@ def build_refs_speedup_config(
         keep_ratio=None,
         schedule=sched,
         select_vlm_vision=False,
+        audio=AudioSelectConfig(),
     )
 
 
@@ -807,6 +984,67 @@ class CondKeepEntry:
 
 
 @dataclass(frozen=True)
+class AudioCondKeepEntry:
+    """Keep mask and metadata for a single reference audio condition."""
+
+    cond_index: int
+    orig_frames: int
+    keep_mask: tuple[bool, ...] | Sequence[bool | int] | Any
+    audio_slot: int | None = None
+
+    def __post_init__(self) -> None:
+        cidx = _require_int(self.cond_index, "AudioCondKeepEntry.cond_index", min_val=0)
+        object.__setattr__(self, "cond_index", cidx)
+        frames = _require_int(
+            self.orig_frames,
+            "AudioCondKeepEntry.orig_frames",
+            min_val=1,
+            max_val=MAX_COND_KEEP_TOKENS,
+        )
+        object.__setattr__(self, "orig_frames", frames)
+        if self.audio_slot is not None:
+            aslot = _require_int(self.audio_slot, "AudioCondKeepEntry.audio_slot", min_val=0)
+            object.__setattr__(self, "audio_slot", aslot)
+
+        bits = tuple(_flatten_bool_mask(self.keep_mask, name="AudioCondKeepEntry.keep_mask"))
+        if len(bits) != frames:
+            raise ValueError(
+                f"AudioCondKeepEntry.keep_mask length ({len(bits)}) does not match orig_frames ({frames})"
+            )
+        if not any(bits):
+            raise ValueError("AudioCondKeepEntry.keep_mask must retain at least 1 frame")
+        object.__setattr__(self, "keep_mask", bits)
+
+    @property
+    def orig_tokens(self) -> int:
+        return self.orig_frames
+
+    @property
+    def kept_frames(self) -> int:
+        return sum(1 for flag in self.keep_mask if flag)
+
+    @property
+    def kept_tokens(self) -> int:
+        return self.kept_frames
+
+    @property
+    def keep_ratio(self) -> float:
+        return float(self.kept_frames) / float(self.orig_frames)
+
+    @property
+    def kept_indices(self) -> tuple[int, ...]:
+        return tuple(idx for idx, flag in enumerate(self.keep_mask) if flag)
+
+    @property
+    def audio_keep_mask_b64(self) -> str:
+        return pack_keep_mask_b64(self.keep_mask, max_tokens=MAX_COND_KEEP_TOKENS)
+
+    @property
+    def keep_mask_b64(self) -> str:
+        return self.audio_keep_mask_b64
+
+
+@dataclass(frozen=True)
 class ConditionKeepPlan:
     """Complete request-level condition keep plan ready for wire serialization."""
 
@@ -819,6 +1057,7 @@ class ConditionKeepPlan:
     schedule: ConditionSelectionSchedule = field(default_factory=ConditionSelectionSchedule)
     step_schedule: str = "static"
     dense_tail_steps: int = 0
+    audio_entries: tuple[AudioCondKeepEntry, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.provider, str) or self.provider not in VALID_PLAN_PROVIDERS:
@@ -844,6 +1083,28 @@ class ConditionKeepPlan:
                     raise ValueError(f"Duplicate vis_slot {ent.vis_slot} in ConditionKeepPlan.entries")
                 seen_vis_slot.add(ent.vis_slot)
         object.__setattr__(self, "entries", norm_entries)
+
+        if isinstance(self.audio_entries, list | tuple):
+            norm_audio_entries = tuple(self.audio_entries)
+        else:
+            raise ValueError("ConditionKeepPlan.audio_entries must be a sequence of AudioCondKeepEntry")
+        seen_audio_idx: set[int] = set()
+        seen_audio_slot: set[int] = set()
+        for aent in norm_audio_entries:
+            if not isinstance(aent, AudioCondKeepEntry):
+                raise ValueError(f"Expected AudioCondKeepEntry, got {type(aent).__name__}")
+            if aent.cond_index in seen_audio_idx:
+                raise ValueError(
+                    f"Duplicate cond_index {aent.cond_index} in ConditionKeepPlan.audio_entries"
+                )
+            seen_audio_idx.add(aent.cond_index)
+            if aent.audio_slot is not None:
+                if aent.audio_slot in seen_audio_slot:
+                    raise ValueError(
+                        f"Duplicate audio_slot {aent.audio_slot} in ConditionKeepPlan.audio_entries"
+                    )
+                seen_audio_slot.add(aent.audio_slot)
+        object.__setattr__(self, "audio_entries", norm_audio_entries)
 
         # Reconcile schedule vs flat step_schedule / dense_tail_steps
         if isinstance(self.schedule, Mapping):
@@ -952,12 +1213,26 @@ class ConditionKeepPlan:
         return 1.0 if total == 0 else float(self.kept_cond_tokens) / float(total)
 
     @property
+    def total_audio_frames(self) -> int:
+        return sum(e.orig_frames for e in self.audio_entries)
+
+    @property
+    def kept_audio_frames(self) -> int:
+        return sum(e.kept_frames for e in self.audio_entries)
+
+    @property
+    def effective_audio_keep_ratio(self) -> float:
+        total = self.total_audio_frames
+        return 1.0 if total == 0 else float(self.kept_audio_frames) / float(total)
+
+    @property
     def cond_plan_hash(self) -> int:
         text_b64: str | None = None
         if self.text_orig_len is not None and self.text_keep_mask is not None:
             text_b64 = pack_keep_mask_b64(self.text_keep_mask, max_tokens=MAX_TEXT_KEEP_TOKENS)
         return compute_cond_plan_hash(
             entries=self.entries,
+            audio_entries=self.audio_entries,
             text_orig_len=self.text_orig_len,
             text_keep_mask_b64=text_b64,
             already_compacted=self.already_compacted,
@@ -993,8 +1268,9 @@ class ConditionKeepPlan:
         return slots
 
     def apply_to_av_conds(self, av_conds: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-        """Return a shallow copy of ``av_conds`` with ``keep_mask_b64`` attached to matching visual entries."""
+        """Return a shallow copy of ``av_conds`` with visual/audio keep masks attached to matching entries."""
         by_idx = {e.cond_index: e for e in self.entries}
+        audio_by_idx = {e.cond_index: e for e in self.audio_entries}
         out = [dict(rec) for rec in av_conds]
         for idx, ent in by_idx.items():
             if idx >= len(out):
@@ -1006,6 +1282,16 @@ class ConditionKeepPlan:
                     f"ConditionKeepPlan cannot attach keep_mask_b64 to audio entry at index {idx}"
                 )
             out[idx]["keep_mask_b64"] = ent.keep_mask_b64
+        for idx, aent in audio_by_idx.items():
+            if idx >= len(out):
+                raise ValueError(
+                    f"ConditionKeepPlan audio cond_index={idx} out of bounds for av_conds length {len(out)}"
+                )
+            if out[idx].get("kind") not in ("audio", "video_audio"):
+                raise ValueError(
+                    f"ConditionKeepPlan cannot attach audio_keep_mask_b64 to {out[idx].get('kind')!r} entry at index {idx}"
+                )
+            out[idx]["audio_keep_mask_b64"] = aent.audio_keep_mask_b64
         return out
 
     def to_wire_dict(
@@ -1026,8 +1312,13 @@ class ConditionKeepPlan:
         elif style == "step_refs":
             if av_conds is not None:
                 out["av_conds"] = self.apply_to_av_conds(av_conds)
-            elif self.entries:
-                out["step_ref_keep_masks"] = self.step_ref_keep_masks_wire(num_refs=num_refs)
+            else:
+                if self.audio_entries:
+                    raise ValueError(
+                        "ConditionKeepPlan with audio_entries requires style='av_conds' or an 'av_conds' sequence"
+                    )
+                if self.entries:
+                    out["step_ref_keep_masks"] = self.step_ref_keep_masks_wire(num_refs=num_refs)
         else:
             raise ValueError(f"Unsupported wire style {style!r}; expected 'step_refs' or 'av_conds'")
 
@@ -1035,7 +1326,7 @@ class ConditionKeepPlan:
         if tkp is not None:
             out["text_keep_plan"] = tkp
 
-        has_active_selection = bool(self.entries) or (tkp is not None)
+        has_active_selection = bool(self.entries) or bool(self.audio_entries) or (tkp is not None)
         if has_active_selection or self.schedule.mode != "static" or self.schedule.dense_tail_steps > 0:
             out["cond_select_schedule"] = self.schedule.to_wire_dict()
         return out
@@ -1068,8 +1359,16 @@ class ConditionMaskProvider(Protocol):
 
 __all__ = [
     "NATIVE_MB_ALGO_VERSION",
+    "NATIVE_AUDIO_ALGO_VERSION",
     "DEFAULT_REFS_SPEEDUP_TAU_M",
     "DEFAULT_REFS_SPEEDUP_TAU_R",
+    "DEFAULT_AUDIO_TAU_R",
+    "DEFAULT_AUDIO_MAX_DROP_RATIO",
+    "DEFAULT_AUDIO_SILENCE_DB_FLOOR",
+    "DEFAULT_AUDIO_SILENCE_DB_MARGIN",
+    "DEFAULT_AUDIO_BOUNDARY_PAD",
+    "DEFAULT_AUDIO_ANCHOR_STRIDE",
+    "DEFAULT_AUDIO_MIN_KEEP_FRAMES",
     "TERMINAL_SIGMA_EPS",
     "MAX_COND_KEEP_TOKENS",
     "MAX_TEXT_KEEP_TOKENS",
@@ -1077,6 +1376,7 @@ __all__ = [
     "MAX_STEP_REFS",
     "MAX_DENSE_TAIL_STEPS",
     "MAX_TARGET_DROP_RATIO",
+    "MAX_AUDIO_DROP_RATIO",
     "MIN_KEEP_RATIO",
     "VALID_PROVIDERS",
     "VALID_MODES",
@@ -1091,8 +1391,10 @@ __all__ = [
     "resolve_refs_speedup_schedule",
     "build_refs_speedup_config",
     "ConditionSelectionSchedule",
+    "AudioSelectConfig",
     "ConditionSelectConfig",
     "CondKeepEntry",
+    "AudioCondKeepEntry",
     "ConditionKeepPlan",
     "ConditionMaskProvider",
 ]

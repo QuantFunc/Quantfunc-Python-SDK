@@ -34,6 +34,7 @@ from quantfunc.accelerate.serving import (
 )
 from quantfunc.core.lora import LoRAEntry, normalize_lora_entries
 from quantfunc.core.overrides import UNSET, RuntimeOverrides
+from quantfunc.enhance import FaceRefineConfig, RegionRefineConfig, RegionTrackBundle
 from quantfunc.native.errors import EngineBusyError, UnsupportedError
 from quantfunc.sampling.runner import MultiStageRunner, StageSpec
 
@@ -292,12 +293,28 @@ class ServingPipeline:
         busy_timeout: float | None | Any = UNSET,
         sticky_loras: bool | None = None,
         clear_conditions_on_exit: bool = True,
+        face_refine: FaceRefineConfig | RegionRefineConfig | None = None,
+        region_track: RegionTrackBundle | Mapping[str, Any] | None = None,
+        ref_images: Any = None,
         **pipe_kwargs: Any,
     ) -> Any:
         """Execute one serialized single-stage or multi-stage request on the warm pipeline."""
         # 1. Fast pure-CPU validation strictly before acquiring execution lock
         if self._closed:
             raise RuntimeError("ServingPipeline is closed")
+
+        active_refine = False
+        active_refine_cfg: RegionRefineConfig | None = None
+        if face_refine is not None:
+            from quantfunc.pipelines._common import validate_face_refine_args  # noqa: PLC0415
+
+            _, active_refine_cfg = validate_face_refine_args(
+                face_refine,
+                region_track,
+                output_type=pipe_kwargs.get("output_type"),
+                label="ServingPipeline",
+            )
+            active_refine = active_refine_cfg is not None
 
         eff_timeout = (
             self._busy_timeout if busy_timeout is UNSET else _validate_busy_timeout(busy_timeout)
@@ -357,14 +374,74 @@ class ServingPipeline:
                     av_conditions=av_conditions,
                     clear_conditions_on_exit=bool(clear_conditions_on_exit),
                 ):
+                    active_refine_handled_in_pipe = False
                     if runner is None:
-                        result = self._pipe(**call_kwargs)
+                        pipe_kw = dict(call_kwargs)
+                        if ref_images is not None or active_refine:
+                            from quantfunc.pipelines._common import _callable_accepts_named_kwarg  # noqa: PLC0415
+
+                            accepts_ref_images = _callable_accepts_named_kwarg(self._pipe, "ref_images")
+                            if ref_images is not None and accepts_ref_images:
+                                pipe_kw["ref_images"] = ref_images
+                            if (
+                                active_refine
+                                and _callable_accepts_named_kwarg(self._pipe, "face_refine")
+                                and (ref_images is None or accepts_ref_images)
+                            ):
+                                pipe_kw["face_refine"] = face_refine
+                                if _callable_accepts_named_kwarg(self._pipe, "region_track"):
+                                    pipe_kw["region_track"] = region_track
+                                active_refine_handled_in_pipe = True
+                        result = self._pipe(**pipe_kw)
                     else:
                         result = runner.run(
                             self._pipe,
                             return_all_stages=bool(return_all_stages),
                             **call_kwargs,
                         )
+                    if active_refine and not active_refine_handled_in_pipe:
+                        from quantfunc.pipelines._common import (  # noqa: PLC0415
+                            _REFINE_CONTEXT_KEYS,
+                            apply_optional_face_refine,
+                        )
+
+                        refine_ctx_kw = {
+                            k: call_kwargs[k] for k in _REFINE_CONTEXT_KEYS if k in call_kwargs and k != "ref_images"
+                        }
+                        if av_conditions is not UNSET and av_conditions is not None:
+                            refine_ctx_kw.setdefault("av_conditions", av_conditions)
+                        if active_refine_cfg is not None:
+                            if float(active_refine_cfg.cfg) > 1.0:
+                                refine_ctx_kw.setdefault("do_cfg", True)
+                            if active_refine_cfg.steps <= 0 or active_refine_cfg.denoise <= 0.0:
+                                refine_ctx_kw.setdefault("_skip_prompt_encode", True)
+
+                        def _apply_on_out(out_obj: Any) -> Any:
+                            apply_fn = getattr(self._pipe, "apply_face_refine", None)
+                            if callable(apply_fn):
+                                return apply_fn(
+                                    out_obj,
+                                    face_refine=face_refine,
+                                    region_track=region_track,
+                                    ref_images=ref_images,
+                                    lib=getattr(self._pipe, "_enhance_lib", None),
+                                    **refine_ctx_kw,
+                                )
+                            build_fn = getattr(self._pipe, "_build_refine_backend", None)
+                            return apply_optional_face_refine(
+                                out_obj,
+                                face_refine=face_refine,
+                                region_track=region_track,
+                                ref_images=ref_images,
+                                backend_factory=(lambda: build_fn(**refine_ctx_kw)) if callable(build_fn) else None,
+                                lib=getattr(self._pipe, "_enhance_lib", None),
+                                label="ServingPipeline",
+                            )
+
+                        if return_all_stages and isinstance(result, list) and result and hasattr(result[-1], "output"):
+                            result[-1].output = _apply_on_out(result[-1].output)
+                        else:
+                            result = _apply_on_out(result)
                     self._refresh_cached_vram_locked()
                     return result
             except BaseException:
@@ -391,6 +468,9 @@ class ServingPipeline:
         busy_timeout: float | None | Any = UNSET,
         sticky_loras: bool | None = None,
         clear_conditions_on_exit: bool = True,
+        face_refine: FaceRefineConfig | RegionRefineConfig | None = None,
+        region_track: RegionTrackBundle | Mapping[str, Any] | None = None,
+        ref_images: Any = None,
         **pipe_kwargs: Any,
     ) -> Any:
         """Async counterpart to ``generate()``, offloaded to a worker thread."""
@@ -407,6 +487,9 @@ class ServingPipeline:
             busy_timeout=busy_timeout,
             sticky_loras=sticky_loras,
             clear_conditions_on_exit=clear_conditions_on_exit,
+            face_refine=face_refine,
+            region_track=region_track,
+            ref_images=ref_images,
             **pipe_kwargs,
         )
 

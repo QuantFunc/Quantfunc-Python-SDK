@@ -1,0 +1,2159 @@
+"""Universal Fast VAE (`QuantFuncVAE`) and `load_vae` factory backed by the QuantFunc PC Engine.
+
+Provides a Diffusers-compatible interface for 2D and 3D Conv-ResNet VAEs
+(AutoencoderKL 2D and Wan Causal 3D families, dense FP16/BF16/FP32 and
+`int8_tensorwise` checkpoints) and transparently delegates MiniMax-H3 VAE
+checkpoints to ``QuantFuncMiniMaxH3VideoVAE``.
+
+Normalization boundary contract (zero double-scaling):
+- VAE-internal operators whose weights live inside the VAE checkpoint (such as
+  batch-norm statistics, 2x2 patchify/unpatchify, and opaque alpha channel
+  padding) are executed natively by the engine.
+- External sampler latent scaling (``scaling_factor`` / ``shift_factor`` /
+  ``latents_mean`` / ``latents_std``) is exposed via ``.config`` and explicit
+  ``scale_latents`` / ``unscale_latents`` helpers; ``decode`` and ``encode``
+  operate directly on the VAE's native latent domain without implicit rescaling.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import logging
+import math
+import operator
+import os
+import re
+import sys
+import threading
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import torch
+
+from quantfunc.core.checkpoint import (
+    _open_regular_safetensors,
+    _read_header_from_fh,
+    resolve_checkpoint,
+)
+from quantfunc.core.config import MAX_VRAM_BUDGET_MB, validate_runtime_memory_options
+from quantfunc.core.quant_ops import MAX_CHECKPOINT_HEADER_BYTES, MAX_COMFY_QUANT_BYTES
+from quantfunc.models.base import _BaseConfigMixin, _BaseModelMixin, _parse_to_args
+from quantfunc.models.minimax_h3_vae import (
+    AutoencoderKLOutput,
+    DecoderOutput,
+    DiagonalGaussianDistribution,
+    QuantFuncMiniMaxH3VideoVAE,
+)
+from quantfunc.native import loader as _native_loader
+from quantfunc.native.capi import (
+    QF_DTYPE_BF16,
+    QF_DTYPE_FP16,
+    QF_DTYPE_FP32,
+    QF_DTYPE_UINT8,
+    QF_UINT64_MAX,
+    QF_VAE_COLOR_RAW,
+    QF_VAE_COLOR_RGB_01,
+    QF_VAE_COLOR_RGB_NEG1_1,
+    QF_VAE_COLOR_RGB_U8,
+    QF_VAE_ENC_FLAG_APPLY_LATENT_NORM,
+    QF_VAE_ENC_FLAG_OUTPUT_IS_HOST,
+    QF_VAE_ENC_FLAG_PIXELS_IS_HOST,
+    QF_VAE_ENC_FLAG_RETURN_MOMENTS,
+    QF_VAE_ENC_FLAGS_KNOWN_MASK,
+    QF_VAE_FLAG_LATENT_IS_HOST,
+    QF_VAE_FLAG_OUTPUT_IS_HOST,
+    QF_VAE_LAYOUT_BCTHW,
+    QF_VAE_TEMPORAL_AUTO,
+    ColdNeed,
+    QFVaeEncodeParams,
+)
+from quantfunc.native.errors import UnsupportedError
+from quantfunc.native.handle import (
+    LazyNativeVaeHandle,
+    NativeVaeHandle,
+)
+from quantfunc.native.installer import has_ready_so
+from quantfunc.native.loader import (
+    _bind_optional_vae_encode as bind_optional_vae_encode,
+)
+from quantfunc.native.loader import (
+    device_supports_native_bf16,
+    has_native_vae_api,
+    has_native_vae_encode_api,
+    load_lib,
+    resolve_effective_engine_version,
+)
+
+_logger = logging.getLogger(__name__)
+_DEFAULT_LOAD_LIB = load_lib
+
+MIN_ENGINE_VERSION_FAST_VAE: tuple[int, int, int] = (0, 0, 27)
+_CUDA_STREAM_LEGACY: int = 1
+_MAX_DECODE_BATCH_ITEMS: int = 64
+_DEFAULT_SPATIAL_OVERLAP_LATENT: int = 2
+_DEFAULT_FLUX2_BN_EPS: float = 1e-4
+
+# Canonical Wan 2.1 / Qwen-Image 16-ch and Wan 2.2 TI2V 48-ch Diffusers AutoencoderKLWan stats.
+_WAN21_LATENTS_MEAN: tuple[float, ...] = (
+    -0.7571, -0.7089, -0.9113, 0.1075, -0.1745, 0.9653, -0.1517, 1.5508,
+    0.4134, -0.0715, 0.5517, -0.3632, -0.1922, -0.9497, 0.2503, -0.2921,
+)
+_WAN21_LATENTS_STD: tuple[float, ...] = (
+    2.8184, 1.4541, 2.3275, 2.6558, 1.2196, 1.7708, 2.6052, 2.0743,
+    3.2687, 2.1526, 2.8652, 1.5579, 1.6382, 1.1253, 2.8251, 1.9160,
+)
+_WAN22_LATENTS_MEAN: tuple[float, ...] = (
+    -0.2289, -0.0052, -0.1323, -0.2339, -0.2799, 0.0174, 0.1838, 0.1557,
+    -0.1382, 0.0542, 0.2813, 0.0891, 0.1570, -0.0098, 0.0375, -0.1825,
+    -0.2246, -0.1207, -0.0698, 0.5109, 0.2665, -0.2108, -0.2158, 0.2502,
+    -0.2055, -0.0322, 0.1109, 0.1567, -0.0729, 0.0899, -0.2799, -0.1230,
+    -0.0313, -0.1649, 0.0117, 0.0723, -0.2839, -0.2083, -0.0520, 0.3748,
+    0.0152, 0.1957, 0.1433, -0.2944, 0.3573, -0.0548, -0.1681, -0.0667,
+)
+_WAN22_LATENTS_STD: tuple[float, ...] = (
+    0.4765, 1.0364, 0.4514, 1.1677, 0.5313, 0.4990, 0.4818, 0.5013,
+    0.8158, 1.0344, 0.5894, 1.0901, 0.6885, 0.6165, 0.8454, 0.4978,
+    0.5759, 0.3523, 0.7135, 0.6804, 0.5833, 1.4146, 0.8986, 0.5659,
+    0.7069, 0.5338, 0.4889, 0.4917, 0.4069, 0.4999, 0.6866, 0.4093,
+    0.5709, 0.6065, 0.6415, 0.4944, 0.5726, 1.2042, 0.5458, 1.6887,
+    0.3971, 1.0600, 0.3943, 0.5537, 0.5444, 0.4089, 0.7468, 0.7744,
+)
+
+NativeFastVaeHandle = NativeVaeHandle
+LazyNativeFastVaeHandle = LazyNativeVaeHandle
+
+_VALID_BACKENDS: frozenset[str] = frozenset({"auto", "native", "python"})
+_ENV_VAE_BACKEND: str = "QF_VAE_BACKEND"
+_DENSE_ST_DTYPES: frozenset[str] = frozenset({"F16", "BF16", "F32"})
+_FP8_ST_DTYPES: frozenset[str] = frozenset({"F8_E4M3", "F8_E5M2"})
+_SUPPORTED_CONV_QUANT_FORMAT: str = "int8_tensorwise"
+_ST_DTYPE_BYTES: Mapping[str, int] = {
+    "BOOL": 1,
+    "U8": 1,
+    "I8": 1,
+    "F8_E4M3": 1,
+    "F8_E5M2": 1,
+    "I16": 2,
+    "U16": 2,
+    "F16": 2,
+    "BF16": 2,
+    "I32": 4,
+    "U32": 4,
+    "F32": 4,
+    "I64": 8,
+    "U64": 8,
+    "F64": 8,
+}
+
+_TORCH_TO_QF_DTYPE: Mapping[torch.dtype, int] = {
+    torch.float32: QF_DTYPE_FP32,
+    torch.float16: QF_DTYPE_FP16,
+    torch.bfloat16: QF_DTYPE_BF16,
+    torch.uint8: QF_DTYPE_UINT8,
+}
+
+_H3_ANCHOR_KEYS: tuple[str, ...] = (
+    "decoder.blocks.0.attn.to_qkv.weight",
+    "blocks.0.attn.to_qkv.weight",
+    "decoder.transformer_blocks.0.attn.to_qkv.weight",
+    "transformer_blocks.0.attn.to_qkv.weight",
+)
+
+_DIFFUSERS_UP_BLOCK_RE = re.compile(r"^decoder\.up_blocks\.(\d+)\.")
+_DIFFUSERS_UPSAMPLER_RE = re.compile(r"^decoder\.up_blocks\.(\d+)\.upsamplers\.0\.conv\.weight$")
+_COMFY_UP_BLOCK_RE = re.compile(r"^decoder\.up\.(\d+)\.")
+_COMFY_UPSAMPLER_RE = re.compile(r"^decoder\.up\.(\d+)\.upsample\.conv\.weight$")
+_WAN_DIFFUSERS_SPATIAL_UP_RE = re.compile(r"^decoder\.up_blocks\.(\d+)\.upsamplers\.0\.resample\.1\.weight$")
+_WAN_DIFFUSERS_TIME_UP_RE = re.compile(r"^decoder\.up_blocks\.(\d+)\.upsamplers\.0\.time_conv\.weight$")
+_WAN_FLAT_SPATIAL_UP_RE = re.compile(r"^decoder\.upsamples\.(\d+)\.resample\.1\.weight$")
+_WAN_FLAT_TIME_UP_RE = re.compile(r"^decoder\.upsamples\.(\d+)\.time_conv\.weight$")
+_WAN_NESTED_STAGE_RE = re.compile(r"^decoder\.upsamples\.(\d+)\.upsamples\.(\d+)\.")
+_WAN_NESTED_SPATIAL_UP_RE = re.compile(r"^decoder\.upsamples\.(\d+)\.upsamples\.(\d+)\.resample\.1\.weight$")
+_WAN_NESTED_TIME_UP_RE = re.compile(r"^decoder\.upsamples\.(\d+)\.upsamples\.(\d+)\.time_conv\.weight$")
+
+_GLOBAL_PROVENANCE_HOOKS_LOCK = threading.RLock()
+_GLOBAL_PROVENANCE_HOOKS: list[Callable[..., Any]] = []
+_PROVENANCE_TLS = threading.local()
+
+
+def assert_engine_supports_fast_vae(lib: Any, *, feature: str = "QuantFuncVAE") -> None:
+    """Fail closed with UnsupportedError when engine version is missing, legacy, or < 0.0.27."""
+    min_str = ".".join(str(x) for x in MIN_ENGINE_VERSION_FAST_VAE)
+    ver = resolve_effective_engine_version(lib)
+    if ver is None:
+        raise UnsupportedError(
+            f"{feature} requires QuantFunc PC Engine >= {min_str}, "
+            "but the loaded engine version could not be determined."
+        )
+    if ver == (0, 0, 0):
+        raise UnsupportedError(
+            f"{feature} requires QuantFunc PC Engine >= {min_str} (legacy build detected)."
+        )
+    if ver < MIN_ENGINE_VERSION_FAST_VAE:
+        ver_str = ".".join(str(x) for x in ver)
+        raise UnsupportedError(
+            f"{feature} requires QuantFunc PC Engine >= {min_str} (loaded {ver_str}); "
+            f"please upgrade QuantFunc PC Engine to >= {min_str}."
+        )
+
+
+# ── Validation & dtype helpers ───────────────────────────────────────────────
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant {token!r} in VAE metadata")
+
+
+def _strict_json_loads(raw_text: str, *, context: str) -> Any:
+    try:
+        return json.loads(raw_text, parse_constant=_reject_json_constant)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"QuantFuncVAE: invalid {context}: {exc}") from exc
+
+
+def _validate_uint64_bytes(bytes_requested: Any) -> int:
+    if isinstance(bytes_requested, bool):
+        raise ValueError("unload_vram bytes_requested must be an integer, not bool")
+    req = operator.index(bytes_requested)
+    if not 0 <= req <= QF_UINT64_MAX:
+        raise ValueError(f"unload_vram bytes_requested must fit uint64, got {bytes_requested!r}")
+    return req
+
+
+def _resolve_vae_backend(backend: str | None) -> str:
+    if backend is None or (isinstance(backend, str) and backend.strip().lower() == "auto"):
+        raw = os.environ.get(_ENV_VAE_BACKEND, "auto").strip().lower()
+        mode = raw or "auto"
+    elif isinstance(backend, str):
+        mode = backend.strip().lower()
+    else:
+        raise ValueError(f"QuantFuncVAE: backend must be a string, got {backend!r}")
+    if mode not in _VALID_BACKENDS:
+        raise ValueError(
+            f"QuantFuncVAE: backend must be one of {sorted(_VALID_BACKENDS)}, got {backend!r}"
+        )
+    return mode
+
+
+def _resolve_vram_budget_mb(vram_budget_bytes: int | None, vram_budget_mb: int) -> int:
+    if vram_budget_bytes is not None:
+        if isinstance(vram_budget_bytes, bool) or not isinstance(vram_budget_bytes, int) or vram_budget_bytes <= 0:
+            raise ValueError(f"vram_budget_bytes must be a positive int, got {vram_budget_bytes!r}")
+        if vram_budget_mb > 0:
+            raise ValueError("Cannot specify both vram_budget_bytes and nonzero vram_budget_mb")
+        eff_mb = max(1, int(vram_budget_bytes) >> 20)
+        if eff_mb > MAX_VRAM_BUDGET_MB:
+            raise ValueError(f"vram_budget_bytes exceeds MAX_VRAM_BUDGET_MB ({MAX_VRAM_BUDGET_MB})")
+        return eff_mb
+    return int(vram_budget_mb)
+
+
+def resolve_fast_vae_compute_dtype(
+    dtype: torch.dtype | str | None,
+    device: torch.device | str,
+    *,
+    lib: Any | None = None,
+    checkpoint_dtype: str | None = None,
+) -> torch.dtype:
+    """Resolve target torch.dtype with hardware BF16 guard on pre-Ampere GPUs."""
+    dev = torch.device(device)
+    if dtype is None or (isinstance(dtype, str) and dtype.strip().lower() == "auto"):
+        if dev.type != "cuda":
+            return torch.float32
+        if not device_supports_native_bf16(dev, lib=lib):
+            return torch.float16
+        return torch.float16 if checkpoint_dtype == "F16" else torch.bfloat16
+
+    if isinstance(dtype, str):
+        key = dtype.strip().lower()
+        mapping = {
+            "fp16": torch.float16,
+            "float16": torch.float16,
+            "bf16": torch.bfloat16,
+            "bfloat16": torch.bfloat16,
+            "fp32": torch.float32,
+            "float32": torch.float32,
+        }
+        if key not in mapping:
+            raise ValueError(
+                f"QuantFuncVAE: unsupported dtype {dtype!r}; expected 'auto', 'bf16', 'fp16', or 'fp32'"
+            )
+        resolved = mapping[key]
+    elif isinstance(dtype, torch.dtype):
+        if dtype not in (torch.float16, torch.bfloat16, torch.float32):
+            raise ValueError(f"QuantFuncVAE: unsupported torch.dtype {dtype!r}")
+        resolved = dtype
+    else:
+        raise ValueError(f"QuantFuncVAE: invalid dtype {dtype!r}")
+
+    if dev.type == "cpu" and resolved == torch.float16:
+        raise ValueError("QuantFuncVAE: float16 is not supported on CPU; select 'auto', 'bf16', or 'fp32'")
+    if dev.type == "cuda" and resolved == torch.bfloat16 and not device_supports_native_bf16(dev, lib=lib):
+        _logger.warning(
+            "QuantFuncVAE: target GPU lacks native BF16 tensor support; falling back to float16."
+        )
+        return torch.float16
+    return resolved
+
+
+def _is_physical_cuda_device(dev: torch.device) -> bool:
+    if dev.type != "cuda" or not torch.cuda.is_available():
+        return False
+    idx = 0 if dev.index is None else int(dev.index)
+    return 0 <= idx < torch.cuda.device_count()
+
+
+def _resolve_producer_stream(t: torch.Tensor) -> int:
+    if not t.is_cuda or not torch.cuda.is_available():
+        return 0
+    try:
+        cs = torch.cuda.current_stream(t.device)
+        raw = int(getattr(cs, "cuda_stream", 0) or 0)
+        return raw if raw != 0 else _CUDA_STREAM_LEGACY
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _require_qf_dtype(dt: torch.dtype, *, role: str, allow_uint8: bool = False) -> int:
+    code = _TORCH_TO_QF_DTYPE.get(dt)
+    if code is None or (dt == torch.uint8 and not allow_uint8):
+        raise ValueError(f"QuantFuncVAE: unsupported {role} dtype {dt!r}")
+    return int(code)
+
+
+# ── Checkpoint detection & trust-boundary validation ─────────────────────────
+
+
+@dataclass(frozen=True)
+class FastVAECheckpointInfo:
+    """Validated structural and quantization summary probed from a VAE safetensors header."""
+
+    path: Path
+    family: str  # "h3" | "autoencoder_kl_2d" | "wan_causal_3d"
+    arch: str  # C-API vae_arch
+    key_style: str  # "h3" | "comfy" | "diffusers" | "wan21" | "wan22" | "diffusers_wan"
+    latent_channels: int
+    in_channels: int
+    out_channels: int
+    spatial_compression_ratio: int
+    temporal_compression_ratio: int
+    latent_dim: int
+    is_video: bool
+    truncates_unaligned_video_frames: bool
+    pad_channel_value: float | None
+    has_encoder: bool
+    has_bn: bool
+    has_quant_conv: bool
+    has_post_quant_conv: bool
+    patch_size: int
+    temporal_kernel: int
+    quant: str  # "dense" | "int8_tensorwise"
+    checkpoint_dtype: str
+
+
+def _parse_validated_safetensors_header(
+    path: str | os.PathLike[str],
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any], Any, int]:
+    """Open regular safetensors once (TOCTOU-safe) and return validated tensors, metadata, fh, data_base."""
+    p = os.fspath(path)
+    if not p:
+        raise ValueError("QuantFuncVAE: checkpoint path must be non-empty")
+    if os.path.islink(p) and not os.path.exists(p):
+        raise ValueError(f"QuantFuncVAE: checkpoint path is a broken symlink: {p!r}")
+    fh, file_size = _open_regular_safetensors(p)
+    try:
+        raw_hdr, data_base, data_size = _read_header_from_fh(
+            fh, file_size, p, max_header_bytes=MAX_CHECKPOINT_HEADER_BYTES
+        )
+        try:
+            hdr_text = raw_hdr.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"QuantFuncVAE: safetensors header is not valid UTF-8: {exc}") from exc
+        header_obj = _strict_json_loads(hdr_text, context="safetensors header")
+        if not isinstance(header_obj, dict):
+            raise ValueError("QuantFuncVAE: safetensors header must be a JSON object")
+        raw_meta = header_obj.pop("__metadata__", None)
+        if raw_meta is None:
+            metadata: dict[str, Any] = {}
+        elif isinstance(raw_meta, dict):
+            metadata = raw_meta
+        else:
+            raise ValueError("QuantFuncVAE: safetensors __metadata__ must be a JSON object")
+
+        tensors: dict[str, dict[str, Any]] = {}
+        for name, info in header_obj.items():
+            if not isinstance(name, str) or not isinstance(info, dict):
+                raise ValueError(f"QuantFuncVAE: malformed safetensors entry {name!r}")
+            dt_name = info.get("dtype")
+            shape = info.get("shape")
+            offsets = info.get("data_offsets")
+            if not isinstance(dt_name, str) or not dt_name:
+                raise ValueError(f"QuantFuncVAE: missing dtype for tensor {name!r}")
+            if not isinstance(shape, list) or not all(type(d) is int and d >= 0 for d in shape):
+                raise ValueError(f"QuantFuncVAE: invalid shape for tensor {name!r}: {shape!r}")
+            if (
+                not isinstance(offsets, list)
+                or len(offsets) != 2
+                or not all(type(o) is int and o >= 0 for o in offsets)
+            ):
+                raise ValueError(f"QuantFuncVAE: invalid data_offsets for tensor {name!r}: {offsets!r}")
+            off0, off1 = offsets
+            if off0 > off1 or off1 > data_size:
+                raise ValueError(
+                    f"QuantFuncVAE: data_offsets {offsets!r} out of bounds for tensor {name!r}"
+                )
+            bpe = _ST_DTYPE_BYTES.get(dt_name)
+            if bpe is not None:
+                expected_bytes = math.prod(shape) * bpe
+                if (off1 - off0) != expected_bytes:
+                    raise ValueError(
+                        f"QuantFuncVAE: byte span {off1 - off0} != expected {expected_bytes} for {name!r}"
+                    )
+            tensors[name] = {
+                "dtype": dt_name,
+                "shape": tuple(shape),
+                "data_offsets": (off0, off1),
+            }
+        return tensors, metadata, fh, data_base
+    except BaseException:
+        fh.close()
+        raise
+
+
+def _validate_conv_quant_metadata(
+    fh: Any,
+    data_base: int,
+    tensors: Mapping[str, Mapping[str, Any]],
+    metadata: Mapping[str, Any],
+) -> str:
+    quant_layers = 0
+
+    if "_quantization_metadata" in metadata:
+        raw_qm = metadata["_quantization_metadata"]
+        if not isinstance(raw_qm, str):
+            raise ValueError("QuantFuncVAE: _quantization_metadata must be a JSON string")
+        qmeta = _strict_json_loads(raw_qm, context="_quantization_metadata")
+        if not isinstance(qmeta, dict):
+            raise ValueError("QuantFuncVAE: _quantization_metadata must be a JSON object")
+        layers = qmeta.get("layers", {})
+        if not isinstance(layers, dict):
+            raise ValueError("QuantFuncVAE: _quantization_metadata.layers must be a JSON object")
+        for layer_name, desc in layers.items():
+            if not isinstance(desc, dict):
+                raise ValueError(f"QuantFuncVAE: invalid quantization entry for {layer_name!r}")
+            fmt = desc.get("format")
+            if fmt != _SUPPORTED_CONV_QUANT_FORMAT:
+                raise ValueError(
+                    f"QuantFuncVAE: unsupported quantization format {fmt!r} on {layer_name!r}; "
+                    f"only {_SUPPORTED_CONV_QUANT_FORMAT!r} is supported"
+                )
+            convrot = desc.get("convrot", False)
+            if not isinstance(convrot, bool) or convrot:
+                raise ValueError(f"QuantFuncVAE: convrot must be false on Conv-ResNet VAE layer {layer_name!r}")
+            w_info = tensors.get(f"{layer_name}.weight")
+            ws_info = tensors.get(f"{layer_name}.weight_scale")
+            if w_info is None or w_info["dtype"] != "I8":
+                raise ValueError(f"QuantFuncVAE: quantized layer {layer_name!r} requires I8 weight")
+            if ws_info is None or ws_info["dtype"] not in _DENSE_ST_DTYPES:
+                raise ValueError(f"QuantFuncVAE: quantized layer {layer_name!r} requires floating weight_scale")
+            w_shape = w_info["shape"]
+            if len(w_shape) not in (2, 4, 5) or int(w_shape[0]) <= 0:
+                raise ValueError(f"QuantFuncVAE: invalid quantized weight shape on {layer_name!r}")
+            out_ch = int(w_shape[0])
+            ws_shape = tuple(ws_info["shape"])
+            if ws_shape not in ((), (1,), (out_ch,), (out_ch, 1)):
+                raise ValueError(
+                    f"QuantFuncVAE: weight_scale shape {ws_shape!r} incompatible with out_ch={out_ch} on {layer_name!r}"
+                )
+            quant_layers += 1
+
+    for k, info in tensors.items():
+        if not k.endswith(".comfy_quant"):
+            continue
+        off0, off1 = info["data_offsets"]
+        nbytes = off1 - off0
+        if nbytes <= 0 or nbytes > MAX_COMFY_QUANT_BYTES:
+            raise ValueError(f"QuantFuncVAE: .comfy_quant tensor {k!r} size {nbytes} out of bounds")
+        if info["dtype"] not in ("U8", "I8"):
+            raise ValueError(f"QuantFuncVAE: .comfy_quant tensor {k!r} must be U8/I8, got {info['dtype']!r}")
+        fh.seek(data_base + off0)
+        raw_cq = fh.read(nbytes)
+        if len(raw_cq) != nbytes:
+            raise ValueError(f"QuantFuncVAE: unexpected EOF reading {k!r}")
+        try:
+            cq_text = raw_cq.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"QuantFuncVAE: .comfy_quant {k!r} is not valid UTF-8: {exc}") from exc
+        cq_obj = _strict_json_loads(cq_text, context=f".comfy_quant ({k})")
+        if not isinstance(cq_obj, dict):
+            raise ValueError(f"QuantFuncVAE: .comfy_quant {k!r} must be a JSON object")
+        fmt = cq_obj.get("format")
+        if fmt != _SUPPORTED_CONV_QUANT_FORMAT:
+            raise ValueError(
+                f"QuantFuncVAE: unsupported quantization format {fmt!r} on {k!r}; "
+                f"only {_SUPPORTED_CONV_QUANT_FORMAT!r} is supported"
+            )
+        convrot = cq_obj.get("convrot", False)
+        if not isinstance(convrot, bool) or convrot:
+            raise ValueError(f"QuantFuncVAE: convrot must be false on Conv-ResNet VAE layer {k!r}")
+        base = k[: -len(".comfy_quant")]
+        w_info = tensors.get(f"{base}.weight")
+        ws_info = tensors.get(f"{base}.weight_scale")
+        if w_info is None or w_info["dtype"] != "I8":
+            raise ValueError(f"QuantFuncVAE: quantized layer {base!r} requires I8 weight")
+        if ws_info is None or ws_info["dtype"] not in _DENSE_ST_DTYPES:
+            raise ValueError(f"QuantFuncVAE: quantized layer {base!r} requires floating weight_scale")
+        out_ch = int(w_info["shape"][0]) if w_info["shape"] else 0
+        ws_shape = tuple(ws_info["shape"])
+        if out_ch <= 0 or ws_shape not in ((), (1,), (out_ch,), (out_ch, 1)):
+            raise ValueError(
+                f"QuantFuncVAE: weight_scale shape {ws_shape!r} incompatible with out_ch={out_ch} on {base!r}"
+            )
+        quant_layers += 1
+
+    if quant_layers == 0 and any(
+        info["dtype"] == "I8" and k.endswith(".weight") for k, info in tensors.items()
+    ):
+        raise ValueError(
+            "QuantFuncVAE: found I8 weights without valid int8_tensorwise quantization metadata"
+        )
+    return _SUPPORTED_CONV_QUANT_FORMAT if quant_layers > 0 else "dense"
+
+
+def _dominant_float_dtype(tensors: Mapping[str, Mapping[str, Any]]) -> str:
+    for key in (
+        "decoder.conv_in.weight",
+        "decoder.conv1.weight",
+        "decoder.conv_out.weight",
+        "decoder.head.2.weight",
+    ):
+        info = tensors.get(key)
+        if info is not None and info["dtype"] in _DENSE_ST_DTYPES:
+            return str(info["dtype"])
+    for info in tensors.values():
+        if info["dtype"] in _DENSE_ST_DTYPES:
+            return str(info["dtype"])
+    return "F32"
+
+
+def detect_fast_vae_checkpoint(path: str | os.PathLike[str]) -> FastVAECheckpointInfo:
+    """Detect and fail-closed validate a VAE safetensors checkpoint from its header."""
+    ckpt_path = Path(os.fspath(path))
+    tensors, metadata, fh, data_base = _parse_validated_safetensors_header(ckpt_path)
+    with fh:
+        dom_dtype = _dominant_float_dtype(tensors)
+
+        # 1. Fail-closed rejections before family dispatch.
+        if (
+            "pre_block.attn.zero_k_bias" in tensors
+            or "audio_vae.decoder.conv_in.conv.weight" in tensors
+            or "vocoder.vocoder.resblocks.0.convs1.0.weight" in tensors
+            or "vocoder.resblocks.0.convs1.0.weight" in tensors
+        ):
+            raise UnsupportedError("QuantFuncVAE [VF_REJ_AUD]: Audio VAE checkpoints are not supported")
+
+        if any(info["dtype"] in _FP8_ST_DTYPES for info in tensors.values()):
+            raise UnsupportedError("QuantFuncVAE [VF_REJ_FP8]: FP8 VAE checkpoints are not supported")
+
+        if (
+            "decoder.conv_in_x_t.weight" in tensors
+            or "decoder.up_blocks.0.res_blocks.0.conv1.conv.weight" in tensors
+            or "decoder.conv_in.conv.weight" in tensors
+        ):
+            raise UnsupportedError("QuantFuncVAE [VF_REJ_LTX]: LTX Video VAE checkpoints are not supported")
+
+        if (
+            "decoder.up_blocks.2.upsamplers.0.upscale_conv.weight" in tensors
+            or any(k.endswith(".upscale_conv.weight") for k in tensors)
+        ):
+            raise UnsupportedError("QuantFuncVAE [VF_REJ_SEEDVR2]: SeedVR2 VAE checkpoints are not supported")
+
+        if "decoder.mid.block_1.mix_factor" in tensors:
+            raise UnsupportedError(
+                "QuantFuncVAE [VF_REJ_SVD]: SVD Temporal VideoDecoder checkpoints are not supported"
+            )
+
+        if any(k.startswith("student.dconv_encoder.") for k in tensors):
+            raise UnsupportedError("QuantFuncVAE [VF_REJ_MAGE]: Mage-VAE checkpoints are not supported")
+
+        if "decoder.22.bias" in tensors or (
+            "decoder.1.weight" in tensors and "decoder.conv_in.weight" not in tensors
+        ):
+            raise UnsupportedError("QuantFuncVAE [VF_REJ_TAE]: TAESD/TAEHV checkpoints are not supported")
+
+        # 2. MiniMax-H3 video/image VAE detection (for load_vae delegation).
+        if any(k in tensors for k in _H3_ANCHOR_KEYS):
+            return FastVAECheckpointInfo(
+                path=ckpt_path,
+                family="h3",
+                arch="minimax_h3",
+                key_style="h3",
+                latent_channels=0,
+                in_channels=3,
+                out_channels=3,
+                spatial_compression_ratio=1,
+                temporal_compression_ratio=1,
+                latent_dim=3,
+                is_video=True,
+                truncates_unaligned_video_frames=False,
+                pad_channel_value=None,
+                has_encoder=("encoder.conv_in.weight" in tensors),
+                has_bn=False,
+                has_quant_conv=any(k.endswith("quant_conv.weight") for k in tensors),
+                has_post_quant_conv=any(k.endswith("post_quant_conv.weight") for k in tensors),
+                patch_size=1,
+                temporal_kernel=1,
+                quant="dense",
+                checkpoint_dtype=dom_dtype,
+            )
+
+        # 3. Family B: Wan Causal 3D
+        is_diffusers_wan = (
+            "decoder.up_blocks.0.resnets.0.norm1.gamma" in tensors
+            and "decoder.conv_in.weight" in tensors
+            and len(tensors["decoder.conv_in.weight"]["shape"]) == 5
+        )
+        is_native_wan = "decoder.middle.0.residual.0.gamma" in tensors
+
+        if is_diffusers_wan or is_native_wan:
+            quant = _validate_conv_quant_metadata(fh, data_base, tensors, metadata)
+            if is_diffusers_wan:
+                cin = tensors["decoder.conv_in.weight"]["shape"]
+                cout_info = tensors.get("decoder.conv_out.weight")
+                if cout_info is None or len(cout_info["shape"]) != 5:
+                    raise ValueError("QuantFuncVAE: Diffusers Wan checkpoint missing 5D decoder.conv_out.weight")
+                z_dim = int(cin[1])
+                out_ch = int(cout_info["shape"][0])
+                tk = int(cout_info["shape"][2])
+                has_enc = "encoder.conv_in.weight" in tensors
+                in_ch = int(tensors["encoder.conv_in.weight"]["shape"][1]) if has_enc else out_ch
+                n_sp = len({int(m.group(1)) for k in tensors for m in (_WAN_DIFFUSERS_SPATIAL_UP_RE.match(k),) if m})
+                n_tm = len({int(m.group(1)) for k in tensors for m in (_WAN_DIFFUSERS_TIME_UP_RE.match(k),) if m})
+                sp_ratio = 1 << (n_sp if n_sp > 0 else 3)
+                tm_ratio = 1 << (n_tm if n_tm > 0 else 2)
+                return FastVAECheckpointInfo(
+                    path=ckpt_path,
+                    family="wan_causal_3d",
+                    arch="wan21_causal3d",
+                    key_style="diffusers_wan",
+                    latent_channels=z_dim,
+                    in_channels=in_ch,
+                    out_channels=out_ch,
+                    spatial_compression_ratio=sp_ratio,
+                    temporal_compression_ratio=tm_ratio,
+                    latent_dim=3,
+                    is_video=True,
+                    truncates_unaligned_video_frames=(tm_ratio > 1),
+                    pad_channel_value=1.0 if (out_ch == 4 or in_ch == 4) else None,
+                    has_encoder=has_enc,
+                    has_bn=False,
+                    has_quant_conv=("quant_conv.weight" in tensors),
+                    has_post_quant_conv=("post_quant_conv.weight" in tensors),
+                    patch_size=1,
+                    temporal_kernel=tk,
+                    quant=quant,
+                    checkpoint_dtype=dom_dtype,
+                )
+
+            conv1 = tensors.get("decoder.conv1.weight")
+            head2 = tensors.get("decoder.head.2.weight")
+            if conv1 is None or head2 is None or len(conv1["shape"]) != 5 or len(head2["shape"]) != 5:
+                raise ValueError("QuantFuncVAE: Wan checkpoint missing 5D decoder.conv1.weight / decoder.head.2.weight")
+            z_dim = int(conv1["shape"][1])
+            head_out_ch = int(head2["shape"][0])
+            tk = int(head2["shape"][2])
+            has_enc = "encoder.conv1.weight" in tensors
+            is_nested = "decoder.upsamples.0.upsamples.0.residual.2.weight" in tensors
+
+            if is_nested and tk == 1:
+                stages = {int(m.group(1)) for k in tensors for m in (_WAN_NESTED_STAGE_RE.match(k),) if m}
+                sp_ups = {
+                    (int(m.group(1)), int(m.group(2)))
+                    for k in tensors
+                    for m in (_WAN_NESTED_SPATIAL_UP_RE.match(k),)
+                    if m
+                }
+                n_sp = len(sp_ups) if sp_ups else max(1, len(stages) - 1)
+                sp_ratio = 1 << n_sp
+                in_ch = int(tensors["encoder.conv1.weight"]["shape"][1]) if has_enc else head_out_ch
+                return FastVAECheckpointInfo(
+                    path=ckpt_path,
+                    family="wan_causal_3d",
+                    arch="qwen_image21_causal3d",
+                    key_style="wan22",
+                    latent_channels=z_dim,
+                    in_channels=in_ch,
+                    out_channels=head_out_ch,
+                    spatial_compression_ratio=sp_ratio,
+                    temporal_compression_ratio=1,
+                    latent_dim=2,
+                    is_video=False,
+                    truncates_unaligned_video_frames=False,
+                    pad_channel_value=1.0,
+                    has_encoder=has_enc,
+                    has_bn=False,
+                    has_quant_conv=("conv1.weight" in tensors),
+                    has_post_quant_conv=("conv2.weight" in tensors),
+                    patch_size=1,
+                    temporal_kernel=1,
+                    quant=quant,
+                    checkpoint_dtype=dom_dtype,
+                )
+
+            if is_nested:
+                patch_size = 2 if (head_out_ch > 4 and head_out_ch % 4 == 0) else 1
+                patch_area = patch_size * patch_size
+                out_ch = head_out_ch // patch_area
+                enc_in_raw = int(tensors["encoder.conv1.weight"]["shape"][1]) if has_enc else head_out_ch
+                in_ch = enc_in_raw // patch_area if (patch_size > 1 and enc_in_raw % patch_area == 0) else out_ch
+                sp_ups = {
+                    (int(m.group(1)), int(m.group(2)))
+                    for k in tensors
+                    for m in (_WAN_NESTED_SPATIAL_UP_RE.match(k),)
+                    if m
+                }
+                tm_ups = {
+                    (int(m.group(1)), int(m.group(2)))
+                    for k in tensors
+                    for m in (_WAN_NESTED_TIME_UP_RE.match(k),)
+                    if m
+                }
+                n_sp = len(sp_ups) if sp_ups else 3
+                n_tm = len(tm_ups) if tm_ups else 2
+                sp_ratio = (1 << n_sp) * patch_size
+                tm_ratio = 1 << n_tm
+                return FastVAECheckpointInfo(
+                    path=ckpt_path,
+                    family="wan_causal_3d",
+                    arch="wan22_ti2v_causal3d",
+                    key_style="wan22",
+                    latent_channels=z_dim,
+                    in_channels=in_ch,
+                    out_channels=out_ch,
+                    spatial_compression_ratio=sp_ratio,
+                    temporal_compression_ratio=tm_ratio,
+                    latent_dim=3,
+                    is_video=True,
+                    truncates_unaligned_video_frames=(tm_ratio > 1),
+                    pad_channel_value=1.0 if (out_ch == 4 or in_ch == 4) else None,
+                    has_encoder=has_enc,
+                    has_bn=False,
+                    has_quant_conv=("conv1.weight" in tensors),
+                    has_post_quant_conv=("conv2.weight" in tensors),
+                    patch_size=patch_size,
+                    temporal_kernel=tk,
+                    quant=quant,
+                    checkpoint_dtype=dom_dtype,
+                )
+
+            n_sp = len({int(m.group(1)) for k in tensors for m in (_WAN_FLAT_SPATIAL_UP_RE.match(k),) if m})
+            n_tm = len({int(m.group(1)) for k in tensors for m in (_WAN_FLAT_TIME_UP_RE.match(k),) if m})
+            sp_ratio = 1 << (n_sp if n_sp > 0 else 3)
+            tm_ratio = 1 << (n_tm if n_tm > 0 else 2)
+            in_ch = int(tensors["encoder.conv1.weight"]["shape"][1]) if has_enc else head_out_ch
+            return FastVAECheckpointInfo(
+                path=ckpt_path,
+                family="wan_causal_3d",
+                arch="wan21_causal3d",
+                key_style="wan21",
+                latent_channels=z_dim,
+                in_channels=in_ch,
+                out_channels=head_out_ch,
+                spatial_compression_ratio=sp_ratio,
+                temporal_compression_ratio=tm_ratio,
+                latent_dim=3,
+                is_video=True,
+                truncates_unaligned_video_frames=(tm_ratio > 1),
+                pad_channel_value=1.0 if (head_out_ch == 4 or in_ch == 4) else None,
+                has_encoder=has_enc,
+                has_bn=False,
+                has_quant_conv=("conv1.weight" in tensors),
+                has_post_quant_conv=("conv2.weight" in tensors),
+                patch_size=1,
+                temporal_kernel=tk,
+                quant=quant,
+                checkpoint_dtype=dom_dtype,
+            )
+
+        # 4. Family A: AutoencoderKL 2D
+        if "decoder.conv_in.weight" in tensors:
+            cin_shape = tensors["decoder.conv_in.weight"]["shape"]
+            if len(cin_shape) == 5 and int(cin_shape[1]) in (1 << 5, 1 << 6):
+                raise UnsupportedError(
+                    "QuantFuncVAE [VF_REJ_HUNYUAN]: 5D HunyuanVideo VAE checkpoints are not supported"
+                )
+            if len(cin_shape) == 4 and int(cin_shape[1]) == (1 << 6):
+                raise UnsupportedError(
+                    "QuantFuncVAE [VF_REJ_HUNYUAN]: 64ch 32x HunyuanVideo VAE checkpoints are not supported"
+                )
+            if len(cin_shape) != 4:
+                raise UnsupportedError(
+                    f"QuantFuncVAE [VF_REJ_UNSUPPORTED]: unsupported decoder.conv_in.weight rank {len(cin_shape)}"
+                )
+
+            is_diffusers = (
+                "decoder.up_blocks.0.resnets.0.conv1.weight" in tensors
+                or "decoder.up_blocks.0.resnets.0.norm1.weight" in tensors
+            )
+            is_comfy = "decoder.up.0.block.0.conv1.weight" in tensors
+            if is_diffusers == is_comfy:
+                raise UnsupportedError(
+                    "QuantFuncVAE [VF_REJ_UNSUPPORTED]: 2D VAE checkpoint must match ComfyUI/BFL or Diffusers layout"
+                )
+            cout_info = tensors.get("decoder.conv_out.weight")
+            if cout_info is None or len(cout_info["shape"]) != 4:
+                raise ValueError("QuantFuncVAE: 2D VAE checkpoint missing 4D decoder.conv_out.weight")
+
+            quant = _validate_conv_quant_metadata(fh, data_base, tensors, metadata)
+            z_ch = int(cin_shape[1])
+            out_ch = int(cout_info["shape"][0])
+            has_enc = "encoder.conv_in.weight" in tensors
+            in_ch = int(tensors["encoder.conv_in.weight"]["shape"][1]) if has_enc else out_ch
+            has_bn = "bn.running_mean" in tensors or "bn.running_var" in tensors
+            if has_bn:
+                if "bn.running_mean" not in tensors or "bn.running_var" not in tensors:
+                    raise ValueError("QuantFuncVAE: incomplete batch-norm statistics in checkpoint")
+                bm = tensors["bn.running_mean"]
+                bv = tensors["bn.running_var"]
+                if bm["dtype"] not in _DENSE_ST_DTYPES or bv["dtype"] not in _DENSE_ST_DTYPES:
+                    raise ValueError("QuantFuncVAE: bn.running_mean/var must have floating dtype")
+                expected_bn_ch = 4 * z_ch
+                if tuple(bm["shape"]) != (expected_bn_ch,) or tuple(bv["shape"]) != (expected_bn_ch,):
+                    raise ValueError(
+                        f"QuantFuncVAE: bn.running_mean/var shape {bm['shape']}/{bv['shape']} != {(expected_bn_ch,)}"
+                    )
+
+            if is_diffusers:
+                ups = {int(m.group(1)) for k in tensors for m in (_DIFFUSERS_UPSAMPLER_RE.match(k),) if m}
+                lvls = {int(m.group(1)) for k in tensors for m in (_DIFFUSERS_UP_BLOCK_RE.match(k),) if m}
+            else:
+                ups = {int(m.group(1)) for k in tensors for m in (_COMFY_UPSAMPLER_RE.match(k),) if m}
+                lvls = {int(m.group(1)) for k in tensors for m in (_COMFY_UP_BLOCK_RE.match(k),) if m}
+            n_up = len(ups) if ups else max(1, len(lvls) - 1)
+            base_ratio = 1 << n_up
+
+            has_qc = "quant_conv.weight" in tensors or "encoder.quant_conv.weight" in tensors
+            has_pqc = "post_quant_conv.weight" in tensors or "decoder.post_quant_conv.weight" in tensors
+            flux1_ch = 1 << 4
+            if has_bn:
+                arch = "flux2_kl2d"
+                patch_size = 2
+                latent_ch = 4 * z_ch
+                sp_ratio = base_ratio * 2
+            elif z_ch == flux1_ch and not has_pqc:
+                arch = "flux1_kl2d"
+                patch_size = 1
+                latent_ch = z_ch
+                sp_ratio = base_ratio
+            else:
+                arch = "sdxl_kl2d"
+                patch_size = 1
+                latent_ch = z_ch
+                sp_ratio = base_ratio
+
+            return FastVAECheckpointInfo(
+                path=ckpt_path,
+                family="autoencoder_kl_2d",
+                arch=arch,
+                key_style="diffusers" if is_diffusers else "comfy",
+                latent_channels=latent_ch,
+                in_channels=in_ch,
+                out_channels=out_ch,
+                spatial_compression_ratio=sp_ratio,
+                temporal_compression_ratio=1,
+                latent_dim=2,
+                is_video=False,
+                truncates_unaligned_video_frames=False,
+                pad_channel_value=1.0 if (out_ch == 4 or in_ch == 4) else None,
+                has_encoder=has_enc,
+                has_bn=has_bn,
+                has_quant_conv=has_qc,
+                has_post_quant_conv=has_pqc,
+                patch_size=patch_size,
+                temporal_kernel=1,
+                quant=quant,
+                checkpoint_dtype=dom_dtype,
+            )
+
+        raise UnsupportedError("QuantFuncVAE [VF_REJ_UNSUPPORTED]: unrecognized VAE checkpoint layout")
+
+
+# ── Provenance hook registry (global + per-instance) ─────────────────────────
+
+
+def register_vae_provenance_hook(hook: Callable[..., Any]) -> None:
+    """Register a process-wide provenance callback invoked once per top-level VAE encode."""
+    if not callable(hook):
+        raise TypeError("provenance hook must be callable")
+    with _GLOBAL_PROVENANCE_HOOKS_LOCK:
+        if hook not in _GLOBAL_PROVENANCE_HOOKS:
+            _GLOBAL_PROVENANCE_HOOKS.append(hook)
+
+
+def unregister_vae_provenance_hook(hook: Callable[..., Any]) -> bool:
+    """Remove a previously registered process-wide VAE provenance callback."""
+    with _GLOBAL_PROVENANCE_HOOKS_LOCK:
+        if hook in _GLOBAL_PROVENANCE_HOOKS:
+            _GLOBAL_PROVENANCE_HOOKS.remove(hook)
+            return True
+        return False
+
+
+def clear_vae_provenance_hooks() -> None:
+    """Clear all registered process-wide VAE provenance callbacks."""
+    with _GLOBAL_PROVENANCE_HOOKS_LOCK:
+        _GLOBAL_PROVENANCE_HOOKS.clear()
+
+
+def _acquire_native_lib_for_vae(dev_id: int, *, require_native: bool) -> Any | None:
+    mod_patched = load_lib is not _DEFAULT_LOAD_LIB
+    loader_patched = _native_loader.load_lib is not _DEFAULT_LOAD_LIB
+    try:
+        if mod_patched:
+            return load_lib(device_id=dev_id)
+        if loader_patched:
+            return _native_loader.load_lib(device_id=dev_id)
+        if _native_loader._LIB is not None:
+            return _native_loader._LIB
+        if not has_ready_so(device_id=dev_id):
+            if require_native:
+                raise UnsupportedError(
+                    "QuantFuncVAE: backend='native' requested, but no QuantFunc PC Engine library is installed"
+                )
+            return None
+        return _native_loader.load_lib(device_id=dev_id, auto_install=False, check_updates=False)
+    except UnsupportedError:
+        if require_native:
+            raise
+        return None
+    except Exception as exc:  # noqa: BLE001
+        if require_native:
+            raise RuntimeError(f"QuantFuncVAE: failed to load native engine: {exc}") from exc
+        _logger.info("QuantFuncVAE native engine unavailable: %s", exc)
+        return None
+
+
+def _default_temperal_downsample(info: FastVAECheckpointInfo) -> list[bool]:
+    """Compute Diffusers AutoencoderKLWan ``temperal_downsample`` flags matching spatial & temporal compression."""
+    if info.family != "wan_causal_3d":
+        return []
+    n_sp = max(0, int(info.spatial_compression_ratio).bit_length() - 1)
+    n_tm = min(n_sp, max(0, int(info.temporal_compression_ratio).bit_length() - 1))
+    return [False] * (n_sp - n_tm) + [True] * n_tm
+
+
+def _resolve_local_vae_path_and_config(
+    pretrained_model_name_or_path: str | os.PathLike[str],
+    *,
+    filename: str | None = None,
+    subfolder: str | None = None,
+) -> tuple[Path | None, dict[str, Any]]:
+    """Resolve a local VAE file or Diffusers VAE directory (``config.json`` + ``.safetensors``)."""
+    raw_path = Path(os.path.expanduser(os.fspath(pretrained_model_name_or_path)))
+    if (raw_path.exists() or raw_path.is_symlink()) and not raw_path.is_dir():
+        return raw_path, {}
+    if not raw_path.is_dir():
+        return None, {}
+
+    if subfolder:
+        search_dir = raw_path / subfolder
+    elif (
+        (raw_path / "vae").is_dir()
+        and not (raw_path / "diffusion_pytorch_model.safetensors").is_file()
+        and not any(raw_path.glob("*.safetensors"))
+    ):
+        search_dir = raw_path / "vae"
+    else:
+        search_dir = raw_path
+
+    if not search_dir.is_dir():
+        return None, {}
+
+    dir_cfg: dict[str, Any] = {}
+    cfg_file = search_dir / "config.json"
+    if cfg_file.is_file():
+        cfg_obj = _strict_json_loads(cfg_file.read_text(encoding="utf-8"), context=f"{cfg_file}")
+        if isinstance(cfg_obj, dict):
+            for key in ("latents_mean", "latents_std", "scaling_factor", "shift_factor", "temperal_downsample"):
+                if key in cfg_obj and cfg_obj[key] is not None:
+                    dir_cfg[key] = cfg_obj[key]
+
+    ckpt_path: Path | None = None
+    if filename:
+        cand = search_dir / filename
+        if cand.is_file():
+            ckpt_path = cand
+    else:
+        std_file = search_dir / "diffusion_pytorch_model.safetensors"
+        if std_file.is_file():
+            ckpt_path = std_file
+        else:
+            st_files = sorted(p for p in search_dir.glob("*.safetensors") if p.is_file())
+            if len(st_files) == 1:
+                ckpt_path = st_files[0]
+
+    return ckpt_path, dir_cfg
+
+
+# ── Main L2 Universal Fast VAE class ─────────────────────────────────────────
+
+
+class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
+    """Universal Diffusers-compatible 2D/3D Fast VAE backed by the QuantFunc PC Engine.
+
+    Supports AutoencoderKL 2D and Wan Causal 3D families (dense FP16/BF16/FP32 and
+    ``int8_tensorwise`` checkpoints), native ``decode`` / ``decode_batch`` / ``decode_tiled`` /
+    ``encode`` / ``encode_tiled``, VRAM offload, and encode provenance hooks.
+    """
+
+    config_name: str = "config.json"
+
+    def __init__(
+        self,
+        info: FastVAECheckpointInfo,
+        *,
+        native_handle: NativeFastVaeHandle | LazyNativeFastVaeHandle,
+        compute_dtype: torch.dtype,
+        device: torch.device,
+        scaling_factor: float = 1.0,
+        shift_factor: float = 0.0,
+        latents_mean: Sequence[float] | None = None,
+        latents_std: Sequence[float] | None = None,
+        temperal_downsample: Sequence[bool] | None = None,
+    ) -> None:
+        super().__init__()
+        self.info = info
+        self.arch = info.arch
+        self.family = info.family
+        self.key_style = info.key_style
+        self.quant = info.quant
+        self.latent_channels = int(info.latent_channels)
+        self.z_dim = self.latent_channels
+        self.in_channels = int(info.in_channels)
+        self.out_channels = int(info.out_channels)
+        self.spatial_compression_ratio = int(info.spatial_compression_ratio)
+        self.temporal_compression_ratio = int(info.temporal_compression_ratio)
+        self.patch_size = int(info.patch_size)
+        self.temporal_kernel = int(info.temporal_kernel)
+        self.latent_dim = int(info.latent_dim)
+        self.is_video = bool(info.is_video)
+        self.handles_tiling: bool = True
+        self.use_slicing: bool = False
+        self.use_tiling: bool = False
+        self.tile_sample_min_height: int | None = None
+        self.tile_sample_min_width: int | None = None
+        self.tile_sample_stride_height: int | None = None
+        self.tile_sample_stride_width: int | None = None
+        self.truncates_unaligned_video_frames: bool = bool(info.truncates_unaligned_video_frames)
+        self.pad_channel_value: float | None = info.pad_channel_value
+        self._has_encoder: bool = bool(info.has_encoder)
+        self._native_handle: NativeFastVaeHandle | LazyNativeFastVaeHandle | None = native_handle
+        self._native_device: torch.device = torch.device(device)
+        self._compute_dtype: torch.dtype = compute_dtype
+        self._qf_is_native_vae: bool = True
+        self.backend: str = "native"
+        self._provenance_hooks: list[Callable[..., Any]] = []
+        self._provenance_lock = threading.RLock()
+
+        if latents_mean is None and latents_std is None and info.family == "wan_causal_3d":
+            if self.latent_channels == len(_WAN21_LATENTS_MEAN):
+                latents_mean = _WAN21_LATENTS_MEAN
+                latents_std = _WAN21_LATENTS_STD
+            elif self.latent_channels == len(_WAN22_LATENTS_MEAN):
+                latents_mean = _WAN22_LATENTS_MEAN
+                latents_std = _WAN22_LATENTS_STD
+
+        if temperal_downsample is not None:
+            if not isinstance(temperal_downsample, Sequence) or isinstance(temperal_downsample, str | bytes) or any(
+                not isinstance(v, bool) for v in temperal_downsample
+            ):
+                raise ValueError(f"QuantFuncVAE: temperal_downsample must be Sequence[bool], got {temperal_downsample!r}")
+            self._temperal_downsample: list[bool] = list(temperal_downsample)
+        else:
+            self._temperal_downsample = _default_temperal_downsample(info)
+
+        lm_list = [float(v) for v in latents_mean] if latents_mean is not None else None
+        ls_list = [float(v) for v in latents_std] if latents_std is not None else None
+        if lm_list is not None and len(lm_list) != self.latent_channels:
+            raise ValueError(
+                f"QuantFuncVAE: latents_mean length {len(lm_list)} != latent_channels {self.latent_channels}"
+            )
+        if ls_list is not None:
+            if len(ls_list) != self.latent_channels:
+                raise ValueError(
+                    f"QuantFuncVAE: latents_std length {len(ls_list)} != latent_channels {self.latent_channels}"
+                )
+            if any((not math.isfinite(v) or v <= 0.0) for v in ls_list):
+                raise ValueError("QuantFuncVAE: latents_std elements must be finite and > 0")
+        if not math.isfinite(float(scaling_factor)) or float(scaling_factor) == 0.0:
+            raise ValueError(f"QuantFuncVAE: scaling_factor must be finite and non-zero, got {scaling_factor!r}")
+        if not math.isfinite(float(shift_factor)):
+            raise ValueError(f"QuantFuncVAE: shift_factor must be finite, got {shift_factor!r}")
+
+        self.register_to_config(
+            arch=info.arch,
+            family=info.family,
+            key_style=info.key_style,
+            quant=info.quant,
+            latent_channels=self.latent_channels,
+            z_dim=self.latent_channels,
+            in_channels=self.in_channels,
+            out_channels=self.out_channels,
+            spatial_compression_ratio=self.spatial_compression_ratio,
+            temporal_compression_ratio=self.temporal_compression_ratio,
+            scale_factor_spatial=self.spatial_compression_ratio,
+            scale_factor_temporal=self.temporal_compression_ratio,
+            temperal_downsample=list(self._temperal_downsample),
+            patch_size=self.patch_size,
+            temporal_kernel=self.temporal_kernel,
+            has_encoder=self._has_encoder,
+            has_bn=info.has_bn,
+            batch_norm_eps=_DEFAULT_FLUX2_BN_EPS if info.has_bn else None,
+            pad_channel_value=self.pad_channel_value,
+            scaling_factor=float(scaling_factor),
+            shift_factor=float(shift_factor),
+            latents_mean=lm_list,
+            latents_std=ls_list,
+        )
+
+    @property
+    def temperal_downsample(self) -> list[bool]:
+        return list(self._temperal_downsample)
+
+    @property
+    def temperal_upsample(self) -> list[bool]:
+        return list(reversed(self._temperal_downsample))
+
+    def enable_slicing(self) -> None:
+        self.use_slicing = True
+
+    def disable_slicing(self) -> None:
+        self.use_slicing = False
+
+    def enable_tiling(
+        self,
+        tile_sample_min_height: int | None = None,
+        tile_sample_min_width: int | None = None,
+        tile_sample_stride_height: int | None = None,
+        tile_sample_stride_width: int | None = None,
+    ) -> None:
+        self.use_tiling = True
+        if tile_sample_min_height is not None:
+            self.tile_sample_min_height = int(tile_sample_min_height)
+        if tile_sample_min_width is not None:
+            self.tile_sample_min_width = int(tile_sample_min_width)
+        if tile_sample_stride_height is not None:
+            self.tile_sample_stride_height = int(tile_sample_stride_height)
+        if tile_sample_stride_width is not None:
+            self.tile_sample_stride_width = int(tile_sample_stride_width)
+
+    def disable_tiling(self) -> None:
+        self.use_tiling = False
+
+    @property
+    def device(self) -> torch.device:
+        return self._native_device
+
+    @property
+    def dtype(self) -> torch.dtype:
+        return self._compute_dtype
+
+    @property
+    def materialized(self) -> bool:
+        nh = self._native_handle
+        if nh is None:
+            return False
+        if isinstance(nh, LazyNativeFastVaeHandle):
+            return nh.materialized
+        return nh.vae is not None
+
+    # ── Explicit external LatentFormat scaling (NEVER applied implicitly) ────
+
+    def scale_latents(self, z: torch.Tensor) -> torch.Tensor:
+        """Apply external diffusion LatentFormat forward scaling (for pipeline callers)."""
+        lm = self.config.get("latents_mean")
+        ls = self.config.get("latents_std")
+        if lm is not None and ls is not None:
+            view_shape = (1, -1, 1, 1) if z.ndim == 4 else (1, -1, 1, 1, 1)
+            mean_t = torch.tensor(lm, dtype=torch.float32, device=z.device).view(*view_shape)
+            std_t = torch.tensor(ls, dtype=torch.float32, device=z.device).view(*view_shape)
+            return ((z.float() - mean_t) / std_t).to(dtype=z.dtype)
+        sf = float(self.config.get("scaling_factor", 1.0))
+        sh = float(self.config.get("shift_factor", 0.0))
+        if sf == 1.0 and sh == 0.0:
+            return z
+        return ((z.float() - sh) * sf).to(dtype=z.dtype)
+
+    def unscale_latents(self, z_scaled: torch.Tensor) -> torch.Tensor:
+        """Invert external diffusion LatentFormat scaling before calling ``decode()``."""
+        lm = self.config.get("latents_mean")
+        ls = self.config.get("latents_std")
+        if lm is not None and ls is not None:
+            view_shape = (1, -1, 1, 1) if z_scaled.ndim == 4 else (1, -1, 1, 1, 1)
+            mean_t = torch.tensor(lm, dtype=torch.float32, device=z_scaled.device).view(*view_shape)
+            std_t = torch.tensor(ls, dtype=torch.float32, device=z_scaled.device).view(*view_shape)
+            return (z_scaled.float() * std_t + mean_t).to(dtype=z_scaled.dtype)
+        sf = float(self.config.get("scaling_factor", 1.0))
+        sh = float(self.config.get("shift_factor", 0.0))
+        if sf == 1.0 and sh == 0.0:
+            return z_scaled
+        return (z_scaled.float() / sf + sh).to(dtype=z_scaled.dtype)
+
+    # ── Provenance hooks ─────────────────────────────────────────────────────
+
+    def register_provenance_hook(self, hook: Callable[..., Any]) -> None:
+        """Register an instance-level provenance hook fired once per top-level encode."""
+        if not callable(hook):
+            raise TypeError("provenance hook must be callable")
+        with self._provenance_lock:
+            if hook not in self._provenance_hooks:
+                self._provenance_hooks.append(hook)
+
+    def unregister_provenance_hook(self, hook: Callable[..., Any]) -> bool:
+        with self._provenance_lock:
+            if hook in self._provenance_hooks:
+                self._provenance_hooks.remove(hook)
+                return True
+            return False
+
+    def clear_provenance_hooks(self) -> None:
+        with self._provenance_lock:
+            self._provenance_hooks.clear()
+
+    def _emit_provenance(self, pixels: torch.Tensor, latent: torch.Tensor, *, tiled: bool) -> None:
+        with self._provenance_lock:
+            inst_hooks = list(self._provenance_hooks)
+        with _GLOBAL_PROVENANCE_HOOKS_LOCK:
+            glob_hooks = list(_GLOBAL_PROVENANCE_HOOKS)
+        for hook in (*inst_hooks, *glob_hooks):
+            try:
+                hook(self, pixels, latent, tiled=tiled)
+            except Exception as exc:  # noqa: BLE001
+                _logger.debug("QuantFuncVAE provenance hook skipped: %s", exc)
+
+    # ── Lifecycle & VRAM management ──────────────────────────────────────────
+
+    def ensure(self) -> NativeFastVaeHandle:
+        nh = self._native_handle
+        if nh is None:
+            raise RuntimeError("QuantFuncVAE.ensure(): native handle has been closed")
+        if self._native_device.type != "cuda":
+            raise RuntimeError(
+                f"QuantFuncVAE.ensure() requires a CUDA device, got {self._native_device}; move with `.to('cuda')`."
+            )
+        if isinstance(nh, LazyNativeFastVaeHandle):
+            return nh.ensure()
+        nh._require_live("ensure()")
+        return nh
+
+    def estimate_vram(self) -> ColdNeed:
+        nh = self._native_handle
+        if nh is None:
+            return ColdNeed(None, "native VAE handle closed")
+        if isinstance(nh, LazyNativeVaeHandle):
+            return nh.estimate_vram()
+        return NativeVaeHandle.estimate_vram(
+            nh.lib,
+            weights_path=nh.weights_path,
+            device_id=nh.device_id,
+            config_json=nh.create_cfg or None,
+        )
+
+    def resident_vram_bytes(self) -> int:
+        if self._native_handle is None:
+            return 0
+        return self._native_handle.resident_vram_bytes()
+
+    def unload_vram(self, bytes_requested: int = QF_UINT64_MAX) -> int:
+        req = _validate_uint64_bytes(bytes_requested)
+        if self._native_handle is None:
+            return 0
+        return self._native_handle.unload_vram(req)
+
+    def has_encoder(self) -> bool:
+        if not self._has_encoder or self._native_handle is None:
+            return False
+        if self.materialized:
+            return self._native_handle.has_encoder()
+        return has_native_vae_encode_api(self._native_handle.lib)
+
+    def to(self, *args: Any, **kwargs: Any) -> QuantFuncVAE:
+        target_dev, target_dtype = _parse_to_args(*args, **kwargs)
+        nh = self._native_handle
+        if target_dtype is not None:
+            _require_qf_dtype(target_dtype, role="compute", allow_uint8=False)
+            eff_dev = target_dev if target_dev is not None else self._native_device
+            eff_dt = resolve_fast_vae_compute_dtype(
+                target_dtype, eff_dev, lib=None if nh is None else nh.lib
+            )
+            self._compute_dtype = eff_dt
+            if (
+                isinstance(nh, LazyNativeFastVaeHandle)
+                and not nh.materialized
+                and eff_dt in (torch.float16, torch.bfloat16, torch.float32)
+            ):
+                nh.create_cfg["compute_dtype"] = (
+                    "fp16" if eff_dt == torch.float16 else ("bf16" if eff_dt == torch.bfloat16 else "auto")
+                )
+        if target_dev is not None:
+            if target_dev.type == "cpu":
+                if nh is not None:
+                    nh.unload_vram(QF_UINT64_MAX)
+                self._native_device = torch.device("cpu")
+            elif target_dev.type == "cuda":
+                new_dev_id = (
+                    int(target_dev.index)
+                    if target_dev.index is not None
+                    else (int(torch.cuda.current_device()) if torch.cuda.is_available() else 0)
+                )
+                if nh is not None:
+                    if isinstance(nh, LazyNativeFastVaeHandle):
+                        nh.migrate_device(new_dev_id)
+                    elif new_dev_id != nh.device_id:
+                        old = nh
+                        self._native_handle = None
+                        old.destroy()
+                        self._native_handle = NativeFastVaeHandle.create(
+                            old.lib,
+                            weights_path=old.weights_path,
+                            device_id=new_dev_id,
+                            config_dict=old.create_cfg or None,
+                        )
+                self._native_device = torch.device("cuda", new_dev_id)
+            else:
+                raise ValueError(f"QuantFuncVAE.to(): unsupported device {target_dev!r}")
+        return self
+
+    def close(self) -> None:
+        nh = getattr(self, "_native_handle", None)
+        self._native_handle = None
+        if nh is not None:
+            nh.destroy()
+
+    def __del__(self, _sys: Any = sys) -> None:
+        try:
+            if _sys is None or getattr(_sys, "is_finalizing", lambda: True)():
+                return
+            nh = getattr(self, "_native_handle", None)
+            if nh is not None:
+                nh.destroy()
+        except Exception:  # noqa: BLE001
+            pass
+
+    # ── Shape validation & calculation ───────────────────────────────────────
+
+    def decode_output_shape(self, input_shape: Sequence[int]) -> tuple[int, ...]:
+        r_s = self.spatial_compression_ratio
+        r_t = self.temporal_compression_ratio
+        if len(input_shape) == 4:
+            b, _c, h, w = (int(v) for v in input_shape)
+            return (b, self.out_channels, h * r_s, w * r_s)
+        if len(input_shape) == 5:
+            b, _c, t, h, w = (int(v) for v in input_shape)
+            frames = 1 if r_t == 1 else max(1, (t - 1) * r_t + 1)
+            return (b, self.out_channels, frames, h * r_s, w * r_s)
+        raise ValueError(f"QuantFuncVAE: expected 4D or 5D latent shape, got {tuple(input_shape)}")
+
+    def encode_output_shape(self, input_shape: Sequence[int]) -> tuple[int, ...]:
+        r_s = self.spatial_compression_ratio
+        r_t = self.temporal_compression_ratio
+        if len(input_shape) == 4:
+            b, _c, h, w = (int(v) for v in input_shape)
+            return (b, self.latent_channels, h // r_s, w // r_s)
+        if len(input_shape) == 5:
+            b, _c, f, h, w = (int(v) for v in input_shape)
+            t_lat = 1 if r_t == 1 else (1 + max(0, f - 1) // r_t)
+            return (b, self.latent_channels, t_lat, h // r_s, w // r_s)
+        raise ValueError(f"QuantFuncVAE: expected 4D or 5D pixel shape, got {tuple(input_shape)}")
+
+    def _normalize_latent(self, z: torch.Tensor, caller: str) -> tuple[torch.Tensor, bool]:
+        if not isinstance(z, torch.Tensor) or not z.is_floating_point():
+            raise ValueError(f"QuantFuncVAE.{caller}: latent must be a floating-point torch.Tensor")
+        if z.ndim == 4:
+            z_5d = z.unsqueeze(2)
+            was_4d = True
+        elif z.ndim == 5:
+            if not self.is_video and int(z.shape[2]) != 1:
+                raise ValueError(
+                    f"QuantFuncVAE.{caller}: 2D VAE requires T=1 for 5D latents, got {tuple(z.shape)}"
+                )
+            z_5d = z
+            was_4d = False
+        else:
+            raise ValueError(f"QuantFuncVAE.{caller}: expected 4D or 5D latent, got {tuple(z.shape)}")
+        if int(z_5d.shape[1]) != self.latent_channels or any(int(d) <= 0 for d in z_5d.shape):
+            raise ValueError(
+                f"QuantFuncVAE.{caller}: invalid latent shape {tuple(z.shape)} (expected C={self.latent_channels})"
+            )
+        if not bool(torch.isfinite(z_5d).all().item()):
+            raise ValueError(f"QuantFuncVAE.{caller}: latent contains non-finite values")
+        return z_5d, was_4d
+
+    def _resolve_decode_color_and_dtype(self, output_range: str) -> tuple[int, torch.dtype, int]:
+        # CRITICAL (Test 39 / M7): qf_vae_decode strictly rejects QF_VAE_COLOR_RGB_NEG1_1.
+        # "neg1_1" / "raw" uses QF_VAE_COLOR_RAW (native [-1, 1] pixel domain).
+        if output_range in ("neg1_1", "raw"):
+            return QF_VAE_COLOR_RAW, self._compute_dtype, _require_qf_dtype(self._compute_dtype, role="output")
+        if output_range == "0_1":
+            return QF_VAE_COLOR_RGB_01, torch.float32, QF_DTYPE_FP32
+        if output_range == "u8":
+            return QF_VAE_COLOR_RGB_U8, torch.uint8, QF_DTYPE_UINT8
+        raise ValueError(
+            f"QuantFuncVAE: unsupported output_range {output_range!r}; expected 'neg1_1', 'raw', '0_1', or 'u8'"
+        )
+
+    def _resolve_encode_color(self, input_range: str, pixels_dtype: torch.dtype) -> int:
+        if input_range == "u8" or pixels_dtype == torch.uint8:
+            if pixels_dtype != torch.uint8 or input_range != "u8":
+                raise ValueError("QuantFuncVAE: input_range='u8' requires torch.uint8 input tensor (and vice versa)")
+            return QF_VAE_COLOR_RGB_U8
+        if input_range == "neg1_1":
+            return QF_VAE_COLOR_RGB_NEG1_1
+        if input_range == "0_1":
+            return QF_VAE_COLOR_RGB_01
+        if input_range == "raw":
+            return QF_VAE_COLOR_RAW
+        raise ValueError(
+            f"QuantFuncVAE: unsupported input_range {input_range!r}; expected 'neg1_1', '0_1', 'u8', or 'raw'"
+        )
+
+    # ── Decode / DecodeTiled / DecodeBatch ───────────────────────────────────
+
+    def _decode_native(
+        self,
+        z: torch.Tensor,
+        *,
+        caller: str,
+        output_range: str = "neg1_1",
+        tile_h: int = 0,
+        tile_w: int = 0,
+        tile_overlap: int = 0,
+        tile_t: int = 0,
+    ) -> torch.Tensor:
+        nh = self.ensure()
+        z_5d, was_4d = self._normalize_latent(z, caller)
+        color_space, out_torch_dt, out_qf_dt = self._resolve_decode_color_and_dtype(output_range)
+
+        in_qf_dt = _TORCH_TO_QF_DTYPE.get(z_5d.dtype)
+        if in_qf_dt is None or z_5d.dtype == torch.uint8:
+            z_in = z_5d.to(dtype=self._compute_dtype)
+            in_qf_dt = _require_qf_dtype(z_in.dtype, role="latent")
+        else:
+            z_in = z_5d
+        if z_in.is_cuda and int(z_in.device.index or 0) != nh.device_id:
+            z_in = z_in.to(device=torch.device("cuda", nh.device_id))
+        if not z_in.is_contiguous():
+            z_in = z_in.contiguous()
+
+        is_real_cdll = isinstance(nh.lib, ctypes.CDLL)
+        if z_in.is_cuda or (is_real_cdll and torch.cuda.is_available()):
+            out_dev = torch.device("cuda", nh.device_id)
+        else:
+            out_dev = torch.device("cpu")
+
+        # CRITICAL (M18): NEVER set QF_VAE_FLAG_APPLY_LATENT_DENORM on universal VAEs!
+        flags = 0
+        if not z_in.is_cuda:
+            flags |= QF_VAE_FLAG_LATENT_IS_HOST
+        if out_dev.type != "cuda":
+            flags |= QF_VAE_FLAG_OUTPUT_IS_HOST
+
+        params = nh.new_decode_params()
+        params.latent_in = int(z_in.data_ptr())
+        params.pixels_out = None
+        params.pixels_out_capacity = 0
+        params.dims = (ctypes.c_int32 * 5)(*(int(d) for d in z_in.shape))
+        params.latent_dtype = int(in_qf_dt)
+        params.out_dtype = int(out_qf_dt)
+        params.out_layout = QF_VAE_LAYOUT_BCTHW
+        params.color_space = int(color_space)
+        params.temporal_mode = QF_VAE_TEMPORAL_AUTO
+        params.flags = int(flags)
+        params.t_global_offset = 0
+        params.tile_h = int(tile_h)
+        params.tile_w = int(tile_w)
+        params.tile_overlap = int(tile_overlap)
+        params.tile_t = int(tile_t)
+        params.producer_stream = _resolve_producer_stream(z_in)
+        params.options_json = None
+
+        queried_dims, queried_bytes = nh.query_output_shape(params)
+        out_shape = (
+            queried_dims if all(d > 0 for d in queried_dims) else self.decode_output_shape(z_in.shape)
+        )
+        out_buf = torch.empty(out_shape, dtype=out_torch_dt, device=out_dev)
+        buf_bytes = int(out_buf.numel()) * int(out_buf.element_size())
+        if queried_bytes > 0 and buf_bytes < queried_bytes:
+            raise RuntimeError(
+                f"QuantFuncVAE: allocated output buffer ({buf_bytes} B) < required ({queried_bytes} B)"
+            )
+        params.pixels_out = int(out_buf.data_ptr())
+        params.pixels_out_capacity = buf_bytes
+        nh.decode(params)
+        return out_buf.squeeze(2) if was_4d else out_buf
+
+    def decode(
+        self,
+        z: torch.Tensor,
+        *,
+        return_dict: bool = True,
+        output_range: str = "neg1_1",
+    ) -> DecoderOutput | tuple[torch.Tensor]:
+        """Decode latents directly in the VAE's native latent domain (no implicit external rescaling)."""
+        sample = self._decode_native(z, caller="decode()", output_range=output_range)
+        return DecoderOutput(sample=sample) if return_dict else (sample,)
+
+    def decode_tiled(
+        self,
+        z: torch.Tensor,
+        *,
+        tile_x: int | None = None,
+        tile_y: int | None = None,
+        overlap: int | None = None,
+        tile_t: int | None = None,
+        return_dict: bool = True,
+        output_range: str = "neg1_1",
+    ) -> DecoderOutput | tuple[torch.Tensor]:
+        """Spatially/temporally tiled native decode with latent-grid tile sizes."""
+        for name, val, min_v in (
+            ("tile_x", tile_x, 1),
+            ("tile_y", tile_y, 1),
+            ("overlap", overlap, 0),
+            ("tile_t", tile_t, 0),
+        ):
+            if val is not None and (isinstance(val, bool) or not isinstance(val, int) or val < min_v):
+                raise ValueError(f"QuantFuncVAE.decode_tiled(): {name} must be int >= {min_v}, got {val!r}")
+        z_5d, _was_4d = self._normalize_latent(z, "decode_tiled()")
+        _b, _c, t_lat, h_lat, w_lat = (int(v) for v in z_5d.shape)
+        if tile_x is not None or tile_y is not None:
+            th = h_lat if tile_y is None else min(h_lat, int(tile_y))
+            tw = w_lat if tile_x is None else min(w_lat, int(tile_x))
+            ov = (
+                min(_DEFAULT_SPATIAL_OVERLAP_LATENT, max(0, min(th, tw) - 1))
+                if overlap is None
+                else min(int(overlap), max(0, min(th, tw) - 1))
+            )
+        else:
+            th, tw, ov = 0, 0, 0
+        tt = 0 if (t_lat == 1 or tile_t is None or int(tile_t) == 0) else min(t_lat, int(tile_t))
+        sample = self._decode_native(
+            z,
+            caller="decode_tiled()",
+            output_range=output_range,
+            tile_h=th,
+            tile_w=tw,
+            tile_overlap=ov,
+            tile_t=tt,
+        )
+        return DecoderOutput(sample=sample) if return_dict else (sample,)
+
+    def decode_batch(
+        self,
+        latents: Sequence[torch.Tensor],
+        *,
+        tile_x: int | None = None,
+        tile_y: int | None = None,
+        overlap: int | None = None,
+        tile_t: int | None = None,
+        output_range: str = "neg1_1",
+        return_dict: bool = True,
+    ) -> list[DecoderOutput] | list[torch.Tensor]:
+        """Decode a sequence of same-shape B=1 latents via native ``qf_vae_decode_batch``."""
+        if not latents:
+            raise ValueError("QuantFuncVAE.decode_batch(): latents must be non-empty")
+        nh = self.ensure()
+        color_space, out_torch_dt, out_qf_dt = self._resolve_decode_color_and_dtype(output_range)
+
+        norm_items: list[torch.Tensor] = []
+        was_4d_flags: list[bool] = []
+        ref_shape: tuple[int, ...] | None = None
+        ref_dtype: torch.dtype | None = None
+        ref_is_cuda: bool | None = None
+        for idx, z_item in enumerate(latents):
+            z_5d, was_4d = self._normalize_latent(z_item, "decode_batch()")
+            if int(z_5d.shape[0]) != 1:
+                raise ValueError(
+                    f"QuantFuncVAE.decode_batch(): item[{idx}] must have batch size 1, got {tuple(z_5d.shape)}"
+                )
+            if z_5d.dtype not in (torch.float32, torch.float16, torch.bfloat16):
+                z_5d = z_5d.to(dtype=self._compute_dtype)
+            if z_5d.is_cuda and int(z_5d.device.index or 0) != nh.device_id:
+                z_5d = z_5d.to(device=torch.device("cuda", nh.device_id))
+            if not z_5d.is_contiguous():
+                z_5d = z_5d.contiguous()
+            if ref_shape is None:
+                ref_shape = tuple(int(d) for d in z_5d.shape)
+                ref_dtype = z_5d.dtype
+                ref_is_cuda = bool(z_5d.is_cuda)
+            else:
+                if tuple(int(d) for d in z_5d.shape) != ref_shape:
+                    raise ValueError(
+                        f"QuantFuncVAE.decode_batch(): item[{idx}] shape {tuple(z_5d.shape)} != {ref_shape}"
+                    )
+                if z_5d.dtype != ref_dtype:
+                    z_5d = z_5d.to(dtype=ref_dtype).contiguous()
+                if bool(z_5d.is_cuda) != ref_is_cuda:
+                    raise ValueError("QuantFuncVAE.decode_batch(): all items must reside on the same device type")
+            norm_items.append(z_5d)
+            was_4d_flags.append(was_4d)
+
+        assert ref_shape is not None and ref_dtype is not None and ref_is_cuda is not None
+        in_qf_dt = _require_qf_dtype(ref_dtype, role="latent")
+        is_real_cdll = isinstance(nh.lib, ctypes.CDLL)
+        out_dev = (
+            torch.device("cuda", nh.device_id)
+            if (ref_is_cuda or (is_real_cdll and torch.cuda.is_available()))
+            else torch.device("cpu")
+        )
+
+        flags = 0
+        if not ref_is_cuda:
+            flags |= QF_VAE_FLAG_LATENT_IS_HOST
+        if out_dev.type != "cuda":
+            flags |= QF_VAE_FLAG_OUTPUT_IS_HOST
+
+        _b, _c, t_lat, h_lat, w_lat = ref_shape
+        if tile_x is not None or tile_y is not None:
+            th = h_lat if tile_y is None else min(h_lat, int(tile_y))
+            tw = w_lat if tile_x is None else min(w_lat, int(tile_x))
+            ov = (
+                min(_DEFAULT_SPATIAL_OVERLAP_LATENT, max(0, min(th, tw) - 1))
+                if overlap is None
+                else min(int(overlap), max(0, min(th, tw) - 1))
+            )
+        else:
+            th, tw, ov = 0, 0, 0
+        tt = 0 if (t_lat == 1 or tile_t is None or int(tile_t) == 0) else min(t_lat, int(tile_t))
+
+        probe = nh.new_decode_params()
+        probe.dims = (ctypes.c_int32 * 5)(*ref_shape)
+        probe.latent_dtype = int(in_qf_dt)
+        probe.out_dtype = int(out_qf_dt)
+        probe.out_layout = QF_VAE_LAYOUT_BCTHW
+        probe.color_space = int(color_space)
+        probe.temporal_mode = QF_VAE_TEMPORAL_AUTO
+        probe.flags = int(flags)
+        probe.tile_h = int(th)
+        probe.tile_w = int(tw)
+        probe.tile_overlap = int(ov)
+        probe.tile_t = int(tt)
+        probe.producer_stream = _resolve_producer_stream(norm_items[0])
+        queried_dims, queried_bytes = nh.query_output_shape(probe)
+        out_item_shape = (
+            queried_dims if all(d > 0 for d in queried_dims) else self.decode_output_shape(ref_shape)
+        )
+
+        outputs: list[torch.Tensor] = []
+        for start in range(0, len(norm_items), _MAX_DECODE_BATCH_ITEMS):
+            chunk = norm_items[start : start + _MAX_DECODE_BATCH_ITEMS]
+            n_items = len(chunk)
+            chunk_bufs = [torch.empty(out_item_shape, dtype=out_torch_dt, device=out_dev) for _ in chunk]
+            in_ptrs = (ctypes.c_void_p * n_items)(*(int(t.data_ptr()) for t in chunk))
+            out_ptrs = (ctypes.c_void_p * n_items)(*(int(b.data_ptr()) for b in chunk_bufs))
+            caps_arr = (ctypes.c_uint64 * n_items)(
+                *(int(b.numel()) * int(b.element_size()) for b in chunk_bufs)
+            )
+            if queried_bytes > 0 and any(int(c) < queried_bytes for c in caps_arr):
+                raise RuntimeError("QuantFuncVAE.decode_batch(): allocated buffer smaller than queried size")
+
+            bp = nh.new_decode_batch_params()
+            bp.base = probe
+            bp.num_items = n_items
+            bp.latents_in = in_ptrs
+            bp.pixels_out = out_ptrs
+            bp.out_capacities = caps_arr
+            nh.decode_batch(bp)
+            outputs.extend(chunk_bufs)
+
+        final = [
+            buf.squeeze(2) if was_4d else buf
+            for buf, was_4d in zip(outputs, was_4d_flags, strict=True)
+        ]
+        if return_dict:
+            return [DecoderOutput(sample=s) for s in final]
+        return final
+
+    # ── Encode / EncodeTiled ─────────────────────────────────────────────────
+
+    def _encode_native(
+        self,
+        x: torch.Tensor,
+        *,
+        caller: str,
+        input_range: str = "neg1_1",
+        return_moments: bool = False,
+        tile_h: int = 0,
+        tile_w: int = 0,
+        tile_overlap: int = 0,
+    ) -> tuple[torch.Tensor, bool]:
+        if not self._has_encoder:
+            raise RuntimeError(
+                f"QuantFuncVAE.{caller}: checkpoint does not contain encoder weights"
+            )
+        nh = self.ensure()
+        if not has_native_vae_encode_api(nh.lib):
+            raise UnsupportedError(
+                f"QuantFuncVAE.{caller}: loaded QuantFunc PC Engine lacks qf_vae_encode* C-API symbols"
+            )
+        if not isinstance(x, torch.Tensor):
+            raise ValueError(f"QuantFuncVAE.{caller}: input must be a torch.Tensor")
+        if x.ndim == 4:
+            x_5d = x.unsqueeze(2)
+            was_4d = True
+        elif x.ndim == 5:
+            if not self.is_video and int(x.shape[2]) != 1:
+                raise ValueError(
+                    f"QuantFuncVAE.{caller}: 2D VAE requires T=1 for 5D inputs, got {tuple(x.shape)}"
+                )
+            x_5d = x
+            was_4d = False
+        else:
+            raise ValueError(f"QuantFuncVAE.{caller}: expected 4D or 5D pixel tensor, got {tuple(x.shape)}")
+
+        b, c_in, f_in, h_in, w_in = (int(v) for v in x_5d.shape)
+        r_s = self.spatial_compression_ratio
+        if b <= 0 or f_in <= 0 or h_in < r_s or w_in < r_s or (h_in % r_s) != 0 or (w_in % r_s) != 0:
+            raise ValueError(
+                f"QuantFuncVAE.{caller}: spatial dims ({h_in}, {w_in}) must be positive multiples of {r_s}"
+            )
+        allowed_c = {self.in_channels}
+        if self.in_channels == 4 and self.pad_channel_value is not None:
+            allowed_c.add(3)
+        if c_in not in allowed_c:
+            raise ValueError(
+                f"QuantFuncVAE.{caller}: channel count {c_in} not in allowed {sorted(allowed_c)}"
+            )
+        if x_5d.is_floating_point() and not bool(torch.isfinite(x_5d).all().item()):
+            raise ValueError(f"QuantFuncVAE.{caller}: input pixels contain non-finite values")
+
+        for name, val in (("tile_h", tile_h), ("tile_w", tile_w), ("tile_overlap", tile_overlap)):
+            iv = int(val)
+            if iv < 0 or (iv > 0 and iv % r_s != 0):
+                raise ValueError(f"QuantFuncVAE.{caller}: {name}={iv} must be 0 or a multiple of {r_s}")
+
+        color_space = self._resolve_encode_color(input_range, x_5d.dtype)
+        in_qf_dt = _TORCH_TO_QF_DTYPE.get(x_5d.dtype)
+        if in_qf_dt is None:
+            x_in = x_5d.to(dtype=self._compute_dtype)
+            in_qf_dt = _require_qf_dtype(x_in.dtype, role="pixels", allow_uint8=True)
+        else:
+            x_in = x_5d
+        if x_in.is_cuda and int(x_in.device.index or 0) != nh.device_id:
+            x_in = x_in.to(device=torch.device("cuda", nh.device_id))
+        if not x_in.is_contiguous():
+            x_in = x_in.contiguous()
+
+        out_torch_dt = self._compute_dtype
+        out_qf_dt = _require_qf_dtype(out_torch_dt, role="latent")
+        is_real_cdll = isinstance(nh.lib, ctypes.CDLL)
+        out_dev = (
+            torch.device("cuda", nh.device_id)
+            if (x_in.is_cuda or (is_real_cdll and torch.cuda.is_available()))
+            else torch.device("cpu")
+        )
+
+        # CRITICAL (M18): NEVER set QF_VAE_ENC_FLAG_APPLY_LATENT_NORM on universal VAEs!
+        flags = 0
+        if not x_in.is_cuda:
+            flags |= QF_VAE_ENC_FLAG_PIXELS_IS_HOST
+        if out_dev.type != "cuda":
+            flags |= QF_VAE_ENC_FLAG_OUTPUT_IS_HOST
+        if return_moments:
+            flags |= QF_VAE_ENC_FLAG_RETURN_MOMENTS
+
+        params = nh.new_encode_params()
+        params.pixels_in = int(x_in.data_ptr())
+        params.latent_out = None
+        params.latent_out_capacity = 0
+        params.dims = (ctypes.c_int32 * 5)(*(int(d) for d in x_in.shape))
+        params.pixels_dtype = int(in_qf_dt)
+        params.out_dtype = int(out_qf_dt)
+        params.in_layout = QF_VAE_LAYOUT_BCTHW
+        params.color_space = int(color_space)
+        params.flags = int(flags)
+        params.tile_h = int(tile_h)
+        params.tile_w = int(tile_w)
+        params.tile_overlap = int(tile_overlap)
+        params.producer_stream = _resolve_producer_stream(x_in)
+        params.options_json = None
+
+        queried_dims, queried_bytes = nh.query_encode_output_shape(params)
+        if all(d > 0 for d in queried_dims):
+            out_shape: tuple[int, ...] = queried_dims
+        else:
+            est = self.encode_output_shape(x_in.shape)
+            out_c = 2 * self.latent_channels if return_moments else self.latent_channels
+            out_shape = (est[0], out_c, est[2], est[3], est[4])
+
+        out_buf = torch.empty(out_shape, dtype=out_torch_dt, device=out_dev)
+        buf_bytes = int(out_buf.numel()) * int(out_buf.element_size())
+        if queried_bytes > 0 and buf_bytes < queried_bytes:
+            raise RuntimeError(
+                f"QuantFuncVAE.{caller}: allocated encode buffer ({buf_bytes} B) < required ({queried_bytes} B)"
+            )
+        params.latent_out = int(out_buf.data_ptr())
+        params.latent_out_capacity = buf_bytes
+        nh.encode(params)
+        raw_out = out_buf.squeeze(2) if was_4d else out_buf
+        return raw_out, return_moments
+
+    def _wrap_posterior(self, raw: torch.Tensor, is_moments: bool) -> DiagonalGaussianDistribution:
+        if is_moments and int(raw.shape[1]) == 2 * self.latent_channels:
+            return DiagonalGaussianDistribution(raw, deterministic=False)
+        return DiagonalGaussianDistribution(torch.cat([raw, torch.zeros_like(raw)], dim=1), deterministic=True)
+
+    def encode(
+        self,
+        x: torch.Tensor,
+        *,
+        return_dict: bool = True,
+        input_range: str = "neg1_1",
+        return_moments: bool = False,
+    ) -> AutoencoderKLOutput | tuple[DiagonalGaussianDistribution]:
+        """Encode pixels ``[B, C, (F,) H, W]`` into a Diffusers-compatible posterior."""
+        depth = int(getattr(_PROVENANCE_TLS, "depth", 0)) + 1
+        _PROVENANCE_TLS.depth = depth
+        try:
+            raw, is_moments = self._encode_native(
+                x,
+                caller="encode()",
+                input_range=input_range,
+                return_moments=return_moments,
+            )
+            posterior = self._wrap_posterior(raw, is_moments)
+            if depth == 1:
+                self._emit_provenance(x, posterior.mode(), tiled=False)
+            return AutoencoderKLOutput(latent_dist=posterior) if return_dict else (posterior,)
+        finally:
+            _PROVENANCE_TLS.depth = max(0, depth - 1)
+
+    def encode_tiled(
+        self,
+        x: torch.Tensor,
+        *,
+        tile_x: int | None = None,
+        tile_y: int | None = None,
+        overlap: int | None = None,
+        return_dict: bool = True,
+        input_range: str = "neg1_1",
+        return_moments: bool = False,
+    ) -> AutoencoderKLOutput | tuple[DiagonalGaussianDistribution]:
+        """Spatially tiled native encode with pixel-grid tile dimensions."""
+        r_s = self.spatial_compression_ratio
+        for name, val, min_v in (
+            ("tile_x", tile_x, r_s),
+            ("tile_y", tile_y, r_s),
+            ("overlap", overlap, 0),
+        ):
+            if val is not None and (isinstance(val, bool) or not isinstance(val, int) or val < min_v):
+                raise ValueError(f"QuantFuncVAE.encode_tiled(): {name} must be int >= {min_v}, got {val!r}")
+        th = 0 if tile_y is None else int(tile_y)
+        tw = 0 if tile_x is None else int(tile_x)
+        ov = 0 if overlap is None else int(overlap)
+        depth = int(getattr(_PROVENANCE_TLS, "depth", 0)) + 1
+        _PROVENANCE_TLS.depth = depth
+        try:
+            raw, is_moments = self._encode_native(
+                x,
+                caller="encode_tiled()",
+                input_range=input_range,
+                return_moments=return_moments,
+                tile_h=th,
+                tile_w=tw,
+                tile_overlap=ov,
+            )
+            posterior = self._wrap_posterior(raw, is_moments)
+            if depth == 1:
+                self._emit_provenance(x, posterior.mode(), tiled=True)
+            return AutoencoderKLOutput(latent_dist=posterior) if return_dict else (posterior,)
+        finally:
+            _PROVENANCE_TLS.depth = max(0, depth - 1)
+
+    # ── Factory ──────────────────────────────────────────────────────────────
+
+    @classmethod
+    def from_pretrained(
+        cls,
+        pretrained_model_name_or_path: str | os.PathLike[str],
+        *,
+        backend: str = "auto",
+        dtype: torch.dtype | str | None = None,
+        torch_dtype: torch.dtype | str | None = None,
+        device: torch.device | str | None = None,
+        pinned_memory: bool = False,
+        offload_mode: str = "auto",
+        vram_budget_mb: int = 0,
+        vram_budget_bytes: int | None = None,
+        lazy: bool = True,
+        scaling_factor: float | None = None,
+        shift_factor: float | None = None,
+        latents_mean: Sequence[float] | None = None,
+        latents_std: Sequence[float] | None = None,
+        temperal_downsample: Sequence[bool] | None = None,
+        filename: str | None = None,
+        source: str = "auto",
+        revision: str | None = None,
+        subfolder: str | None = None,
+        cache_dir: str | os.PathLike[str] | None = None,
+        token: str | None = None,
+    ) -> QuantFuncVAE:
+        """Load a universal Conv-ResNet 2D/3D Fast VAE from a local ``.safetensors`` file, Diffusers dir, or Hub repo."""
+        eff_backend = _resolve_vae_backend(backend)
+        if not isinstance(lazy, bool):
+            raise ValueError(f"QuantFuncVAE: lazy must be bool, got {lazy!r}")
+        pinned_memory, offload_mode, vram_budget_mb = validate_runtime_memory_options(
+            pinned_memory=pinned_memory,
+            offload_mode=offload_mode,
+            vram_budget_mb=vram_budget_mb,
+        )
+        eff_budget_mb = _resolve_vram_budget_mb(vram_budget_bytes, vram_budget_mb)
+
+        local_ckpt, dir_cfg = _resolve_local_vae_path_and_config(
+            pretrained_model_name_or_path,
+            filename=filename,
+            subfolder=subfolder,
+        )
+        if local_ckpt is not None:
+            ckpt_path = local_ckpt
+        else:
+            ckpt_path = resolve_checkpoint(
+                pretrained_model_name_or_path,
+                filename=filename,
+                source=source,
+                revision=revision,
+                subfolder=subfolder,
+                cache_dir=cache_dir,
+                token=token,
+            )
+
+        if scaling_factor is None:
+            scaling_factor = float(dir_cfg.get("scaling_factor", 1.0))
+        if shift_factor is None:
+            shift_factor = float(dir_cfg.get("shift_factor", 0.0))
+        if latents_mean is None and "latents_mean" in dir_cfg:
+            latents_mean = dir_cfg["latents_mean"]
+        if latents_std is None and "latents_std" in dir_cfg:
+            latents_std = dir_cfg["latents_std"]
+        if temperal_downsample is None and "temperal_downsample" in dir_cfg:
+            temperal_downsample = dir_cfg["temperal_downsample"]
+
+        info = detect_fast_vae_checkpoint(ckpt_path)
+        if info.family == "h3":
+            raise ValueError(
+                "MiniMax-H3 VAE checkpoints should be loaded via quantfunc.load_vae() "
+                "or QuantFuncMiniMaxH3VideoVAE.from_pretrained()."
+            )
+
+        target_device = (
+            torch.device("cuda" if torch.cuda.is_available() else "cpu")
+            if device is None
+            else torch.device(device)
+        )
+        if eff_backend == "python":
+            raise UnsupportedError(
+                f"QuantFuncVAE ({info.arch}) does not include a standalone pure-Python Conv-ResNet "
+                "implementation; use backend='auto' or backend='native' with QuantFunc PC Engine >= 0.0.27."
+            )
+        if target_device.type != "cuda":
+            raise UnsupportedError(
+                f"QuantFuncVAE ({info.arch}) requires a CUDA device, got {target_device}"
+            )
+
+        dev_id = (
+            int(target_device.index)
+            if target_device.index is not None
+            else (int(torch.cuda.current_device()) if torch.cuda.is_available() else 0)
+        )
+        lib = _acquire_native_lib_for_vae(dev_id, require_native=True)
+        if lib is None or not has_native_vae_api(lib):
+            raise UnsupportedError(
+                "QuantFuncVAE requires QuantFunc PC Engine >= 0.0.27 with native VAE C-API symbols."
+            )
+        assert_engine_supports_fast_vae(lib, feature=f"QuantFuncVAE ({info.arch})")
+        bind_optional_vae_encode(lib)
+
+        dt_arg = torch_dtype if torch_dtype is not None else dtype
+        if torch_dtype is not None and dtype not in (None, "auto"):
+            dt_a = resolve_fast_vae_compute_dtype(
+                torch_dtype, target_device, lib=lib, checkpoint_dtype=info.checkpoint_dtype
+            )
+            dt_b = resolve_fast_vae_compute_dtype(
+                dtype, target_device, lib=lib, checkpoint_dtype=info.checkpoint_dtype
+            )
+            if dt_a != dt_b:
+                raise ValueError(f"Conflicting torch_dtype={torch_dtype!r} and dtype={dtype!r}")
+            compute_dtype = dt_a
+        else:
+            compute_dtype = resolve_fast_vae_compute_dtype(
+                dt_arg, target_device, lib=lib, checkpoint_dtype=info.checkpoint_dtype
+            )
+
+        if dt_arg is None or (isinstance(dt_arg, str) and dt_arg.strip().lower() == "auto"):
+            cfg_dtype = "auto"
+        elif compute_dtype == torch.bfloat16:
+            cfg_dtype = "bf16"
+        elif compute_dtype == torch.float16:
+            cfg_dtype = "fp16"
+        else:
+            cfg_dtype = "auto"
+
+        create_cfg: dict[str, Any] = {
+            "vae_arch": info.arch,
+            "compute_dtype": cfg_dtype,
+            "attention_mode": "auto",
+            "offload_mode": offload_mode,
+            "pinned_memory": pinned_memory,
+            "vram_budget_mb": eff_budget_mb,
+        }
+
+        if lazy:
+            handle: LazyNativeFastVaeHandle = LazyNativeFastVaeHandle(
+                lib,
+                weights_path=ckpt_path,
+                device_id=dev_id,
+                config_dict=create_cfg,
+            )
+        else:
+            real = NativeFastVaeHandle.create(
+                lib,
+                weights_path=ckpt_path,
+                device_id=dev_id,
+                config_dict=create_cfg,
+            )
+            handle = LazyNativeFastVaeHandle(
+                lib,
+                weights_path=ckpt_path,
+                device_id=dev_id,
+                config_dict=create_cfg,
+                real_handle=real,
+            )
+
+        try:
+            model = cls(
+                info,
+                native_handle=handle,
+                compute_dtype=compute_dtype,
+                device=torch.device("cuda", dev_id),
+                scaling_factor=scaling_factor,
+                shift_factor=shift_factor,
+                latents_mean=latents_mean,
+                latents_std=latents_std,
+                temperal_downsample=temperal_downsample,
+            )
+            model.eval()
+            return model
+        except BaseException:
+            handle.destroy()
+            raise
+
+
+# Explicit alias for callers referencing QuantFuncFastVAE directly.
+QuantFuncFastVAE = QuantFuncVAE
+
+
+def load_vae(
+    pretrained_model_name_or_path: str | os.PathLike[str],
+    *,
+    backend: str = "auto",
+    dtype: torch.dtype | str | None = None,
+    torch_dtype: torch.dtype | str | None = None,
+    device: torch.device | str | None = None,
+    vram_budget_mb: int = 0,
+    vram_budget_bytes: int | None = None,
+    offload_mode: str = "auto",
+    pinned_memory: bool = False,
+    lazy: bool = True,
+    filename: str | None = None,
+    source: str = "auto",
+    revision: str | None = None,
+    subfolder: str | None = None,
+    cache_dir: str | os.PathLike[str] | None = None,
+    token: str | None = None,
+    **kwargs: Any,
+) -> QuantFuncVAE | QuantFuncMiniMaxH3VideoVAE:
+    """Universal VAE loader dispatching MiniMax-H3 checkpoints and Conv-ResNet 2D/3D VAEs."""
+    local_ckpt, dir_cfg = _resolve_local_vae_path_and_config(
+        pretrained_model_name_or_path,
+        filename=filename,
+        subfolder=subfolder,
+    )
+    if local_ckpt is not None:
+        ckpt_path = local_ckpt
+    else:
+        ckpt_path = resolve_checkpoint(
+            pretrained_model_name_or_path,
+            filename=filename,
+            source=source,
+            revision=revision,
+            subfolder=subfolder,
+            cache_dir=cache_dir,
+            token=token,
+        )
+
+    info = detect_fast_vae_checkpoint(ckpt_path)
+    if info.family == "h3":
+        return QuantFuncMiniMaxH3VideoVAE.from_pretrained(
+            ckpt_path,
+            backend=backend,
+            dtype="auto" if dtype is None else dtype,
+            torch_dtype=torch_dtype,
+            device=device,
+            vram_budget_mb=vram_budget_mb,
+            vram_budget_bytes=vram_budget_bytes,
+            offload_mode=offload_mode,
+            pinned_memory=pinned_memory,
+            lazy=lazy,
+            **kwargs,
+        )
+
+    fwd_kw = dict(kwargs)
+    for cfg_key in ("latents_mean", "latents_std", "scaling_factor", "shift_factor", "temperal_downsample"):
+        if cfg_key not in fwd_kw and cfg_key in dir_cfg:
+            fwd_kw[cfg_key] = dir_cfg[cfg_key]
+
+    return QuantFuncVAE.from_pretrained(
+        ckpt_path,
+        backend=backend,
+        dtype=dtype,
+        torch_dtype=torch_dtype,
+        device=device,
+        vram_budget_mb=vram_budget_mb,
+        vram_budget_bytes=vram_budget_bytes,
+        offload_mode=offload_mode,
+        pinned_memory=pinned_memory,
+        lazy=lazy,
+        **fwd_kw,
+    )
+
+
+__all__ = [
+    "AutoencoderKLOutput",
+    "DecoderOutput",
+    "DiagonalGaussianDistribution",
+    "FastVAECheckpointInfo",
+    "LazyNativeFastVaeHandle",
+    "MIN_ENGINE_VERSION_FAST_VAE",
+    "NativeFastVaeHandle",
+    "QF_VAE_COLOR_RGB_NEG1_1",
+    "QF_VAE_ENC_FLAGS_KNOWN_MASK",
+    "QF_VAE_ENC_FLAG_APPLY_LATENT_NORM",
+    "QF_VAE_ENC_FLAG_OUTPUT_IS_HOST",
+    "QF_VAE_ENC_FLAG_PIXELS_IS_HOST",
+    "QF_VAE_ENC_FLAG_RETURN_MOMENTS",
+    "QFVaeEncodeParams",
+    "QuantFuncFastVAE",
+    "QuantFuncVAE",
+    "assert_engine_supports_fast_vae",
+    "bind_optional_vae_encode",
+    "clear_vae_provenance_hooks",
+    "detect_fast_vae_checkpoint",
+    "device_supports_native_bf16",
+    "has_native_vae_encode_api",
+    "load_vae",
+    "register_vae_provenance_hook",
+    "resolve_fast_vae_compute_dtype",
+    "unregister_vae_provenance_hook",
+]

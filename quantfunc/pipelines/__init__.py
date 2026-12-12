@@ -2,6 +2,27 @@
 
 from __future__ import annotations
 
+from quantfunc.pipelines.fibo2 import (
+    QuantFuncFibo2Pipeline,
+    build_fibo2_sigmas,
+    decode_fibo2_latent,
+    encode_fibo2_latent,
+    load_fibo2_pipeline,
+)
+from quantfunc.pipelines.flux2 import (
+    QuantFuncFlux2Pipeline,
+    build_flux2_sigmas,
+    decode_flux2_latent,
+    encode_flux2_latent,
+    load_flux2_pipeline,
+)
+from quantfunc.pipelines.flux3 import (
+    QuantFuncFlux3Pipeline,
+    build_flux3_sigmas,
+    decode_flux3_latent,
+    encode_flux3_latent,
+    load_flux3_pipeline,
+)
 from quantfunc.pipelines.h3_upscaler import (
     DEFAULT_H3_UPSCALER_FILENAME,
     DEFAULT_H3_UPSCALER_REPO,
@@ -16,6 +37,13 @@ from quantfunc.pipelines.http_server import (
     ServingHTTPController,
     build_app,
     build_stdlib_server,
+)
+from quantfunc.pipelines.ideogram46 import (
+    QuantFuncIdeogram46Pipeline,
+    build_ideogram46_sigmas,
+    decode_ideogram46_latent,
+    encode_ideogram46_latent,
+    load_ideogram46_pipeline,
 )
 from quantfunc.pipelines.krea2 import load_krea2_pipeline, make_krea2_two_stage_stages
 from quantfunc.pipelines.ltx25 import (
@@ -38,9 +66,12 @@ from quantfunc.pipelines.minimax_h3 import (
     H3_FLEX_SCHEDULES,
     H3_FLEX_STEP_CHOICES,
     build_h3_flex_sigmas,
+    build_h3_progressive_sigmas,
     build_h3_vlm_text_keep_plan,
+    build_minimax_h3_refine_backend,
     encode_h3_conditions_with_select,
     encode_h3_image_latent,
+    handoff_h3_progressive_av,
     load_minimax_h3_pipeline,
     make_minimax_h3_two_stage_stages,
     reuse_h3_stage2_conditioning,
@@ -55,8 +86,29 @@ from quantfunc.pipelines.moss_image import (
     build_moss_image_sigmas,
     load_moss_image_pipeline,
 )
+from quantfunc.pipelines.qwen_image import (
+    QuantFuncQwenImagePipeline,
+    build_qwen_image_sigmas,
+    decode_qwen_image_latent,
+    encode_qwen_image_latent,
+    load_qwen_image_pipeline,
+)
 from quantfunc.pipelines.qwenimage21 import encode_qwen3_vl_pre_norm, load_qwenimage21_pipeline
 from quantfunc.pipelines.serving import ServingPipeline
+from quantfunc.pipelines.wan import (
+    QuantFuncWanPipeline,
+    build_wan22_sigmas,
+    decode_wan22_latent,
+    encode_wan22_latent,
+    load_wan_pipeline,
+)
+from quantfunc.pipelines.zimage import (
+    QuantFuncZImagePipeline,
+    build_zimage_sigmas,
+    decode_zimage_latent,
+    encode_zimage_latent,
+    load_zimage_pipeline,
+)
 
 __all__ = [
     "DEFAULT_H3_UPSCALER_FILENAME",
@@ -70,31 +122,69 @@ __all__ = [
     "LTX25_STAGE2_SIGMAS",
     "LTX2NeuralLatentUpscaler",
     "MiniMaxH3NeuralLatentUpscaler",
+    "QuantFuncFibo2Pipeline",
+    "QuantFuncFlux2Pipeline",
+    "QuantFuncFlux3Pipeline",
+    "QuantFuncIdeogram46Pipeline",
     "QuantFuncMOSSImagePipeline",
     "QuantFuncMiniMaxH3ImagePipeline",
+    "QuantFuncQwenImagePipeline",
+    "QuantFuncWanPipeline",
+    "QuantFuncZImagePipeline",
     "ServingHTTPController",
     "ServingPipeline",
     "VIDEO_ASPECT_RATIOS",
     "VIDEO_RESOLUTION_TIERS",
     "VideoResolution",
     "build_app",
+    "build_fibo2_sigmas",
+    "build_flux2_sigmas",
+    "build_flux3_sigmas",
     "build_h3_flex_sigmas",
     "build_h3_image_sigmas",
+    "build_h3_progressive_sigmas",
     "build_h3_vlm_text_keep_plan",
+    "build_ideogram46_sigmas",
+    "build_minimax_h3_refine_backend",
     "build_moss_image_sigmas",
+    "build_qwen_image_sigmas",
     "build_stdlib_server",
+    "build_wan22_sigmas",
+    "build_zimage_sigmas",
     "clear_h3_upscaler_cache",
+    "decode_fibo2_latent",
+    "decode_flux2_latent",
+    "decode_flux3_latent",
+    "decode_ideogram46_latent",
+    "decode_qwen_image_latent",
+    "decode_wan22_latent",
+    "decode_zimage_latent",
+    "encode_fibo2_latent",
+    "encode_flux2_latent",
+    "encode_flux3_latent",
     "encode_h3_conditions_with_select",
     "encode_h3_image_latent",
+    "encode_ideogram46_latent",
     "encode_qwen3_vl_pre_norm",
+    "encode_qwen_image_latent",
+    "encode_wan22_latent",
+    "encode_zimage_latent",
     "ensure_deterministic_scheduler",
     "export_av_mp4",
+    "handoff_h3_progressive_av",
+    "load_fibo2_pipeline",
+    "load_flux2_pipeline",
+    "load_flux3_pipeline",
+    "load_ideogram46_pipeline",
     "load_krea2_pipeline",
     "load_ltx25_pipeline",
     "load_minimax_h3_image_pipeline",
     "load_minimax_h3_pipeline",
     "load_moss_image_pipeline",
+    "load_qwen_image_pipeline",
     "load_qwenimage21_pipeline",
+    "load_wan_pipeline",
+    "load_zimage_pipeline",
     "make_krea2_two_stage_stages",
     "make_ltx25_two_stage_stages",
     "make_minimax_h3_two_stage_stages",

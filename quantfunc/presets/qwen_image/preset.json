@@ -1,0 +1,78 @@
+{
+  "arch": "qwen_image",
+  "display_name": "Qwen-Image / Qwen-Image-Edit (60L)",
+  "modality": "image",
+  "vae_scale_factors": [1, 8, 8],
+  "spatial_compression": 8,
+  "temporal_compression": 1,
+  "default_quality_ratio": 0.85,
+  "audio_latent_channels": 0,
+  "audio_mel_bins": 0,
+  "audio_stereo_channels": 0,
+  "frame_grid": null,
+  "default_fps": null,
+  "detect_priority": 10,
+  "min_engine_version": "0.0.27",
+  "require_header_check": true,
+  "ref_patch_size": 2,
+  "pipeline_classes": [
+    "QwenImagePipeline",
+    "QwenImageEditPipeline",
+    "QwenImageEditPlusPipeline",
+    "QwenImageLayeredPipeline",
+    "QuantFuncQwenImagePipeline"
+  ],
+  "transformer_classes": [
+    "QwenImageTransformer2DModel",
+    "QuantFuncQwenImageTransformer2DModel"
+  ],
+  "file_hints": [
+    "*qwen*image*2512*convrot*",
+    "*qwen*image*2512*a8w4*",
+    "*qwen*image*2512*mixed*",
+    "*qwen*image*2512*nvfp4*",
+    "*qwen*image*2512*quantfunc*",
+    "*qwen*image*2511*convrot*",
+    "*qwen*image*2511*a8w4*",
+    "*qwen*image*2511*mixed*",
+    "*qwen*image*2511*nvfp4*",
+    "*qwen*image*2511*quantfunc*",
+    "*qwen*image*2509*convrot*",
+    "*qwen*image*2509*a8w4*",
+    "*qwen*image*2509*mixed*",
+    "*qwen*image*2509*nvfp4*",
+    "*qwen*image*2509*quantfunc*",
+    "*qwen*image*edit*convrot*",
+    "*qwen*image*edit*a8w4*",
+    "*qwen*image*edit*mixed*",
+    "*qwen*image*edit*nvfp4*",
+    "*qwen*image*edit*quantfunc*",
+    "*qwen*image*layered*convrot*",
+    "*qwen*image*layered*a8w4*",
+    "*qwen*image*layered*mixed*",
+    "*qwen*image*layered*nvfp4*",
+    "*qwen*image*layered*quantfunc*"
+  ],
+  "exclude_file_hints": [
+    "*qwen*2.1*",
+    "*qwen*image*21*",
+    "*qwenimage21*",
+    "*nunchaku*",
+    "*vae*",
+    "*text_encoder*",
+    "*clip*",
+    "*lora*"
+  ],
+  "tensor_hints": [
+    "txt_norm.weight",
+    "img_mod.1.weight"
+  ],
+  "exclude_tensor_hints": [
+    "txt_in.text_norm.weight",
+    "modulation.1.weight"
+  ],
+  "sampling_settings": {
+    "multiplier": 1.0,
+    "shift": 1.15
+  }
+}
