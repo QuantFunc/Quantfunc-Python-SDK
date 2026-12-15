@@ -259,6 +259,9 @@ def build_wan_refine_backend(
         cfg: float,
         anchor_crop: Any = None,
         latent_frame_offset: int = 0,
+        refine_mode: str = "auto",
+        sample_sigmas: Sequence[float] | None = None,
+        repaint_mask: Any = None,
     ) -> torch.Tensor:
         _ = anchor_crop
         dev = resolve_pipeline_execution_device(xfm, latents=latent, prompt_embeds=eff_prompt_embeds)
@@ -309,9 +312,12 @@ def build_wan_refine_backend(
                 steps=steps,
                 denoise=denoise,
                 seed=seed,
+                sigmas=sample_sigmas,
                 shift=shift,
                 transformers=(xfm, xfm2),
                 latent_frame_offset=int(latent_frame_offset),
+                refine_mode=refine_mode,
+                repaint_mask=repaint_mask,
             )
         finally:
             for m in (xfm, xfm2):
@@ -487,6 +493,16 @@ class QuantFuncWanPipeline:
             if self.transformer.dtype in (torch.float16, torch.bfloat16, torch.float32)
             else prompt_embeds.dtype
         )
+        if torch.is_tensor(prompt_embeds):
+            prompt_embeds = prompt_embeds.to(device=dev, dtype=act_dtype)
+        if torch.is_tensor(negative_prompt_embeds):
+            negative_prompt_embeds = negative_prompt_embeds.to(device=dev, dtype=act_dtype)
+        if torch.is_tensor(concat_latent_image):
+            concat_latent_image = concat_latent_image.to(device=dev, dtype=act_dtype)
+        if torch.is_tensor(denoise_mask):
+            denoise_mask = denoise_mask.to(device=dev, dtype=act_dtype)
+        if torch.is_tensor(frame_t_scales):
+            frame_t_scales = frame_t_scales.to(device=dev)
 
         sched_sigmas = list(sigmas) if sigmas is not None else build_wan22_sigmas(num_inference_steps, shift=shift)
         active_sigmas = sched_sigmas[:-1] if (len(sched_sigmas) >= 2 and sched_sigmas[-1] == 0.0) else sched_sigmas
@@ -616,6 +632,12 @@ def load_wan_pipeline(
     attach_hooks: bool = True,
     variant: str = "t2v",
     scheduler: str | None = "res_multistep",
+    parallel: Any = None,
+    devices: Sequence[int] | None = None,
+    license_path: str | os.PathLike[str] | None = None,
+    refine_step_pct: float | None = None,
+    refine_algo: str | None = None,
+    refine_step_anchor: str | None = None,
     pipeline_cls: Any | None = None,
     **kwargs: Any,
 ) -> Any:
@@ -660,6 +682,12 @@ def load_wan_pipeline(
             block_cache=block_cache,
             step_cache=step_cache,
             sol_config=sol_config,
+            parallel=parallel,
+            devices=devices,
+            license_path=license_path,
+            refine_step_pct=refine_step_pct,
+            refine_algo=refine_algo,
+            refine_step_anchor=refine_step_anchor,
         )
     else:
         apply_loader_accel_options(
@@ -680,6 +708,12 @@ def load_wan_pipeline(
             block_cache=block_cache,
             step_cache=step_cache,
             sol_config=sol_config,
+            parallel=parallel,
+            devices=devices,
+            license_path=license_path,
+            refine_step_pct=refine_step_pct,
+            refine_algo=refine_algo,
+            refine_step_anchor=refine_step_anchor,
         )
     elif transformer_2 is not None:
         apply_loader_accel_options(
@@ -695,7 +729,7 @@ def load_wan_pipeline(
     if vae_path is not None:
         from quantfunc.models.vae import load_vae
 
-        pipe_kwargs["vae"] = load_vae(vae_path, torch_dtype=torch_dtype)
+        pipe_kwargs["vae"] = load_vae(vae_path, torch_dtype=torch_dtype, parallel=parallel, devices=devices)
     if torch_dtype is not None:
         pipe_kwargs["torch_dtype"] = torch_dtype
     if transformer_2 is not None:

@@ -366,6 +366,20 @@ class QuantFuncQwenImagePipeline:
             prompt_embeds=prompt_embeds,
         )
         act_dtype = self.transformer.dtype if self.transformer.dtype in (torch.float16, torch.bfloat16, torch.float32) else prompt_embeds.dtype
+        if torch.is_tensor(prompt_embeds):
+            prompt_embeds = prompt_embeds.to(device=dev, dtype=act_dtype)
+        if torch.is_tensor(negative_prompt_embeds):
+            negative_prompt_embeds = negative_prompt_embeds.to(device=dev, dtype=act_dtype)
+        if torch.is_tensor(attention_mask):
+            attention_mask = attention_mask.to(device=dev)
+        if torch.is_tensor(negative_attention_mask):
+            negative_attention_mask = negative_attention_mask.to(device=dev)
+        if torch.is_tensor(additional_t_cond):
+            additional_t_cond = additional_t_cond.to(device=dev)
+        if torch.is_tensor(ref_latents):
+            ref_latents = ref_latents.to(device=dev, dtype=act_dtype)
+        elif isinstance(ref_latents, Sequence) and not isinstance(ref_latents, str | bytes | bytearray):
+            ref_latents = [r.to(device=dev, dtype=act_dtype) if torch.is_tensor(r) else r for r in ref_latents]
 
         sched_sigmas = list(sigmas) if sigmas is not None else build_qwen_image_sigmas(num_inference_steps, shift=shift)
         active_sigmas = sched_sigmas[:-1] if (len(sched_sigmas) >= 2 and sched_sigmas[-1] == 0.0) else sched_sigmas

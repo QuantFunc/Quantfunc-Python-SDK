@@ -29,6 +29,7 @@ _LAYER_RANK: dict[str, int] = {
     "accelerate": 3,
     "sampling": 3,
     "enhance": 3,
+    "tools": 3,
     "pipelines": 4,
     "cli": 4,
 }
@@ -63,6 +64,8 @@ _EXPECTED_EXAMPLES: tuple[str, ...] = (
     "zimage_t2i.py",
     "fibo2_t2i.py",
     "fibo2_edit_turbo.py",
+    "pssr_video_upscale.py",
+    "openh3_regenerate_4k.py",
     "custom_multi_stage.py",
     "12_http_fastapi_server.py",
 )
@@ -237,6 +240,7 @@ def check_no_real_api_keys(repo_root: Path) -> list[str]:
         repo_root / "README_zh.md",
         repo_root / "CHANGELOG.md",
         repo_root / "SECURITY.md",
+        repo_root / "THIRD_PARTY_NOTICES.md",
         repo_root / "pyproject.toml",
     ]
 
@@ -1303,6 +1307,7 @@ def _check_public_opsec_ip_hygiene_with_policy(
         "README_zh.md",
         "CHANGELOG.md",
         "SECURITY.md",
+        "THIRD_PARTY_NOTICES.md",
         "LICENSE",
         "pyproject.toml",
         "requirements.txt",
@@ -1408,7 +1413,7 @@ def _check_public_opsec_ip_hygiene_with_policy(
         else:
             skill_text = skill_path.read_text(encoding="utf-8")
             for req in (
-                "0.1.8",
+                "0.1.9",
                 "QuantFunc INT4",
                 "convert-checkpoint",
                 "QF_AUTO_UPDATE=0",
@@ -1504,6 +1509,12 @@ def check_public_opsec_ip_hygiene(repo_root: Path) -> list[str]:
     return _check_public_opsec_ip_hygiene_with_policy(repo_root, _HygieneScanPolicy())
 
 
+_FORBIDDEN_SKILL_INTERNAL_PAT = re.compile(
+    r"(?:email-otp|uid-scoped|qf-lic-v2|qf-machine-gpu-v1|pending_stage1_release|\.qf_license|soft refresh|hard offline|6-digit email)",
+    re.IGNORECASE,
+)
+
+
 def check_docs_and_skill_hygiene(repo_root: Path) -> list[str]:
     """Enforce zero internal/out-of-scope terms across docs, skills, code, and examples."""
     errors: list[str] = []
@@ -1520,6 +1531,7 @@ def check_docs_and_skill_hygiene(repo_root: Path) -> list[str]:
         repo_root / "README_zh.md",
         repo_root / "CHANGELOG.md",
         repo_root / "SECURITY.md",
+        repo_root / "THIRD_PARTY_NOTICES.md",
     ]
     code_roots = [repo_root / "quantfunc", repo_root / "examples"]
 
@@ -1558,20 +1570,26 @@ def check_docs_and_skill_hygiene(repo_root: Path) -> list[str]:
         for req_doc in ("NETWORK.md", "checkpoint-convert.md"):
             if not (docs_dir / req_doc).is_file():
                 errors.append(f"Missing required docs/{req_doc}")
-        for md_doc in sorted(docs_dir.rglob("*.md")):
-            rel_md = md_doc.relative_to(repo_root).as_posix()
-            md_hits = _scan_five_channels(
-                md_doc.read_text(encoding="utf-8", errors="replace"),
-                ident_hashes=_T2_IDENTS,
-                substr_by_len=_T2_SUBSTR_BY_LEN,
-                ngram_hashes=_T2_NGRAMS,
-                cjk_hashes=_T2_CJK,
-                allow_underscore=_T2_ALLOW_UNDERSCORE_TOKENS,
-                mask_public_safetensors=True,
-                policy=_HygieneScanPolicy(),
-            )
-            for reason in md_hits:
-                errors.append(f"Doc hygiene violation ({reason}) in {rel_md}")
+        for doc_root in (docs_dir, repo_root / "skills"):
+            if not doc_root.is_dir():
+                continue
+            for md_doc in sorted(doc_root.rglob("*.md")):
+                rel_md = md_doc.relative_to(repo_root).as_posix()
+                md_text = md_doc.read_text(encoding="utf-8", errors="replace")
+                md_hits = _scan_five_channels(
+                    md_text,
+                    ident_hashes=_T2_IDENTS,
+                    substr_by_len=_T2_SUBSTR_BY_LEN,
+                    ngram_hashes=_T2_NGRAMS,
+                    cjk_hashes=_T2_CJK,
+                    allow_underscore=_T2_ALLOW_UNDERSCORE_TOKENS,
+                    mask_public_safetensors=True,
+                    policy=_HygieneScanPolicy(),
+                )
+                for reason in md_hits:
+                    errors.append(f"Doc hygiene violation ({reason}) in {rel_md}")
+                if doc_root.name == "skills" and _FORBIDDEN_SKILL_INTERNAL_PAT.search(md_text):
+                    errors.append(f"Internal auth/release token leaked in {rel_md}")
 
     network_doc = repo_root / "docs" / "NETWORK.md"
     if network_doc.is_file():
@@ -1653,7 +1671,7 @@ import quantfunc
 import quantfunc.native.installer
 import quantfunc.native.loader
 
-assert quantfunc.__version__ == "0.1.8"
+assert quantfunc.__version__ == "0.1.9"
 assert quantfunc.SPARSE_PROFILES == ("off", "balanced", "quality", "fast")
 for mod in BLOCKED:
     assert sys.modules.get(mod) is None, f"Optional dependency eagerly imported: {mod}"
@@ -1976,6 +1994,21 @@ def test_mutation_m6_static_gates(tmp_path: Path) -> None:
     assert any("CHANGELOG.md" in e for e in cl_errs), f"Expected CHANGELOG.md OpSec violation, got {cl_errs}"
     changelog_copy.unlink()
 
+    notices_copy = copy_root / "THIRD_PARTY_NOTICES.md"
+    shutil.copy2(REPO_ROOT / "THIRD_PARTY_NOTICES.md", notices_copy)
+    orig_notices = notices_copy.read_text(encoding="utf-8")
+    notices_copy.write_text(orig_notices + f'\nKEY = "{"qf_" + "a" * 64}"\n', encoding="utf-8")
+    notices_key_errs = check_no_real_api_keys(copy_root)
+    assert any("THIRD_PARTY_NOTICES.md" in e for e in notices_key_errs), (
+        f"Expected THIRD_PARTY_NOTICES.md API key violation, got {notices_key_errs}"
+    )
+    notices_copy.write_text(orig_notices + f"\n{_dec('6173796d5f77346138')}\n", encoding="utf-8")
+    notices_opsec_errs = check_public_opsec_ip_hygiene(copy_root)
+    assert any("THIRD_PARTY_NOTICES.md" in e for e in notices_opsec_errs), (
+        f"Expected THIRD_PARTY_NOTICES.md OpSec violation, got {notices_opsec_errs}"
+    )
+    notices_copy.unlink()
+
 
 # ── Row 44-46 & Mutation M12: Version/Packaging Parity & Docs/Skill Hygiene ─
 
@@ -1983,7 +2016,7 @@ def test_mutation_m6_static_gates(tmp_path: Path) -> None:
 def test_version_and_packaging_metadata_parity() -> None:
     import quantfunc
 
-    assert quantfunc.__version__ == "0.1.8"
+    assert quantfunc.__version__ == "0.1.9"
 
     pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
     if sys.version_info >= (3, 11):
@@ -1991,7 +2024,7 @@ def test_version_and_packaging_metadata_parity() -> None:
 
         meta = tomllib.loads(pyproject_text)
         project = meta["project"]
-        assert project["version"] == "0.1.8"
+        assert project["version"] == "0.1.9"
         assert "Programming Language :: Python :: 3.13" in project["classifiers"]
         opt = project["optional-dependencies"]
         for extra in ("serve", "video", "all"):
@@ -1999,23 +2032,23 @@ def test_version_and_packaging_metadata_parity() -> None:
         assert set(opt["serve"]).issubset(set(opt["all"]))
         assert set(opt["video"]).issubset(set(opt["all"]))
     else:
-        assert 'version = "0.1.8"' in pyproject_text
+        assert 'version = "0.1.9"' in pyproject_text
         assert "Programming Language :: Python :: 3.13" in pyproject_text
         for extra in ("serve =", "video =", "all ="):
             assert extra in pyproject_text
 
     req_text = (REPO_ROOT / "requirements.txt").read_text(encoding="utf-8")
-    assert "0.1.8" in req_text
+    assert "0.1.9" in req_text
     assert "0.1.2" not in req_text
     assert "0.1.03" not in req_text
 
     for doc_name in ("README.md", "README_zh.md"):
         doc_text = (REPO_ROOT / doc_name).read_text(encoding="utf-8")
-        assert "0.1.8" in doc_text
+        assert "0.1.9" in doc_text
         assert "0.1.03" not in doc_text
 
     skill_text = (REPO_ROOT / "skills" / "quantfunc" / "SKILL.md").read_text(encoding="utf-8")
-    assert "0.1.8" in skill_text
+    assert "0.1.9" in skill_text
 
     http_src = (REPO_ROOT / "quantfunc" / "pipelines" / "http_server.py").read_text(encoding="utf-8")
     assert '"0.1.2"' not in http_src
@@ -2041,7 +2074,7 @@ def test_docs_and_skill_hygiene_and_scope(tmp_path: Path) -> None:
     copy_root = tmp_path / "m12_copy"
     for sub in ("quantfunc", "examples", "docs", "skills"):
         shutil.copytree(REPO_ROOT / sub, copy_root / sub, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-    for sf in ("README.md", "README_zh.md", "CHANGELOG.md", "SECURITY.md"):
+    for sf in ("README.md", "README_zh.md", "CHANGELOG.md", "SECURITY.md", "THIRD_PARTY_NOTICES.md"):
         shutil.copy2(REPO_ROOT / sf, copy_root / sf)
 
     assert check_docs_and_skill_hygiene(copy_root) == []
@@ -2068,6 +2101,16 @@ def test_docs_and_skill_hygiene_and_scope(tmp_path: Path) -> None:
     errs_sm = check_docs_and_skill_hygiene(copy_root)
     assert any("SM80/SM90/SM100" in e for e in errs_sm), f"Expected SM90 rejection, got {errs_sm}"
     readme_copy.write_text(orig_readme, encoding="utf-8")
+
+    # M12(c2): Injecting out-of-scope SM90 marketing copy into THIRD_PARTY_NOTICES.md -> RED
+    notices_m12 = copy_root / "THIRD_PARTY_NOTICES.md"
+    orig_notices_m12 = notices_m12.read_text(encoding="utf-8")
+    notices_m12.write_text(orig_notices_m12 + f"\nEnterprise {_dec('534d3930')} notice.\n", encoding="utf-8")
+    errs_notices_sm = check_docs_and_skill_hygiene(copy_root)
+    assert any("SM80/SM90/SM100" in e and "THIRD_PARTY_NOTICES.md" in e for e in errs_notices_sm), (
+        f"Expected SM90 rejection in THIRD_PARTY_NOTICES.md, got {errs_notices_sm}"
+    )
+    notices_m12.write_text(orig_notices_m12, encoding="utf-8")
 
     # M12(d): Injecting model name inside L3b sampling docstring -> RED
     sigmas_copy = copy_root / "quantfunc" / "sampling" / "sigmas.py"
@@ -2107,7 +2150,7 @@ def _make_hygiene_copy(tmp_path: Path, name: str) -> Path:
         f'def _check(vc, ac):\n    raise ValueError(f"missing cross_attention_dim/{aud_key}: {{vc}} {{ac}}")\n',
         encoding="utf-8",
     )
-    for sf in ("SECURITY.md", "pyproject.toml", "requirements.txt", ".gitignore"):
+    for sf in ("SECURITY.md", "THIRD_PARTY_NOTICES.md", "pyproject.toml", "requirements.txt", ".gitignore"):
         shutil.copy2(REPO_ROOT / sf, copy_root / sf)
     compact_readme = (
         "# QuantFunc Python SDK\n\n"
@@ -2131,10 +2174,10 @@ def test_public_opsec_ip_hygiene() -> None:
     errors = check_public_opsec_ip_hygiene(REPO_ROOT)
     assert errors == [], "\n".join(errors)
 
-    # B02: SKILL.md (0.1.8) positive contract preserved
+    # B02: SKILL.md (0.1.9) positive contract preserved
     skill_text = (REPO_ROOT / "skills" / "quantfunc" / "SKILL.md").read_text(encoding="utf-8")
     for tok in (
-        "0.1.8",
+        "0.1.9",
         "QuantFunc INT4",
         "convert-checkpoint",
         "QF_AUTO_UPDATE=0",
@@ -2329,6 +2372,12 @@ def test_mutation_opsec_ip_hygiene_gates(tmp_path: Path) -> None:
     rm_copy.write_text(orig_rm.replace("https://www.quantfunc.com/docs/python-sdk", "https://example.com"), encoding="utf-8")
     assert any("missing canonical URL" in e for e in check_public_opsec_ip_hygiene(copy_root))
     rm_copy.write_text(orig_rm, encoding="utf-8")
+
+    notices_hy = copy_root / "THIRD_PARTY_NOTICES.md"
+    orig_notices_hy = notices_hy.read_text(encoding="utf-8")
+    notices_hy.write_text(orig_notices_hy + f"\n{_dec('6173796d5f77346138')}\n", encoding="utf-8")
+    assert any("Tier2" in e and "THIRD_PARTY_NOTICES.md" in e for e in check_public_opsec_ip_hygiene(copy_root))
+    notices_hy.write_text(orig_notices_hy, encoding="utf-8")
 
     # ── B06: Narrow multi-suffix .safetensors mask positive & smuggling negative controls ──
     pos_st_names = (
@@ -2580,3 +2629,166 @@ def test_mutation_opsec_ip_hygiene_gates(tmp_path: Path) -> None:
         _HygieneScanPolicy(raise_error_names=_T3_RAISE_ERROR_NAMES - {"UsageError"}),
         "raise_usage_error",
     )
+
+
+def test_v23_layering_exports_cli_help_and_stdout_opsec_and_mutations(tmp_path: Path) -> None:
+    """S05 & M-S2/M-S3: L0->L1 zero upward imports, exports, all CLI --help/stdout OpSec, and mutations."""
+    import contextlib
+    import json
+    import unittest.mock
+
+    import quantfunc
+    import quantfunc.cli as qf_cli
+    import quantfunc.core.config as qf_cfg
+    import quantfunc.native as qf_native
+
+    # 1. Layering DAG + zero L0->L1 imports inside quantfunc/native/
+    assert check_layering_dag(REPO_ROOT) == []
+    native_dir = REPO_ROOT / "quantfunc" / "native"
+    for py_path in sorted(native_dir.rglob("*.py")):
+        tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+        mod = ".".join(["quantfunc", "native", *py_path.relative_to(native_dir).with_suffix("").parts])
+        if mod.endswith(".__init__"):
+            mod = mod[: -len(".__init__")]
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import | ast.ImportFrom):
+                for target in _resolve_import_target(node, mod):
+                    assert not target.startswith(
+                        ("quantfunc.core", "quantfunc.models", "quantfunc.enhance", "quantfunc.pipelines", "quantfunc.cli")
+                    ), f"Upward import in {py_path}: {target}"
+
+    # 2. L0 native/__init__.py & top-level quantfunc/__init__.py exports parity
+    expected_l0 = (
+        "AuthGuidance",
+        "QuantFuncAuthError",
+        "is_allowed_guidance_url",
+        "parse_auth_guidance",
+        "configure_native_auth",
+        "probe_multigpu_entitlement",
+    )
+    for sym in expected_l0:
+        assert sym in qf_native.__all__, f"Missing L0 export {sym}"
+        assert getattr(quantfunc, sym) is getattr(qf_native, sym)
+    for sym in ("sync_native_auth_config", "enforce_multigpu_entitlement"):
+        assert hasattr(qf_cfg, sym)
+        assert getattr(quantfunc, sym) is getattr(qf_cfg, sym)
+
+    # 3. M-S2(1) mutation guard: delayed local L0->L1 import in native/handle.py must fail DAG gate
+    ms2_root = tmp_path / "ms2_layer_copy"
+    shutil.copytree(
+        REPO_ROOT / "quantfunc",
+        ms2_root / "quantfunc",
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+    handle_copy = ms2_root / "quantfunc" / "native" / "handle.py"
+    handle_copy.write_text(
+        handle_copy.read_text(encoding="utf-8")
+        + "\ndef _delayed_upward_leak():\n    from quantfunc.core.config import sync_native_auth_config\n    return sync_native_auth_config\n",
+        encoding="utf-8",
+    )
+    ms2_errs = check_layering_dag(ms2_root)
+    assert any("native(L0) -> core(L1)" in err for err in ms2_errs), f"Expected M-S2 L0->L1 failure, got {ms2_errs}"
+
+    # 4. S05 CLI OpSec: all subcommand --help, docstrings, error text & non-JSON status/refresh stdout
+    banned_cli_pat = re.compile(
+        r"(?:qf-lic-v2|qf-machine-gpu-v1|\.qf_license|uid-scoped|account uid|"
+        r"6-digit|epoch\s*/\s*seq|lease_seq=|/api/v1/license/)",
+        re.IGNORECASE,
+    )
+    assert not banned_cli_pat.search(qf_cli.compute_machine_gpu_uuid.__doc__ or "")
+
+    parser = qf_cli.build_parser()
+    for cmd in (
+        [],
+        ["doctor"],
+        ["serve"],
+        ["render"],
+        ["license"],
+        ["license", "status"],
+        ["license", "activate"],
+        ["license", "refresh"],
+    ):
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf):
+                parser.parse_args([*cmd, "--help"])
+            raise AssertionError(f"Expected SystemExit(0) for --help on {cmd}")
+        except SystemExit as exc:
+            assert exc.code == 0
+        help_text = buf.getvalue()
+        assert not banned_cli_pat.search(help_text), f"OpSec leak in `--help` for {cmd}: {help_text}"
+
+    # 5. Non-JSON license status/refresh omit internal tokens while --json preserves machine schema
+    lic_file = tmp_path / "lic_dir" / "machine_entitlement.json"
+    lic_file.parent.mkdir(parents=True, exist_ok=True)
+    lic_doc = {
+        "version": 2,
+        "key_id": "k1",
+        "payload": {
+            "tier": "vip",
+            "mode": "offline_file",
+            "license_id": "lic_abc",
+            "machine_gpu_uuid": "3a0e1295-7e34-5cb3-b44a-2f1e391e5be1",
+            "gpu_count_bound": 2,
+            "binding_epoch": 2,
+            "lease_seq": 7,
+        },
+        "sig_ed25519": "ab" * 64,
+    }
+    lic_file.write_text(json.dumps(lic_doc), encoding="utf-8")
+
+    st_buf = io.StringIO()
+    with contextlib.redirect_stdout(st_buf):
+        assert qf_cli.main(["license", "status", "--license-path", str(lic_file)]) == 0
+    st_plain = st_buf.getvalue()
+    assert not banned_cli_pat.search(st_plain), f"OpSec leak in non-JSON license status: {st_plain}"
+    assert "bound to account)" in st_plain
+
+    st_json_buf = io.StringIO()
+    with contextlib.redirect_stdout(st_json_buf):
+        assert qf_cli.main(["license", "status", "--license-path", str(lic_file), "--json"]) == 0
+    st_json = json.loads(st_json_buf.getvalue())
+    assert st_json["binding_scope"] == "uid"
+    assert st_json["binding_epoch"] == 2
+    assert st_json["lease_seq"] == 7
+
+    refreshed_doc = json.loads(json.dumps(lic_doc))
+    refreshed_doc["payload"]["lease_seq"] = 8
+    cfg_empty = tmp_path / "empty_cfg.json"
+    with unittest.mock.patch.object(qf_cli, "_post_license_json", return_value=(200, refreshed_doc)):
+        ref_buf = io.StringIO()
+        with contextlib.redirect_stdout(ref_buf):
+            assert (
+                qf_cli.main(
+                    ["license", "refresh", "--license-path", str(lic_file), "--keyfile", str(cfg_empty)]
+                )
+                == 0
+            )
+        ref_plain = ref_buf.getvalue()
+        assert not banned_cli_pat.search(ref_plain), f"OpSec leak in non-JSON refresh: {ref_plain}"
+        assert f"Refreshed vip license lic_abc -> {lic_file}" in ref_plain
+
+        ref_json_buf = io.StringIO()
+        with contextlib.redirect_stdout(ref_json_buf):
+            assert (
+                qf_cli.main(
+                    ["license", "refresh", "--license-path", str(lic_file), "--keyfile", str(cfg_empty), "--json"]
+                )
+                == 0
+            )
+        assert json.loads(ref_json_buf.getvalue())["lease_seq"] == 8
+
+    # Error strings also zero OpSec leaks + M-S3 mutation sanity check
+    err_409 = qf_cli._format_license_http_error(
+        409, {"code": "MACHINE_LIMIT_REACHED", "tier": "vip", "slots_used": 2, "slots_limit": 2}
+    )
+    assert not banned_cli_pat.search(err_409)
+    try:
+        qf_cli._extract_signed_license_doc({})
+        raise AssertionError("Expected ValueError on empty doc")
+    except ValueError as exc:
+        assert not banned_cli_pat.search(str(exc))
+
+    # M-S3 negative control: restoring banned strings trips banned_cli_pat
+    for canary in ("Epoch / Seq", "lease_seq=7", "QF-MACHINE-GPU-V1", "QF-LIC-V2", ".qf_license", "account uid"):
+        assert banned_cli_pat.search(canary) is not None

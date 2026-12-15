@@ -950,31 +950,59 @@ class QuantFuncLTX25Transformer3DModel(QuantFuncBaseTransformer):
         stream_ptr = self._producer_stream_ptr(vid_in)
         cond_qf_dtype = _torch_dtype_to_qf(ctx_in.dtype)
 
-        for i in range(batch):
-            with self._step_error_cleanup():
-                vi = vid_in[i : i + 1].contiguous()
-                vo = self._ensure_scratch("ltx25_vid_out", tuple(vi.shape), vi.dtype, dev)
-                ci = ctx_in[i : i + 1].contiguous()
-                sig_i = sigmas[i]
+        def _is_ltx_cfg_parallel_symmetric() -> bool:
+            if (
+                batch != 2
+                or not self.supports_cfg_parallel()
+                or self._parallel_rank_pin is not None
+                or sigmas[0] != sigmas[1]
+            ):
+                return False
+            if frame_t_scales is not None and len(frame_t_scales) == 2 * ppf:
+                if list(frame_t_scales[:ppf]) != list(frame_t_scales[ppf:]):
+                    return False
+            if audio_frame_t_scales is not None and audio_rows > 0 and len(audio_frame_t_scales) == 2 * audio_rows:
+                if list(audio_frame_t_scales[:audio_rows]) != list(audio_frame_t_scales[audio_rows:]):
+                    return False
+            attn_mask = kwargs.get("attention_mask")
+            if isinstance(attn_mask, torch.Tensor) and attn_mask.ndim >= 2 and int(attn_mask.shape[0]) == batch:
+                if not torch.equal(attn_mask[0].ne(0), attn_mask[1].ne(0)):
+                    return False
+            elif ctx_in.device.type == "cpu":
+                active0 = int(ctx_in[0].ne(0).any(dim=-1).sum().item())
+                active1 = int(ctx_in[1].ne(0).any(dim=-1).sum().item())
+                if active0 != active1:
+                    return False
+            return True
 
-                opts = self._build_base_session_options(
-                    has_refs=False,
-                    batch=batch,
-                    single_cond_group=(batch == 1),
-                )
-                opts["num_frames"] = int(eff_num_frames)
-                opts["fps"] = float(eff_fps)
-                opts["av_unprocessed_ctx"] = bool(eff_unprocessed)
-                if aud_3d is not None:
-                    opts["audio_dims"] = [1, int(audio_rows), int(aud_pack)]
-                if frame_t_scales is not None:
-                    opts["frame_t_scales"] = list(frame_t_scales)
-                if audio_frame_t_scales is not None:
-                    opts["audio_frame_t_scales"] = list(audio_frame_t_scales)
-                if cur_stg:
-                    opts["stg_blocks"] = list(cur_stg)
-                if cur_disable_av:
-                    opts["disable_av_cross_attn"] = True
+        def _prepare_ltx_step_opts(item_batch: int, single_cond_group: bool) -> dict[str, Any]:
+            opts = self._build_base_session_options(
+                has_refs=False,
+                batch=item_batch,
+                single_cond_group=single_cond_group,
+            )
+            opts["num_frames"] = int(eff_num_frames)
+            opts["fps"] = float(eff_fps)
+            opts["av_unprocessed_ctx"] = bool(eff_unprocessed)
+            if aud_3d is not None:
+                opts["audio_dims"] = [int(item_batch), int(audio_rows), int(aud_pack)]
+            if frame_t_scales is not None:
+                opts["frame_t_scales"] = list(frame_t_scales)
+            if audio_frame_t_scales is not None:
+                opts["audio_frame_t_scales"] = list(audio_frame_t_scales)
+            if cur_stg:
+                opts["stg_blocks"] = list(cur_stg)
+            if cur_disable_av:
+                opts["disable_av_cross_attn"] = True
+            return opts
+
+        if _is_ltx_cfg_parallel_symmetric():
+            with self._step_error_cleanup():
+                vi = vid_in.contiguous()
+                vo = self._ensure_scratch("ltx25_vid_out", tuple(vi.shape), vi.dtype, dev)
+                ci = ctx_in.contiguous()
+                sig_i = sigmas[0]
+                opts = _prepare_ltx_step_opts(2, False)
 
                 before_cb = None
                 after_cb = None
@@ -989,15 +1017,15 @@ class QuantFuncLTX25Transformer3DModel(QuantFuncBaseTransformer):
                         }
                     ]
 
-                    def _before_ref(u: torch.Tensor = upload) -> None:
+                    def _before_ref_b2(u: torch.Tensor = upload) -> None:
                         self._handle.retain_reference_audio(u)
 
-                    def _after_ref() -> None:
+                    def _after_ref_b2() -> None:
                         self._handle.reference_audio_copy_completed()
                         self._ref_audio_bound = True
 
-                    before_cb = _before_ref
-                    after_cb = _after_ref
+                    before_cb = _before_ref_b2
+                    after_cb = _after_ref_b2
 
                 step_idx, total_steps, ctx_key = self._ensure_session_step(
                     width=pixel_w,
@@ -1007,8 +1035,8 @@ class QuantFuncLTX25Transformer3DModel(QuantFuncBaseTransformer):
                     cond_dtype=cond_qf_dtype,
                     options=opts,
                     geometry_key=geom_key,
-                    ctx_identity_factory=lambda idx=i: self._context_fingerprint(
-                        (encoder_hidden_states, audio_encoder_hidden_states), idx
+                    ctx_identity_factory=lambda: self._context_fingerprint(
+                        (encoder_hidden_states, audio_encoder_hidden_states), 0
                     ),
                     producer_stream=stream_ptr,
                     allow_busy_retry=not ref_active,
@@ -1019,8 +1047,8 @@ class QuantFuncLTX25Transformer3DModel(QuantFuncBaseTransformer):
                 self._bound_disable_av_cross_attn = cur_disable_av
 
                 if aud_3d is not None and out_aud_3d is not None:
-                    ai = aud_3d[i : i + 1].to(device=dev, dtype=torch.float32).contiguous()
-                    ao = self._ensure_scratch("ltx25_aud_out", (1, audio_rows, aud_pack), torch.float32, dev)
+                    ai = aud_3d.to(device=dev, dtype=torch.float32).contiguous()
+                    ao = self._ensure_scratch("ltx25_aud_out", (2, audio_rows, aud_pack), torch.float32, dev)
                     self._run_step_av(
                         latent_in=vi,
                         velocity_out=vo,
@@ -1035,7 +1063,7 @@ class QuantFuncLTX25Transformer3DModel(QuantFuncBaseTransformer):
                         audio_reference_active=1 if (ref_active and self._ref_audio_bound) else 0,
                         producer_stream=stream_ptr,
                     )
-                    out_aud_3d[i : i + 1] = ao
+                    out_aud_3d.copy_(ao)
                 else:
                     self._run_step(
                         latent_in=vi,
@@ -1047,7 +1075,88 @@ class QuantFuncLTX25Transformer3DModel(QuantFuncBaseTransformer):
                         cfg_context_key=ctx_key,
                         producer_stream=stream_ptr,
                     )
-            out_vid_3d[i : i + 1] = vo
+            out_vid_3d.copy_(vo)
+        else:
+            for i in range(batch):
+                with self._step_error_cleanup():
+                    vi = vid_in[i : i + 1].contiguous()
+                    vo = self._ensure_scratch("ltx25_vid_out", tuple(vi.shape), vi.dtype, dev)
+                    ci = ctx_in[i : i + 1].contiguous()
+                    sig_i = sigmas[i]
+                    opts = _prepare_ltx_step_opts(1, batch == 1)
+
+                    before_cb = None
+                    after_cb = None
+                    if ref_active and self._ref_audio_state is not None:
+                        upload = self._ref_audio_state[-1]
+                        opts["av_conds"] = [
+                            {
+                                "kind": "audio",
+                                "audio_latent_ptr": hex(upload.data_ptr()),
+                                "audio_latent_dims": [int(d) for d in upload.shape],
+                                "audio_latent_dtype": int(_torch_dtype_to_qf(upload.dtype)),
+                            }
+                        ]
+
+                        def _before_ref(u: torch.Tensor = upload) -> None:
+                            self._handle.retain_reference_audio(u)
+
+                        def _after_ref() -> None:
+                            self._handle.reference_audio_copy_completed()
+                            self._ref_audio_bound = True
+
+                        before_cb = _before_ref
+                        after_cb = _after_ref
+
+                    step_idx, total_steps, ctx_key = self._ensure_session_step(
+                        width=pixel_w,
+                        height=pixel_h,
+                        sigma=sig_i,
+                        max_context_dims=self._max_context_dims_for(ci),
+                        cond_dtype=cond_qf_dtype,
+                        options=opts,
+                        geometry_key=geom_key,
+                        ctx_identity_factory=lambda idx=i: self._context_fingerprint(
+                            (encoder_hidden_states, audio_encoder_hidden_states), idx
+                        ),
+                        producer_stream=stream_ptr,
+                        allow_busy_retry=not ref_active,
+                        before_begin=before_cb,
+                        after_begin=after_cb,
+                    )
+                    self._bound_stg_blocks = cur_stg
+                    self._bound_disable_av_cross_attn = cur_disable_av
+
+                    if aud_3d is not None and out_aud_3d is not None:
+                        ai = aud_3d[i : i + 1].to(device=dev, dtype=torch.float32).contiguous()
+                        ao = self._ensure_scratch("ltx25_aud_out", (1, audio_rows, aud_pack), torch.float32, dev)
+                        self._run_step_av(
+                            latent_in=vi,
+                            velocity_out=vo,
+                            audio_latent_in=ai,
+                            audio_velocity_out=ao,
+                            sigma=sig_i,
+                            step_index=step_idx,
+                            total_steps=total_steps,
+                            context=ci,
+                            cfg_context_key=ctx_key,
+                            audio_scale=1.0,
+                            audio_reference_active=1 if (ref_active and self._ref_audio_bound) else 0,
+                            producer_stream=stream_ptr,
+                        )
+                        out_aud_3d[i : i + 1] = ao
+                    else:
+                        self._run_step(
+                            latent_in=vi,
+                            velocity_out=vo,
+                            sigma=sig_i,
+                            step_index=step_idx,
+                            total_steps=total_steps,
+                            context=ci,
+                            cfg_context_key=ctx_key,
+                            producer_stream=stream_ptr,
+                        )
+                out_vid_3d[i : i + 1] = vo
 
         if vid_was_5d:
             vid_out = out_vid_3d.transpose(1, 2).reshape(batch, vid_ch, ppf, pph, ppw).to(dtype=orig_vid_dtype)

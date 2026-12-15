@@ -1847,7 +1847,7 @@ def test_cli_render_refs_speedup_and_split_step(
     assert loader_calls[0][1].get("refs_speedup") is True
     assert captured_stage_calls[-1]["split_step"] == 1
     assert len(captured_av_bindings) == 2  # Stage 1 + Stage 2
-    for stage_idx, exp_sz in ((0, (64, 64)), (1, (96, 96))):
+    for stage_idx, exp_sz in ((0, (64, 64)), (1, (128, 128))):
         refs_bound = captured_av_bindings[stage_idx]["refs"]
         assert len(refs_bound) == 2
         assert tuple(refs_bound[0]["pixels"].shape) == (1, 3, exp_sz[1], exp_sz[0])

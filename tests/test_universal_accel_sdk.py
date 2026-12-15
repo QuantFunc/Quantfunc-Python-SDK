@@ -21,6 +21,7 @@ from typing import Any
 
 import pytest
 import torch
+from conftest import FakeQFLib
 
 from quantfunc.core.checkpoint import PresetMetadata
 from quantfunc.core.config import WIRE_QUALITY_RATIO_KEY
@@ -42,7 +43,6 @@ from quantfunc.pipelines import moss_image as moss_pipe
 from quantfunc.pipelines import qwen_image as qimg_pipe
 from quantfunc.pipelines import wan as wan_pipe
 from quantfunc.pipelines import zimage as zimg_pipe
-from tests.conftest import FakeQFLib
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 _DUMMY_KEY = "qf_" + ("c" * 64)

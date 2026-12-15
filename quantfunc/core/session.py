@@ -160,6 +160,7 @@ class SamplingSession:
         guidance_scale: float = 1.0,
         do_cfg: bool = False,
         producer_stream: int = 0,
+        parallel_rank_pin: int | None = None,
         on_session_end: Callable[[], None] | None = None,
     ) -> None:
         self.handle = handle
@@ -169,7 +170,14 @@ class SamplingSession:
         self.num_steps = int(num_steps) if num_steps is not None else None
         self.max_context_dims = tuple(int(v) for v in max_context_dims) if max_context_dims is not None else None
         self.cond_dtype = int(cond_dtype) if cond_dtype is not None else None
-        self.options = dict(options) if options is not None else None
+        opts_copy = dict(options) if options is not None else None
+        if parallel_rank_pin is not None:
+            if isinstance(parallel_rank_pin, bool) or not isinstance(parallel_rank_pin, int):
+                raise ValueError(f"parallel_rank_pin must be int, got {parallel_rank_pin!r}")
+            if opts_copy is None:
+                opts_copy = {}
+            opts_copy["parallel_rank_pin"] = int(parallel_rank_pin)
+        self.options = opts_copy
         self.sigmas = tuple(float(s) for s in sigmas) if sigmas is not None else None
         self.guidance_scale = float(guidance_scale)
         self.do_cfg = bool(do_cfg)

@@ -753,7 +753,7 @@ def test_cli_doctor_vram_render_serve_and_examples(
     # (a) doctor --json
     assert cli.main(["doctor", "--json"]) == 0
     doc = json.loads(capsys.readouterr().out)
-    assert doc["sdk_version"] == "0.1.8"
+    assert doc["sdk_version"] == "0.1.9"
     assert doc["auth"]["status"] == "unconfigured"
     assert "minimax_h3_image" in doc["registered_models"]
     assert "moss_image" in doc["registered_models"]
@@ -1082,11 +1082,13 @@ def test_pipeline_execution_device_resolution_no_cuda_downgrade(
         # Meta tensor must not win over fallback logic
         assert resolve_pipeline_execution_device(pipe_h3.transformer, latents=meta_t, prompt_embeds=meta_t) == torch.device("cpu")
 
-        # Priority 3: explicit non-CPU transformer.device wins when inputs are absent
+        # Priority 3: explicit non-CPU transformer.device wins even when prompt_embeds/latents are on CPU
         fake_xfm_cuda1 = SimpleNamespace(device=torch.device("cuda:1"), _lib=FakeQFLib(), _device_id=0)
         assert resolve_pipeline_execution_device(fake_xfm_cuda1) == torch.device("cuda:1")
+        assert resolve_pipeline_execution_device(fake_xfm_cuda1, prompt_embeds=cpu_t) == torch.device("cuda:1")
 
-        # Priority 4: real ctypes.CDLL handle + torch.cuda.is_available() resolves to cuda:<_device_id>
+        # Priority 4: real ctypes.CDLL handle + torch.cuda.is_available() resolves to cuda:<_device_id>,
+        # NEVER downgraded to cpu by CPU prompt_embeds or CPU latents (prevents QF:K_RT_15)
         for pipe_obj, call_fn_name in (
             (pipe_h3, "encode_prompt"),
             (pipe_moss, "_encode_single_prompt"),
@@ -1096,6 +1098,15 @@ def test_pipeline_execution_device_resolution_no_cuda_downgrade(
                 mp.setattr(pipe_obj.transformer, "_lib", _StubCDLL())
                 mp.setattr(pipe_obj.transformer, "_device_id", 2)
                 assert resolve_pipeline_execution_device(pipe_obj.transformer) == torch.device("cuda:2")
+                assert resolve_pipeline_execution_device(pipe_obj.transformer, prompt_embeds=cpu_t) == torch.device("cuda:2")
+                assert (
+                    resolve_pipeline_execution_device(
+                        pipe_obj.transformer,
+                        latents=torch.zeros((1, 4, 4, 4), dtype=torch.float32),
+                        prompt_embeds=cpu_t,
+                    )
+                    == torch.device("cuda:2")
+                )
 
                 mp.setattr(pipe_obj.transformer, "_device_id", 0)
                 seen_devices: list[torch.device] = []
@@ -1325,6 +1336,118 @@ def test_pipeline_execution_device_resolution_no_cuda_downgrade(
         assert len(seen_bf16_refs) == 1
         assert seen_bf16_refs[0].device == eff_bf16_dev
         assert seen_bf16_refs[0].dtype == torch.bfloat16
+
+        # BUG-5 regression E2E: CDLL CUDA transformer + CPU prompt_embeds (TE offload) on FLUX.2 & Wan
+        # must execute on cuda:0 and auto-stage CPU conditioning tensors onto cuda:0 (no QF:K_RT_15)
+        if torch.cuda.is_available():
+            from contextlib import nullcontext
+
+            from quantfunc.pipelines.flux2 import QuantFuncFlux2Pipeline
+            from quantfunc.pipelines.wan import QuantFuncWanPipeline
+
+            cuda_dev0 = torch.device("cuda:0")
+            stub_cdll = _StubCDLL()
+
+            seen_flux2_devs: list[tuple[torch.device, torch.device, torch.device]] = []
+
+            class _CdLLSpyFlux2Transformer:
+                device = torch.device("cpu")
+                dtype = torch.float32
+                latent_channels = 128
+                guidance_embed = False
+                _device_id = 0
+                _lib = stub_cdll
+
+                def _spatial_scale(self) -> int:
+                    return 16
+
+                def effective_condition_select(self) -> Any:
+                    return None
+
+                def reset_request_state(self) -> None:
+                    pass
+
+                def end_session_if_open(self) -> None:
+                    pass
+
+                def cache_context(self, _name: str) -> Any:
+                    return nullcontext()
+
+                def __call__(
+                    self,
+                    hs: torch.Tensor,
+                    *,
+                    encoder_hidden_states: torch.Tensor,
+                    ref_latents: Any = None,
+                    **_kw: Any,
+                ) -> tuple[torch.Tensor]:
+                    ref_d = ref_latents[0].device if ref_latents else hs.device
+                    seen_flux2_devs.append((hs.device, encoder_hidden_states.device, ref_d))
+                    return (torch.zeros_like(hs),)
+
+            pipe_klein_cpu_pe = QuantFuncFlux2Pipeline(transformer=_CdLLSpyFlux2Transformer())  # type: ignore[arg-type]
+            out_klein = pipe_klein_cpu_pe(
+                prompt_embeds=torch.randn((1, 4, 12288), device="cpu", dtype=torch.float32),
+                ref_latents=[torch.randn((1, 128, 4, 4), device="cpu", dtype=torch.float32)],
+                width=64,
+                height=64,
+                num_inference_steps=2,
+                guidance_scale=1.0,
+                output_type="latent",
+            )
+            assert out_klein.images.device == cuda_dev0
+            assert len(seen_flux2_devs) == 2
+            assert all(d == (cuda_dev0, cuda_dev0, cuda_dev0) for d in seen_flux2_devs)
+
+            seen_wan_devs: list[tuple[torch.device, torch.device]] = []
+
+            class _CdLLSpyWanTransformer:
+                device = torch.device("cpu")
+                dtype = torch.float32
+                in_channels = 16
+                out_channels = 16
+                _preset = None
+                _device_id = 0
+                _lib = stub_cdll
+
+                def _spatial_scale(self) -> int:
+                    return 8
+
+                def reset_request_state(self) -> None:
+                    pass
+
+                def end_session_if_open(self) -> None:
+                    pass
+
+                def can_batch_cfg_pair(self, *_a: Any, **_kw: Any) -> bool:
+                    return False
+
+                def cache_context(self, _name: str) -> Any:
+                    return nullcontext()
+
+                def __call__(
+                    self,
+                    hs: torch.Tensor,
+                    enc: torch.Tensor,
+                    **_kw: Any,
+                ) -> Any:
+                    seen_wan_devs.append((hs.device, enc.device))
+                    return SimpleNamespace(sample=torch.zeros_like(hs))
+
+            pipe_wan_cpu_pe = QuantFuncWanPipeline(transformer=_CdLLSpyWanTransformer())  # type: ignore[arg-type]
+            out_wan = pipe_wan_cpu_pe(
+                prompt_embeds=torch.randn((1, 4, 4096), device="cpu", dtype=torch.float32),
+                negative_prompt_embeds=torch.randn((1, 4, 4096), device="cpu", dtype=torch.float32),
+                height=32,
+                width=32,
+                num_frames=5,
+                num_inference_steps=2,
+                guidance_scale=5.0,
+                output_type="latent",
+            )
+            assert out_wan.frames.device == cuda_dev0
+            assert len(seen_wan_devs) == 4
+            assert all(hs_d == cuda_dev0 and enc_d == cuda_dev0 for hs_d, enc_d in seen_wan_devs)
     finally:
         pipe_h3.transformer.close()
         pipe_moss.transformer.close()

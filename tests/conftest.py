@@ -92,6 +92,11 @@ _VALID_MODEL_ARCHES = frozenset(
         "ideogram46",
         "zimage",
         "fibo2",
+        "pssr",
+        "pssr_base",
+        "seedvr2",
+        "relayvsr",
+        "flashvsr",
     }
 )
 _IMAGE_ONLY_MODEL_ARCHES = frozenset(
@@ -161,6 +166,7 @@ _MOSS_ALLOWED_IN_CHANNELS = frozenset({128, 256, 384, 512})
 _H3_IMAGE_LATENT_CHANNELS = 24
 _WAN_I2V_IN_CHANNELS = 36
 _WAN_OUT_CHANNELS = 16
+_PSSR_IN_CHANNELS = 32
 _STEP_REFS_SUPPORTED_ARCHES = frozenset(
     {
         "qwenimage21",
@@ -240,6 +246,8 @@ def _output_dims_for_step(model_arch: str, dims: list[int]) -> list[int]:
     if model_arch == "moss_image":
         return [dims[0], _MOSS_LATENT_CHANNELS, dims[2], dims[3]]
     if model_arch == "wan" and len(dims) == 5 and dims[1] == _WAN_I2V_IN_CHANNELS:
+        return [dims[0], _WAN_OUT_CHANNELS, dims[2], dims[3], dims[4]]
+    if model_arch in ("pssr", "pssr_base") and len(dims) == 5 and dims[1] == _PSSR_IN_CHANNELS:
         return [dims[0], _WAN_OUT_CHANNELS, dims[2], dims[3], dims[4]]
     return dims
 
@@ -502,7 +510,7 @@ class FakeQFLib:
     def _qf_version(self) -> bytes:
         if self._qf_engine_version is not None:
             return ".".join(str(x) for x in self._qf_engine_version).encode("ascii")
-        return b"0.0.27"
+        return b"0.0.28"
 
     def _qf_last_error(self) -> bytes:
         return self._last_error

@@ -10,7 +10,7 @@ from quantfunc.models.base import QuantFuncBaseTransformer
 
 
 def _ensure_builtin_models_registered() -> None:
-    """Ensure all thirteen built-in model adapters have registered themselves."""
+    """Ensure all built-in model adapters have registered themselves."""
     import quantfunc.models.fibo2  # noqa: F401
     import quantfunc.models.flux2  # noqa: F401
     import quantfunc.models.flux3  # noqa: F401
@@ -20,8 +20,10 @@ def _ensure_builtin_models_registered() -> None:
     import quantfunc.models.minimax_h3  # noqa: F401
     import quantfunc.models.minimax_h3_image  # noqa: F401
     import quantfunc.models.moss_image  # noqa: F401
+    import quantfunc.models.pssr  # noqa: F401
     import quantfunc.models.qwen_image  # noqa: F401
     import quantfunc.models.qwenimage21  # noqa: F401
+    import quantfunc.models.vsr  # noqa: F401
     import quantfunc.models.wan  # noqa: F401
     import quantfunc.models.zimage  # noqa: F401
 

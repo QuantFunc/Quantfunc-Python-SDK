@@ -22,7 +22,7 @@ from conftest import FakeQFLib
 import quantfunc.enhance as enh
 from quantfunc.native import capi, loader
 from quantfunc.native.capi import QF_DTYPE_FP32, QF_ERR_INVALID_ARG, QF_OK
-from quantfunc.native.errors import UnsupportedError
+from quantfunc.native.errors import AuthError, UnsupportedError
 from quantfunc.pipelines._common import (
     patchify_flux2_latents,
     unpatchify_flux2_latents,
@@ -1726,31 +1726,42 @@ def test_sdk_four_pillars_callback_security_and_mutations(
     with pytest.raises(ValueError, match="NaN or Inf"):
         enh._validate_and_normalize_ref_images(nan_ref)
 
-    # RGBA alpha > 0.1 masking: transparent black vs transparent white produces bit-for-bit identical 64-D signature!
+    # RGBA alpha > 0.1 masking: transparent black/white/green produces identical 256-D OKLab torso signature!
     fg = np.zeros((64, 64, 3), dtype=np.float32)
     _paint_synthetic_person(fg, 8, 4, 48, hair_rgb=(0.08, 0.08, 0.10), face_rgb=(0.78, 0.64, 0.56), collar_rgb=(0.10, 0.25, 0.85))
     alpha_fg = np.zeros((64, 64), dtype=np.float32)
     alpha_fg[4:52, 8:56] = 1.0
     bg_black = np.where(alpha_fg[..., None] > 0.1, fg, 0.0).astype(np.float32)
     bg_white = np.where(alpha_fg[..., None] > 0.1, fg, 1.0).astype(np.float32)
-    sig_black = enh._compute_appearance_signature(bg_black, alpha_mask=alpha_fg)
-    sig_white = enh._compute_appearance_signature(bg_white, alpha_mask=alpha_fg)
-    assert sig_black is not None and sig_white is not None
-    assert sig_black.shape == (64,)
-    assert np.array_equal(sig_black, sig_white)
-    # Fully transparent image safely degrades to None signature
-    assert enh._compute_appearance_signature(bg_white, alpha_mask=np.full((64, 64), 0.05, dtype=np.float32)) is None
+    bg_green = np.where(
+        alpha_fg[..., None] > 0.1,
+        fg,
+        np.array([0.0, 1.0, 0.0], dtype=np.float32).reshape(1, 1, 3),
+    ).astype(np.float32)
+    sig_black = enh.compute_torso_oklab_256(bg_black, alpha_mask=alpha_fg)
+    sig_white = enh.compute_torso_oklab_256(bg_white, alpha_mask=alpha_fg)
+    sig_green = enh.compute_torso_oklab_256(bg_green, alpha_mask=alpha_fg)
+    assert sig_black is not None and sig_white is not None and sig_green is not None
+    assert sig_black.shape == (256,)
+    assert np.allclose(sig_black, sig_white, atol=1e-6)
+    assert np.allclose(sig_black, sig_green, atol=1e-6)
+    # Fully transparent image safely degrades to None torso signature and [] in try_detect_all_face_crops
+    transparent_rgba = np.concatenate([bg_white, np.full((64, 64, 1), 0.05, dtype=np.float32)], axis=-1)
+    assert enh.compute_torso_oklab_256(bg_white, alpha_mask=np.full((64, 64), 0.05, dtype=np.float32)) is None
+    assert enh.try_detect_all_face_crops(transparent_rgba[None]) == []
 
-    # try_detect_single_face_crops uses ONLY in-memory cache (None when empty; 0 disk access when cached)
+    # try_detect_single_face_crops & try_detect_all_face_crops use ONLY in-memory cache (0 disk access)
     ref_sample = np.full((1, 64, 64, 4), 0.5, dtype=np.float32)
     ref_sample[..., 3] = 1.0
-    # Cache currently holds scrfd_path from Arm 1 -> succeeds even with os.stat disabled!
     with monkeypatch.context() as mp:
         mp.setattr(os, "stat", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("Must not touch disk!")))
         cached_crops = enh.try_detect_single_face_crops(ref_sample, detector_name="2.5g_bnkps.onnx")
         assert cached_crops is not None and len(cached_crops) == 1 and cached_crops[0].shape[-1] == 4
+        all_entries = enh.try_detect_all_face_crops(ref_sample, detector_name="2.5g_bnkps.onnx")
+        assert all_entries is not None and len(all_entries) >= 1 and all_entries[0].crop.shape[-1] == 4
     enh.clear_detector_cache()
     assert enh.try_detect_single_face_crops(ref_sample) is None
+    assert enh.try_detect_all_face_crops(ref_sample) is None
 
     # Dual-person cross-shot self-anchoring & anti-swap (Shot 0 crisp close-ups A & B -> Shot 1 blurry far A & B)
     dual_vid = np.full((12, 384, 512, 3), 0.40, dtype=np.float32)
@@ -1813,7 +1824,6 @@ def test_sdk_four_pillars_callback_security_and_mutations(
     # Far A (seed=2) gets blue-collar Close A; Far B (seed=3) gets red-collar Close B (0 face-swap!)
     by_seed = dict(recorded_anchors)
     assert by_seed[2] is not None and by_seed[3] is not None
-    # Collar region is bottom rows [48:64]: A has blue > red, B has red > blue
     assert float(by_seed[2][0, 52:60, :, 2].mean()) > float(by_seed[2][0, 52:60, :, 0].mean()) + 0.4
     assert float(by_seed[3][0, 52:60, :, 0].mean()) > float(by_seed[3][0, 52:60, :, 2].mean()) + 0.4
 
@@ -1842,21 +1852,25 @@ def test_sdk_four_pillars_callback_security_and_mutations(
         lib=lib57,
     )
     by_seed_ext = dict(recorded_anchors)
-    assert by_seed_ext[0] is not None  # Person A bound to external ref A
-    assert by_seed_ext[1] is None  # Person B refused external ref A (0 face-swap!)
+    assert by_seed_ext[0] is not None
+    assert by_seed_ext[1] is None
 
-    # Ambiguity margin < 0.08 returns None
-    q_sig = np.zeros((64,), dtype=np.float32)
-    q_sig[0] = 1.0
-    c1_sig = np.zeros((64,), dtype=np.float32)
-    c1_sig[0], c1_sig[1] = 0.80, 0.60
-    c2_sig = np.zeros((64,), dtype=np.float32)
-    c2_sig[0], c2_sig[2] = 0.78, math.sqrt(1.0 - 0.78 * 0.78)  # distinct (dot=0.624 < 0.85), margin 0.02 < 0.08
-    cands = [
-        enh._AnchorCandidate(track_id=None, face_px=200.0, crop_1hwc=np.zeros((1, 64, 64, 3), dtype=np.float32), sig=c1_sig),
-        enh._AnchorCandidate(track_id=None, face_px=200.0, crop_1hwc=np.ones((1, 64, 64, 3), dtype=np.float32), sig=c2_sig),
+    # Ambiguity margin < 0.06 returns empty match (M5 guard); relaxing to 0.0 mistakenly binds
+    q_arc = np.zeros((512,), dtype=np.float32)
+    q_arc[0] = 1.0
+    c1_arc = np.zeros((512,), dtype=np.float32)
+    c1_arc[0], c1_arc[1] = 0.80, 0.60
+    c2_arc = np.zeros((512,), dtype=np.float32)
+    c2_arc[0], c2_arc[2] = 0.77, math.sqrt(1.0 - 0.77 * 0.77)  # distinct (dot=0.616 < 0.85), margin 0.03 < 0.06
+    dummy_ent = enh.RefFaceEntry(
+        ref_index=0, bbox=(0.0, 0.0, 16.0, 16.0), crop=np.zeros((16, 16, 3), dtype=np.float32), kpts=None, confidence=1.0, torso_oklab=None
+    )
+    banks_amb = [
+        enh.PrototypeBank(0, (0,), dummy_ent, c1_arc, None, np.zeros((1, 16, 16, 3), dtype=np.float32), 10.0),
+        enh.PrototypeBank(1, (1,), dummy_ent, c2_arc, None, np.ones((1, 16, 16, 3), dtype=np.float32), 50.0),
     ]
-    assert enh._match_anchor_from_pool(q_sig, cands, thresh=0.55) is None
+    assert enh._match_track_group_against_banks([(0, 0)], {(0, 0): q_arc}, {(0, 0): None}, {(0, 0): 48.0}, banks_amb, thresh=0.28) == {}
+    assert len(enh._match_track_group_against_banks([(0, 0)], {(0, 0): q_arc}, {(0, 0): None}, {(0, 0): 48.0}, banks_amb, thresh=0.28, ambiguity_margin=0.0)) == 1
 
     # ── Arm 4: Pillar (d) CallbackRefineBackend, Legacy 4-Arg, Chunking/Tail-Pad, 6GB, Light Lock, N=1 Seam ─
     assert anchor_be.temporal_chunk_spec() == (1, 1, 1)
@@ -3806,6 +3820,1001 @@ def test_fast_face_detect_multibatch_gpu_and_refine_speed_unsharp_sigma(
     assert writable_warns == []
 
 
+# ── V2 Enhancements: SAHI, 5-Layer FaceID, Zoom Alpha, Flow Lock & Multi-GPU ─
+
+
+class _MockV2EnhanceLib(_MockEnhanceLib):
+    """Strict 0.0.28 mock native library exposing qf_version, v2 plan/crop/stitch flags & #83 flow lock."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.flow_lock_calls: list[dict[str, Any]] = []
+        self.stream_events: list[tuple[str, int]] = []
+        self.device_arch_codes: dict[int, int] = {}
+        self.auth_configs: list[dict[str, Any]] = []
+        self.tile_plan_calls: list[dict[str, Any]] = []
+        self.fail_multigpu_auth: bool = False
+
+    def qf_version(self) -> bytes:
+        return b"0.0.28"
+
+    def qf_auth_configure(self, cfg_ptr: Any) -> int:
+        cfg = _deref(cfg_ptr)
+        if int(cfg.struct_size) != ctypes.sizeof(capi.QFAuthConfig):
+            self._last_error = b"qf_auth_configure: struct_size mismatch"
+            return QF_ERR_INVALID_ARG
+        self.auth_configs.append(
+            {
+                "server_url": cfg.server_url.decode("utf-8") if cfg.server_url else "",
+                "api_key": cfg.api_key.decode("utf-8") if cfg.api_key else "",
+                "cache_dir": cfg.cache_dir.decode("utf-8") if cfg.cache_dir else "",
+                "device_id": int(cfg.device_id),
+            }
+        )
+        return QF_OK
+
+    def qf_default_upscale_tile_plan_params(self) -> capi.QFUpscaleTilePlanParams:
+        return capi.QFUpscaleTilePlanParams(struct_size=ctypes.sizeof(capi.QFUpscaleTilePlanParams))
+
+    def qf_upscale_plan_tiles(self, p_ptr: Any) -> int:
+        p = _deref(p_ptr)
+        if int(p.struct_size) != ctypes.sizeof(capi.QFUpscaleTilePlanParams):
+            self._last_error = b"qf_upscale_plan_tiles: struct_size mismatch"
+            return QF_ERR_INVALID_ARG
+        self.tile_plan_calls.append(
+            {
+                "world_size": int(p.world_size),
+                "flags": int(p.flags),
+                "rank": int(p.rank),
+            }
+        )
+        if self.fail_multigpu_auth and int(p.world_size) > 1:
+            self._last_error = (
+                b"[QF_GUIDANCE:SUBSCRIPTION_REQUIRED] Multi-GPU requires an active plan. "
+                b"(pricing: https://www.quantfunc.com/#pricing | account: https://www.quantfunc.com/account)"
+            )
+            return capi.QF_ERR_AUTH
+        if p.out_num_tiles:
+            p.out_num_tiles[0] = 1
+        if p.out_eff_tile_h:
+            p.out_eff_tile_h[0] = int(p.target_full_height or p.full_height or 64)
+        if p.out_eff_tile_w:
+            p.out_eff_tile_w[0] = int(p.target_full_width or p.full_width or 64)
+        return QF_OK
+
+    def qf_device_query_caps(self, device_id: int, caps_ptr: Any) -> int:
+        c = _deref(caps_ptr)
+        c.device_id = int(device_id)
+        c.arch_code = int(self.device_arch_codes.get(int(device_id), 89))
+        return QF_OK
+
+    def qf_cuda_stream_sync(self, device_id: int) -> None:
+        self.stream_events.append(("sync", int(device_id)))
+
+    def qf_enhance_crop_regions(self, params_ptr: Any) -> int:
+        p = _deref(params_ptr)
+        rc = super().qf_enhance_crop_regions(params_ptr)
+        if rc == QF_OK and self.crop_calls:
+            self.crop_calls[-1]["flags"] = int(p.flags)
+        return rc
+
+    def qf_enhance_stitch_regions(self, params_ptr: Any) -> int:
+        p = _deref(params_ptr)
+        known = enh.QF_ENHANCE_STITCH_FLAGS_V2_KNOWN_MASK
+        if int(p.flags) & ~known:
+            self._last_error = b"unknown stitch flag"
+            return QF_ERR_INVALID_ARG
+        mask_bits = int(p.flags) & (
+            enh.QF_ENHANCE_STITCH_FLAG_ELLIPSE_MASK
+            | enh.QF_ENHANCE_STITCH_FLAG_FULL_CROP_MASK
+            | enh.QF_ENHANCE_STITCH_FLAG_ANATOMICAL_5PT_MASK
+        )
+        if mask_bits.bit_count() > 1:
+            self._last_error = b"ENH_ST_MASK_CONFLICT"
+            return QF_ERR_INVALID_ARG
+        return super().qf_enhance_stitch_regions(params_ptr)
+
+    def qf_enhance_flow_lock(self, params_ptr: Any) -> int:
+        p = _deref(params_ptr)
+        if int(p.struct_size) != ctypes.sizeof(p) or int(p.dtype) != QF_DTYPE_FP32:
+            self._last_error = b"invalid flow lock struct"
+            return QF_ERR_INVALID_ARG
+        nf = int(p.num_frames)
+        h = int(p.height)
+        w = int(p.width)
+        src = _f32_view(p.src_crops, (nf, h, w, 3))
+        ref = _f32_view(p.refined_crops, (nf, h, w, 3))
+        out = _f32_view(p.out_crops, (nf, h, w, 3))
+        out[:] = np.clip(0.85 * ref + 0.15 * src, 0.0, 1.0)
+        self.flow_lock_calls.append(
+            {
+                "num_frames": nf,
+                "hw": (h, w),
+                "flags": int(p.flags),
+                "device_id": int(p.device_id),
+                "blend_strength": float(p.blend_strength),
+            }
+        )
+        return QF_OK
+
+
+class _StrictV027EnhanceLib(_MockEnhanceLib):
+    """Strict 57-symbol 0.0.27 engine failing on ANY v0.0.28 flag or JSON extension."""
+
+    _qf_engine_version = (0, 0, 27)
+
+    def qf_enhance_plan_regions(self, params_ptr: Any) -> int:
+        p = _deref(params_ptr)
+        if int(p.flags) & ~enh.QF_ENHANCE_PLAN_FLAG_ALIGN_ROLL:
+            self._last_error = b"unknown v2 plan flag on 0.0.27"
+            return QF_ERR_INVALID_ARG
+        if p.options_json:
+            opts = json.loads(p.options_json.decode("utf-8"))
+            unknown = set(opts.keys()) - {"smooth_roll_window", "max_roll_deg"}
+            if unknown:
+                self._last_error = f"unknown plan options: {sorted(unknown)}".encode()
+                return QF_ERR_INVALID_ARG
+        return super().qf_enhance_plan_regions(params_ptr)
+
+    def qf_enhance_crop_regions(self, params_ptr: Any) -> int:
+        p = _deref(params_ptr)
+        if int(p.flags) != 0:
+            self._last_error = b"unknown crop flag on 0.0.27"
+            return QF_ERR_INVALID_ARG
+        return super().qf_enhance_crop_regions(params_ptr)
+
+    def qf_enhance_stitch_regions(self, params_ptr: Any) -> int:
+        p = _deref(params_ptr)
+        if int(p.flags) & ~0x07:
+            self._last_error = b"unknown v2 stitch flag on 0.0.27"
+            return QF_ERR_INVALID_ARG
+        if p.options_json:
+            opts = json.loads(p.options_json.decode("utf-8"))
+            for bad_k in ("core_protect_ratio", "kpts_norm", "kpts_q15"):
+                if bad_k in opts:
+                    self._last_error = f"unknown stitch option: {bad_k}".encode()
+                    return QF_ERR_INVALID_ARG
+        return super().qf_enhance_stitch_regions(params_ptr)
+
+
+def test_enhance_sdk_v2_configs_and_constants() -> None:
+    det_def = enh.FaceDetectConfig()
+    assert det_def.min_face_px == 24
+    assert det_def.small_face_mode == "auto"
+    assert det_def.min_track_frames == 2
+    assert det_def.single_frame_conf_floor == pytest.approx(0.75)
+    assert det_def.parallel_devices is None
+
+    ref_def = enh.RegionRefineConfig()
+    assert ref_def.mask_mode == "face_ellipse"
+    assert enh.VALID_MASK_MODES == ("face_ellipse", "face_rect", "full_crop", "anatomical_5pt")
+    assert ref_def.refine_mode == "auto"
+    assert ref_def.flow_lock == "auto"
+    assert ref_def.face_id_model == "auto"
+    assert ref_def.ref_vlm_encode == "auto"
+    assert ref_def.ref_match_mode == "auto"
+    assert ref_def.parallel_config is None
+    assert ref_def.temporal_period_tuple is None
+
+    pc_duck = SimpleNamespace(devices=(0, 1), strategy="auto")
+    det_custom = enh.FaceDetectConfig(
+        min_face_px=12, small_face_mode="always", min_track_frames=3, single_frame_conf_floor=0.65, parallel_devices=[0, 1]
+    )
+    assert det_custom.parallel_devices == (0, 1)
+    ref_custom = enh.RegionRefineConfig(
+        mask_mode="anatomical_5pt",
+        refine_mode="redraw",
+        flow_lock="host",
+        face_id_model="off",
+        ref_vlm_encode="always",
+        ref_match_mode="left_to_right",
+        parallel_config=pc_duck,
+        temporal_period_tuple=(17, 5, 5),
+    )
+    combo = enh.FaceRefineConfig.from_configs(det_custom, ref_custom)
+    assert combo.to_detect_config() == det_custom
+    assert combo.to_refine_config() == ref_custom
+
+    for bad_kw in (
+        {"small_face_mode": "invalid"},
+        {"min_track_frames": 0},
+        {"single_frame_conf_floor": 1.2},
+        {"parallel_devices": ()},
+        {"parallel_devices": [0, 0]},
+        {"parallel_devices": [True]},
+    ):
+        with pytest.raises(ValueError):
+            enh.FaceDetectConfig(**bad_kw)  # type: ignore[arg-type]
+
+    for bad_ref_kw in (
+        {"refine_mode": "fast"},
+        {"flow_lock": "gpu_only"},
+        {"face_id_model": ""},
+        {"ref_vlm_encode": "never"},
+        {"ref_match_mode": "random"},
+        {"parallel_config": "bad"},
+        {"temporal_period_tuple": (0, 1, 1)},
+    ):
+        with pytest.raises(ValueError):
+            enh.RegionRefineConfig(**bad_ref_kw)  # type: ignore[arg-type]
+
+
+def test_enhance_sdk_v2_sahi_small_face_and_roll_gate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    enh.clear_detector_cache()
+    lib28 = _MockV2EnhanceLib()
+
+    # U18 + M4: 18x18 small face with eye_dist=3.6px retains 5pt kpts, confidence fallback >= 0.42, & roll == 0.0
+    small_kpts = (11.2, 16.0, 14.8, 16.0, 13.0, 19.0, 11.5, 22.0, 14.5, 22.0)  # tilted/horizontal within 18x18
+    assert enh._sanitize_five_point_kpts(10.0, 10.0, 28.0, 28.0, small_kpts) == small_kpts
+    tilted_small_kpts = (11.2, 15.0, 14.8, 17.0, 13.0, 19.0, 11.5, 22.0, 14.5, 22.0)  # eye_dist=4.12 < 6.0
+    assert enh._sanitize_five_point_kpts(10.0, 10.0, 28.0, 28.0, tilted_small_kpts) is not None
+    # Mutation M4: restoring old KPTS_MIN_EYE_PX = 6.0 MUST drop the 18px kpts!
+    with monkeypatch.context() as mp:
+        mp.setattr(enh, "KPTS_MIN_EYE_PX", 6.0)
+        assert enh._sanitize_five_point_kpts(10.0, 10.0, 28.0, 28.0, tilted_small_kpts) is None
+
+    # No-kpts <40x40 small face box preserves confidence >= SMALL_FACE_FALLBACK_CONF_FLOOR (0.42)
+    dets_nokp = enh._finalize_decoded_detections(
+        np.array([[20.0, 20.0, 40.0, 40.0]], dtype=np.float32),
+        np.array([0.36], dtype=np.float32),
+        None,
+        confidence=0.35,
+        scale=1.0,
+        pad_x=0.0,
+        pad_y=0.0,
+        src_w=128,
+        src_h=128,
+        frame_index=0,
+    )
+    assert len(dets_nokp) == 1 and dets_nokp[0].confidence == pytest.approx(0.42)
+
+    # Small face eye_dist < 6.0 zeroes roll_angles while keeping 48x48 roll & generating crop kpts_norm
+    bundle_roll = enh.plan_region_tracks_by_shots(
+        [
+            enh.RegionDetection(10.0, 10.0, 28.0, 28.0, 0.90, 0, tilted_small_kpts),
+            enh.RegionDetection(
+                60.0, 10.0, 108.0, 58.0, 0.95, 0, (70.0, 22.0, 96.0, 32.0, 84.0, 36.0, 74.0, 46.0, 94.0, 48.0)
+            ),
+        ],
+        num_frames=1,
+        src_size=(256, 256),
+        shot_segments=[(0, 1)],
+        config=enh.FaceDetectConfig(min_face_px=12, align_face=True),
+        lib=lib28,
+    )
+    assert bundle_roll.roll_angles is not None
+    assert float(bundle_roll.roll_angles[0, 0]) != 0.0  # 48x48 track 0 keeps roll!
+    assert float(bundle_roll.roll_angles[1, 0]) == 0.0  # 18x18 track 1 zeroes roll!
+    assert "shot_track_kpts_norm" in bundle_roll.meta
+
+    # U20(a) Close-up zero-regression: 1280x720 with >=48px primary face + 18px bystander -> SAHI skipped (0 extra calls)
+    scrfd_path = tmp_path / "2.5g_bnkps.onnx"
+    scrfd_path.write_bytes(b"mock-scrfd-sahi")
+    infer_shapes: list[tuple[int, ...]] = []
+
+    def _mock_close_up_run(_path: str, feed: dict[str, Any]) -> list[np.ndarray]:
+        inp = next(iter(feed.values()))
+        infer_shapes.append(tuple(inp.shape))
+        # Input letterbox 640x640 for 1280x720 -> scale = 0.5
+        sc8 = np.zeros((1, 1), dtype=np.float32)
+        bb8 = np.zeros((1, 4), dtype=np.float32)
+        kp8 = np.zeros((1, 10), dtype=np.float32)
+        if len(infer_shapes) <= 2:
+            # 1 primary face >=48px (96px src -> 48px at 0.5) via single YOLO [1, 20, 2] head
+            pass
+        yolo = np.zeros((1, 20, 2), dtype=np.float32)
+        # Primary 96x96 at (300, 300) src -> (150, 150, 48, 48) in 640 letterbox
+        yolo[0, :, 0] = [150.0, 150.0, 48.0, 48.0, 0.92, 138.0, 142.0, 0.99, 162.0, 142.0, 0.99, 150.0, 150.0, 0.99, 142.0, 160.0, 0.99, 158.0, 160.0, 0.99]
+        # Bystander 18x18 at (800, 100) src -> (400, 50, 9, 9) in 640 letterbox
+        yolo[0, :, 1] = [400.0, 50.0, 9.0, 9.0, 0.90, 398.0, 48.0, 0.99, 402.0, 48.0, 0.99, 400.0, 50.0, 0.99, 398.0, 52.0, 0.99, 402.0, 52.0, 0.99]
+        _ = sc8, bb8, kp8
+        return [yolo]
+
+    yolo_det = tmp_path / "yolov11n-face-5kp.onnx"
+    yolo_det.write_bytes(b"mock-yolo-sahi")
+    monkeypatch.setitem(sys.modules, "onnxruntime", _make_fake_ort_module(_mock_close_up_run, input_hw=(640, 640)))
+    hd_4f = np.full((4, 720, 1280, 3), 0.4, dtype=np.float32)
+    b_close = enh.detect_face_tracks(
+        hd_4f, enh.FaceDetectConfig(detector=yolo_det, min_face_px=24, detect_stride=2), lib=lib28
+    )
+    assert b_close.meta["sahi_triggered"] is False
+    assert b_close.num_tracks == 1  # Bystander 18px < 24 NOT pulled in!
+
+    # U20(b) Pure distant shot (no >=48px face) triggers streaming SAHI + recalls 16px + seam suppression
+    enh.clear_detector_cache()
+    infer_shapes.clear()
+
+    def _mock_distant_run(_path: str, feed: dict[str, Any]) -> list[np.ndarray]:
+        inp = next(iter(feed.values()))
+        b_cnt = int(inp.shape[0])
+        infer_shapes.append(tuple(inp.shape))
+        out = np.zeros((b_cnt, 20, 1), dtype=np.float32)
+        # Pass 1 evaluates 3 sampled frames [0, 2, 3] individually; call 4+ is strictly SAHI Pass 2 tiles!
+        if len(infer_shapes) > 3:
+            for bi in range(b_cnt):
+                out[bi, :, 0] = [160.0, 160.0, 18.0, 18.0, 0.88, 155.0, 157.0, 0.99, 165.0, 157.0, 0.99, 160.0, 160.0, 0.99, 156.0, 164.0, 0.99, 164.0, 164.0, 0.99]
+        return [out]
+
+    yolo_dist_det = tmp_path / "yolov11n-dist-5kp.onnx"
+    yolo_dist_det.write_bytes(b"mock-yolo-dist-sahi")
+    monkeypatch.setitem(sys.modules, "onnxruntime", _make_fake_ort_module(_mock_distant_run, input_hw=(640, 640)))
+    b_dist = enh.detect_face_tracks(
+        hd_4f, enh.FaceDetectConfig(detector=yolo_dist_det, min_face_px=24, detect_stride=2), lib=lib28
+    )
+    assert b_dist.meta["sahi_triggered"] is True
+    assert b_dist.meta["effective_min_face_px"] == pytest.approx(12.0)
+    assert b_dist.num_tracks >= 1
+
+    # Inner-seam suppression (<4px seam margin + IoS >= 0.55) prevents high-score fragment beating complete box
+    t0 = (0, 0, 700, 600, (True, True, False, False))
+    t1 = (550, 0, 1280, 600, (False, True, True, False))
+    frag = enh.RegionDetection(682.0, 100.0, 699.0, 118.0, 0.95, 0)  # x1=699 (<4px from tx1=700!)
+    full = enh.RegionDetection(682.0, 100.0, 702.0, 118.0, 0.82, 0)  # complete box inside t1 (682-550=132 >= 4)
+    kept_seam = enh._suppress_inner_seam_fragments([(frag, t0), (full, t1)], ())
+    assert len(kept_seam) == 1 and kept_seam[0].x1 == pytest.approx(702.0)
+
+    # U20(c) + M13: SAHI grid shapes & <= 96 MiB streaming batch limits
+    assert len(enh._compute_sahi_tile_grid(1280, 720)) == 4  # 2x2
+    assert len(enh._compute_sahi_tile_grid(1920, 1080)) == 6  # 3x2
+    assert len(enh._compute_sahi_tile_grid(3840, 2160)) == 8  # 4x2
+    assert len(enh._compute_sahi_tile_grid(1080, 1920)) == 6  # portrait 2x3
+    assert enh._compute_sahi_tile_grid(640, 640) == []
+    tb_hi, micro_hi = enh._compute_sahi_batch_limits(
+        tile_in_bytes=640 * 640 * 3 * 4,
+        tile_src_bytes=1130 * 1200 * 3 * 4,
+        free_vram_bytes=24 * 1024**3,
+    )
+    assert 4 <= tb_hi <= 20 and tb_hi * 640 * 640 * 3 * 4 <= 96 * 1024 * 1024
+    assert micro_hi * 1130 * 1200 * 3 * 4 <= 96 * 1024 * 1024
+    tb_lo, _ = enh._compute_sahi_batch_limits(
+        tile_in_bytes=640 * 640 * 3 * 4,
+        tile_src_bytes=1130 * 1200 * 3 * 4,
+        free_vram_bytes=5 * 1024**3,
+    )
+    assert tb_lo <= 8  # < 7 GiB VRAM hard cap
+
+
+def test_enhance_sdk_v2_face_id_5layer_security_and_matching(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import weakref
+
+    enh.clear_detector_cache()
+    lib28 = _MockV2EnhanceLib()
+    safe_dir = tmp_path / "models"
+    safe_dir.mkdir()
+    outside = tmp_path / "secret.onnx"
+    outside.write_bytes(b"outside")
+
+    # U21 Security gates: traversal .., UNC, symlink escape, >128 MiB sparse file, protobuf external_data, bad ext
+    for bad in (
+        "../secret.onnx",
+        "..\\secret.onnx",
+        "\\\\10.0.0.1\\share\\w600k_mbf.onnx",
+        str(tmp_path / "bad.pt"),
+    ):
+        with pytest.raises(ValueError):
+            enh.validate_face_id_model_path(bad, allowed_roots=[safe_dir])
+
+    sym_escape = safe_dir / "escape.onnx"
+    sym_escape.symlink_to(outside)
+    with pytest.raises(ValueError, match="outside allowed roots"):
+        enh.validate_face_id_model_path(sym_escape, allowed_roots=[safe_dir])
+
+    oversize = safe_dir / "huge.onnx"
+    with open(oversize, "wb") as fh:
+        fh.truncate(enh.MAX_FACE_ID_ONNX_BYTES + 1)
+    with pytest.raises(ValueError, match="outside allowed range"):
+        enh.validate_face_id_model_path(oversize, allowed_roots=[safe_dir])
+
+    # Minimal protobuf ModelProto -> GraphProto -> TensorProto with data_location = 1 (EXTERNAL)
+    ext_pb = safe_dir / "ext_pb.onnx"
+    tensor_bytes = bytes([0x70, 0x01])  # field 14 varint 1
+    graph_bytes = bytes([0x2A, len(tensor_bytes)]) + tensor_bytes  # field 5 length-delimited
+    model_bytes = bytes([0x3A, len(graph_bytes)]) + graph_bytes  # field 7 length-delimited
+    ext_pb.write_bytes(model_bytes)
+    with pytest.raises(ValueError, match="external_data"):
+        enh.validate_face_id_model_path(ext_pb, allowed_roots=[safe_dir])
+
+    # CR #7: Fail-closed on truncated/malformed protobuf (data_location=1 + truncated field, ZERO 'external_data' literal),
+    # plus sparse_initializer (field 15) and subgraph AttributeProto.g (field 8)!
+    trunc_pb = safe_dir / "trunc_pb.onnx"
+    trunc_pb.write_bytes(b"\x08\x01\x0a\x7f")
+    assert enh._onnx_has_external_data(trunc_pb) is True
+    with pytest.raises(ValueError, match="external_data"):
+        enh.validate_face_id_model_path(trunc_pb, allowed_roots=[safe_dir])
+
+    # sparse_initializer: TensorProto in SparseTensorProto (field 1 values / 2 indices) inside GraphProto field 15
+    sparse_tp = bytes([0x70, 0x01])  # data_location=1
+    sparse_msg = bytes([0x0A, len(sparse_tp)]) + sparse_tp
+    graph_sp = bytes([0x7A, len(sparse_msg)]) + sparse_msg  # field 15 (15<<3 | 2 = 0x7a)
+    model_sp = bytes([0x3A, len(graph_sp)]) + graph_sp
+    sp_pb = safe_dir / "sparse_ext.onnx"
+    sp_pb.write_bytes(model_sp)
+    assert enh._onnx_has_external_data(sp_pb) is True
+    with pytest.raises(ValueError, match="external_data"):
+        enh.validate_face_id_model_path(sp_pb, allowed_roots=[safe_dir])
+
+    # Subgraph AttributeProto.g (field 6 = 0x32) and AttributeProto.graphs (field 11 = 0x5a) inside NodeProto.attribute (field 5 = 0x2a)
+    sub_g = bytes([0x2A, len(tensor_bytes)]) + tensor_bytes
+    for attr_tag in (0x32, 0x5A):
+        attr_g = bytes([attr_tag, len(sub_g)]) + sub_g
+        node_g = bytes([0x2A, len(attr_g)]) + attr_g
+        root_g = bytes([0x0A, len(node_g)]) + node_g
+        sub_pb = safe_dir / f"subgraph_ext_{attr_tag:02x}.onnx"
+        sub_pb.write_bytes(bytes([0x3A, len(root_g)]) + root_g)
+        assert enh._onnx_has_external_data(sub_pb) is True
+        with pytest.raises(ValueError, match="external_data"):
+            enh.validate_face_id_model_path(sub_pb, allowed_roots=[safe_dir])
+
+    # Valid minimal ONNX protobuf inside safe_dir + try...finally session cleanup on both success & NaN/exception
+    valid_id = safe_dir / "w600k_mbf.onnx"
+    valid_id.write_bytes(bytes([0x08, 0x09, 0x3A, 0x02, 0x12, 0x00]))
+    assert enh.validate_face_id_model_path(valid_id, allowed_roots=[safe_dir]) == str(valid_id.resolve())
+
+    live_sess_refs: list[weakref.ref[Any]] = []
+    fake_mode = {"nan": False, "raise": False}
+
+    class _FakeArcSession:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            live_sess_refs.append(weakref.ref(self))
+
+        def get_inputs(self) -> list[Any]:
+            return [SimpleNamespace(name="input.1", shape=["N", 3, 112, 112])]
+
+        def run(self, _out: Any, feed: dict[str, Any]) -> list[np.ndarray]:
+            if fake_mode["raise"]:
+                raise RuntimeError("injected ORT failure")
+            blob = next(iter(feed.values()))
+            n = int(blob.shape[0])
+            embs = np.zeros((n, 512), dtype=np.float32)
+            # Encode deterministic orthogonal vector driven by crop mean color (red vs blue dominance)
+            for i in range(n):
+                r_mean = float(blob[i, 0].mean())
+                b_mean = float(blob[i, 2].mean())
+                embs[i, 0] = 1.0 if r_mean >= b_mean else 0.0
+                embs[i, 1] = 1.0 if b_mean > r_mean else 0.0
+            if fake_mode["nan"]:
+                embs[0, 0] = float("nan")
+            return [embs]
+
+    fake_ort = types.ModuleType("onnxruntime")
+    fake_ort.InferenceSession = _FakeArcSession  # type: ignore[attr-defined]
+    fake_ort.get_available_providers = lambda: ["CPUExecutionProvider"]  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+
+    # Normal run cleans up ORT session immediately in finally (0 live refcount!)
+    crops_112 = np.zeros((2, 112, 112, 3), dtype=np.float32)
+    crops_112[0, :, :, 0] = 1.0
+    crops_112[1, :, :, 2] = 1.0
+    out_embs = enh._extract_arcface_embeddings_oneshot(str(valid_id), crops_112)
+    assert out_embs.shape == (2, 512) and live_sess_refs[-1]() is None
+
+    # Exception & NaN BOTH still run finally cleanup & fail closed!
+    fake_mode["nan"] = True
+    with pytest.raises(ValueError, match="NaN"):
+        enh._extract_arcface_embeddings_oneshot(str(valid_id), crops_112)
+    assert live_sess_refs[-1]() is None
+    fake_mode["nan"] = False
+    fake_mode["raise"] = True
+    with pytest.raises(RuntimeError, match="injected ORT failure"):
+        enh._extract_arcface_embeddings_oneshot(str(valid_id), crops_112)
+    assert live_sess_refs[-1]() is None
+    fake_mode["raise"] = False
+
+    # Missing w600k_mbf.onnx cleanly degrades to 256-D Torso + Hungarian without crashing!
+    with monkeypatch.context() as mp:
+        mp.setenv("QF_FACE_ID_MODELS_DIR", str(tmp_path / "empty_dir"))
+        (tmp_path / "empty_dir").mkdir()
+        assert enh._resolve_face_id_model_path("auto", warn_missing=False) is None
+
+    # CR #9: Cross-drive os.path.commonpath ValueError in _resolve_face_id_model_path skips disparate drive cleanly
+    other_drive = tmp_path / "other_drive"
+    other_drive.mkdir()
+    orig_commonpath = enh.os.path.commonpath
+    with monkeypatch.context() as mp:
+        mp.setenv("QF_FACE_ID_MODELS_DIR", str(safe_dir))
+
+        def _cross_drive_commonpath(paths: Any) -> str:
+            if any("other_drive" in str(p) for p in paths):
+                raise ValueError("Paths don't have the same drive")
+            return orig_commonpath(paths)
+
+        mp.setattr(enh.os.path, "commonpath", _cross_drive_commonpath)
+        assert enh._resolve_face_id_model_path(
+            "auto",
+            allowed_roots=[other_drive, safe_dir],
+            warn_missing=False,
+        ) == str(valid_id.resolve())
+        with pytest.raises(ValueError, match="outside allowed roots"):
+            enh._resolve_face_id_model_path("auto", allowed_roots=[other_drive], warn_missing=False)
+
+    # U22 + M5: Prototype Bank clustering merges different ref_index >= 0.55, NEVER merges same-ref_index group photo!
+    e_vec = np.zeros((512,), dtype=np.float32)
+    e_vec[0] = 1.0
+    gp0 = enh.RefFaceEntry(0, (10.0, 10.0, 60.0, 60.0), np.zeros((32, 32, 3), dtype=np.float32), None, 0.9, None, e_vec)
+    gp1 = enh.RefFaceEntry(0, (100.0, 10.0, 150.0, 60.0), np.zeros((32, 32, 3), dtype=np.float32), None, 0.9, None, e_vec)
+    other_view = enh.RefFaceEntry(1, (10.0, 10.0, 60.0, 60.0), np.zeros((32, 32, 3), dtype=np.float32), None, 0.9, None, e_vec)
+    assert len(enh._build_prototype_banks([gp0, gp1])) == 2  # same ref_index MUST NOT merge!
+    assert len(enh._build_prototype_banks([gp0, other_view])) == 1  # multi-angle sheet merges!
+
+    # Layer 3 Single-Ref Single-Track 0ms Fast Path NEVER instantiates FakeArcSession
+    before_cnt = len(live_sess_refs)
+    vid_1t = np.full((3, 128, 128, 3), 0.4, dtype=np.float32)
+    ref_1 = np.full((1, 64, 64, 3), 0.7, dtype=np.float32)
+    trk_1 = enh.RegionTrackBundle(
+        schema_version=1,
+        kind="face",
+        num_frames=3,
+        src_size=(128, 128),
+        num_tracks=1,
+        crop_boxes=np.tile(np.array([[[20.0, 20.0, 64.0, 64.0]]], dtype=np.float32), (1, 3, 1)),
+        region_rects_norm=np.tile(np.array([[[0.125, 0.125, 0.75, 0.75]]], dtype=np.float32), (1, 3, 1)),
+        frame_weights=np.ones((1, 3), dtype=np.float32),
+        roll_angles=None,
+        track_areas=(2304.0,),
+    )
+    bound_fast: list[bool] = []
+    be_fast = enh.CallbackRefineBackend(
+        align_canvas=lambda sz, _n: (sz, sz, 0),
+        encode_crops=lambda c: c,
+        sample_crops=lambda lat, *, anchor_crop=None, **_kw: (bound_fast.append(anchor_crop is not None) or lat),
+        decode_crops=lambda lat: lat,
+    )
+    with monkeypatch.context() as mp:
+        mp.setenv("QF_FACE_ID_MODELS_DIR", str(safe_dir))
+        enh.refine_regions(vid_1t, trk_1, backend=be_fast, config=enh.RegionRefineConfig(canvas_size=64, steps=1, denoise=0.3), ref_images=ref_1, lib=lib28)
+    assert bound_fast == [True] and len(live_sess_refs) == before_cnt  # 0 ms fast path!
+
+    # Layer 4 left_to_right deterministic fallback with identical uniforms & 0 ArcFace calls
+    refs_2 = np.zeros((2, 64, 64, 3), dtype=np.float32)
+    refs_2[0, ..., 0] = 0.9  # ref 0 distinct marker (red)
+    refs_2[1, ..., 2] = 0.9  # ref 1 distinct marker (blue)
+    trk_2 = enh.RegionTrackBundle(
+        schema_version=1,
+        kind="face",
+        num_frames=3,
+        src_size=(256, 128),
+        num_tracks=2,
+        # Intentionally put Track 0 on RIGHT (x=150) and Track 1 on LEFT (x=20)
+        crop_boxes=np.tile(np.array([[[150.0, 20.0, 64.0, 64.0]], [[20.0, 20.0, 64.0, 64.0]]], dtype=np.float32), (1, 3, 1)),
+        region_rects_norm=np.tile(np.array([[[0.125, 0.125, 0.75, 0.75]]], dtype=np.float32), (2, 3, 1)),
+        frame_weights=np.ones((2, 3), dtype=np.float32),
+        roll_angles=None,
+        track_areas=(2304.0, 2304.0),
+    )
+    ltr_seen: dict[int, float] = {}
+    be_ltr = enh.CallbackRefineBackend(
+        align_canvas=lambda sz, _n: (sz, sz, 0),
+        encode_crops=lambda c: c,
+        sample_crops=lambda lat, *, seed, anchor_crop=None, **_kw: (ltr_seen.update({seed: float(anchor_crop[..., 0].mean()) if anchor_crop is not None else -1.0}) or lat),
+        decode_crops=lambda lat: lat,
+    )
+    enh.refine_regions(
+        np.full((3, 128, 256, 3), 0.5, dtype=np.float32),
+        trk_2,
+        backend=be_ltr,
+        config=enh.RegionRefineConfig(canvas_size=64, steps=1, denoise=0.3, ref_match_mode="left_to_right"),
+        ref_images=refs_2,
+        lib=lib28,
+    )
+    assert len(live_sess_refs) == before_cnt  # 0 FaceID calls in left_to_right!
+    assert ltr_seen[1] > 0.8 and ltr_seen[0] < 0.2  # Leftmost Track 1 gets Ref 0 (red); Right Track 0 gets Ref 1 (blue)!
+
+
+def test_enhance_sdk_v2_redraw_sigma_zoom_alpha_pre_span_out() -> None:
+    lib28 = _MockV2EnhanceLib()
+
+    # U27 + M7: Linear refine sigmas vs redraw 0.58; 48-79px preserves 384/320; <48px redraw lifts >= 512
+    assert enh.build_refine_sigmas(2, 0.30, mode="refine") == pytest.approx([0.30, 0.15, 0.0])
+    assert enh.build_refine_sigmas(4, 0.35, mode="redraw") == pytest.approx([0.58, 0.435, 0.29, 0.145, 0.0])
+    assert enh._resolve_span_canvas_size(512, 55.0, adaptive_denoise=True, spatial_compression=16, refine_mode="auto") == 384
+    assert enh._resolve_span_canvas_size(512, 55.0, adaptive_denoise=True, spatial_compression=8, refine_mode="auto") == 320
+    assert enh._resolve_span_canvas_size(384, 32.0, adaptive_denoise=True, spatial_compression=16, refine_mode="auto") == 512
+    assert enh._resolve_span_canvas_size(256, 90.0, adaptive_denoise=True, spatial_compression=16, refine_mode="redraw") == 512
+
+    # Generic zero-weight RePaint mask & step blend
+    m_lat = enh.build_latent_repaint_mask(np.array([0.25, 0.25, 0.50, 0.50], dtype=np.float32), (32, 32))
+    assert float(m_lat[16, 16]) >= 0.99 and float(m_lat[0, 0]) == 0.0
+    x_next = np.ones((1, 4, 32, 32), dtype=np.float32)
+    x0_lat = np.zeros((1, 4, 32, 32), dtype=np.float32)
+    noise_lat = np.full((1, 4, 32, 32), 2.0, dtype=np.float32)
+    rep = enh.apply_latent_repaint_step(x_next, x0_lat, noise_lat, 0.25, m_lat)
+    assert float(rep[0, 0, 16, 16]) == pytest.approx(1.0)
+    assert float(rep[0, 0, 0, 0]) == pytest.approx(0.5)  # 0.25 * 2.0 + 0.75 * 0.0
+
+    # End-to-end <48px distant face on canvas_size=512 automatically routes to redraw (steps>=4, denoise>=0.58, repaint_mask)
+    redraw_spy: list[dict[str, Any]] = []
+    be_redraw = enh.CallbackRefineBackend(
+        align_canvas=lambda sz, n: (sz, sz, 0),
+        encode_crops=lambda c: c.copy(),
+        sample_crops=lambda lat, *, steps, denoise, refine_mode="refine", sample_sigmas=None, repaint_mask=None, **_kw: (
+            redraw_spy.append({"steps": steps, "denoise": denoise, "mode": refine_mode, "has_repaint": repaint_mask is not None, "s0": float(sample_sigmas[0]) if sample_sigmas is not None else -1.0, "hw": lat.shape[1:3]})
+            or lat
+        ),
+        decode_crops=lambda lat: lat,
+        spatial_compression=16,
+    )
+    far_32_vid = np.full((4, 256, 256, 3), 0.4, dtype=np.float32)
+    far_32_trk = enh.RegionTrackBundle(
+        schema_version=1,
+        kind="face",
+        num_frames=4,
+        src_size=(256, 256),
+        num_tracks=1,
+        crop_boxes=np.tile(np.array([[[100.0, 100.0, 48.0, 48.0]]], dtype=np.float32), (1, 4, 1)),
+        region_rects_norm=np.tile(np.array([[[0.166, 0.166, 0.667, 0.667]]], dtype=np.float32), (1, 4, 1)),  # ~32px face
+        frame_weights=np.ones((1, 4), dtype=np.float32),
+        roll_angles=None,
+        track_areas=(1024.0,),
+    )
+    enh.refine_regions(
+        far_32_vid, far_32_trk, backend=be_redraw, config=enh.RegionRefineConfig(canvas_size=384, steps=2, denoise=0.35, flow_lock="off", identity_anchor=False), lib=lib28
+    )
+    assert len(redraw_spy) == 1
+    assert redraw_spy[0]["mode"] == "redraw" and redraw_spy[0]["steps"] == 4
+    assert redraw_spy[0]["s0"] == pytest.approx(0.58)
+    assert redraw_spy[0]["has_repaint"] is True and redraw_spy[0]["hw"] == (512, 512)
+
+    # U29 + M11: H3 (17, 5, 5) 56-frame dual-person zoom: Track 0 refined left face MUST survive Track 1 cosine cross-blend!
+    n_z = 56
+    z2_vid = np.full((n_z, 512, 512, 3), 0.30, dtype=np.float32)
+    boxes_2 = np.zeros((2, n_z, 4), dtype=np.float32)
+    rects_2 = np.tile(np.array([[[0.125, 0.125, 0.75, 0.75]]], dtype=np.float32), (2, n_z, 1))
+    yy_s, xx_s = np.meshgrid(np.arange(200, dtype=np.float32), np.arange(200, dtype=np.float32), indexing="ij")
+    sharp_tex = (0.015 * np.sin(0.7 * math.pi * xx_s) * np.sin(0.7 * math.pi * yy_s))[..., None].astype(np.float32)
+    for fi in range(n_z):
+        # Track 0 stays static on left [20..100] blurry 60px -> refined to bright value ~0.80
+        boxes_2[0, fi] = [20.0, 20.0, 80.0, 80.0]
+        # Track 1 zooms 57px blurry -> 132px crisp on right [280..456] (alpha ~1.0 -> ~0.22, all 56f active!)
+        frac = float(fi) / float(n_z - 1)
+        sz1 = int(round(76.0 + frac * 100.0))
+        z2_vid[fi, 260 : 260 + sz1, 280 : 280 + sz1] = 0.35 + (frac**1.2) * sharp_tex[:sz1, :sz1]
+        boxes_2[1, fi] = [280.0, 260.0, float(sz1), float(sz1)]
+
+    zoom_dual_trk = enh.RegionTrackBundle(
+        schema_version=1,
+        kind="face",
+        num_frames=n_z,
+        src_size=(512, 512),
+        num_tracks=2,
+        crop_boxes=boxes_2,
+        region_rects_norm=rects_2,
+        frame_weights=np.ones((2, n_z), dtype=np.float32),
+        roll_angles=None,
+        track_areas=(15000.0, 3600.0),
+    )
+    lat_offsets_seen: list[tuple[int, int, int]] = []
+
+    def _zoom_sample(lat: np.ndarray, *, seed: int, denoise: float, latent_frame_offset: int = 0, **_kw: Any) -> np.ndarray:
+        lat_offsets_seen.append((seed, int(lat.shape[0]), int(latent_frame_offset)))
+        if seed == 0:
+            return np.full_like(lat, 0.80)  # Track 0 refined signature brightness
+        # Track 1 outputs distinct smooth intensity depending on chunk offset
+        val = 0.55 if latent_frame_offset == 0 else 0.70
+        return np.full_like(lat, val)
+
+    be_zoom = enh.CallbackRefineBackend(
+        align_canvas=lambda sz, n: (sz, sz, 5 if n <= 5 else 5 + ((n - 5 + 16) // 17) * 17),
+        temporal_chunk_spec=(17, 5, 5),
+        encode_crops=lambda c: c.copy(),
+        sample_crops=_zoom_sample,
+        decode_crops=lambda lat, n_f: lat[:n_f],
+    )
+    out_z2 = enh.refine_regions(
+        z2_vid,
+        zoom_dual_trk,
+        backend=be_zoom,
+        config=enh.RegionRefineConfig(canvas_size=64, steps=1, denoise=0.40, de_shine=0.0, flow_lock="off", identity_anchor=False),
+        lib=lib28,
+    )
+    # Track 1 (seed=1) split into 2 period-aligned chunks [0, cut+5) and [cut, 56) with exact nonzero p_lat offset!
+    t1_calls = [c for c in lat_offsets_seen if c[0] == 1]
+    assert len(t1_calls) == 2 and t1_calls[0][2] == 0 and t1_calls[1][2] > 0 and t1_calls[1][2] % 5 == 0
+    cut_f = (t1_calls[1][2] // 5) * 17
+    assert (t1_calls[0][1] - 5) % 17 == 0
+    # Track 0's left face inside overlap [cut_f, cut_f + 5) MUST remain 0.80 (pre_span_out protected; M11!)
+    assert float(np.min(out_z2[cut_f : cut_f + 5, 40:80, 40:80])) > 0.78
+    # Track 1's overlap transitions monotonically via cosine weights (0.55 -> 0.70, weighted avg strictly in-between)
+    ov_vals = [float(out_z2[fi, 290, 310, 0]) for fi in range(cut_f, cut_f + 5)]
+    assert ov_vals[0] < ov_vals[-1]
+
+    # Short zoom N=22 < 2*17+5 MUST stay 1 single block (no forced cut)
+    assert len(enh._plan_zoom_alpha_split(0, 22, np.linspace(0.95, 0.2, 22, dtype=np.float32), np.ones(22, dtype=np.float32), (17, 5, 5))) == 1
+    # LTX (8, 1, 1) & Wan (4, 1, 1) yield exact 1-frame overlap [cut, cut+1)
+    ltx_sp = enh._plan_zoom_alpha_split(0, 24, np.linspace(0.95, 0.2, 24, dtype=np.float32), np.ones(24, dtype=np.float32), (8, 1, 1))
+    wan_sp = enh._plan_zoom_alpha_split(0, 16, np.linspace(0.95, 0.2, 16, dtype=np.float32), np.ones(16, dtype=np.float32), (4, 1, 1))
+    assert len(ltx_sp) == 2 and (ltx_sp[0].ov_e - ltx_sp[0].ov_s) == 1
+    assert len(wan_sp) == 2 and (wan_sp[0].ov_e - wan_sp[0].ov_s) == 1
+
+
+def test_enhance_sdk_v2_flow_lock_and_version_gating(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    lib027 = _StrictV027EnhanceLib()
+    lib028 = _MockV2EnhanceLib()
+
+    # U30: Old 57-sym 0.0.27 strict engine rejects ANY v2 flags/JSON -> version gate MUST degrade gracefully!
+    kpts_32 = (30.0, 32.0, 50.0, 32.0, 40.0, 42.0, 33.0, 50.0, 47.0, 50.0)
+    b027 = enh.plan_region_tracks_by_shots(
+        [enh.RegionDetection(20.0, 20.0, 60.0, 60.0, 0.95, 0, kpts_32)],
+        num_frames=5,
+        src_size=(256, 256),
+        shot_segments=[(0, 5)],
+        config=enh.FaceDetectConfig(min_face_px=24),
+        lib=lib027,
+    )
+    assert lib027.plan_calls[-1]["flags"] == enh.QF_ENHANCE_PLAN_FLAG_ALIGN_ROLL
+    assert set(lib027.plan_calls[-1]["options"].keys()) == {"smooth_roll_window", "max_roll_deg"}
+    be_id = enh.CallbackRefineBackend(
+        align_canvas=lambda sz, _n: (sz, sz, 0),
+        encode_crops=lambda c: c,
+        sample_crops=lambda lat, **_kw: lat,
+        decode_crops=lambda lat: lat,
+    )
+    enh.refine_regions(
+        np.full((5, 256, 256, 3), 0.5, dtype=np.float32),
+        b027,
+        backend=be_id,
+        config=enh.RegionRefineConfig(canvas_size=64, steps=1, denoise=0.30, mask_mode="anatomical_5pt", flow_lock="on", identity_anchor=False),
+        lib=lib027,
+    )
+    assert lib027.stitch_calls[-1]["flags"] & ~0x07 == 0
+
+    # v0.0.28 sends v2 tracker flags/options, HQ crop/stitch flags, anatomical_5pt + kpts_norm, and smart Flow Lock
+    b028 = enh.plan_region_tracks_by_shots(
+        [enh.RegionDetection(20.0, 20.0, 80.0, 80.0, 0.95, f, (32.0, 36.0, 68.0, 36.0, 50.0, 52.0, 38.0, 68.0, 62.0, 68.0)) for f in range(5)],
+        num_frames=5,
+        src_size=(256, 256),
+        shot_segments=[(0, 5)],
+        config=enh.FaceDetectConfig(min_face_px=24),
+        lib=lib028,
+    )
+    assert bool(lib028.plan_calls[-1]["flags"] & enh.QF_ENHANCE_PLAN_FLAG_V2_TRACKER)
+    assert len(lib028.plan_calls[-1]["options"]) == 10  # 2 legacy + 8 v2 keys
+
+    # flow_lock="auto" skips >=48px refine on CPU (0 overhead), flow_lock="host" executes #83 FORCE_HOST
+    vid5 = np.full((5, 256, 256, 3), 0.5, dtype=np.float32)
+    enh.refine_regions(
+        vid5,
+        b028,
+        backend=be_id,
+        config=enh.RegionRefineConfig(canvas_size=64, steps=1, denoise=0.30, mask_mode="anatomical_5pt", flow_lock="auto", identity_anchor=False),
+        lib=lib028,
+    )
+    assert lib028.flow_lock_calls == []
+    assert bool(lib028.crop_calls[-1]["flags"] & enh.QF_ENHANCE_CROP_FLAG_HQ_RESAMPLE)
+    st_flags = lib028.stitch_calls[-1]["flags"]
+    assert bool(st_flags & enh.QF_ENHANCE_STITCH_FLAG_ANATOMICAL_5PT_MASK)
+    assert not bool(st_flags & enh.QF_ENHANCE_STITCH_FLAG_ELLIPSE_MASK)
+    assert "kpts_norm" in lib028.stitch_calls[-1]["options"] and len(lib028.stitch_calls[-1]["options"]["kpts_norm"]) == 5
+
+    enh.refine_regions(
+        vid5,
+        b028,
+        backend=be_id,
+        config=enh.RegionRefineConfig(canvas_size=64, steps=1, denoise=0.30, flow_lock="host", identity_anchor=False),
+        lib=lib028,
+    )
+    assert len(lib028.flow_lock_calls) == 1
+    assert bool(lib028.flow_lock_calls[0]["flags"] & enh.QF_ENHANCE_FLOW_LOCK_FLAG_FORCE_HOST)
+
+    # flow_lock_regions bounds checks & unsupported fallback
+    c4 = np.zeros((4, 32, 32, 3), dtype=np.float32)
+    with pytest.raises(UnsupportedError):
+        enh.flow_lock_regions(c4, c4, lib=lib027)
+    with pytest.raises(ValueError, match="blend_strength"):
+        enh.flow_lock_regions(c4, c4, blend_strength=0.99, lib=lib028)
+    with pytest.raises(ValueError, match="shot_cut_frames"):
+        enh.flow_lock_regions(c4, c4, shot_cut_frames=[4], lib=lib028)
+
+
+def test_enhance_sdk_v2_multigpu_layer_abc_lpt_parity_and_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    lib28 = _MockV2EnhanceLib()
+
+    # M9: deterministic seed must depend only on (base_seed, track_idx)
+    assert enh.derive_refine_seed(42, 3) == enh.derive_refine_seed(42, 3) == 45
+
+    # 3-track LPT load balance + 1-GPU vs 2-GPU bit-for-bit parity (max_abs_diff == 0.0)
+    vid_3t = np.full((4, 256, 384, 3), 0.35, dtype=np.float32)
+    # Make Track 0 larger area/canvas or different active frame counts so work differs cleanly (LPT!)
+    boxes_3 = np.tile(
+        np.array(
+            [
+                [[10.0, 20.0, 96.0, 96.0]],
+                [[130.0, 20.0, 64.0, 64.0]],
+                [[240.0, 20.0, 64.0, 64.0]],
+            ],
+            dtype=np.float32,
+        ),
+        (1, 4, 1),
+    )
+    weights_3 = np.array(
+        [
+            [1.0, 1.0, 1.0, 1.0],  # 4 active frames
+            [1.0, 1.0, 0.0, 0.0],  # 2 active frames
+            [1.0, 1.0, 0.0, 0.0],  # 2 active frames
+        ],
+        dtype=np.float32,
+    )
+    trk_3 = enh.RegionTrackBundle(
+        schema_version=1,
+        kind="face",
+        num_frames=4,
+        src_size=(384, 256),
+        num_tracks=3,
+        crop_boxes=boxes_3,
+        region_rects_norm=np.tile(np.array([[[0.125, 0.125, 0.75, 0.75]]], dtype=np.float32), (3, 4, 1)),
+        frame_weights=weights_3,
+        roll_angles=None,
+        track_areas=(5184.0, 2304.0, 2304.0),
+    )
+
+    rank_log: list[tuple[int, int, int]] = []
+    injected_oom = {"rank1_oom": False, "fatal": False}
+    rank_started: list[tuple[int, int, int]] = []
+
+    def _make_rank_backend(rank: int = 0) -> enh.CallbackRefineBackend:
+        def _align(sz: int, nf: int) -> tuple[int, int, int]:
+            rank_started.append((rank, -1, int(nf)))
+            return (sz, sz, 0)
+
+        def _sample(lat: np.ndarray, *, seed: int, steps: int, **_kw: Any) -> np.ndarray:
+            import time
+
+            if injected_oom["rank1_oom"] and rank == 1:
+                raise RuntimeError("CUDA out of memory")
+            if injected_oom["fatal"]:
+                raise RuntimeError("injected worker error")
+            time.sleep(0.03 if seed == 0 else 0.005)
+            rank_log.append((rank, seed, int(lat.shape[0])))
+            return np.clip(lat + 0.1 + 0.05 * seed, 0.0, 1.0)
+
+        return enh.CallbackRefineBackend(
+            align_canvas=_align,
+            encode_crops=lambda c: c.copy(),
+            sample_crops=_sample,
+            decode_crops=lambda lat: lat,
+            parallel_devices=(0, 1),
+            parallel_strategy="ulysses_sp",
+            with_rank_pin=_make_rank_backend,
+        )
+
+    be_mgpu = _make_rank_backend(0)
+    cfg_2gpu = enh.RegionRefineConfig(
+        canvas_size=64,
+        steps=2,
+        denoise=0.35,
+        flow_lock="off",
+        identity_anchor=False,
+        parallel_config=SimpleNamespace(devices=(0, 1), strategy="ulysses_sp"),
+    )
+    with monkeypatch.context() as mp:
+        mp.setenv("QF_ENHANCE_DISABLE_MULTIGPU", "1")
+        out_1gpu = enh.refine_regions(vid_3t, trk_3, backend=be_mgpu, config=cfg_2gpu, lib=lib28)
+    assert all(r == 0 for r, _s, _nf in rank_log)
+    assert len(lib28.tile_plan_calls) == 0
+
+    rank_log.clear()
+    rank_started.clear()
+    out_2gpu = enh.refine_regions(vid_3t, trk_3, backend=be_mgpu, config=cfg_2gpu, lib=lib28)
+    assert np.array_equal(out_1gpu, out_2gpu)  # Bit-for-bit 1-GPU == 2-GPU deterministic equivalence!
+    assert {s for _r, s, _nf in rank_log} == {0, 1, 2}
+    # Highest-cost Track 0 (4 frames) balanced against Track 1+2 (2+2=4 frames) across both ranks!
+    per_rank_frames = [sum(nf for r, _s, nf in rank_log if r == rk) for rk in (0, 1)]
+    assert sorted(per_rank_frames) == [4, 4] and rank_started[0][2] == 4
+    assert len(lib28.auth_configs) == 1
+    assert len(lib28.tile_plan_calls) == 1
+    assert lib28.tile_plan_calls[-1]["world_size"] == 2
+    assert (lib28.tile_plan_calls[-1]["flags"] & capi.QF_UPSCALE_TILE_FLAG_ENABLE_RANK_SHARD) != 0
+
+    # Layer B: stage_split bypasses with_rank_pin; single-track small S<4096 short-circuits Rank 0
+    rank_pin_called: list[int] = []
+    be_spy_b = enh.CallbackRefineBackend(
+        align_canvas=lambda sz, _n: (sz, sz, 0),
+        encode_crops=lambda c: c.copy(),
+        sample_crops=lambda lat, **_kw: lat,
+        decode_crops=lambda lat: lat,
+        parallel_devices=(0, 1),
+        parallel_strategy="stage_split",
+        with_rank_pin=lambda r: (rank_pin_called.append(r) or be_id_b),
+    )
+    be_id_b = be_spy_b
+    trk_1f = enh.RegionTrackBundle(
+        schema_version=1,
+        kind="face",
+        num_frames=1,
+        src_size=(256, 256),
+        num_tracks=1,
+        crop_boxes=np.array([[[20.0, 20.0, 80.0, 80.0]]], dtype=np.float32),
+        region_rects_norm=np.array([[[0.125, 0.125, 0.75, 0.75]]], dtype=np.float32),
+        frame_weights=np.ones((1, 1), dtype=np.float32),
+        roll_angles=None,
+        track_areas=(3600.0,),
+    )
+    enh.refine_regions(
+        np.full((1, 256, 256, 3), 0.4, dtype=np.float32),
+        trk_1f,
+        backend=be_spy_b,
+        config=enh.RegionRefineConfig(canvas_size=64, steps=1, denoise=0.3, flow_lock="off", identity_anchor=False, parallel_config=SimpleNamespace(devices=(0, 1), strategy="stage_split")),
+        lib=lib28,
+    )
+    assert rank_pin_called == []
+    assert len(lib28.tile_plan_calls) == 2
+
+    # Layer B Rank-0 short-circuit when M==1, strategy!="stage_split", S < 4096 (0 multi-GPU probes!)
+    be_spy_short = enh.CallbackRefineBackend(
+        align_canvas=lambda sz, _n: (sz, sz, 0),
+        encode_crops=lambda c: c.copy(),
+        sample_crops=lambda lat, **_kw: lat,
+        decode_crops=lambda lat: lat,
+        parallel_devices=(0, 1),
+        parallel_strategy="ulysses_sp",
+        with_rank_pin=lambda r: (rank_pin_called.append(r) or be_spy_b),
+    )
+    before_short = (len(lib28.auth_configs), len(lib28.tile_plan_calls))
+    lib28.fail_multigpu_auth = True
+    try:
+        enh.refine_regions(
+            np.full((1, 256, 256, 3), 0.4, dtype=np.float32),
+            trk_1f,
+            backend=be_spy_short,
+            config=enh.RegionRefineConfig(canvas_size=64, steps=1, denoise=0.3, flow_lock="off", identity_anchor=False, parallel_config=SimpleNamespace(devices=(0, 1), strategy="ulysses_sp")),
+            lib=lib28,
+        )
+    finally:
+        lib28.fail_multigpu_auth = False
+    assert rank_pin_called == [0]
+    assert (len(lib28.auth_configs), len(lib28.tile_plan_calls)) == before_short
+
+    # U36: Pool mismatch & Heterogeneous SM fail-closed RuntimeError
+    with pytest.raises(RuntimeError, match="mismatch"):
+        enh.refine_regions(
+            vid_3t,
+            trk_3,
+            backend=be_mgpu,
+            config=enh.RegionRefineConfig(canvas_size=64, steps=1, denoise=0.3, flow_lock="off", identity_anchor=False, parallel_config=SimpleNamespace(devices=(0, 2), strategy="auto")),
+            lib=lib28,
+        )
+    lib28.device_arch_codes = {0: 89, 1: 86}
+    with pytest.raises(RuntimeError, match="Heterogeneous"):
+        enh.refine_regions(vid_3t, trk_3, backend=be_mgpu, config=cfg_2gpu, lib=lib28)
+    lib28.device_arch_codes = {0: 89, 1: 89}
+
+    # U36(c) + M10: Secondary Rank OOM drains stream_sync BEFORE empty_cache and completes via Rank 0 fallback!
+    events: list[str] = []
+    lib28.qf_cuda_stream_sync = lambda dev: events.append(f"sync:{dev}")  # type: ignore[method-assign]
+    injected_oom["rank1_oom"] = True
+    with monkeypatch.context() as mp:
+        mp.setattr(enh, "_soft_empty_cuda_cache", lambda: events.append("empty_cache"))
+        out_oom_fb = enh.refine_regions(vid_3t, trk_3, backend=be_mgpu, config=cfg_2gpu, lib=lib28)
+    assert np.array_equal(out_oom_fb, out_1gpu)
+    assert "empty_cache" in events and any(e.startswith("sync:") for e in events)
+    assert events.index("sync:0") < events.index("empty_cache")
+    injected_oom["rank1_oom"] = False
+
+    # Worker fatal error triggers stream drain < 500 ms before propagation
+    events.clear()
+    injected_oom["fatal"] = True
+    t0_drain = os.times().elapsed
+    with pytest.raises(RuntimeError, match="injected worker error"):
+        enh.refine_regions(vid_3t, trk_3, backend=be_mgpu, config=cfg_2gpu, lib=lib28)
+    assert (os.times().elapsed - t0_drain) < 0.5
+    assert any(e.startswith("sync:") for e in events)
+    injected_oom["fatal"] = False
+
+    # Real multi-GPU rejects unentitled runtime with structured AuthError before worker spawn
+    lib28.fail_multigpu_auth = True
+    try:
+        with pytest.raises(AuthError) as auth_exc:
+            enh.refine_regions(vid_3t, trk_3, backend=be_mgpu, config=cfg_2gpu, lib=lib28)
+        assert auth_exc.value.error_code == "SUBSCRIPTION_REQUIRED"
+    finally:
+        lib28.fail_multigpu_auth = False
+
+
 # ── Layer-3 Agnostic Contract Check on quantfunc/enhance.py ──────────────────
 
 
@@ -3824,9 +4833,111 @@ def test_enhance_module_layer3_model_agnostic_contract() -> None:
             for target in _resolve_import_target(node, "quantfunc.enhance"):
                 assert not target.startswith("quantfunc.pipelines"), f"Upward import L3->L4: {target}"
                 assert not target.startswith("quantfunc.cli"), f"Upward import L3->L4: {target}"
+                assert not target.startswith("quantfunc.models"), f"Upward import L3->models: {target}"
         if isinstance(node, ast.Name):
             assert not _MODEL_NAME_PATTERN.search(node.id), f"Model-name leak in identifier: {node.id!r}"
         elif isinstance(node, ast.Constant) and isinstance(node.value, str):
             assert not _MODEL_NAME_PATTERN.search(node.value), f"Model-name leak in literal: {node.value!r}"
         elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
             assert not _MODEL_NAME_PATTERN.search(node.name), f"Model-name leak in def: {node.name!r}"
+
+    # Strict comment & hygiene audit (0 model names anywhere in comments/strings, old 64-D deleted)
+    for line_no, line in enumerate(src.splitlines(), start=1):
+        assert not _MODEL_NAME_PATTERN.search(line), f"Model-name token leaked in enhance.py:{line_no}: {line!r}"
+    for legacy_64d in ("_compute_appearance_signature", "_hist_1d_masked", "_l2_scale", "_match_anchor_from_pool"):
+        assert not hasattr(enh, legacy_64d), f"Legacy 64-D symbol {legacy_64d!r} must stay deleted"
+    for banned in ("w4a4", "sm100", "b200"):
+        assert banned not in src.lower(), f"Forbidden hygiene token {banned!r} found in enhance.py"
+
+
+def test_phase2_common_repaint_mask_refine_mode_and_h3_rank_pin() -> None:
+    """Verify _common RePaint blending, linear refine sigmas, FL2VA guard vs Ref2VA safe dir, and H3 with_rank_pin."""
+    from types import SimpleNamespace
+
+    import torch
+
+    from quantfunc.core.config import ParallelConfig
+    from quantfunc.native.errors import UnsupportedError
+    from quantfunc.pipelines import _common, minimax_h3
+
+    # 1. _common.run_dense_euler_crop_loop honors repaint_mask (0-mask preserves noisy exterior exact trajectory)
+    z0 = torch.full((1, 4, 4, 4), 2.0, dtype=torch.float32)
+    mask = torch.zeros((4, 4), dtype=torch.float32)
+    mask[1:3, 1:3] = 1.0  # interior refined, border kept on exact orig+noise known trajectory
+    seen_sigmas: list[float] = []
+
+    def _vel_const(x: torch.Tensor, sigma: float, _i: int, _n: int) -> torch.Tensor:
+        seen_sigmas.append(float(sigma))
+        return torch.ones_like(x) * 3.0
+
+    out_paint = _common.run_dense_euler_crop_loop(
+        z0,
+        predict_velocity=_vel_const,
+        steps=2,
+        denoise=0.4,
+        seed=123,
+        refine_mode="refine",
+        repaint_mask=mask,
+    )
+    assert seen_sigmas == pytest.approx([0.4, 0.2])
+    # Border region (mask=0) arrives at sigma_next=0 -> exact orig z0=2.0
+    assert torch.allclose(out_paint[:, :, 0, 0], torch.full((1, 4), 2.0), atol=1e-5)
+    # Interior (mask=1) receives constant velocity offset (differs from 2.0)
+    assert not torch.allclose(out_paint[:, :, 1, 1], torch.full((1, 4), 2.0))
+
+    # 2. MiniMax-H3 refine backend FL2VA guard (blocks refs) vs Ref2VA under minimax-h3-fl2va/ directory (allowed)
+    class _MiniXfm:
+        def __init__(self, weights_path: str, strategy: str = "ulysses_sp") -> None:
+            self.dtype = torch.float32
+            self.device = torch.device("cpu")
+            self.weights_path = weights_path
+            self.parallel_config = ParallelConfig(devices=(0, 1), strategy=strategy)
+            self._device_id = 0
+            self.pinned_ranks: list[int] = []
+            self.seen_av: list[Any] = []
+
+        def create_rank_pinned_view(self, rank: int) -> _MiniXfm:
+            self.pinned_ranks.append(rank)
+            return self
+
+        def forward(self, x: torch.Tensor, *, av_conditions: Any = None, **_kw: Any) -> SimpleNamespace:
+            self.seen_av.append(av_conditions)
+            return SimpleNamespace(sample=torch.zeros_like(x))
+
+        __call__ = forward
+
+    class _MiniVae:
+        dtype = torch.float32
+        device = torch.device("cpu")
+
+        def encode(self, x: torch.Tensor) -> SimpleNamespace:
+            z = torch.zeros((int(x.shape[0]), 24, 1, 2, 2))
+            return SimpleNamespace(latent_dist=SimpleNamespace(mode=lambda _z=z: _z))
+
+        def decode(self, z: torch.Tensor, **_kw: Any) -> SimpleNamespace:
+            return SimpleNamespace(sample=torch.zeros((1, 3, int(z.shape[2]), 32, 32)))
+
+    # (a) Ref2VA checkpoint stored inside directory named minimax-h3-fl2va/ MUST NOT trigger false-positive FL2VA guard!
+    xfm_ref = _MiniXfm("/models/configs/minimax-h3-fl2va/minimax_h3_ref2v_4step.safetensors")
+    be_ref = minimax_h3.build_minimax_h3_refine_backend(
+        SimpleNamespace(transformer=xfm_ref, vae=_MiniVae()),
+        prompt_embeds=torch.ones(1, 4, 8),
+        negative_prompt_embeds=torch.zeros(1, 4, 8),
+    )
+    be_ref.sample_crops(torch.zeros(1, 24, 5, 2, 2), steps=1, denoise=0.4, seed=1, cfg=2.0, anchor_crop=np.zeros((1, 32, 32, 3), dtype=np.float32))
+    assert xfm_ref.seen_av[0] is not None and len(xfm_ref.seen_av[0]["refs"]) == 1
+
+    # (b) True FL2VA checkpoint strips/blocks refs fail-closed!
+    xfm_fl = _MiniXfm("/models/minimax_h3_fl2v_4step.safetensors", strategy="stage_split")
+    be_fl = minimax_h3.build_minimax_h3_refine_backend(
+        SimpleNamespace(transformer=xfm_fl, vae=_MiniVae()),
+        prompt_embeds=torch.ones(1, 4, 8),
+    )
+    be_fl.sample_crops(torch.zeros(1, 24, 5, 2, 2), steps=1, denoise=0.4, seed=1, cfg=1.0, anchor_crop=np.zeros((1, 32, 32, 3), dtype=np.float32))
+    assert xfm_fl.seen_av == [None]
+
+    # (c) with_rank_pin works on ulysses_sp and fails closed on stage_split
+    be_ref.with_rank_pin(1)
+    assert xfm_ref.pinned_ranks == [1]
+    with pytest.raises(UnsupportedError, match="does not support rank pinning"):
+        be_fl.with_rank_pin(1)

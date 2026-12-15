@@ -34,7 +34,13 @@ from quantfunc.core.checkpoint import (
     resolve_checkpoint,
     sniff_safetensors_header_with_slices,
 )
-from quantfunc.core.config import MAX_VRAM_BUDGET_MB, validate_runtime_memory_options
+from quantfunc.core.config import (
+    MAX_VRAM_BUDGET_MB,
+    ParallelConfig,
+    normalize_parallel_config,
+    sync_native_auth_config,
+    validate_runtime_memory_options,
+)
 from quantfunc.core.quant_ops import (
     DEFAULT_MAX_TILE_BATCH,
     MAX_CHECKPOINT_HEADER_BYTES,
@@ -86,6 +92,7 @@ from quantfunc.native.capi import (
 )
 from quantfunc.native.errors import UnsupportedError, raise_for_status
 from quantfunc.native.handle import (
+    MIN_ENGINE_VERSION_FOR_MULTIGPU,
     _enter_destroy_scope,
     _exit_destroy_scope,
     _queue_or_flush_discards,
@@ -93,7 +100,13 @@ from quantfunc.native.handle import (
     register_live_handle,
 )
 from quantfunc.native.installer import has_ready_so
-from quantfunc.native.loader import has_native_vae_api, last_err, load_lib
+from quantfunc.native.loader import (
+    describe_engine_version,
+    has_native_vae_api,
+    last_err,
+    load_lib,
+    resolve_effective_engine_version,
+)
 
 _logger = logging.getLogger(__name__)
 _DEFAULT_LOAD_LIB = load_lib
@@ -2172,6 +2185,7 @@ class _NativeVaeHandle:
             device_id=device_id,
             config_dict=cfg_copy or None,
         )
+        sync_native_auth_config(lib, device_id=int(params.device_id))
         handle = ctypes.c_void_p()
         st = lib.qf_vae_create(ctypes.byref(params), ctypes.byref(handle))
         if st != QF_OK or not handle:
@@ -2190,6 +2204,7 @@ class _NativeVaeHandle:
         fn = getattr(lib, "qf_vae_estimate_vram", None)
         if not callable(fn):
             return ColdNeed(None, "qf_vae_estimate_vram unavailable")
+        sync_native_auth_config(lib, device_id=int(params.device_id))
         est = QFVramEstimate(struct_size=ctypes.sizeof(QFVramEstimate))
         st = fn(ctypes.byref(params), ctypes.byref(est))
         if st == QF_OK and (est.resident_weight_bytes or est.working_set_floor_bytes):
@@ -2553,6 +2568,7 @@ def _try_load_native_vae_handle(
     offload_mode: str = "auto",
     vram_budget_mb: int = 0,
     lazy: bool = True,
+    parallel_cfg: ParallelConfig | None = None,
 ) -> _LazyNativeVaeHandle | None:
     if eff_backend == "python":
         return None
@@ -2574,7 +2590,11 @@ def _try_load_native_vae_handle(
     dev_id = (
         int(target_device.index)
         if target_device.index is not None
-        else (int(torch.cuda.current_device()) if torch.cuda.is_available() else 0)
+        else (
+            int(parallel_cfg.primary_device)
+            if (parallel_cfg is not None and parallel_cfg.devices)
+            else (int(torch.cuda.current_device()) if torch.cuda.is_available() else 0)
+        )
     )
     lib = _acquire_native_lib_for_vae(dev_id, require_native=require_native)
     if lib is None:
@@ -2618,6 +2638,17 @@ def _try_load_native_vae_handle(
         "pixel_mean": list(IMAGENET_MEAN),
         "pixel_std": list(IMAGENET_STD),
     }
+    if parallel_cfg is not None:
+        vae_wire = parallel_cfg.to_wire_dict(role="vae")
+        if vae_wire is not None:
+            eff_ver = resolve_effective_engine_version(lib)
+            if eff_ver is None or eff_ver < MIN_ENGINE_VERSION_FOR_MULTIGPU:
+                ver_desc = describe_engine_version(lib, eff_ver)
+                raise UnsupportedError(
+                    f"Multi-GPU VAE requires QuantFunc Engine >= {'.'.join(str(x) for x in MIN_ENGINE_VERSION_FOR_MULTIGPU)}, "
+                    f"found {ver_desc}; run `quantfunc update`."
+                )
+            create_cfg["parallel"] = vae_wire
 
     if lazy:
         return _LazyNativeVaeHandle(
@@ -2715,6 +2746,7 @@ class QuantFuncMiniMaxH3VideoVAE(_BaseModelMixin, _BaseConfigMixin):
         self._encoder_lock = threading.Lock()
         self._fallback_lock = threading.RLock()
         self._require_native: bool = bool(require_native)
+        self._parallel_rank_pin: int | None = None
         self._qf_is_native_vae: bool = native_handle is not None
         self.backend: str = "native" if native_handle is not None else "python"
 
@@ -3936,6 +3968,24 @@ class QuantFuncMiniMaxH3VideoVAE(_BaseModelMixin, _BaseConfigMixin):
     def _validate_latent_tensor(self, z: torch.Tensor, caller: str) -> None:
         self._normalize_latent_for_decode(z, caller)
 
+    def set_parallel_rank_pin(self, rank: int | None) -> int | None:
+        """Pin native VAE decode calls to a multi-GPU rank (>= 0), or clear with None/-1."""
+        if rank is None:
+            prev = self._parallel_rank_pin
+            self._parallel_rank_pin = None
+            return prev
+        if isinstance(rank, bool) or not isinstance(rank, int) or rank < -1:
+            raise ValueError(f"parallel_rank_pin must be int >= -1 or None, got {rank!r}")
+        prev = self._parallel_rank_pin
+        self._parallel_rank_pin = None if rank < 0 else int(rank)
+        return prev
+
+    def _build_native_options_bytes(self, *, parallel_rank_pin: int | None = None) -> bytes | None:
+        pin = self._parallel_rank_pin if parallel_rank_pin is None else int(parallel_rank_pin)
+        if pin is None or pin < 0:
+            return None
+        return json.dumps({"parallel_rank_pin": int(pin)}, separators=(",", ":")).encode("utf-8")
+
     def _decode_native(
         self,
         z: torch.Tensor,
@@ -3949,6 +3999,7 @@ class QuantFuncMiniMaxH3VideoVAE(_BaseModelMixin, _BaseConfigMixin):
         tile_overlap: int = 0,
         tile_t: int = 0,
         _validate: bool = True,
+        parallel_rank_pin: int | None = None,
     ) -> torch.Tensor:
         if self._native_handle is None:
             raise RuntimeError(f"QuantFuncMiniMaxH3VideoVAE.{caller}: no native handle bound")
@@ -4010,8 +4061,9 @@ class QuantFuncMiniMaxH3VideoVAE(_BaseModelMixin, _BaseConfigMixin):
         params.tile_w = int(tile_w)
         params.tile_overlap = int(tile_overlap)
         params.tile_t = int(tile_t)
+        opts_bytes = self._build_native_options_bytes(parallel_rank_pin=parallel_rank_pin)
         params.producer_stream = _resolve_vae_producer_stream(z_in)
-        params.options_json = None
+        params.options_json = opts_bytes
 
         queried_dims, queried_bytes = self._native_handle.query_output_shape(params)
         out_shape = (
@@ -4034,6 +4086,8 @@ class QuantFuncMiniMaxH3VideoVAE(_BaseModelMixin, _BaseConfigMixin):
         self,
         z: torch.Tensor,
         return_dict: bool = True,
+        *,
+        parallel_rank_pin: int | None = None,
     ) -> DecoderOutput | tuple[torch.Tensor]:
         """Decode already-denormalized latents ``[B, C, (T,) H, W]`` into ImageNet-normalized samples."""
         if self._native_handle is not None:
@@ -4054,6 +4108,7 @@ class QuantFuncMiniMaxH3VideoVAE(_BaseModelMixin, _BaseConfigMixin):
                     color_space=QF_VAE_COLOR_RAW,
                     out_torch_dtype=self._compute_dtype,
                     _validate=False,
+                    parallel_rank_pin=parallel_rank_pin,
                 )
                 if was_4d:
                     sample = sample.squeeze(2)
@@ -4197,6 +4252,7 @@ class QuantFuncMiniMaxH3VideoVAE(_BaseModelMixin, _BaseConfigMixin):
         z_norm: torch.Tensor,
         *,
         clamp: bool = True,
+        parallel_rank_pin: int | None = None,
     ) -> torch.Tensor:
         """End-to-end standalone decode: normalized latents -> FP32 ``[0, 1]`` RGB pixels."""
         z_5d, was_4d = self._normalize_latent_for_decode(z_norm, "decode_normalized_latents_to_pixels()")
@@ -4218,6 +4274,7 @@ class QuantFuncMiniMaxH3VideoVAE(_BaseModelMixin, _BaseConfigMixin):
                         color_space=QF_VAE_COLOR_RGB_01,
                         out_torch_dtype=torch.float32,
                         _validate=False,
+                        parallel_rank_pin=parallel_rank_pin,
                     )
                 else:
                     raw = self._decode_native(
@@ -4227,6 +4284,7 @@ class QuantFuncMiniMaxH3VideoVAE(_BaseModelMixin, _BaseConfigMixin):
                         color_space=QF_VAE_COLOR_RAW,
                         out_torch_dtype=torch.float32,
                         _validate=False,
+                        parallel_rank_pin=parallel_rank_pin,
                     )
                     px = self.denormalize_pixels(raw, clamp=False)
                 return px.squeeze(2) if was_4d else px
@@ -4277,9 +4335,12 @@ class QuantFuncMiniMaxH3VideoVAE(_BaseModelMixin, _BaseConfigMixin):
         cache_dir: str | os.PathLike[str] | None = None,
         token: str | None = None,
         backend: str = "auto",
+        parallel: ParallelConfig | Mapping[str, Any] | None = None,
+        devices: Sequence[int] | None = None,
     ) -> QuantFuncMiniMaxH3VideoVAE:
         """Load a MiniMax-H3 Video/Image VAE from a ``.safetensors`` file or Hub repository."""
         eff_backend = resolve_vae_backend(backend)
+        eff_par = normalize_parallel_config(parallel, devices=devices)
         if attention_mode not in _VALID_ATTENTION_MODES:
             raise ValueError(
                 f"Unsupported attention_mode {attention_mode!r}; expected one of {sorted(_VALID_ATTENTION_MODES)}"
@@ -4312,7 +4373,19 @@ class QuantFuncMiniMaxH3VideoVAE(_BaseModelMixin, _BaseConfigMixin):
                 token=token,
             )
 
-        target_device = torch.device("cpu") if device is None else torch.device(device)
+        if device is not None:
+            target_device = torch.device(device)
+            if (
+                target_device.type == "cuda"
+                and target_device.index is None
+                and eff_par is not None
+                and eff_par.devices
+            ):
+                target_device = torch.device("cuda", eff_par.primary_device)
+        elif eff_par is not None and eff_par.devices and (torch.cuda.is_available() or eff_backend == "native"):
+            target_device = torch.device("cuda", eff_par.primary_device)
+        else:
+            target_device = torch.device("cpu")
 
         if torch_dtype is not None and dtype not in (None, "auto"):
             dt_a = resolve_vae_compute_dtype(torch_dtype, target_device)
@@ -4397,6 +4470,7 @@ class QuantFuncMiniMaxH3VideoVAE(_BaseModelMixin, _BaseConfigMixin):
                 offload_mode=offload_mode,
                 vram_budget_mb=eff_budget_mb,
                 lazy=lazy,
+                parallel_cfg=eff_par,
             )
             if native_handle is not None:
                 try:

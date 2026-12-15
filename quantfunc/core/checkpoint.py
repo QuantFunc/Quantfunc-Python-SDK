@@ -53,6 +53,14 @@ _JSON_SIMPLE_ESCAPES: dict[str, str] = {
 }
 
 
+_FILE_ATTRIBUTE_REPARSE_POINT: int = 0x0400
+
+
+def is_reparse_point(st_res: os.stat_result) -> bool:
+    """Return True when ``st_res`` carries the Windows reparse-point attribute."""
+    return bool(getattr(st_res, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
+
+
 @dataclass(frozen=True)
 class PresetMetadata:
     """Data-driven model preset metadata loaded from ``presets/<arch>/preset.json``."""
@@ -866,6 +874,7 @@ def resolve_transformer_config(
 
 __all__ = [
     "PresetMetadata",
+    "is_reparse_point",
     "name_matches_hints",
     "safetensors_header_has_key_markers",
     "sniff_safetensors_header",

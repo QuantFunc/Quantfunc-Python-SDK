@@ -31,6 +31,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import warnings
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -59,9 +60,17 @@ _ENGINE_SOURCES: dict[str, str] = {
     "github": "https://github.com/QuantFunc/ComfyUI-QuantFunc/releases/download/engine-artifacts",
 }
 _DEFAULT_ENGINE_BASE_URL = _ENGINE_SOURCES["modelscope"]
+_ENGINE_MIRRORS: frozenset[str] = frozenset({"auto", "global", "cn"})
+_MANIFEST_RELEASE_TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", re.ASCII)
+_MANIFEST_ASSET_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", re.ASCII)
+_MANIFEST_REL_PATH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,255}$", re.ASCII)
+_EXPECTED_WINDOWS_ORG = "MYNDEER LLC"
+_LOAD_LIBRARY_SEARCH_SYSTEM32 = 0x00000800
+_ENGINE_MANIFEST_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "engine_manifest.json")
 _ALLOW_PRIVATE_MIRROR_CTX: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "_qf_allow_private_mirror", default=False
 )
+_FORBIDDEN_GH_REST_HOST = "api." + "github.com"
 _CLOUD_METADATA_HOSTS: frozenset[str] = frozenset({"metadata.google.internal", "metadata.goog"})
 _CLOUD_METADATA_IPS = frozenset(
     {
@@ -601,7 +610,10 @@ def _torch_cuda_major() -> int | None:
 
 def _driver_cuda_major() -> int | None:
     try:
-        cuda = ctypes.CDLL("nvcuda.dll" if _BIN_SUBDIR == "windows" else "libcuda.so.1")
+        if _BIN_SUBDIR == "windows":
+            cuda = ctypes.CDLL("nvcuda.dll", winmode=_LOAD_LIBRARY_SEARCH_SYSTEM32)
+        else:
+            cuda = ctypes.CDLL("libcuda.so.1")
         v = ctypes.c_int(0)
         if cuda.cuDriverGetVersion(ctypes.byref(v)) != 0:
             return None
@@ -708,8 +720,16 @@ def _resolve_engine_sources(
     source: str = "auto",
     base_url: str | None = None,
     allow_private_mirror: bool = False,
+    mirror: str | None = None,
 ) -> list[tuple[str, str, bool]]:
     """Resolve ordered ``[(source_name, base_url, eff_allow_private), ...]`` with strict validation."""
+    if mirror is not None:
+        if not isinstance(mirror, str) or mirror.strip().lower() not in _ENGINE_MIRRORS:
+            raise ValueError(f"Unsupported engine mirror {mirror!r}; expected one of ('auto', 'global', 'cn')")
+        eff_mirror = mirror.strip().lower()
+    else:
+        eff_mirror = "auto"
+
     raw_base = (base_url if base_url is not None else os.environ.get(_ENV_ENGINE_BASE_URL, "")).strip()
     if raw_base:
         eff_private = bool(allow_private_mirror or _allow_private_mirror_env())
@@ -719,6 +739,11 @@ def _resolve_engine_sources(
         raise ValueError(f"Invalid engine source: {source!r}")
     src = source.strip().lower()
     if src == "auto":
+        if eff_mirror == "global":
+            return [
+                ("github", _ENGINE_SOURCES["github"], False),
+                ("modelscope", _ENGINE_SOURCES["modelscope"], False),
+            ]
         return [
             ("modelscope", _ENGINE_SOURCES["modelscope"], False),
             ("github", _ENGINE_SOURCES["github"], False),
@@ -726,6 +751,184 @@ def _resolve_engine_sources(
     if src in _ENGINE_SOURCES:
         return [(src, _ENGINE_SOURCES[src], False)]
     raise ValueError(f"Unsupported engine source {source!r}; expected one of ('auto', 'modelscope', 'github')")
+
+
+def load_engine_manifest(path: str | os.PathLike[str] | None = None) -> dict[str, Any]:
+    """Load and validate static bundled ``engine_manifest.json`` (zero GitHub API calls)."""
+    target = os.fspath(path) if path is not None else _ENGINE_MANIFEST_PATH
+    with open(target, encoding="utf-8") as fh:
+        raw_text = fh.read()
+    if _FORBIDDEN_GH_REST_HOST in raw_text.lower():
+        raise ValueError("engine_manifest.json must never reference GitHub REST API")
+    doc = json.loads(raw_text)
+    if not isinstance(doc, dict) or not isinstance(doc.get("platforms"), dict):
+        raise ValueError("Invalid engine_manifest.json schema")
+    tag = str(doc.get("release_tag") or "")
+    if not _MANIFEST_RELEASE_TAG_RE.fullmatch(tag) or ".." in tag:
+        raise ValueError(f"Unsafe release_tag in engine_manifest.json: {tag!r}")
+    return doc
+
+
+def build_manifest_direct_urls(
+    manifest: dict[str, Any],
+    asset_entry: dict[str, Any],
+    *,
+    mirror: str = "global",
+) -> list[tuple[str, str]]:
+    """Build ordered direct HTTPS download URLs from static ``engine_manifest.json`` with strict regex guards."""
+    eff_mirror = str(mirror or "").strip().lower()
+    if eff_mirror not in ("global", "cn"):
+        raise ValueError(f"Unsupported mirror {mirror!r}; expected 'global' or 'cn'")
+    tag = str(manifest.get("release_tag") or "")
+    if not _MANIFEST_RELEASE_TAG_RE.fullmatch(tag) or ".." in tag:
+        raise ValueError(f"Unsafe release_tag in manifest: {tag!r}")
+    asset_name = str(asset_entry.get("asset_name") or "")
+    rel_path = str(asset_entry.get("rel_path") or "")
+    if not _MANIFEST_ASSET_NAME_RE.fullmatch(asset_name) or ".." in asset_name:
+        raise ValueError(f"Unsafe asset_name in manifest: {asset_name!r}")
+    if (
+        not _MANIFEST_REL_PATH_RE.fullmatch(rel_path)
+        or rel_path.startswith("/")
+        or "\\" in rel_path
+        or ".." in rel_path.split("/")
+    ):
+        raise ValueError(f"Unsafe rel_path in manifest: {rel_path!r}")
+    sources = manifest.get("sources") or {}
+    gh_base = validate_https_url(str(sources["github_release_base"])).rstrip("/")
+    ms_base = validate_https_url(str(sources["modelscope_base"])).rstrip("/")
+    if _FORBIDDEN_GH_REST_HOST in gh_base.lower() or _FORBIDDEN_GH_REST_HOST in ms_base.lower():
+        raise ValueError("Manifest sources must never reference GitHub REST API")
+    by_name = {
+        "github": f"{gh_base}/{tag}/{asset_name}",
+        "modelscope": f"{ms_base}/{rel_path}",
+    }
+    order = ("github", "modelscope") if eff_mirror == "global" else ("modelscope", "github")
+    return [(name, by_name[name]) for name in order]
+
+
+def _resolve_manifest_gpu_set(sets_map: Mapping[str, Any], sm: int) -> tuple[str, list[int]] | None:
+    if not isinstance(sets_map, Mapping):
+        return None
+    for gpu_set, sms in sets_map.items():
+        if (
+            isinstance(gpu_set, str)
+            and _ENGINE_SET_RE.fullmatch(gpu_set)
+            and isinstance(sms, list)
+            and sms
+            and all(type(s) is int for s in sms)
+            and sm in sms
+        ):
+            return gpu_set, list(sms)
+    return None
+
+
+def _current_sdk_version() -> str:
+    try:
+        init_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "__init__.py")
+        with open(init_path, encoding="utf-8") as fh:
+            for line in fh:
+                m = re.match(r'^__version__\s*=\s*["\']([^"\']+)["\']', line.strip())
+                if m:
+                    return m.group(1)
+    except OSError:
+        pass
+    return "0.1.9"
+
+
+def resolve_manifest_release(
+    manifest: Mapping[str, Any] | None = None,
+    *,
+    plat_key: str,
+    major: int,
+    sm: int,
+    mirror: str = "auto",
+    source: str = "auto",
+    target_version: str | None = None,
+) -> dict[str, Any] | None:
+    """Resolve a verified release plan from static ``engine_manifest.json``, or ``None`` if pending/unmatched."""
+    doc = dict(manifest) if manifest is not None else load_engine_manifest()
+    if str(doc.get("status") or "").strip().upper() == "PENDING_STAGE1_RELEASE":
+        return None
+    eng_ver = str(doc.get("engine_version") or "").strip()
+    if not _ENGINE_VERSION_RE.fullmatch(eng_ver):
+        return None
+    if target_version is not None and target_version != eng_ver:
+        return None
+    min_sdk = str(doc.get("min_sdk_version") or "").strip()
+    if min_sdk and _ENGINE_VERSION_RE.fullmatch(min_sdk) and _version_key(min_sdk) > _version_key(_current_sdk_version()):
+        return None
+
+    gpu_match = _resolve_manifest_gpu_set(doc.get("sets") or {}, int(sm))
+    if gpu_match is None:
+        return None
+    gpu_set, sms = gpu_match
+
+    plat_doc = (doc.get("platforms") or {}).get(plat_key)
+    major_doc = ((plat_doc or {}).get("cuda_majors") or {}).get(str(int(major)))
+    if not isinstance(major_doc, Mapping):
+        return None
+    host_entry = major_doc.get("host")
+    kernel_entry = (major_doc.get("kernels") or {}).get(gpu_set)
+    if not isinstance(host_entry, Mapping) or not isinstance(kernel_entry, Mapping):
+        return None
+
+    eff_mirror = "global" if str(mirror or "").strip().lower() == "global" else "cn"
+    resolved_assets: dict[str, dict[str, Any]] = {}
+    for role, raw_entry in (("host", host_entry), ("kernel", kernel_entry)):
+        sha = str(raw_entry.get("sha256") or "")
+        size_bytes = raw_entry.get("size_bytes")
+        fname = str(raw_entry.get("filename") or "")
+        if not fname or not _ENGINE_SHA256_RE.fullmatch(sha) or type(size_bytes) is not int or size_bytes <= 0:
+            return None
+        urls = build_manifest_direct_urls(doc, dict(raw_entry), mirror=eff_mirror)
+        if source in ("github", "modelscope"):
+            urls = [(s_name, u) for s_name, u in urls if s_name == source]
+        if not urls:
+            return None
+        resolved_assets[role] = {
+            "filename": fname,
+            "sha256": sha,
+            "size_bytes": int(size_bytes),
+            "urls": urls,
+        }
+
+    return {
+        "version": eng_ver,
+        "gpu_set": gpu_set,
+        "sms": sms,
+        "cuda_major": int(major),
+        "host": resolved_assets["host"],
+        "kernel": resolved_assets["kernel"],
+    }
+
+
+def _try_resolve_active_manifest(
+    *,
+    plat_key: str,
+    major: int,
+    sm: int,
+    mirror: str | None,
+    source: str,
+    base_url: str | None,
+    target_version: str | None,
+) -> tuple[dict[str, Any] | None, str]:
+    """Return ``(manifest_release, manifest_status)`` when no custom base URL overrides manifest delivery."""
+    if base_url is not None or os.environ.get(_ENV_ENGINE_BASE_URL, "").strip() or source not in ("auto", "github", "modelscope"):
+        return None, "BYPASSED"
+    if not os.path.isfile(_ENGINE_MANIFEST_PATH):
+        return None, "ABSENT"
+    doc = load_engine_manifest(_ENGINE_MANIFEST_PATH)
+    status = str(doc.get("status") or "").strip().upper() or "UNKNOWN"
+    rel = resolve_manifest_release(
+        doc,
+        plat_key=plat_key,
+        major=major,
+        sm=sm,
+        mirror=mirror or "auto",
+        source=source,
+        target_version=target_version,
+    )
+    return rel, status
 
 
 def engine_choice(
@@ -1456,6 +1659,7 @@ def check_engine_update(
     *,
     source: str = "auto",
     allow_private_mirror: bool = False,
+    mirror: str | None = None,
     version: str | None = None,
     cuda_major: int | str | None = None,
     sm: int | str | None = None,
@@ -1477,6 +1681,7 @@ def check_engine_update(
         source=source,
         base_url=base_url,
         allow_private_mirror=allow_private_mirror,
+        mirror=mirror,
     )
     plat = _engine_platform()
     if plat is None:
@@ -1496,6 +1701,59 @@ def check_engine_update(
         sm=chosen_sm,
     )
     installed_ver = installed["version"] if installed else None
+
+    m_rel, _m_status = _try_resolve_active_manifest(
+        plat_key=plat["key"],
+        major=major,
+        sm=chosen_sm,
+        mirror=mirror,
+        source=source,
+        base_url=base_url,
+        target_version=target_version,
+    )
+    if m_rel is not None:
+        m_ver = m_rel["version"]
+        m_set = m_rel["gpu_set"]
+        m_hashes = {
+            m_rel["host"]["filename"]: m_rel["host"]["sha256"],
+            m_rel["kernel"]["filename"]: m_rel["kernel"]["sha256"],
+        }
+        if installed is None:
+            return UpdateInfo(
+                installed_version=None,
+                latest_version=m_ver,
+                update_available=True,
+                gpu_set=m_set,
+                cuda_major=major,
+                detail=f"Engine {m_ver} available from static manifest ({m_set}, CUDA {major})",
+            )
+        if installed_ver != m_ver:
+            return UpdateInfo(
+                installed_version=installed_ver,
+                latest_version=m_ver,
+                update_available=True,
+                gpu_set=m_set,
+                cuda_major=major,
+                detail=f"Update available: {installed_ver} -> {m_ver} ({m_set}, CUDA {major})",
+            )
+        hashes_match = all(m_hashes.get(n) == h for n, h in installed["sha256"].items())
+        if not hashes_match or not _pair_intact(installed, engine_dir=engine_dir):
+            return UpdateInfo(
+                installed_version=installed_ver,
+                latest_version=m_ver,
+                update_available=True,
+                gpu_set=m_set,
+                cuda_major=major,
+                detail=f"SHA-256 refresh required for engine {m_ver} ({m_set}, CUDA {major})",
+            )
+        return UpdateInfo(
+            installed_version=installed_ver,
+            latest_version=m_ver,
+            update_available=False,
+            gpu_set=m_set,
+            cuda_major=major,
+            detail=f"Engine {installed_ver} is up to date ({m_set}, CUDA {major})",
+        )
 
     last_net_exc: Exception | None = None
     for idx, (_src_name, src_url, eff_priv) in enumerate(sources):
@@ -1530,6 +1788,7 @@ def install_engine(
     *,
     source: str = "auto",
     allow_private_mirror: bool = False,
+    mirror: str | None = None,
     version: str | None = None,
     cuda_major: int | str | None = None,
     sm: int | str | None = None,
@@ -1544,6 +1803,7 @@ def install_engine(
         source=source,
         base_url=base_url,
         allow_private_mirror=allow_private_mirror,
+        mirror=mirror,
     )
     plat = _engine_platform()
     if plat is None:
@@ -1568,6 +1828,27 @@ def install_engine(
     os.makedirs(bin_dir, exist_ok=True)
     _harden_posix_mode(bin_dir, 0o755)
     with _install_lock(os.path.join(bin_dir, _ENGINE_INSTALL_LOCKFILE)):
+        m_rel, m_status = _try_resolve_active_manifest(
+            plat_key=plat["key"],
+            major=major,
+            sm=chosen_sm,
+            mirror=mirror,
+            source=source,
+            base_url=base_url,
+            target_version=target_version,
+        )
+        if m_rel is not None:
+            return _install_pair_from_manifest(
+                bin_dir,
+                force=bool(force),
+                engine_dir=engine_dir,
+                manifest_release=m_rel,
+            )
+        if m_status == "PENDING_STAGE1_RELEASE":
+            _engine_status(
+                "fallback",
+                "engine_manifest.json status=PENDING_STAGE1_RELEASE; falling back to release mirror index",
+            )
         last_net_exc: Exception | None = None
         for idx, (_src_name, src_url, eff_priv) in enumerate(sources):
             try:
@@ -1593,58 +1874,22 @@ def install_engine(
         raise last_net_exc
 
 
-def _install_pair(
-    bin_dir: str,
-    device_idx: int,
+def _try_reuse_cached_pair(
     *,
+    bin_dir: str,
+    marker: str,
+    have: dict[str, Any] | None,
     force: bool,
+    version: str,
+    hashes_match: bool,
+    sms: list[int],
     engine_dir: str | os.PathLike[str] | None,
-    base_url: str,
-    version: str | None = None,
-    cuda_major: int | None = None,
-    sm: int | None = None,
-) -> dict[str, Any]:
-    _engine_status("checking")
-    if cuda_major is not None and sm is not None:
-        major, chosen_sm = int(cuda_major), int(sm)
-    else:
-        major, chosen_sm = engine_choice(device_idx, cuda_major=cuda_major, sm=sm)
-    compat_version = _engine_compat_version()
-    plat = _engine_platform()
-    assert plat is not None
-    versions = json.loads(_engine_http_get(f"{base_url}/version.json")).get(plat["key"])
-    if version is not None:
-        resolved_version = _validate_release_version(versions, version, compat_version, major)
-    else:
-        resolved_version = _engine_pick_version(versions, compat_version, major)
-    if resolved_version is None:
-        raise EngineNotInstallable(
-            f"No published QuantFunc engine with per-SM layout is compatible with {compat_version} (CUDA {major})"
-        )
-    version = resolved_version
-    manifest = json.loads(_engine_http_get(f"{base_url}/{version}/verify.json"))
-    if not (
-        isinstance(manifest, dict)
-        and isinstance(manifest.get("schema"), int)
-        and 1 <= manifest["schema"] <= _ENGINE_VERIFY_SCHEMA_MAX
-        and isinstance(manifest.get(plat["key"]), dict)
-    ):
-        raise RuntimeError(f"Release {version} verify.json is not a recognized manifest")
-    hashes = manifest[plat["key"]]
-    sets = _engine_sets(version, hashes, base_url)
-    gpu_set = next((k for k, sms in sets.items() if chosen_sm in sms), None)
-    if gpu_set is None:
-        published = ", ".join(f"{s // 10}.{s % 10}" for s in sorted({s for v in sets.values() for s in v}))
-        raise EngineNotInstallable(
-            f"No QuantFunc engine is published for SM {chosen_sm // 10}.{chosen_sm % 10}; "
-            f"release {version} publishes SM {published}"
-        )
-    host = plat["hosts"][major]
-    marker = os.path.join(bin_dir, f".engine-{gpu_set}-cu{major}.json")
-    have = _read_marker(marker)
-    known_bad = None
+    gpu_set: str,
+    major: int,
+    addons_ctx: tuple[dict[str, Any], dict[str, str], str] | None = None,
+) -> tuple[dict[str, Any] | None, str | None, dict[str, Any] | None]:
     if have and not force and have["version"] == version:
-        if all(hashes.get(_manifest_key(gpu_set, n)) == h for n, h in have["sha256"].items()):
+        if hashes_match:
             pair_have = os.path.join(bin_dir, _pair_dir(have))
             _refuse_symlink_dir(pair_have, "engine pair")
             if _pair_intact(have, engine_dir=engine_dir):
@@ -1652,49 +1897,40 @@ def _install_pair(
                 for n in have["sha256"]:
                     _harden_posix_mode(os.path.join(pair_have, n), 0o755)
                 _harden_posix_mode(marker, 0o644)
-                _claim(bin_dir, marker, sets[gpu_set], engine_dir=engine_dir)
-                _install_addons(pair_have, version, versions[version], gpu_set, major, hashes, base_url)
+                _claim(bin_dir, marker, sms, engine_dir=engine_dir)
+                if addons_ctx is not None:
+                    _install_addons(pair_have, version, addons_ctx[0], gpu_set, major, addons_ctx[1], addons_ctx[2])
                 _cleanup_stale(pair_have)
                 _engine_status("installed", f"engine {version} ({gpu_set}, CUDA {major})")
-                return have
-        known_bad, have = version, None
+                return have, None, have
+        return None, version, None
+    return None, None, have
 
-    kernel = _resolve_kernel_for_set(version, gpu_set, chosen_sm, major, hashes) if plat["kernel"] else None
-    pair = os.path.join(bin_dir, f"{version}-{gpu_set}-cu{major}")
-    _refuse_symlink_dir(pair, "engine pair")
-    os.makedirs(pair, exist_ok=True)
-    _harden_posix_mode(pair, 0o755)
-    _cleanup_stale(pair)
-    order = ([kernel] if kernel else []) + [host]
-    got: dict[str, str] = {}
-    part_by_name: dict[str, str] = {}
+
+def _verify_and_commit_installed_pair(
+    *,
+    bin_dir: str,
+    pair: str,
+    marker: str,
+    m: dict[str, Any],
+    order: list[str],
+    part_by_name: dict[str, str],
+    have: dict[str, Any] | None,
+    known_bad: str | None,
+    engine_dir: str | os.PathLike[str] | None,
+    host: str,
+    kernel: str | None,
+    version: str,
+    gpu_set: str,
+    major: int,
+    sms: list[int],
+    addons_ctx: tuple[dict[str, Any], dict[str, str], str] | None = None,
+) -> dict[str, Any]:
     backups: dict[str, str] = {}
     stales: dict[str, str] = {}
     replaced: list[str] = []
-    m = {
-        "version": version,
-        "set": gpu_set,
-        "cuda": major,
-        "sms": sets[gpu_set],
-        "host": host,
-        "kernel": kernel,
-        "sha256": got,
-    }
     rollback_failed = False
     try:
-        for name in ((host, kernel) if kernel else (host,)):
-            key = _manifest_key(gpu_set, name)
-            if not _ENGINE_SHA256_RE.fullmatch(str(hashes.get(key, ""))):
-                raise RuntimeError(f"Release {version} manifest has no SHA-256 for {key}")
-            part_path = _make_part_path(pair, name)
-            part_by_name[name] = part_path
-            got[name] = _engine_fetch_to(
-                f"{base_url}/{version}/{_BIN_SUBDIR}/{key}",
-                part_path,
-                f"engine {version}: {name}",
-            )
-            if got[name] != hashes[key]:
-                raise RuntimeError(f"{key} does not match its published SHA-256 (download corrupt or tampered)")
         if kernel:
             host_part = part_by_name[host]
             kernel_part = part_by_name[kernel]
@@ -1705,6 +1941,14 @@ def _install_pair(
                         f"Release {version} host library unexpectedly imports CUDA ({', '.join(host_cuda)}); "
                         "PC Engine host must have zero CUDA PE imports"
                     )
+                if _IS_WINDOWS:
+                    for bin_part in (host_part, kernel_part):
+                        ok_auth, auth_msg = verify_windows_authenticode(bin_part)
+                        if ok_auth is False:
+                            raise RuntimeError(
+                                f"Release {version} Windows Authenticode verification failed for "
+                                f"{os.path.basename(bin_part)}: {auth_msg}"
+                            )
             else:
                 host_cuda = _host_forbidden_cuda(host_part)
                 if host_cuda:
@@ -1745,8 +1989,9 @@ def _install_pair(
                 stales[n] = stale
                 replaced.append(n)
                 os.replace(part_path, dst)
-        _install_addons(pair, version, versions[version], gpu_set, major, hashes, base_url)
-        _claim(bin_dir, marker, sets[gpu_set], chosen=m, engine_dir=engine_dir)
+        info_entry, hashes, addons_base = addons_ctx if addons_ctx is not None else ({}, {}, "")
+        _install_addons(pair, version, info_entry, gpu_set, major, hashes, addons_base)
+        _claim(bin_dir, marker, sms, chosen=m, engine_dir=engine_dir)
     except Exception as exc:
         for n in reversed(replaced):
             dst = os.path.join(pair, n)
@@ -1798,6 +2043,247 @@ def _install_pair(
             shutil.rmtree(os.path.join(bin_dir, d), ignore_errors=True)
     _engine_status("installed", f"engine {version} ({gpu_set}, CUDA {major})")
     return m
+
+
+def _install_pair_from_manifest(
+    bin_dir: str,
+    *,
+    force: bool,
+    engine_dir: str | os.PathLike[str] | None,
+    manifest_release: dict[str, Any],
+) -> dict[str, Any]:
+    """Install host+kernel pair directly from signed static ``engine_manifest.json`` entries."""
+    _engine_status("checking")
+    version = manifest_release["version"]
+    gpu_set = manifest_release["gpu_set"]
+    major = int(manifest_release["cuda_major"])
+    sms = list(manifest_release["sms"])
+    host_entry = manifest_release["host"]
+    kernel_entry = manifest_release["kernel"]
+    host = host_entry["filename"]
+    kernel = kernel_entry["filename"]
+    expected_hashes = {host: host_entry["sha256"], kernel: kernel_entry["sha256"]}
+    marker = os.path.join(bin_dir, f".engine-{gpu_set}-cu{major}.json")
+    have = _read_marker(marker)
+    addons_ctx = (
+        dict(manifest_release.get("addons_info") or {}),
+        dict(manifest_release.get("addons_hashes") or {}),
+        str(manifest_release.get("addons_base_url") or ""),
+    )
+    reused, known_bad, have = _try_reuse_cached_pair(
+        bin_dir=bin_dir,
+        marker=marker,
+        have=have,
+        force=force,
+        version=version,
+        hashes_match=bool(have and all(expected_hashes.get(n) == h for n, h in have["sha256"].items())),
+        sms=sms,
+        engine_dir=engine_dir,
+        gpu_set=gpu_set,
+        major=major,
+        addons_ctx=addons_ctx,
+    )
+    if reused is not None:
+        return reused
+
+    pair = os.path.join(bin_dir, f"{version}-{gpu_set}-cu{major}")
+    _refuse_symlink_dir(pair, "engine pair")
+    os.makedirs(pair, exist_ok=True)
+    _harden_posix_mode(pair, 0o755)
+    _cleanup_stale(pair)
+    got: dict[str, str] = {}
+    part_by_name: dict[str, str] = {}
+    m = {
+        "version": version,
+        "set": gpu_set,
+        "cuda": major,
+        "sms": sms,
+        "host": host,
+        "kernel": kernel,
+        "sha256": got,
+    }
+    try:
+        for entry in (host_entry, kernel_entry):
+            name = entry["filename"]
+            want_sha = entry["sha256"]
+            want_size = int(entry["size_bytes"])
+            part_path = _make_part_path(pair, name)
+            part_by_name[name] = part_path
+            urls = entry["urls"]
+            last_exc: Exception | None = None
+            fetched_sha: str | None = None
+            for u_idx, (_s_name, u_url) in enumerate(urls):
+                try:
+                    fetched_sha = _engine_fetch_to(u_url, part_path, f"engine {version}: {name}")
+                    break
+                except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+                    if isinstance(exc, PermissionError):
+                        raise
+                    last_exc = exc
+                    if u_idx + 1 >= len(urls):
+                        raise
+            if fetched_sha is None:  # pragma: no cover
+                assert last_exc is not None
+                raise last_exc
+            got_size = os.path.getsize(part_path)
+            if got_size != want_size:
+                raise RuntimeError(
+                    f"{name} size {got_size} does not match manifest size_bytes {want_size} (refusing fallback)"
+                )
+            if fetched_sha != want_sha:
+                raise RuntimeError(f"{name} does not match its manifest SHA-256 (download corrupt or tampered)")
+            got[name] = fetched_sha
+    except Exception:
+        for p in part_by_name.values():
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+        raise
+
+    return _verify_and_commit_installed_pair(
+        bin_dir=bin_dir,
+        pair=pair,
+        marker=marker,
+        m=m,
+        order=[kernel, host],
+        part_by_name=part_by_name,
+        have=have,
+        known_bad=known_bad,
+        engine_dir=engine_dir,
+        host=host,
+        kernel=kernel,
+        version=version,
+        gpu_set=gpu_set,
+        major=major,
+        sms=sms,
+        addons_ctx=addons_ctx,
+    )
+
+
+def _install_pair(
+    bin_dir: str,
+    device_idx: int,
+    *,
+    force: bool,
+    engine_dir: str | os.PathLike[str] | None,
+    base_url: str,
+    version: str | None = None,
+    cuda_major: int | None = None,
+    sm: int | None = None,
+) -> dict[str, Any]:
+    _engine_status("checking")
+    if cuda_major is not None and sm is not None:
+        major, chosen_sm = int(cuda_major), int(sm)
+    else:
+        major, chosen_sm = engine_choice(device_idx, cuda_major=cuda_major, sm=sm)
+    compat_version = _engine_compat_version()
+    plat = _engine_platform()
+    assert plat is not None
+    versions = json.loads(_engine_http_get(f"{base_url}/version.json")).get(plat["key"])
+    if version is not None:
+        resolved_version = _validate_release_version(versions, version, compat_version, major)
+    else:
+        resolved_version = _engine_pick_version(versions, compat_version, major)
+    if resolved_version is None:
+        raise EngineNotInstallable(
+            f"No published QuantFunc engine with per-SM layout is compatible with {compat_version} (CUDA {major})"
+        )
+    version = resolved_version
+    manifest = json.loads(_engine_http_get(f"{base_url}/{version}/verify.json"))
+    if not (
+        isinstance(manifest, dict)
+        and isinstance(manifest.get("schema"), int)
+        and 1 <= manifest["schema"] <= _ENGINE_VERIFY_SCHEMA_MAX
+        and isinstance(manifest.get(plat["key"]), dict)
+    ):
+        raise RuntimeError(f"Release {version} verify.json is not a recognized manifest")
+    hashes = manifest[plat["key"]]
+    sets = _engine_sets(version, hashes, base_url)
+    gpu_set = next((k for k, sms in sets.items() if chosen_sm in sms), None)
+    if gpu_set is None:
+        published = ", ".join(f"{s // 10}.{s % 10}" for s in sorted({s for v in sets.values() for s in v}))
+        raise EngineNotInstallable(
+            f"No QuantFunc engine is published for SM {chosen_sm // 10}.{chosen_sm % 10}; "
+            f"release {version} publishes SM {published}"
+        )
+    host = plat["hosts"][major]
+    marker = os.path.join(bin_dir, f".engine-{gpu_set}-cu{major}.json")
+    have = _read_marker(marker)
+    addons_ctx = (versions[version], hashes, base_url)
+    reused, known_bad, have = _try_reuse_cached_pair(
+        bin_dir=bin_dir,
+        marker=marker,
+        have=have,
+        force=force,
+        version=version,
+        hashes_match=bool(have and all(hashes.get(_manifest_key(gpu_set, n)) == h for n, h in have["sha256"].items())),
+        sms=sets[gpu_set],
+        engine_dir=engine_dir,
+        gpu_set=gpu_set,
+        major=major,
+        addons_ctx=addons_ctx,
+    )
+    if reused is not None:
+        return reused
+
+    kernel = _resolve_kernel_for_set(version, gpu_set, chosen_sm, major, hashes) if plat["kernel"] else None
+    pair = os.path.join(bin_dir, f"{version}-{gpu_set}-cu{major}")
+    _refuse_symlink_dir(pair, "engine pair")
+    os.makedirs(pair, exist_ok=True)
+    _harden_posix_mode(pair, 0o755)
+    _cleanup_stale(pair)
+    got: dict[str, str] = {}
+    part_by_name: dict[str, str] = {}
+    m = {
+        "version": version,
+        "set": gpu_set,
+        "cuda": major,
+        "sms": sets[gpu_set],
+        "host": host,
+        "kernel": kernel,
+        "sha256": got,
+    }
+    try:
+        for name in ((host, kernel) if kernel else (host,)):
+            key = _manifest_key(gpu_set, name)
+            if not _ENGINE_SHA256_RE.fullmatch(str(hashes.get(key, ""))):
+                raise RuntimeError(f"Release {version} manifest has no SHA-256 for {key}")
+            part_path = _make_part_path(pair, name)
+            part_by_name[name] = part_path
+            got[name] = _engine_fetch_to(
+                f"{base_url}/{version}/{_BIN_SUBDIR}/{key}",
+                part_path,
+                f"engine {version}: {name}",
+            )
+            if got[name] != hashes[key]:
+                raise RuntimeError(f"{key} does not match its published SHA-256 (download corrupt or tampered)")
+    except Exception:
+        for p in part_by_name.values():
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+        raise
+
+    return _verify_and_commit_installed_pair(
+        bin_dir=bin_dir,
+        pair=pair,
+        marker=marker,
+        m=m,
+        order=([kernel] if kernel else []) + [host],
+        part_by_name=part_by_name,
+        have=have,
+        known_bad=known_bad,
+        engine_dir=engine_dir,
+        host=host,
+        kernel=kernel,
+        version=version,
+        gpu_set=gpu_set,
+        major=major,
+        sms=sets[gpu_set],
+        addons_ctx=addons_ctx,
+    )
 
 
 def _cleanup_stale(pair_dir: str) -> None:
@@ -2063,6 +2549,329 @@ def assert_toolchain_compatible(so_path: str | os.PathLike[str]) -> None:
         )
 
 
+# ── Native Windows WinVerifyTrust & Crypt32 Authenticode verifier (0 shell) ──
+
+_WTD_UI_NONE = 2
+_WTD_REVOKE_WHOLECHAIN = 1
+_WTD_CHOICE_FILE = 1
+_WTD_STATEACTION_VERIFY = 1
+_WTD_STATEACTION_CLOSE = 2
+_WTD_REVOCATION_CHECK_CHAIN = 0x40
+_CERT_QUERY_OBJECT_FILE = 1
+_CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED = 1 << 10
+_CERT_QUERY_FORMAT_FLAG_BINARY = 1 << 1
+_CMSG_SIGNER_INFO_PARAM = 6
+_X509_ASN_ENCODING = 0x00000001
+_PKCS_7_ASN_ENCODING = 0x00010000
+_CERT_FIND_SUBJECT_CERT = 11 << 16
+_CERT_NAME_ATTR_TYPE = 3
+_OID_ORG_NAME = b"2.5.4.10"
+_OID_COMMON_NAME = b"2.5.4.3"
+_TIMESTAMP_OIDS = (b"1.2.840.113549.1.9.6", b"1.3.6.1.4.1.311.3.3.1")
+
+
+class _GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", ctypes.c_uint32),
+        ("Data2", ctypes.c_uint16),
+        ("Data3", ctypes.c_uint16),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+
+class _WINTRUST_FILE_INFO(ctypes.Structure):
+    _fields_ = [
+        ("cbStruct", ctypes.c_uint32),
+        ("pcwszFilePath", ctypes.c_wchar_p),
+        ("hFile", ctypes.c_void_p),
+        ("pgKnownSubject", ctypes.c_void_p),
+    ]
+
+
+class _WINTRUST_DATA(ctypes.Structure):
+    _fields_ = [
+        ("cbStruct", ctypes.c_uint32),
+        ("pPolicyCallbackData", ctypes.c_void_p),
+        ("pSIPClientData", ctypes.c_void_p),
+        ("dwUIChoice", ctypes.c_uint32),
+        ("fdwRevocationChecks", ctypes.c_uint32),
+        ("dwUnionChoice", ctypes.c_uint32),
+        ("pFile", ctypes.POINTER(_WINTRUST_FILE_INFO)),
+        ("dwStateAction", ctypes.c_uint32),
+        ("hWVTStateData", ctypes.c_void_p),
+        ("pwszURLReference", ctypes.c_wchar_p),
+        ("dwProvFlags", ctypes.c_uint32),
+        ("dwUIContext", ctypes.c_uint32),
+    ]
+
+
+class _CRYPTOAPI_BLOB(ctypes.Structure):
+    _fields_ = [("cbData", ctypes.c_uint32), ("pbData", ctypes.c_void_p)]
+
+
+class _CRYPT_ALGORITHM_IDENTIFIER(ctypes.Structure):
+    _fields_ = [("pszObjId", ctypes.c_char_p), ("Parameters", _CRYPTOAPI_BLOB)]
+
+
+class _FILETIME(ctypes.Structure):
+    _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
+
+
+class _CRYPT_BIT_BLOB(ctypes.Structure):
+    _fields_ = [("cbData", ctypes.c_uint32), ("pbData", ctypes.c_void_p), ("cUnusedBits", ctypes.c_uint32)]
+
+
+class _CERT_PUBLIC_KEY_INFO(ctypes.Structure):
+    _fields_ = [("Algorithm", _CRYPT_ALGORITHM_IDENTIFIER), ("PublicKey", _CRYPT_BIT_BLOB)]
+
+
+class _CERT_INFO(ctypes.Structure):
+    _fields_ = [
+        ("dwVersion", ctypes.c_uint32),
+        ("SerialNumber", _CRYPTOAPI_BLOB),
+        ("SignatureAlgorithm", _CRYPT_ALGORITHM_IDENTIFIER),
+        ("Issuer", _CRYPTOAPI_BLOB),
+        ("NotBefore", _FILETIME),
+        ("NotAfter", _FILETIME),
+        ("Subject", _CRYPTOAPI_BLOB),
+        ("SubjectPublicKeyInfo", _CERT_PUBLIC_KEY_INFO),
+        ("IssuerUniqueId", _CRYPT_BIT_BLOB),
+        ("SubjectUniqueId", _CRYPT_BIT_BLOB),
+        ("cExtension", ctypes.c_uint32),
+        ("rgExtension", ctypes.c_void_p),
+    ]
+
+
+class _CRYPT_ATTRIBUTE(ctypes.Structure):
+    _fields_ = [("pszObjId", ctypes.c_char_p), ("cValue", ctypes.c_uint32), ("rgValue", ctypes.c_void_p)]
+
+
+class _CRYPT_ATTRIBUTES(ctypes.Structure):
+    _fields_ = [("cAttr", ctypes.c_uint32), ("rgAttr", ctypes.POINTER(_CRYPT_ATTRIBUTE))]
+
+
+class _CMSG_SIGNER_INFO(ctypes.Structure):
+    _fields_ = [
+        ("dwVersion", ctypes.c_uint32),
+        ("Issuer", _CRYPTOAPI_BLOB),
+        ("SerialNumber", _CRYPTOAPI_BLOB),
+        ("HashAlgorithm", _CRYPT_ALGORITHM_IDENTIFIER),
+        ("HashEncryptionAlgorithm", _CRYPT_ALGORITHM_IDENTIFIER),
+        ("EncryptedHash", _CRYPTOAPI_BLOB),
+        ("AuthAttrs", _CRYPT_ATTRIBUTES),
+        ("UnauthAttrs", _CRYPT_ATTRIBUTES),
+    ]
+
+
+def _query_cert_name(crypt32: Any, cert_ctx: Any, oid: bytes) -> str:
+    buf = ctypes.create_unicode_buffer(512)
+    nchars = crypt32.CertGetNameStringW(
+        cert_ctx, _CERT_NAME_ATTR_TYPE, 0, ctypes.c_char_p(oid), buf, len(buf)
+    )
+    if not nchars or nchars <= 1:
+        return ""
+    return buf.value.strip()
+
+
+def _signer_has_timestamp(signer_info: _CMSG_SIGNER_INFO) -> bool:
+    count = int(signer_info.UnauthAttrs.cAttr)
+    if count <= 0 or not signer_info.UnauthAttrs.rgAttr:
+        return False
+    for idx in range(count):
+        if signer_info.UnauthAttrs.rgAttr[idx].pszObjId in _TIMESTAMP_OIDS:
+            return True
+    return False
+
+
+def _configure_win32_auth_ctypes(wintrust: Any, crypt32: Any) -> None:
+    """Explicitly configure Win64 ctypes .restype and .argtypes so 64-bit handles/pointers never truncate."""
+    win32_sigs = (
+        (
+            wintrust,
+            "WinVerifyTrust",
+            ctypes.c_long,
+            [ctypes.c_void_p, ctypes.POINTER(_GUID), ctypes.POINTER(_WINTRUST_DATA)],
+        ),
+        (
+            crypt32,
+            "CryptQueryObject",
+            ctypes.c_int,
+            [
+                ctypes.c_uint32,
+                ctypes.c_wchar_p,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.c_void_p,
+            ],
+        ),
+        (
+            crypt32,
+            "CryptMsgGetParam",
+            ctypes.c_int,
+            [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)],
+        ),
+        (
+            crypt32,
+            "CertFindCertificateInStore",
+            ctypes.c_void_p,
+            [
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+            ],
+        ),
+        (
+            crypt32,
+            "CertGetNameStringW",
+            ctypes.c_uint32,
+            [
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+                ctypes.c_uint32,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+            ],
+        ),
+        (crypt32, "CertFreeCertificateContext", ctypes.c_int, [ctypes.c_void_p]),
+        (crypt32, "CertCloseStore", ctypes.c_int, [ctypes.c_void_p, ctypes.c_uint32]),
+        (crypt32, "CryptMsgClose", ctypes.c_int, [ctypes.c_void_p]),
+    )
+    for mod, fn_name, restype, argtypes in win32_sigs:
+        fn = getattr(mod, fn_name, None)
+        if fn is None:
+            continue
+        fn.restype = restype
+        fn.argtypes = argtypes
+
+
+def verify_windows_authenticode(
+    path: str | os.PathLike[str],
+    *,
+    expected_org: str = _EXPECTED_WINDOWS_ORG,
+    windll: Any | None = None,
+    is_windows: bool | None = None,
+) -> tuple[bool | None, str]:
+    """Verify Windows PE Authenticode signature, chain, timestamp, and signer org via native Win32 ctypes."""
+    win_host = _IS_WINDOWS if is_windows is None else bool(is_windows)
+    if not win_host:
+        return None, "UNVERIFIED: Windows Authenticode check requires Windows host"
+    dll_root = windll if windll is not None else getattr(ctypes, "windll", None)
+    if dll_root is None:
+        return False, "Windows ctypes.windll unavailable"
+
+    wintrust = dll_root.wintrust
+    crypt32 = dll_root.crypt32
+    _configure_win32_auth_ctypes(wintrust, crypt32)
+    file_path = os.fspath(path)
+    action_guid = _GUID(
+        0x00AAC56B,
+        0xCD44,
+        0x11D0,
+        (ctypes.c_ubyte * 8)(0x8C, 0xC2, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE),
+    )
+    file_info = _WINTRUST_FILE_INFO(
+        cbStruct=ctypes.sizeof(_WINTRUST_FILE_INFO),
+        pcwszFilePath=file_path,
+        hFile=None,
+        pgKnownSubject=None,
+    )
+    wt_data = _WINTRUST_DATA(
+        cbStruct=ctypes.sizeof(_WINTRUST_DATA),
+        pPolicyCallbackData=None,
+        pSIPClientData=None,
+        dwUIChoice=_WTD_UI_NONE,
+        fdwRevocationChecks=_WTD_REVOKE_WHOLECHAIN,
+        dwUnionChoice=_WTD_CHOICE_FILE,
+        pFile=ctypes.pointer(file_info),
+        dwStateAction=_WTD_STATEACTION_VERIFY,
+        hWVTStateData=None,
+        pwszURLReference=None,
+        dwProvFlags=_WTD_REVOCATION_CHECK_CHAIN,
+        dwUIContext=0,
+    )
+    try:
+        trust_rc = int(wintrust.WinVerifyTrust(None, ctypes.byref(action_guid), ctypes.byref(wt_data)))
+    finally:
+        if wt_data.hWVTStateData:
+            wt_data.dwStateAction = _WTD_STATEACTION_CLOSE
+            wintrust.WinVerifyTrust(None, ctypes.byref(action_guid), ctypes.byref(wt_data))
+    if trust_rc != 0:
+        return False, f"WinVerifyTrust failed with HRESULT 0x{trust_rc & 0xFFFFFFFF:08x}"
+
+    encoding = ctypes.c_uint32(0)
+    content_type = ctypes.c_uint32(0)
+    format_type = ctypes.c_uint32(0)
+    h_store = ctypes.c_void_p()
+    h_msg = ctypes.c_void_p()
+    if not crypt32.CryptQueryObject(
+        _CERT_QUERY_OBJECT_FILE,
+        ctypes.c_wchar_p(file_path),
+        _CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+        _CERT_QUERY_FORMAT_FLAG_BINARY,
+        0,
+        ctypes.byref(encoding),
+        ctypes.byref(content_type),
+        ctypes.byref(format_type),
+        ctypes.byref(h_store),
+        ctypes.byref(h_msg),
+        None,
+    ):
+        return False, "CryptQueryObject failed to extract embedded Authenticode PKCS#7 signature"
+
+    cert_ctx = None
+    try:
+        cb_signer = ctypes.c_uint32(0)
+        if not crypt32.CryptMsgGetParam(h_msg, _CMSG_SIGNER_INFO_PARAM, 0, None, ctypes.byref(cb_signer)):
+            return False, "CryptMsgGetParam size query failed"
+        if cb_signer.value < ctypes.sizeof(_CMSG_SIGNER_INFO):
+            return False, f"signer info buffer too small ({cb_signer.value} bytes)"
+        signer_buf = ctypes.create_string_buffer(cb_signer.value)
+        if not crypt32.CryptMsgGetParam(h_msg, _CMSG_SIGNER_INFO_PARAM, 0, signer_buf, ctypes.byref(cb_signer)):
+            return False, "CryptMsgGetParam read failed"
+        signer_info = ctypes.cast(signer_buf, ctypes.POINTER(_CMSG_SIGNER_INFO)).contents
+        if not _signer_has_timestamp(signer_info):
+            return False, "Authenticode signature is missing an RFC 3161 or PKCS#9 timestamp"
+
+        cert_query = _CERT_INFO()
+        cert_query.Issuer = signer_info.Issuer
+        cert_query.SerialNumber = signer_info.SerialNumber
+        cert_ctx = crypt32.CertFindCertificateInStore(
+            h_store,
+            _X509_ASN_ENCODING | _PKCS_7_ASN_ENCODING,
+            0,
+            _CERT_FIND_SUBJECT_CERT,
+            ctypes.byref(cert_query),
+            None,
+        )
+        if not cert_ctx:
+            return False, "signer certificate not found in PKCS#7 store"
+        org_name = _query_cert_name(crypt32, cert_ctx, _OID_ORG_NAME)
+        common_name = _query_cert_name(crypt32, cert_ctx, _OID_COMMON_NAME)
+        if org_name:
+            if org_name != expected_org:
+                return False, f"unexpected Authenticode organization {org_name!r}, expected {expected_org!r}"
+        elif common_name != expected_org:
+            return False, f"unexpected Authenticode CN {common_name!r}, expected {expected_org!r}"
+        return True, f"Windows Authenticode verified ({expected_org}, timestamped)"
+    finally:
+        if cert_ctx:
+            crypt32.CertFreeCertificateContext(cert_ctx)
+        if h_store:
+            crypt32.CertCloseStore(h_store, 0)
+        if h_msg:
+            crypt32.CryptMsgClose(h_msg)
+
+
 __all__ = [
     "ENGINE_COMPAT_VERSION",
     "UpdateInfo",
@@ -2080,4 +2889,8 @@ __all__ = [
     "pe_imports",
     "elf_pair_id",
     "assert_toolchain_compatible",
+    "load_engine_manifest",
+    "build_manifest_direct_urls",
+    "resolve_manifest_release",
+    "verify_windows_authenticode",
 ]

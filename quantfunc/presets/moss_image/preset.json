@@ -33,7 +33,17 @@
     "*moss*img*a8w4*",
     "*moss*img*mixed*",
     "*moss*img*quantfunc*",
-    "*moss*img*nvfp4*"
+    "*moss*img*nvfp4*",
+    "*moss*4step*convrot*",
+    "*moss*4step*w4a8*",
+    "*moss*4step*a8w4*",
+    "*moss*4step*int4*",
+    "*moss*4step*mixed*",
+    "*moss*4step*quantfunc*",
+    "*moss*4step*nvfp4*",
+    "*moss*edit*convrot*",
+    "*moss*edit*quantfunc*",
+    "*moss*edit*nvfp4*"
   ],
   "exclude_file_hints": [
     "*vae*",

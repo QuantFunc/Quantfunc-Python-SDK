@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 import re
 import warnings
 from collections.abc import Mapping, Sequence
@@ -598,16 +599,29 @@ def load_ltx25_pipeline(
     *,
     transformer_path: str | None = None,
     connectors_path: str | None = None,
+    vae_path: str | os.PathLike[str] | None = None,
+    audio_vae_path: str | os.PathLike[str] | None = None,
+    vae_dtype: torch.dtype | str | None = None,
     torch_dtype: torch.dtype | None = None,
     attention_backend: str = "auto",
     offload_mode: str | None = None,
     attach_hooks: bool = True,
     deterministic_scheduler: bool = True,
     scheduler: str | None = "res_multistep",
+    parallel: Any = None,
+    devices: Sequence[int] | None = None,
+    license_path: str | os.PathLike[str] | None = None,
+    refine_step_pct: float | None = None,
+    refine_algo: str | None = None,
+    refine_step_anchor: str | None = None,
     pipeline_cls: Any | None = None,
     **kwargs: Any,
 ) -> Any:
-    """Load an LTX-2.5 AV pipeline with a QuantFunc-accelerated transformer."""
+    """Load an LTX-2.5 AV pipeline with a QuantFunc-accelerated transformer and optional FastVAE(s)."""
+    if kwargs.get("vae") is not None and vae_path is not None:
+        raise ValueError("Cannot pass both 'vae' and 'vae_path' to load_ltx25_pipeline().")
+    if kwargs.get("audio_vae") is not None and audio_vae_path is not None:
+        raise ValueError("Cannot pass both 'audio_vae' and 'audio_vae_path' to load_ltx25_pipeline().")
     cls = pipeline_cls or import_diffusers_class(
         "diffusers",
         "LTX2Pipeline",
@@ -619,6 +633,12 @@ def load_ltx25_pipeline(
         xfm_kwargs: dict[str, Any] = {
             "torch_dtype": torch_dtype,
             "attention_backend": attention_backend,
+            "parallel": parallel,
+            "devices": devices,
+            "license_path": license_path,
+            "refine_step_pct": refine_step_pct,
+            "refine_algo": refine_algo,
+            "refine_step_anchor": refine_step_anchor,
         }
         if connectors_path is not None:
             xfm_kwargs["connectors_path"] = connectors_path
@@ -628,6 +648,22 @@ def load_ltx25_pipeline(
         )
 
     pipe_kwargs: dict[str, Any] = dict(kwargs)
+    if vae_path is not None:
+        from quantfunc.models.vae import load_vae  # noqa: PLC0415
+
+        pipe_kwargs["vae"] = load_vae(
+            vae_path,
+            torch_dtype=vae_dtype if vae_dtype is not None else torch_dtype,
+            parallel=parallel,
+            devices=devices,
+        )
+    if audio_vae_path is not None:
+        from quantfunc.models.vae import load_vae  # noqa: PLC0415
+
+        pipe_kwargs["audio_vae"] = load_vae(
+            audio_vae_path,
+            torch_dtype=vae_dtype if vae_dtype is not None else torch_dtype,
+        )
     if torch_dtype is not None:
         pipe_kwargs["torch_dtype"] = torch_dtype
     pipe = cls.from_pretrained(model_id_or_path, transformer=transformer, **pipe_kwargs)
@@ -765,6 +801,9 @@ def build_ltx25_refine_backend(
         cfg: float,
         anchor_crop: Any = None,
         latent_frame_offset: int = 0,
+        refine_mode: str = "auto",
+        sample_sigmas: Sequence[float] | None = None,
+        repaint_mask: Any = None,
     ) -> torch.Tensor:
         _ = anchor_crop
         dev = resolve_pipeline_execution_device(xfm, latents=latent, prompt_embeds=eff_prompt_embeds)
@@ -829,8 +868,11 @@ def build_ltx25_refine_backend(
             steps=steps,
             denoise=denoise,
             seed=seed,
+            sigmas=sample_sigmas,
             transformers=(xfm,),
             latent_frame_offset=int(latent_frame_offset),
+            refine_mode=refine_mode,
+            repaint_mask=repaint_mask,
         )
 
     def _decode_crops(refined_latent: torch.Tensor, num_frames: int) -> Any:

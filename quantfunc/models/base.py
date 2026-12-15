@@ -41,8 +41,11 @@ from quantfunc.core.config import (
     AuthConfig,
     CacheConfig,
     EngineConfig,
+    ParallelConfig,
     normalize_attention_backend,
+    normalize_parallel_config,
     resolve_auth,
+    validate_refine_options,
 )
 from quantfunc.core.lora import (
     LoRACompatibilityPolicy,
@@ -72,6 +75,7 @@ from quantfunc.native.capi import (
 from quantfunc.native.errors import UnsupportedError
 from quantfunc.native.handle import (
     MIN_ENGINE_VERSION_FOR_COND_SELECT,
+    MIN_ENGINE_VERSION_FOR_MULTIGPU,
     VALID_PEER_POLICIES,
     QFEngineHandle,
     estimate_vram,
@@ -664,8 +668,25 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         self._active_cache_context: str | None = None
         self._peer_release_on_last_step: bool | None = None
         self._peer_policy: str | None = None
+        self._parallel_rank_pin: int | None = None
+        self._refine_step_pct: float | None = None
+        self._refine_algo: str | None = None
+        self._refine_step_anchor: str | None = None
         self._scratch: dict[str, torch.Tensor] = {}
         self._closed: bool = False
+
+    @property
+    def parallel_config(self) -> ParallelConfig | None:
+        par = getattr(self._engine_config, "parallel", None)
+        return par if isinstance(par, ParallelConfig) else None
+
+    def supports_cfg_parallel(self) -> bool:
+        par = self.parallel_config
+        return bool(
+            par is not None
+            and par.is_distributed
+            and par.strategy in ("cfg_parallel", "hybrid_cfg_sp")
+        )
 
     # ── Construction factories ──────────────────────────────────────────────
 
@@ -735,6 +756,15 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         condition_select: ConditionSelectConfig | Mapping[str, Any] | None = None,
         loras: Sequence[Any] | None = None,
         default_steps: int | None = None,
+        parallel: ParallelConfig | Mapping[str, Any] | None = None,
+        parallel_config: ParallelConfig | Mapping[str, Any] | None = None,
+        parallel_strategy: str | None = None,
+        wire_dtype: str | None = None,
+        devices: Sequence[int] | None = None,
+        license_path: str | os.PathLike[str] | None = None,
+        refine_step_pct: float | None = None,
+        refine_algo: str | None = None,
+        refine_step_anchor: str | None = None,
         **kwargs: Any,
     ) -> QuantFuncBaseTransformer:
         """Load a QuantFunc transformer from a local file/dir, HuggingFace Hub, or ModelScope."""
@@ -762,6 +792,23 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
             raise UnsupportedError(
                 f"Model architecture '{cls.model_arch or cls.__name__}' does not support refs_speedup."
             )
+        eff_parallel = normalize_parallel_config(
+            parallel,
+            devices=devices,
+            parallel_config=parallel_config,
+            strategy=parallel_strategy,
+            wire_dtype=wire_dtype,
+        )
+        eff_device_id = (
+            int(eff_parallel.primary_device)
+            if (eff_parallel is not None and eff_parallel.devices and device_id == 0)
+            else int(device_id)
+        )
+        validated_refine = validate_refine_options(
+            refine_step_pct=refine_step_pct,
+            refine_algo=refine_algo,
+            refine_step_anchor=refine_step_anchor,
+        )
         arch = cls.model_arch or str(kwargs.pop("model_arch", "") or "")
         spec = None
         if arch:
@@ -835,12 +882,14 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
             offload_mode=offload_mode,
             pinned_memory=pinned_memory,
             vram_budget_mb=vram_budget_mb,
-            device_id=device_id,
+            device_id=eff_device_id,
             act_scale_g32=act_scale_g32,
             glu_fuse=glu_fuse,
             producer_stream_mode=producer_stream_mode,
             cache_dir=str(cache_dir) if cache_dir is not None else None,
             keep_host_backup=keep_host_backup,
+            parallel=eff_parallel,
+            license_path=os.fspath(license_path) if license_path is not None else None,
         )
         auth_cfg = resolve_auth(
             api_key=api_key,
@@ -866,12 +915,20 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
                 lib
                 if lib is not None
                 else load_lib(
-                    device_id=device_id,
+                    device_id=eff_device_id,
                     so_path=str(so_path) if so_path is not None else None,
                     auto_install=auto_install,
                 )
             )
             _check_min_engine_version(native_lib, min_engine_version, arch=arch)
+            if eff_parallel is not None and eff_parallel.is_distributed:
+                eff_ver = resolve_effective_engine_version(native_lib)
+                if eff_ver is None or eff_ver < MIN_ENGINE_VERSION_FOR_MULTIGPU:
+                    ver_desc = describe_engine_version(native_lib, eff_ver)
+                    raise UnsupportedError(
+                        f"Multi-GPU requires QuantFunc Engine >= {'.'.join(str(x) for x in MIN_ENGINE_VERSION_FOR_MULTIGPU)}, "
+                        f"found {ver_desc}; run `quantfunc update`."
+                    )
             create_dict = cls._assemble_create_dict(
                 arch=engine_arch,
                 engine_config=eng_cfg,
@@ -881,7 +938,7 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
             live_handle = QFEngineHandle.create(
                 native_lib,
                 weights_path=resolved_weights,
-                device_id=device_id,
+                device_id=eff_device_id,
                 config_json=create_dict,
             )
         else:
@@ -897,13 +954,19 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
             engine_config=eng_cfg,
             auth_config=auth_cfg,
             torch_dtype=torch_dtype,
-            device_id=device_id,
+            device_id=eff_device_id,
             extra_create_config=extra_create,
             lib=native_lib,
             **kwargs,
         )
         model.set_attention_backend(norm_backend)
         model.set_quality_enhance(quality_enhance)
+        if validated_refine:
+            model.set_refine_options(
+                refine_step_pct=validated_refine.get("refine_step_pct"),
+                refine_algo=validated_refine.get("refine_algo"),
+                refine_step_anchor=validated_refine.get("refine_step_anchor"),
+            )
         if eff_block_cache > 0.0 or eff_step_cache > 0.0:
             model.set_cache(block_cache=eff_block_cache, step_cache=eff_step_cache)
         if eff_sol_config is not None:
@@ -1806,6 +1869,35 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
             return int(self._default_steps)
         return None
 
+    def set_refine_options(
+        self,
+        *,
+        refine_step_pct: float | None = None,
+        refine_algo: str | None = None,
+        refine_step_anchor: str | None = None,
+    ) -> None:
+        """Configure step-level activation refinement parameters for subsequent sessions."""
+        validated = validate_refine_options(
+            refine_step_pct=refine_step_pct,
+            refine_algo=refine_algo,
+            refine_step_anchor=refine_step_anchor,
+        )
+        self._refine_step_pct = validated.get("refine_step_pct")
+        self._refine_algo = validated.get("refine_algo")
+        self._refine_step_anchor = validated.get("refine_step_anchor")
+
+    def set_parallel_rank_pin(self, rank: int | None) -> int | None:
+        """Pin sessions to a single multi-GPU rank (>= 0), or clear with ``None`` / ``-1``."""
+        if rank is None:
+            prev = self._parallel_rank_pin
+            self._parallel_rank_pin = None
+            return prev
+        if isinstance(rank, bool) or not isinstance(rank, int) or rank < -1:
+            raise ValueError(f"parallel_rank_pin must be int >= -1 or None, got {rank!r}")
+        prev = getattr(self, "_parallel_rank_pin", None)
+        self._parallel_rank_pin = None if rank < 0 else int(rank)
+        return prev
+
     def _build_base_session_options(
         self,
         *,
@@ -1842,10 +1934,19 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
             sparse = self._sol_config.to_native(sigmas=eff_sigmas, total_steps=eff_total_steps)
             if sparse is not None:
                 opts["sparse"] = sparse
-        if self._peer_release_on_last_step is not None:
+        if getattr(self, "_peer_release_on_last_step", None) is not None:
             opts["release_on_last_step"] = bool(self._peer_release_on_last_step)
-        if self._peer_policy is not None:
+        if getattr(self, "_peer_policy", None) is not None:
             opts["peer_policy"] = str(self._peer_policy)
+        rank_pin = getattr(self, "_parallel_rank_pin", None)
+        if rank_pin is not None:
+            opts["parallel_rank_pin"] = int(rank_pin)
+        if getattr(self, "_refine_step_pct", None) is not None:
+            opts["refine_step_pct"] = float(self._refine_step_pct)
+        if getattr(self, "_refine_algo", None) is not None:
+            opts["refine_algo"] = str(self._refine_algo)
+        if getattr(self, "_refine_step_anchor", None) is not None:
+            opts["refine_step_anchor"] = str(self._refine_step_anchor)
         return opts
 
     # ── Session & VRAM lifecycle ────────────────────────────────────────────
@@ -2168,8 +2269,9 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         return ("val", tuple(val_sig), batch_idx)
 
     def _max_context_dims_for(self, ctx_item: torch.Tensor) -> tuple[int, int, int]:
+        batch = max(1, int(ctx_item.shape[0]))
         seq = max(int(ctx_item.shape[1]), int(DEFAULT_MAX_CONTEXT_SEQ))
-        return (1, seq, int(ctx_item.shape[2]))
+        return (batch, seq, int(ctx_item.shape[2]))
 
     def _session_is_open(self) -> bool:
         return getattr(self._handle, "current_session", None) is not None

@@ -510,12 +510,14 @@ class QuantFuncIdeogram46Pipeline:
 
             eff_refs: list[torch.Tensor] | None = None
             if ref_latents is not None:
-                eff_refs = [ref_latents] if torch.is_tensor(ref_latents) else list(ref_latents)
+                raw_refs = [ref_latents] if torch.is_tensor(ref_latents) else list(ref_latents)
+                eff_refs = [r.to(device=exec_dev, dtype=exec_dtype) if torch.is_tensor(r) else r for r in raw_refs]
             elif image_list:
                 eff_refs = [
                     encode_ideogram46_latent(self.vae, im, device=exec_dev, dtype=exec_dtype)
                     for im in image_list
                 ]
+            eff_pos_mask = encoder_attention_mask.to(device=exec_dev) if torch.is_tensor(encoder_attention_mask) else encoder_attention_mask
 
             eff_ref_pixels: Sequence[Any] | None = ref_pixels
             if eff_ref_pixels is None and image_list:
@@ -562,7 +564,7 @@ class QuantFuncIdeogram46Pipeline:
                         sample_latents,
                         encoder_hidden_states=pos_embeds,
                         timestep=t_model,
-                        encoder_attention_mask=encoder_attention_mask,
+                        encoder_attention_mask=eff_pos_mask,
                         ref_latents=eff_refs,
                         return_dict=False,
                         **cond_select_kw,

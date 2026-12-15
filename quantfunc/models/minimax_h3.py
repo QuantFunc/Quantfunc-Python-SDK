@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import logging
 import math
 import warnings
@@ -1117,6 +1118,93 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
         self._av_cond_version += 1
         self._av_cond_device_cache.clear()
 
+    def create_rank_pinned_view(self, rank: int) -> QuantFuncMiniMaxH3Transformer3DModel:
+        """Create a lightweight thread-local view pinned to ``rank`` sharing native weights."""
+        if isinstance(rank, bool) or not isinstance(rank, int) or rank < 0:
+            raise ValueError(f"rank must be a non-negative integer, got {rank!r}")
+        par = self.parallel_config
+        if par is not None and par.devices:
+            if rank >= len(par.devices):
+                raise ValueError(f"rank {rank} out of range for parallel devices {par.devices}")
+            eff_dev_id = int(par.devices[rank])
+        else:
+            if rank != 0:
+                raise ValueError(f"Single-GPU handle only supports rank 0, got rank={rank}")
+            eff_dev_id = int(self._device_id)
+        if self._handle is None:
+            raise RuntimeError("Cannot create rank-pinned view on a closed MiniMax-H3 transformer")
+
+        from quantfunc.core.session import AutoSessionTracker  # noqa: PLC0415
+
+        view = object.__new__(type(self))
+        torch.nn.Module.__init__(view)
+        skip_keys = {
+            "_parameters",
+            "_buffers",
+            "_modules",
+            "_backward_hooks",
+            "_backward_pre_hooks",
+            "_forward_hooks",
+            "_forward_hooks_with_kwargs",
+            "_forward_hooks_always_called",
+            "_forward_pre_hooks",
+            "_forward_pre_hooks_with_kwargs",
+            "_state_dict_hooks",
+            "_state_dict_pre_hooks",
+            "_load_state_dict_pre_hooks",
+            "_load_state_dict_post_hooks",
+            "_non_persistent_buffers_set",
+            "_is_full_backward_hook",
+            "training",
+        }
+        for k, v in self.__dict__.items():
+            if k not in skip_keys:
+                setattr(view, k, v)
+        view.training = self.training
+        eff_dtype = self._qf_device_anchor.dtype if hasattr(self, "_qf_device_anchor") else torch.bfloat16
+        parent_anchor_dev = (
+            self._qf_device_anchor.device if hasattr(self, "_qf_device_anchor") else torch.device("cpu")
+        )
+        target_cuda = torch.device(f"cuda:{eff_dev_id}")
+        if (
+            parent_anchor_dev.type == "cuda"
+            and torch.cuda.is_available()
+            and 0 <= eff_dev_id < torch.cuda.device_count()
+        ):
+            anchor_dev = target_cuda
+        else:
+            anchor_dev = parent_anchor_dev
+        view._qf_device_anchor = torch.nn.Parameter(
+            torch.empty(0, dtype=eff_dtype, device=anchor_dev),
+            requires_grad=False,
+        )
+        view._cuda_target_device = target_cuda
+        view._device_id = eff_dev_id
+        view._parallel_rank_pin = int(rank)
+        view._handle = self._handle.fork_rank_view(rank, device_id=eff_dev_id)
+        view._session_ctx_keepalive = {}
+        view._session_tracker = AutoSessionTracker(
+            view._handle,
+            default_steps=view._default_steps,
+            on_session_reset=view._session_ctx_keepalive.clear,
+        )
+        view._scratch = {}
+        view._step_ref_select_cache = None
+        view._closed = False
+        view._av_conditions = None
+        view._av_cond_branches = None
+        view._av_branch_has_audio = []
+        view._av_seen_audio_split = False
+        view._av_cond_version = 0
+        view._av_cond_device_cache = {}
+        view._bound_av_session_ref = None
+        view._bound_av_template = None
+        view._bound_av_has_audio = False
+        view._bound_av_visual_sig = None
+        view._bound_av_full_sig = None
+        view._bound_audio_cond_noise_aug = float(self._audio_cond_noise_aug)
+        return view
+
     def reset_request_state(self) -> None:
         """Clear per-request session, schedule, and bound AV conditions / GPU keepalive cache."""
         super().reset_request_state()
@@ -1507,6 +1595,44 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
             f"MiniMax-H3 audio_hidden_states must be 3D or 4D, got {audio_hidden_states.ndim}D"
         )
 
+    def _resolve_forward_device(self, hidden_states: torch.Tensor) -> torch.device:
+        """Resolve native execution device without downgrading CUDA handles on CPU inputs."""
+        orig_dev = hidden_states.device
+        anchor_dev = (
+            self._qf_device_anchor.device
+            if hasattr(self, "_qf_device_anchor")
+            else torch.device("cpu")
+        )
+        if orig_dev.type not in ("cpu", "meta"):
+            if anchor_dev.type == "cuda" and anchor_dev != orig_dev:
+                return anchor_dev
+            return orig_dev
+
+        if bool(torch.cuda.is_available()):
+            if anchor_dev.type == "cuda":
+                return anchor_dev
+            handle = getattr(self, "_handle", None)
+            native_lib = getattr(self, "_lib", None)
+            if native_lib is None and handle is not None:
+                native_lib = getattr(handle, "lib", None)
+            if isinstance(native_lib, ctypes.CDLL) or bool(
+                getattr(native_lib, "_qf_requires_device_ptrs", False)
+            ):
+                raw_dev_id = getattr(self, "_device_id", None)
+                if raw_dev_id is None and handle is not None:
+                    raw_dev_id = getattr(handle, "device_id", None)
+                dev_id = int(raw_dev_id) if raw_dev_id is not None and int(raw_dev_id) >= 0 else 0
+                return torch.device(f"cuda:{dev_id}")
+            mod_dev = self.device
+            if (
+                isinstance(mod_dev, torch.device)
+                and mod_dev.type not in ("cpu", "meta")
+                and getattr(self, "_parallel_rank_pin", None) is None
+            ):
+                return mod_dev
+
+        return orig_dev
+
     # ── Forward pass ────────────────────────────────────────────────────────
 
     def forward(
@@ -1566,8 +1692,10 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
         eff_data_dir = self._data_direction if data_direction is None else bool(data_direction)
 
         orig_vid_dtype = hidden_states.dtype
+        orig_vid_dev = hidden_states.device
         orig_aud_dtype = audio_hidden_states.dtype if audio_hidden_states is not None else orig_vid_dtype
-        dev = hidden_states.device
+        orig_aud_dev = audio_hidden_states.device if audio_hidden_states is not None else orig_vid_dev
+        dev = self._resolve_forward_device(hidden_states)
         batch = int(hidden_states.shape[0])
         explicit_ref_flags = _normalize_audio_ref_active_flags(audio_reference_active, batch)
 
@@ -1750,7 +1878,11 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
             raise ValueError(f"MiniMax-H3 fps must be finite and positive, got {eff_fps!r}")
 
         act_dtype = self.dtype if self.dtype in (torch.float16, torch.bfloat16, torch.float32) else orig_vid_dtype
-        vid_in = vid_gen if vid_gen.dtype == act_dtype else vid_gen.to(dtype=act_dtype)
+        vid_in = (
+            vid_gen
+            if (vid_gen.dtype == act_dtype and vid_gen.device == dev)
+            else vid_gen.to(device=dev, dtype=act_dtype)
+        )
         ctx_in = ctx if (ctx.dtype == act_dtype and ctx.device == dev) else ctx.to(device=dev, dtype=act_dtype)
 
         aud_ch = self._audio_in_channels()
@@ -1847,38 +1979,63 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
             self._bound_av_full_sig = tmpl_full_sig
             self._bound_audio_cond_noise_aug = eff_aug
 
-        for i in range(batch):
+        def _is_cfg_parallel_symmetric() -> bool:
+            if (
+                batch != 2
+                or not self.supports_cfg_parallel()
+                or self._parallel_rank_pin is not None
+                or audio_split_detected
+                or per_batch_has_audio[0] != per_batch_has_audio[1]
+                or engine_sigmas[0] != engine_sigmas[1]
+            ):
+                return False
+            if self._av_cond_branches is not None and len(self._av_cond_branches) == batch:
+                if _av_condition_sigs(self._av_cond_branches[0]) != _av_condition_sigs(self._av_cond_branches[1]):
+                    return False
+            attn_mask = kwargs.get("attention_mask")
+            if isinstance(attn_mask, torch.Tensor) and attn_mask.ndim >= 2 and int(attn_mask.shape[0]) == batch:
+                if not torch.equal(attn_mask[0].ne(0), attn_mask[1].ne(0)):
+                    return False
+            elif ctx_in.device.type == "cpu":
+                active0 = int(ctx_in[0].ne(0).any(dim=-1).sum().item())
+                active1 = int(ctx_in[1].ne(0).any(dim=-1).sum().item())
+                if active0 != active1:
+                    return False
+            return True
+
+        def _prepare_step_opts(item_batch: int, single_cond_group: bool) -> dict[str, Any]:
+            opts = self._build_base_session_options(
+                has_refs=False,
+                batch=item_batch,
+                single_cond_group=single_cond_group,
+            )
+            opts["num_frames"] = int(eff_frames)
+            opts["fps"] = float(eff_fps)
+            opts["av_sigma_shift_video"] = float(shift_v)
+            opts["av_sigma_shift_audio"] = float(shift_a)
+            if aud_gen is not None:
+                opts["audio_dims"] = [int(item_batch), int(aud_ch), int(stereo), int(audio_t)]
+            if supports_track6:
+                opts["audio_ref_step_gating"] = True
+            if eff_aug != 1.0:
+                opts["audio_cond_noise_aug"] = eff_aug
+            if cond_list:
+                opts["av_conds"] = [dict(rec) for rec in cond_list]
+            if vision_ranges:
+                opts["text_vision_row_ranges"] = [list(r) for r in vision_ranges]
+            if spec_tkp is not None:
+                opts["text_keep_plan"] = dict(spec_tkp)
+            if spec_cps is not None:
+                opts["cond_select_schedule"] = dict(spec_cps)
+            return opts
+
+        if _is_cfg_parallel_symmetric():
             with self._step_error_cleanup():
-                vi = vid_in[i : i + 1].contiguous()
+                vi = vid_in.contiguous()
                 vo = self._ensure_scratch("h3_vid_out", tuple(vi.shape), vi.dtype, dev)
-                ci = ctx_in[i : i + 1].contiguous()
-                sig_i = engine_sigmas[i]
-
-                opts = self._build_base_session_options(
-                    has_refs=False,
-                    batch=batch,
-                    single_cond_group=(batch == 1),
-                )
-                opts["num_frames"] = int(eff_frames)
-                opts["fps"] = float(eff_fps)
-                opts["av_sigma_shift_video"] = float(shift_v)
-                opts["av_sigma_shift_audio"] = float(shift_a)
-                if aud_gen is not None:
-                    opts["audio_dims"] = [1, int(aud_ch), int(stereo), int(audio_t)]
-                if supports_track6:
-                    opts["audio_ref_step_gating"] = True
-                if eff_aug != 1.0:
-                    opts["audio_cond_noise_aug"] = eff_aug
-
-                if cond_list:
-                    opts["av_conds"] = [dict(rec) for rec in cond_list]
-                if vision_ranges:
-                    opts["text_vision_row_ranges"] = [list(r) for r in vision_ranges]
-                if spec_tkp is not None:
-                    opts["text_keep_plan"] = dict(spec_tkp)
-                if spec_cps is not None:
-                    opts["cond_select_schedule"] = dict(spec_cps)
-
+                ci = ctx_in.contiguous()
+                sig_i = engine_sigmas[0]
+                opts = _prepare_step_opts(2, False)
                 step_idx, total_steps, ctx_key = self._ensure_session_step(
                     width=pixel_w,
                     height=pixel_h,
@@ -1887,17 +2044,14 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
                     cond_dtype=cond_qf_dtype,
                     options=opts,
                     geometry_key=geom_key,
-                    ctx_identity_factory=lambda idx=i: self._context_fingerprint(encoder_hidden_states, idx),
+                    ctx_identity_factory=lambda: self._context_fingerprint(encoder_hidden_states, 0),
                     producer_stream=stream_ptr,
                     after_begin=_after_h3_session_begin,
                 )
-
                 if aud_gen is not None and out_aud_gen is not None:
-                    ai = aud_gen[i : i + 1].to(device=dev, dtype=torch.float32).contiguous()
+                    ai = aud_gen.to(device=dev, dtype=torch.float32).contiguous()
                     ao = self._ensure_scratch("h3_aud_out", tuple(ai.shape), torch.float32, dev)
-                    eff_ref_active = (
-                        1 if (self._session_audio_ref_gating and per_batch_has_audio[i]) else 0
-                    )
+                    eff_ref_active = 1 if (self._session_audio_ref_gating and per_batch_has_audio[0]) else 0
                     self._run_step_av(
                         latent_in=vi,
                         velocity_out=vo,
@@ -1912,7 +2066,7 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
                         audio_reference_active=eff_ref_active,
                         producer_stream=stream_ptr,
                     )
-                    out_aud_gen[i : i + 1] = ao
+                    out_aud_gen.copy_(ao)
                 else:
                     self._run_step(
                         latent_in=vi,
@@ -1924,33 +2078,98 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
                         cfg_context_key=ctx_key,
                         producer_stream=stream_ptr,
                     )
-            out_vid_gen[i : i + 1] = vo
+            out_vid_gen.copy_(vo)
+        else:
+            for i in range(batch):
+                with self._step_error_cleanup():
+                    vi = vid_in[i : i + 1].contiguous()
+                    vo = self._ensure_scratch("h3_vid_out", tuple(vi.shape), vi.dtype, dev)
+                    ci = ctx_in[i : i + 1].contiguous()
+                    sig_i = engine_sigmas[i]
+                    opts = _prepare_step_opts(1, batch == 1)
+
+                    step_idx, total_steps, ctx_key = self._ensure_session_step(
+                        width=pixel_w,
+                        height=pixel_h,
+                        sigma=sig_i,
+                        max_context_dims=self._max_context_dims_for(ci),
+                        cond_dtype=cond_qf_dtype,
+                        options=opts,
+                        geometry_key=geom_key,
+                        ctx_identity_factory=lambda idx=i: self._context_fingerprint(encoder_hidden_states, idx),
+                        producer_stream=stream_ptr,
+                        after_begin=_after_h3_session_begin,
+                    )
+
+                    if aud_gen is not None and out_aud_gen is not None:
+                        ai = aud_gen[i : i + 1].to(device=dev, dtype=torch.float32).contiguous()
+                        ao = self._ensure_scratch("h3_aud_out", tuple(ai.shape), torch.float32, dev)
+                        eff_ref_active = (
+                            1 if (self._session_audio_ref_gating and per_batch_has_audio[i]) else 0
+                        )
+                        self._run_step_av(
+                            latent_in=vi,
+                            velocity_out=vo,
+                            audio_latent_in=ai,
+                            audio_velocity_out=ao,
+                            sigma=sig_i,
+                            step_index=step_idx,
+                            total_steps=total_steps,
+                            context=ci,
+                            cfg_context_key=ctx_key,
+                            audio_scale=eff_audio_scale,
+                            audio_reference_active=eff_ref_active,
+                            producer_stream=stream_ptr,
+                        )
+                        out_aud_gen[i : i + 1] = ao
+                    else:
+                        self._run_step(
+                            latent_in=vi,
+                            velocity_out=vo,
+                            sigma=sig_i,
+                            step_index=step_idx,
+                            total_steps=total_steps,
+                            context=ci,
+                            cfg_context_key=ctx_key,
+                            producer_stream=stream_ptr,
+                        )
+                out_vid_gen[i : i + 1] = vo
 
         if eff_data_dir:
             out_vid_gen = -out_vid_gen
             if out_aud_gen is not None:
                 out_aud_gen = -out_aud_gen
 
+        out_vid_orig = (
+            out_vid_gen
+            if (out_vid_gen.device == orig_vid_dev and out_vid_gen.dtype == orig_vid_dtype)
+            else out_vid_gen.to(device=orig_vid_dev, dtype=orig_vid_dtype)
+        )
         if not vid_was_5d and vid_prefix_len > 0:
             vid_pad = torch.zeros(
-                (batch, vid_prefix_len, int(out_vid_gen.shape[2])),
-                dtype=out_vid_gen.dtype,
-                device=out_vid_gen.device,
+                (batch, vid_prefix_len, int(out_vid_orig.shape[2])),
+                dtype=orig_vid_dtype,
+                device=orig_vid_dev,
             )
-            vid_out = torch.cat([vid_pad, out_vid_gen], dim=1).to(dtype=orig_vid_dtype)
+            vid_out = torch.cat([vid_pad, out_vid_orig], dim=1)
         else:
-            vid_out = out_vid_gen.to(dtype=orig_vid_dtype)
+            vid_out = out_vid_orig
 
         if out_aud_gen is not None:
+            out_aud_orig = (
+                out_aud_gen
+                if (out_aud_gen.device == orig_aud_dev and out_aud_gen.dtype == orig_aud_dtype)
+                else out_aud_gen.to(device=orig_aud_dev, dtype=orig_aud_dtype)
+            )
             if not aud_was_4d and aud_prefix_len > 0:
                 aud_pad = torch.zeros(
-                    (batch, aud_prefix_len, int(out_aud_gen.shape[2])),
-                    dtype=out_aud_gen.dtype,
-                    device=out_aud_gen.device,
+                    (batch, aud_prefix_len, int(out_aud_orig.shape[2])),
+                    dtype=orig_aud_dtype,
+                    device=orig_aud_dev,
                 )
-                aud_out = torch.cat([aud_pad, out_aud_gen], dim=1).to(dtype=orig_aud_dtype)
+                aud_out = torch.cat([aud_pad, out_aud_orig], dim=1)
             else:
-                aud_out = out_aud_gen.to(dtype=orig_aud_dtype)
+                aud_out = out_aud_orig
             return (vid_out, aud_out)
 
         if return_dict:

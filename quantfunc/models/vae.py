@@ -38,7 +38,13 @@ from quantfunc.core.checkpoint import (
     _read_header_from_fh,
     resolve_checkpoint,
 )
-from quantfunc.core.config import MAX_VRAM_BUDGET_MB, validate_runtime_memory_options
+from quantfunc.core.config import (
+    MAX_VRAM_BUDGET_MB,
+    ParallelConfig,
+    normalize_parallel_config,
+    sync_native_auth_config,
+    validate_runtime_memory_options,
+)
 from quantfunc.core.quant_ops import MAX_CHECKPOINT_HEADER_BYTES, MAX_COMFY_QUANT_BYTES
 from quantfunc.models.base import _BaseConfigMixin, _BaseModelMixin, _parse_to_args
 from quantfunc.models.minimax_h3_vae import (
@@ -49,6 +55,8 @@ from quantfunc.models.minimax_h3_vae import (
 )
 from quantfunc.native import loader as _native_loader
 from quantfunc.native.capi import (
+    QF_AUDIO_VAE_EX_FLAG_INPUT_IS_HOST,
+    QF_AUDIO_VAE_EX_FLAG_OUTPUT_IS_HOST,
     QF_DTYPE_BF16,
     QF_DTYPE_FP16,
     QF_DTYPE_FP32,
@@ -63,6 +71,7 @@ from quantfunc.native.capi import (
     QF_VAE_ENC_FLAG_PIXELS_IS_HOST,
     QF_VAE_ENC_FLAG_RETURN_MOMENTS,
     QF_VAE_ENC_FLAGS_KNOWN_MASK,
+    QF_VAE_FLAG_APPLY_LATENT_DENORM,
     QF_VAE_FLAG_LATENT_IS_HOST,
     QF_VAE_FLAG_OUTPUT_IS_HOST,
     QF_VAE_LAYOUT_BCTHW,
@@ -72,7 +81,9 @@ from quantfunc.native.capi import (
 )
 from quantfunc.native.errors import UnsupportedError
 from quantfunc.native.handle import (
+    MIN_ENGINE_VERSION_FOR_MULTIGPU,
     LazyNativeVaeHandle,
+    NativeAudioVaeHandle,
     NativeVaeHandle,
 )
 from quantfunc.native.installer import has_ready_so
@@ -80,7 +91,9 @@ from quantfunc.native.loader import (
     _bind_optional_vae_encode as bind_optional_vae_encode,
 )
 from quantfunc.native.loader import (
+    describe_engine_version,
     device_supports_native_bf16,
+    has_native_audio_vae_ex_api,
     has_native_vae_api,
     has_native_vae_encode_api,
     load_lib,
@@ -91,10 +104,25 @@ _logger = logging.getLogger(__name__)
 _DEFAULT_LOAD_LIB = load_lib
 
 MIN_ENGINE_VERSION_FAST_VAE: tuple[int, int, int] = (0, 0, 27)
+MIN_ENGINE_VERSION_LTX25_VAE: tuple[int, int, int] = (0, 0, 28)
 _CUDA_STREAM_LEGACY: int = 1
 _MAX_DECODE_BATCH_ITEMS: int = 64
 _DEFAULT_SPATIAL_OVERLAP_LATENT: int = 2
 _DEFAULT_FLUX2_BN_EPS: float = 1e-4
+
+_LTX25_VIDEO_LATENT_CH: int = 128
+_LTX25_VIDEO_PIXEL_CH: int = 3
+_LTX25_VIDEO_SPATIAL_RATIO: int = 32
+_LTX25_VIDEO_TEMPORAL_RATIO: int = 8
+_LTX25_VIDEO_TEMPORAL_KERNEL: int = 3
+_LTX25_AUDIO_LATENT_CH: int = 8
+_LTX25_AUDIO_FREQ_BINS: int = 16
+_LTX25_AUDIO_STEREO_CH: int = 2
+_LTX25_AUDIO_IN_SR: int = 16000
+_LTX25_AUDIO_OUT_SR: int = 48000
+_LTX25_AUDIO_HOP: int = 160
+_LTX25_AUDIO_DOWNSAMPLE: int = 4
+_LTX25_VIDEO_FAMILIES: frozenset[str] = frozenset({"ltx25_video_na", "ltx25_video_conv"})
 
 # Canonical Wan 2.1 / Qwen-Image 16-ch and Wan 2.2 TI2V 48-ch Diffusers AutoencoderKLWan stats.
 _WAN21_LATENTS_MEAN: tuple[float, ...] = (
@@ -179,9 +207,14 @@ _GLOBAL_PROVENANCE_HOOKS: list[Callable[..., Any]] = []
 _PROVENANCE_TLS = threading.local()
 
 
-def assert_engine_supports_fast_vae(lib: Any, *, feature: str = "QuantFuncVAE") -> None:
-    """Fail closed with UnsupportedError when engine version is missing, legacy, or < 0.0.27."""
-    min_str = ".".join(str(x) for x in MIN_ENGINE_VERSION_FAST_VAE)
+def assert_engine_supports_fast_vae(
+    lib: Any,
+    *,
+    feature: str = "QuantFuncVAE",
+    min_version: tuple[int, int, int] = MIN_ENGINE_VERSION_FAST_VAE,
+) -> None:
+    """Fail closed with UnsupportedError when engine version is missing, legacy, or below ``min_version``."""
+    min_str = ".".join(str(x) for x in min_version)
     ver = resolve_effective_engine_version(lib)
     if ver is None:
         raise UnsupportedError(
@@ -192,7 +225,7 @@ def assert_engine_supports_fast_vae(lib: Any, *, feature: str = "QuantFuncVAE") 
         raise UnsupportedError(
             f"{feature} requires QuantFunc PC Engine >= {min_str} (legacy build detected)."
         )
-    if ver < MIN_ENGINE_VERSION_FAST_VAE:
+    if ver < min_version:
         ver_str = ".".join(str(x) for x in ver)
         raise UnsupportedError(
             f"{feature} requires QuantFunc PC Engine >= {min_str} (loaded {ver_str}); "
@@ -546,24 +579,111 @@ def detect_fast_vae_checkpoint(path: str | os.PathLike[str]) -> FastVAECheckpoin
     with fh:
         dom_dtype = _dominant_float_dtype(tensors)
 
-        # 1. Fail-closed rejections before family dispatch.
-        if (
-            "pre_block.attn.zero_k_bias" in tensors
-            or "audio_vae.decoder.conv_in.conv.weight" in tensors
-            or "vocoder.vocoder.resblocks.0.convs1.0.weight" in tensors
+        # 1. Fail-closed rejections & LTX-2.5 Audio / Video VAE detection.
+        has_ltx_aud_dec = (
+            "audio_vae.decoder.conv_in.conv.weight" in tensors
+            or "audio_vae.decoder.conv_in.weight" in tensors
+        )
+        has_ltx_voc = (
+            "vocoder.vocoder.resblocks.0.convs1.0.weight" in tensors
             or "vocoder.resblocks.0.convs1.0.weight" in tensors
-        ):
+        )
+        if "pre_block.attn.zero_k_bias" in tensors or (has_ltx_aud_dec != has_ltx_voc):
             raise UnsupportedError("QuantFuncVAE [VF_REJ_AUD]: Audio VAE checkpoints are not supported")
 
         if any(info["dtype"] in _FP8_ST_DTYPES for info in tensors.values()):
             raise UnsupportedError("QuantFuncVAE [VF_REJ_FP8]: FP8 VAE checkpoints are not supported")
 
-        if (
-            "decoder.conv_in_x_t.weight" in tensors
-            or "decoder.up_blocks.0.res_blocks.0.conv1.conv.weight" in tensors
-            or "decoder.conv_in.conv.weight" in tensors
-        ):
-            raise UnsupportedError("QuantFuncVAE [VF_REJ_LTX]: LTX Video VAE checkpoints are not supported")
+        if has_ltx_aud_dec and has_ltx_voc:
+            quant_aud = _validate_conv_quant_metadata(fh, data_base, tensors, metadata)
+            has_aud_enc = (
+                "audio_vae.encoder.conv_in.conv.weight" in tensors
+                or "audio_vae.encoder.conv_in.weight" in tensors
+            )
+            return FastVAECheckpointInfo(
+                path=ckpt_path,
+                family="ltx25_audio",
+                arch="ltx25_audio",
+                key_style="ltx25_audio",
+                latent_channels=_LTX25_AUDIO_LATENT_CH,
+                in_channels=_LTX25_AUDIO_STEREO_CH,
+                out_channels=_LTX25_AUDIO_STEREO_CH,
+                spatial_compression_ratio=_LTX25_AUDIO_DOWNSAMPLE,
+                temporal_compression_ratio=_LTX25_AUDIO_HOP,
+                latent_dim=2,
+                is_video=False,
+                truncates_unaligned_video_frames=False,
+                pad_channel_value=None,
+                has_encoder=has_aud_enc,
+                has_bn=("audio_vae.per_channel_statistics.mean-of-means" in tensors),
+                has_quant_conv=False,
+                has_post_quant_conv=False,
+                patch_size=1,
+                temporal_kernel=1,
+                quant=quant_aud,
+                checkpoint_dtype=dom_dtype,
+            )
+
+        if "decoder.conv_in_x_t.weight" in tensors:
+            quant_na = _validate_conv_quant_metadata(fh, data_base, tensors, metadata)
+            has_na_enc = "encoder.conv_in.conv.weight" in tensors or "encoder.conv_in.weight" in tensors
+            return FastVAECheckpointInfo(
+                path=ckpt_path,
+                family="ltx25_video_na",
+                arch="ltx25_video_na",
+                key_style="ltx25_na",
+                latent_channels=_LTX25_VIDEO_LATENT_CH,
+                in_channels=_LTX25_VIDEO_PIXEL_CH,
+                out_channels=_LTX25_VIDEO_PIXEL_CH,
+                spatial_compression_ratio=_LTX25_VIDEO_SPATIAL_RATIO,
+                temporal_compression_ratio=_LTX25_VIDEO_TEMPORAL_RATIO,
+                latent_dim=3,
+                is_video=True,
+                truncates_unaligned_video_frames=True,
+                pad_channel_value=None,
+                has_encoder=has_na_enc,
+                has_bn=("per_channel_statistics.mean-of-means" in tensors),
+                has_quant_conv=False,
+                has_post_quant_conv=False,
+                patch_size=1,
+                temporal_kernel=_LTX25_VIDEO_TEMPORAL_KERNEL,
+                quant=quant_na,
+                checkpoint_dtype=dom_dtype,
+            )
+
+        if "decoder.conv_in.conv.weight" in tensors:
+            if "decoder.up_blocks.0.res_blocks.0.conv1.conv.weight" not in tensors:
+                raise UnsupportedError("QuantFuncVAE [VF_REJ_COG]: CogVideoX VAE checkpoints are not supported")
+            cin_ltx_conv = tensors["decoder.conv_in.conv.weight"]
+            if len(cin_ltx_conv["shape"]) != 5:
+                raise UnsupportedError(
+                    f"QuantFuncVAE [VF_REJ_UNSUPPORTED]: LTX Conv3D decoder.conv_in.conv.weight rank {len(cin_ltx_conv['shape'])}"
+                )
+            quant_ltx = _validate_conv_quant_metadata(fh, data_base, tensors, metadata)
+            has_conv_enc = "encoder.conv_in.conv.weight" in tensors or "encoder.conv_in.weight" in tensors
+            return FastVAECheckpointInfo(
+                path=ckpt_path,
+                family="ltx25_video_conv",
+                arch="ltx25_video_conv",
+                key_style="ltx25_conv3d",
+                latent_channels=int(cin_ltx_conv["shape"][1]),
+                in_channels=_LTX25_VIDEO_PIXEL_CH,
+                out_channels=_LTX25_VIDEO_PIXEL_CH,
+                spatial_compression_ratio=_LTX25_VIDEO_SPATIAL_RATIO,
+                temporal_compression_ratio=_LTX25_VIDEO_TEMPORAL_RATIO,
+                latent_dim=3,
+                is_video=True,
+                truncates_unaligned_video_frames=True,
+                pad_channel_value=None,
+                has_encoder=has_conv_enc,
+                has_bn=("per_channel_statistics.mean-of-means" in tensors),
+                has_quant_conv=False,
+                has_post_quant_conv=False,
+                patch_size=1,
+                temporal_kernel=_LTX25_VIDEO_TEMPORAL_KERNEL,
+                quant=quant_ltx,
+                checkpoint_dtype=dom_dtype,
+            )
 
         if (
             "decoder.up_blocks.2.upsamplers.0.upscale_conv.weight" in tensors
@@ -1053,6 +1173,7 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
         self._native_handle: NativeFastVaeHandle | LazyNativeFastVaeHandle | None = native_handle
         self._native_device: torch.device = torch.device(device)
         self._compute_dtype: torch.dtype = compute_dtype
+        self._parallel_rank_pin: int | None = None
         self._qf_is_native_vae: bool = True
         self.backend: str = "native"
         self._provenance_hooks: list[Callable[..., Any]] = []
@@ -1245,6 +1366,8 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
                 f"QuantFuncVAE.ensure() requires a CUDA device, got {self._native_device}; move with `.to('cuda')`."
             )
         if isinstance(nh, LazyNativeFastVaeHandle):
+            if not nh.materialized:
+                sync_native_auth_config(nh.lib, device_id=nh.device_id)
             return nh.ensure()
         nh._require_live("ensure()")
         return nh
@@ -1253,6 +1376,7 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
         nh = self._native_handle
         if nh is None:
             return ColdNeed(None, "native VAE handle closed")
+        sync_native_auth_config(nh.lib, device_id=nh.device_id)
         if isinstance(nh, LazyNativeVaeHandle):
             return nh.estimate_vram()
         return NativeVaeHandle.estimate_vram(
@@ -1311,11 +1435,14 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
                 )
                 if nh is not None:
                     if isinstance(nh, LazyNativeFastVaeHandle):
+                        if nh.materialized and new_dev_id != nh.device_id:
+                            sync_native_auth_config(nh.lib, device_id=new_dev_id)
                         nh.migrate_device(new_dev_id)
                     elif new_dev_id != nh.device_id:
                         old = nh
                         self._native_handle = None
                         old.destroy()
+                        sync_native_auth_config(old.lib, device_id=new_dev_id)
                         self._native_handle = NativeFastVaeHandle.create(
                             old.lib,
                             weights_path=old.weights_path,
@@ -1420,6 +1547,24 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
             f"QuantFuncVAE: unsupported input_range {input_range!r}; expected 'neg1_1', '0_1', 'u8', or 'raw'"
         )
 
+    def set_parallel_rank_pin(self, rank: int | None) -> int | None:
+        """Pin native VAE decode/encode calls to a multi-GPU rank (>= 0), or clear with None/-1."""
+        if rank is None:
+            prev = self._parallel_rank_pin
+            self._parallel_rank_pin = None
+            return prev
+        if isinstance(rank, bool) or not isinstance(rank, int) or rank < -1:
+            raise ValueError(f"parallel_rank_pin must be int >= -1 or None, got {rank!r}")
+        prev = self._parallel_rank_pin
+        self._parallel_rank_pin = None if rank < 0 else int(rank)
+        return prev
+
+    def _build_native_options_bytes(self, *, parallel_rank_pin: int | None = None) -> bytes | None:
+        pin = self._parallel_rank_pin if parallel_rank_pin is None else int(parallel_rank_pin)
+        if pin is None or pin < 0:
+            return None
+        return json.dumps({"parallel_rank_pin": int(pin)}, separators=(",", ":")).encode("utf-8")
+
     # ── Decode / DecodeTiled / DecodeBatch ───────────────────────────────────
 
     def _decode_native(
@@ -1432,6 +1577,8 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
         tile_w: int = 0,
         tile_overlap: int = 0,
         tile_t: int = 0,
+        apply_latent_denorm: bool | None = None,
+        parallel_rank_pin: int | None = None,
     ) -> torch.Tensor:
         nh = self.ensure()
         z_5d, was_4d = self._normalize_latent(z, caller)
@@ -1456,6 +1603,9 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
 
         # CRITICAL (M18): NEVER set QF_VAE_FLAG_APPLY_LATENT_DENORM on universal VAEs!
         flags = 0
+        # Single-sided per_channel_statistics un-normalize applies strictly to ltx25_video_*.
+        if self.family in _LTX25_VIDEO_FAMILIES and (apply_latent_denorm is not False):
+            flags |= QF_VAE_FLAG_APPLY_LATENT_DENORM
         if not z_in.is_cuda:
             flags |= QF_VAE_FLAG_LATENT_IS_HOST
         if out_dev.type != "cuda":
@@ -1478,7 +1628,12 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
         params.tile_overlap = int(tile_overlap)
         params.tile_t = int(tile_t)
         params.producer_stream = _resolve_producer_stream(z_in)
-        params.options_json = None
+        opt_bytes = self._build_native_options_bytes(parallel_rank_pin=parallel_rank_pin)
+        if opt_bytes is not None:
+            params._opts = opt_bytes
+            params.options_json = opt_bytes
+        else:
+            params.options_json = None
 
         queried_dims, queried_bytes = nh.query_output_shape(params)
         out_shape = (
@@ -1501,9 +1656,17 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
         *,
         return_dict: bool = True,
         output_range: str = "neg1_1",
+        apply_latent_denorm: bool | None = None,
+        parallel_rank_pin: int | None = None,
     ) -> DecoderOutput | tuple[torch.Tensor]:
         """Decode latents directly in the VAE's native latent domain (no implicit external rescaling)."""
-        sample = self._decode_native(z, caller="decode()", output_range=output_range)
+        sample = self._decode_native(
+            z,
+            caller="decode()",
+            output_range=output_range,
+            apply_latent_denorm=apply_latent_denorm,
+            parallel_rank_pin=parallel_rank_pin,
+        )
         return DecoderOutput(sample=sample) if return_dict else (sample,)
 
     def decode_tiled(
@@ -1516,6 +1679,8 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
         tile_t: int | None = None,
         return_dict: bool = True,
         output_range: str = "neg1_1",
+        apply_latent_denorm: bool | None = None,
+        parallel_rank_pin: int | None = None,
     ) -> DecoderOutput | tuple[torch.Tensor]:
         """Spatially/temporally tiled native decode with latent-grid tile sizes."""
         for name, val, min_v in (
@@ -1547,6 +1712,8 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
             tile_w=tw,
             tile_overlap=ov,
             tile_t=tt,
+            apply_latent_denorm=apply_latent_denorm,
+            parallel_rank_pin=parallel_rank_pin,
         )
         return DecoderOutput(sample=sample) if return_dict else (sample,)
 
@@ -1610,6 +1777,8 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
         )
 
         flags = 0
+        if self.family in _LTX25_VIDEO_FAMILIES:
+            flags |= QF_VAE_FLAG_APPLY_LATENT_DENORM
         if not ref_is_cuda:
             flags |= QF_VAE_FLAG_LATENT_IS_HOST
         if out_dev.type != "cuda":
@@ -1688,6 +1857,7 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
         tile_h: int = 0,
         tile_w: int = 0,
         tile_overlap: int = 0,
+        parallel_rank_pin: int | None = None,
     ) -> tuple[torch.Tensor, bool]:
         if not self._has_encoder:
             raise RuntimeError(
@@ -1756,7 +1926,10 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
         )
 
         # CRITICAL (M18): NEVER set QF_VAE_ENC_FLAG_APPLY_LATENT_NORM on universal VAEs!
+        # Single-sided latent normalization applies strictly to ltx25_video_*.
         flags = 0
+        if self.family in _LTX25_VIDEO_FAMILIES:
+            flags |= QF_VAE_ENC_FLAG_APPLY_LATENT_NORM
         if not x_in.is_cuda:
             flags |= QF_VAE_ENC_FLAG_PIXELS_IS_HOST
         if out_dev.type != "cuda":
@@ -1778,7 +1951,12 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
         params.tile_w = int(tile_w)
         params.tile_overlap = int(tile_overlap)
         params.producer_stream = _resolve_producer_stream(x_in)
-        params.options_json = None
+        opt_bytes = self._build_native_options_bytes(parallel_rank_pin=parallel_rank_pin)
+        if opt_bytes is not None:
+            params._opts = opt_bytes
+            params.options_json = opt_bytes
+        else:
+            params.options_json = None
 
         queried_dims, queried_bytes = nh.query_encode_output_shape(params)
         if all(d > 0 for d in queried_dims):
@@ -1812,6 +1990,7 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
         return_dict: bool = True,
         input_range: str = "neg1_1",
         return_moments: bool = False,
+        parallel_rank_pin: int | None = None,
     ) -> AutoencoderKLOutput | tuple[DiagonalGaussianDistribution]:
         """Encode pixels ``[B, C, (F,) H, W]`` into a Diffusers-compatible posterior."""
         depth = int(getattr(_PROVENANCE_TLS, "depth", 0)) + 1
@@ -1822,6 +2001,7 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
                 caller="encode()",
                 input_range=input_range,
                 return_moments=return_moments,
+                parallel_rank_pin=parallel_rank_pin,
             )
             posterior = self._wrap_posterior(raw, is_moments)
             if depth == 1:
@@ -1840,6 +2020,7 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
         return_dict: bool = True,
         input_range: str = "neg1_1",
         return_moments: bool = False,
+        parallel_rank_pin: int | None = None,
     ) -> AutoencoderKLOutput | tuple[DiagonalGaussianDistribution]:
         """Spatially tiled native encode with pixel-grid tile dimensions."""
         r_s = self.spatial_compression_ratio
@@ -1864,6 +2045,7 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
                 tile_h=th,
                 tile_w=tw,
                 tile_overlap=ov,
+                parallel_rank_pin=parallel_rank_pin,
             )
             posterior = self._wrap_posterior(raw, is_moments)
             if depth == 1:
@@ -1899,6 +2081,8 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
         subfolder: str | None = None,
         cache_dir: str | os.PathLike[str] | None = None,
         token: str | None = None,
+        parallel: ParallelConfig | Mapping[str, Any] | None = None,
+        devices: Sequence[int] | None = None,
     ) -> QuantFuncVAE:
         """Load a universal Conv-ResNet 2D/3D Fast VAE from a local ``.safetensors`` file, Diffusers dir, or Hub repo."""
         eff_backend = _resolve_vae_backend(backend)
@@ -1910,6 +2094,7 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
             vram_budget_mb=vram_budget_mb,
         )
         eff_budget_mb = _resolve_vram_budget_mb(vram_budget_bytes, vram_budget_mb)
+        eff_par = normalize_parallel_config(parallel, devices=devices)
 
         local_ckpt, dir_cfg = _resolve_local_vae_path_and_config(
             pretrained_model_name_or_path,
@@ -1946,12 +2131,26 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
                 "MiniMax-H3 VAE checkpoints should be loaded via quantfunc.load_vae() "
                 "or QuantFuncMiniMaxH3VideoVAE.from_pretrained()."
             )
+        if info.family == "ltx25_audio":
+            raise ValueError(
+                "LTX-2.5 Audio VAE checkpoints must be loaded via quantfunc.load_vae() "
+                "or QuantFuncAudioVAE.from_pretrained()."
+            )
 
-        target_device = (
-            torch.device("cuda" if torch.cuda.is_available() else "cpu")
-            if device is None
-            else torch.device(device)
-        )
+        if device is None:
+            if eff_par is not None and eff_par.devices and (torch.cuda.is_available() or eff_backend == "native"):
+                target_device = torch.device(f"cuda:{eff_par.primary_device}")
+            else:
+                target_device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        else:
+            target_device = torch.device(device)
+            if (
+                target_device.type == "cuda"
+                and target_device.index is None
+                and eff_par is not None
+                and eff_par.devices
+            ):
+                target_device = torch.device(f"cuda:{eff_par.primary_device}")
         if eff_backend == "python":
             raise UnsupportedError(
                 f"QuantFuncVAE ({info.arch}) does not include a standalone pure-Python Conv-ResNet "
@@ -1965,14 +2164,23 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
         dev_id = (
             int(target_device.index)
             if target_device.index is not None
-            else (int(torch.cuda.current_device()) if torch.cuda.is_available() else 0)
+            else (
+                int(eff_par.primary_device)
+                if (eff_par is not None and eff_par.devices)
+                else (int(torch.cuda.current_device()) if torch.cuda.is_available() else 0)
+            )
         )
         lib = _acquire_native_lib_for_vae(dev_id, require_native=True)
         if lib is None or not has_native_vae_api(lib):
             raise UnsupportedError(
                 "QuantFuncVAE requires QuantFunc PC Engine >= 0.0.27 with native VAE C-API symbols."
             )
-        assert_engine_supports_fast_vae(lib, feature=f"QuantFuncVAE ({info.arch})")
+        min_ver = (
+            MIN_ENGINE_VERSION_LTX25_VAE
+            if info.family in _LTX25_VIDEO_FAMILIES
+            else MIN_ENGINE_VERSION_FAST_VAE
+        )
+        assert_engine_supports_fast_vae(lib, feature=f"QuantFuncVAE ({info.arch})", min_version=min_ver)
         bind_optional_vae_encode(lib)
 
         dt_arg = torch_dtype if torch_dtype is not None else dtype
@@ -2008,6 +2216,17 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
             "pinned_memory": pinned_memory,
             "vram_budget_mb": eff_budget_mb,
         }
+        if eff_par is not None:
+            vae_wire = eff_par.to_wire_dict(role="vae")
+            if vae_wire is not None:
+                eff_ver = resolve_effective_engine_version(lib)
+                if eff_ver is None or eff_ver < MIN_ENGINE_VERSION_FOR_MULTIGPU:
+                    ver_desc = describe_engine_version(lib, eff_ver)
+                    raise UnsupportedError(
+                        f"Multi-GPU VAE requires QuantFunc Engine >= {'.'.join(str(x) for x in MIN_ENGINE_VERSION_FOR_MULTIGPU)}, "
+                        f"found {ver_desc}; run `quantfunc update`."
+                    )
+                create_cfg["parallel"] = vae_wire
 
         if lazy:
             handle: LazyNativeFastVaeHandle = LazyNativeFastVaeHandle(
@@ -2017,6 +2236,7 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
                 config_dict=create_cfg,
             )
         else:
+            sync_native_auth_config(lib, device_id=dev_id)
             real = NativeFastVaeHandle.create(
                 lib,
                 weights_path=ckpt_path,
@@ -2054,6 +2274,231 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
 QuantFuncFastVAE = QuantFuncVAE
 
 
+class QuantFuncAudioVAE(_BaseModelMixin, _BaseConfigMixin):
+    """Native Audio VAE + Vocoder wrapper routing strictly through ``qf_audio_vae_*`` (#43..#63)."""
+
+    config_name: str = "config.json"
+
+    def __init__(
+        self,
+        info: FastVAECheckpointInfo,
+        *,
+        native_handle: NativeAudioVaeHandle,
+        compute_dtype: torch.dtype,
+        device: torch.device,
+    ) -> None:
+        super().__init__()
+        self.info = info
+        self.arch = info.arch
+        self.family = info.family
+        self._handle = native_handle
+        self._native_device = torch.device(device)
+        self._compute_dtype = compute_dtype
+        self._includes_vocoder = True
+        self._qf_is_native_audio_vae = True
+        self.sample_rate = _LTX25_AUDIO_OUT_SR
+        self.input_sample_rate = _LTX25_AUDIO_IN_SR
+        self.output_sample_rate = _LTX25_AUDIO_OUT_SR
+        self.mel_hop_length = _LTX25_AUDIO_HOP
+        self.latent_downsample_factor = _LTX25_AUDIO_DOWNSAMPLE
+        self.latent_channels = int(info.latent_channels)
+        self.latent_freq_bins = _LTX25_AUDIO_FREQ_BINS
+        try:
+            qinfo = native_handle.query_info()
+            if int(qinfo.output_sample_rate) > 0:
+                self.output_sample_rate = int(qinfo.output_sample_rate)
+                self.sample_rate = int(qinfo.output_sample_rate)
+            if int(qinfo.input_sample_rate) > 0:
+                self.input_sample_rate = int(qinfo.input_sample_rate)
+            if int(getattr(qinfo, "mel_hop_length", 0)) > 0:
+                self.mel_hop_length = int(qinfo.mel_hop_length)
+            if int(getattr(qinfo, "latent_downsample_factor", 0)) > 0:
+                self.latent_downsample_factor = int(qinfo.latent_downsample_factor)
+            if int(getattr(qinfo, "latent_channels", 0)) > 0:
+                self.latent_channels = int(qinfo.latent_channels)
+            if int(getattr(qinfo, "latent_freq_bins", 0)) > 0:
+                self.latent_freq_bins = int(qinfo.latent_freq_bins)
+        except Exception:  # noqa: BLE001
+            pass
+        self.register_to_config(
+            arch=self.arch,
+            sample_rate=self.sample_rate,
+            input_sample_rate=self.input_sample_rate,
+            output_sample_rate=self.output_sample_rate,
+            mel_hop_length=self.mel_hop_length,
+            latent_downsample_factor=self.latent_downsample_factor,
+            latent_channels=self.latent_channels,
+            latent_freq_bins=self.latent_freq_bins,
+        )
+
+    @property
+    def device(self) -> torch.device:
+        return self._native_device
+
+    @property
+    def dtype(self) -> torch.dtype:
+        return self._compute_dtype
+
+    @classmethod
+    def from_pretrained(
+        cls,
+        pretrained_model_name_or_path: str | os.PathLike[str],
+        *,
+        dtype: torch.dtype | str | None = None,
+        torch_dtype: torch.dtype | str | None = None,
+        device: torch.device | str | None = None,
+        vram_budget_mb: int = 0,
+        pinned_memory: bool = False,
+        filename: str | None = None,
+        source: str = "auto",
+        revision: str | None = None,
+        subfolder: str | None = None,
+        cache_dir: str | os.PathLike[str] | None = None,
+        token: str | None = None,
+        lib: Any | None = None,
+    ) -> QuantFuncAudioVAE:
+        pinned_memory, _offload, vram_budget_mb = validate_runtime_memory_options(
+            pinned_memory=pinned_memory,
+            offload_mode="auto",
+            vram_budget_mb=vram_budget_mb,
+        )
+        local_ckpt, _ = _resolve_local_vae_path_and_config(
+            pretrained_model_name_or_path,
+            filename=filename,
+            subfolder=subfolder,
+        )
+        ckpt_path = (
+            local_ckpt
+            if local_ckpt is not None
+            else resolve_checkpoint(
+                pretrained_model_name_or_path,
+                filename=filename,
+                source=source,
+                revision=revision,
+                subfolder=subfolder,
+                cache_dir=cache_dir,
+                token=token,
+            )
+        )
+        info = detect_fast_vae_checkpoint(ckpt_path)
+        if info.family != "ltx25_audio":
+            raise UnsupportedError(f"QuantFuncAudioVAE expected LTX-2.5 Audio VAE checkpoint, got {info.family!r}")
+        target_device = (
+            torch.device("cuda" if torch.cuda.is_available() else "cpu")
+            if device is None
+            else torch.device(device)
+        )
+        dev_id = int(target_device.index) if target_device.type == "cuda" and target_device.index is not None else 0
+        eff_lib = lib if lib is not None else _acquire_native_lib_for_vae(dev_id, require_native=True)
+        assert_engine_supports_fast_vae(
+            eff_lib, feature="QuantFuncAudioVAE", min_version=MIN_ENGINE_VERSION_LTX25_VAE
+        )
+        if not has_native_audio_vae_ex_api(eff_lib):
+            raise UnsupportedError(
+                "QuantFuncAudioVAE requires QuantFunc PC Engine >= 0.0.28 with qf_audio_vae_*_ex C-API"
+            )
+        compute_dtype = resolve_fast_vae_compute_dtype(
+            torch_dtype if torch_dtype is not None else dtype,
+            target_device,
+            lib=eff_lib,
+            checkpoint_dtype=info.checkpoint_dtype,
+        )
+        create_cfg = {"vram_budget_mb": int(vram_budget_mb), "pinned_memory": bool(pinned_memory)}
+        sync_native_auth_config(eff_lib, device_id=dev_id)
+        handle = NativeAudioVaeHandle.create(
+            eff_lib, weights_path=ckpt_path, device_id=dev_id, config_json=create_cfg
+        )
+        return cls(info, native_handle=handle, compute_dtype=compute_dtype, device=target_device)
+
+    def decode(self, z: torch.Tensor, *, return_dict: bool = False) -> torch.Tensor | tuple[torch.Tensor]:
+        if not isinstance(z, torch.Tensor) or z.ndim != 4:
+            raise ValueError(f"QuantFuncAudioVAE.decode expected 4D [B,C,T,F] latents, got {getattr(z, 'shape', None)}")
+        z_in = z.contiguous()
+        in_qf_dt = _require_qf_dtype(z_in.dtype, role="latent")
+        is_real_cdll = isinstance(self._handle.lib, ctypes.CDLL)
+        out_dev = (
+            torch.device("cuda", self._handle.device_id)
+            if (z_in.is_cuda or (is_real_cdll and torch.cuda.is_available()))
+            else torch.device("cpu")
+        )
+        flags = 0
+        if not z_in.is_cuda:
+            flags |= QF_AUDIO_VAE_EX_FLAG_INPUT_IS_HOST
+        if out_dev.type != "cuda":
+            flags |= QF_AUDIO_VAE_EX_FLAG_OUTPUT_IS_HOST
+
+        p = self._handle.new_decode_ex_params()
+        p.latent_in = int(z_in.data_ptr())
+        p.latent_in_bytes = int(z_in.numel()) * int(z_in.element_size())
+        p.latent_dims = (ctypes.c_int32 * 4)(*(int(d) for d in z_in.shape))
+        p.latent_dtype = int(in_qf_dt)
+        p.flags = int(flags)
+        p.producer_stream = _resolve_producer_stream(z_in)
+        ch, n_samples, out_bytes = self._handle.query_output_shape(p)
+        out_buf = torch.empty((int(z_in.shape[0]), ch, n_samples), dtype=torch.float32, device=out_dev)
+        if out_bytes > 0 and int(out_buf.numel()) * int(out_buf.element_size()) < out_bytes:
+            raise RuntimeError("QuantFuncAudioVAE: output PCM buffer smaller than queried size")
+        p.pcm_out = int(out_buf.data_ptr())
+        p.pcm_out_capacity = int(out_buf.numel()) * int(out_buf.element_size())
+        self._handle.decode_ex(p)
+        return DecoderOutput(sample=out_buf) if return_dict else (out_buf,)
+
+    def encode(
+        self,
+        waveform: torch.Tensor,
+        *,
+        sample_rate: int | None = None,
+        return_dict: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor]:
+        if not isinstance(waveform, torch.Tensor) or waveform.ndim != 3:
+            raise ValueError("QuantFuncAudioVAE.encode expected 3D [B, C, num_samples] FP32 waveform")
+        w_in = waveform.to(dtype=torch.float32).contiguous()
+        out_dev = w_in.device if w_in.is_cuda else torch.device("cpu")
+        flags = 0
+        if not w_in.is_cuda:
+            flags |= QF_AUDIO_VAE_EX_FLAG_INPUT_IS_HOST
+        if out_dev.type != "cuda":
+            flags |= QF_AUDIO_VAE_EX_FLAG_OUTPUT_IS_HOST
+        in_sr = int(sample_rate) if sample_rate is not None else self.input_sample_rate
+        target_sr = max(1, int(self.input_sample_rate))
+        n_samp = int(w_in.shape[2])
+        resampled_len = (
+            n_samp
+            if in_sr == target_sr or in_sr <= 0
+            else max(1, int(math.floor(float(n_samp) * float(target_sr) / float(in_sr) + 0.5)))
+        )
+        mel_hop = max(1, int(self.mel_hop_length))
+        ds = max(1, int(self.latent_downsample_factor))
+        mel_frames = (resampled_len // mel_hop) + 1
+        t_lat = max(1, (mel_frames + ds - 1) // ds)
+        out_dt = self._compute_dtype
+        out_buf = torch.empty(
+            (int(w_in.shape[0]), self.latent_channels, t_lat, self.latent_freq_bins),
+            dtype=out_dt,
+            device=out_dev,
+        )
+        p = self._handle.new_encode_ex_params()
+        p.pcm_in = int(w_in.data_ptr())
+        p.pcm_in_bytes = int(w_in.numel()) * int(w_in.element_size())
+        p.latent_out = int(out_buf.data_ptr())
+        p.latent_out_capacity = int(out_buf.numel()) * int(out_buf.element_size())
+        p.batch = int(w_in.shape[0])
+        p.in_channels = int(w_in.shape[1])
+        p.num_samples = n_samp
+        p.input_sample_rate = in_sr
+        p.out_dtype = _require_qf_dtype(out_dt, role="latent")
+        p.flags = int(flags)
+        p.producer_stream = _resolve_producer_stream(w_in)
+        self._handle.encode_ex(p)
+        return out_buf if return_dict else (out_buf,)
+
+    def close(self) -> None:
+        self._handle.destroy()
+
+    def destroy(self) -> None:
+        self.close()
+
+
 def load_vae(
     pretrained_model_name_or_path: str | os.PathLike[str],
     *,
@@ -2072,9 +2517,11 @@ def load_vae(
     subfolder: str | None = None,
     cache_dir: str | os.PathLike[str] | None = None,
     token: str | None = None,
+    parallel: ParallelConfig | Mapping[str, Any] | None = None,
+    devices: Sequence[int] | None = None,
     **kwargs: Any,
-) -> QuantFuncVAE | QuantFuncMiniMaxH3VideoVAE:
-    """Universal VAE loader dispatching MiniMax-H3 checkpoints and Conv-ResNet 2D/3D VAEs."""
+) -> QuantFuncVAE | QuantFuncMiniMaxH3VideoVAE | QuantFuncAudioVAE:
+    """Universal VAE loader dispatching MiniMax-H3, LTX-2.5 3-VAE (NA / Conv3D / Audio), and Conv-ResNet 2D/3D VAEs."""
     local_ckpt, dir_cfg = _resolve_local_vae_path_and_config(
         pretrained_model_name_or_path,
         filename=filename,
@@ -2106,6 +2553,18 @@ def load_vae(
             offload_mode=offload_mode,
             pinned_memory=pinned_memory,
             lazy=lazy,
+            parallel=parallel,
+            devices=devices,
+            **kwargs,
+        )
+    if info.family == "ltx25_audio":
+        return QuantFuncAudioVAE.from_pretrained(
+            ckpt_path,
+            dtype=dtype,
+            torch_dtype=torch_dtype,
+            device=device,
+            vram_budget_mb=vram_budget_mb,
+            pinned_memory=pinned_memory,
             **kwargs,
         )
 
@@ -2125,6 +2584,8 @@ def load_vae(
         offload_mode=offload_mode,
         pinned_memory=pinned_memory,
         lazy=lazy,
+        parallel=parallel,
+        devices=devices,
         **fwd_kw,
     )
 
@@ -2136,6 +2597,7 @@ __all__ = [
     "FastVAECheckpointInfo",
     "LazyNativeFastVaeHandle",
     "MIN_ENGINE_VERSION_FAST_VAE",
+    "MIN_ENGINE_VERSION_LTX25_VAE",
     "NativeFastVaeHandle",
     "QF_VAE_COLOR_RGB_NEG1_1",
     "QF_VAE_ENC_FLAGS_KNOWN_MASK",
@@ -2144,6 +2606,7 @@ __all__ = [
     "QF_VAE_ENC_FLAG_PIXELS_IS_HOST",
     "QF_VAE_ENC_FLAG_RETURN_MOMENTS",
     "QFVaeEncodeParams",
+    "QuantFuncAudioVAE",
     "QuantFuncFastVAE",
     "QuantFuncVAE",
     "assert_engine_supports_fast_vae",

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "quantfunc"
-version = "0.1.8"
+version = "0.1.9"
 description = "Official Python SDK for the QuantFunc inference engine"
 readme = "README.md"
 license = {text = "Apache-2.0"}
@@ -98,7 +98,7 @@ where = ["."]
 include = ["quantfunc*"]
 
 [tool.setuptools.package-data]
-quantfunc = ["presets/**/*.json"]
+quantfunc = ["presets/**/*.json", "native/engine_manifest.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

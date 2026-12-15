@@ -62,7 +62,12 @@
     "*flux_2*a8w4*",
     "*flux_2*mixed*",
     "*flux_2*quantfunc*",
-    "*flux_2*nvfp4*"
+    "*flux_2*nvfp4*",
+    "*klein*convrot*",
+    "*klein*a8w4*",
+    "*klein*mixed*",
+    "*klein*quantfunc*",
+    "*klein*nvfp4*"
   ],
   "exclude_file_hints": [
     "*vae*",

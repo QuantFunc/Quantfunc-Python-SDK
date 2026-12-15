@@ -1,0 +1,82 @@
+{
+  "arch": "seedvr2",
+  "display_name": "SeedVR2 (3B / 7B Video & Image Upscaler)",
+  "modality": "video",
+  "vae_scale_factors": [4, 8, 8],
+  "spatial_compression": 8,
+  "temporal_compression": 4,
+  "default_quality_ratio": 1.0,
+  "audio_latent_channels": 0,
+  "audio_mel_bins": 0,
+  "audio_stereo_channels": 0,
+  "default_video_sigma_shift": 1.0,
+  "default_audio_sigma_shift": 1.0,
+  "frame_grid": {
+    "base_frames": 1,
+    "frame_stride": 4,
+    "base_latent_t": 1,
+    "latent_t_stride": 1
+  },
+  "default_fps": 24,
+  "detect_priority": 40,
+  "min_engine_version": "0.0.28",
+  "require_header_check": true,
+  "allowed_geometries": [
+    {
+      "variant": "3b",
+      "dim": 2560,
+      "in_dim": 17,
+      "out_dim": 16,
+      "num_layers": 32,
+      "spatial_compression": 8
+    },
+    {
+      "variant": "7b",
+      "dim": 3072,
+      "in_dim": 17,
+      "out_dim": 16,
+      "num_layers": 36,
+      "spatial_compression": 8
+    }
+  ],
+  "pipeline_classes": ["QuantFuncSeedVR2Pipeline"],
+  "transformer_classes": ["QuantFuncSeedVR2Transformer"],
+  "file_hints": [
+    "*seedvr2*3b*",
+    "*seedvr2*7b*",
+    "*seedvr2*ema*",
+    "*seedvr2*sharp*"
+  ],
+  "exclude_file_hints": ["*vae*", "*lora*"],
+  "tensor_hints": ["vid_in.proj", "txt_in", "vid_out.proj"],
+  "required_tensor_hints": ["vid_in.proj", "txt_in", "vid_out.proj"],
+  "exclude_tensor_hints": ["lq_proj_in.conv1", "tcdecoder"],
+  "sampling_settings": {"shift": 1.0},
+  "vsr_config": {
+    "align_multiple": 16,
+    "spatial_scale": 8,
+    "temporal_scale": 4,
+    "latent_channels": 16,
+    "cond_channels": 17,
+    "vae_arch": "seedvr2_causal3d",
+    "vae_scaling_factor": 0.9152,
+    "default_sigma": 1.0,
+    "default_tile_h": 1024,
+    "default_tile_w": 1024,
+    "default_overlap": 64,
+    "vae_tile_size": 512,
+    "vae_overlap": 64,
+    "low_vram_budget_mb": 4900,
+    "bytes_per_out_px": 128,
+    "default_color_mode": "lab",
+    "default_fidelity_blend": 0.85,
+    "default_luminance_weight": 0.8,
+    "default_wavelet_levels": 5,
+    "min_video_frames": 5,
+    "frame_stride": 4,
+    "base_frames": 1,
+    "max_tile_index": 4096,
+    "max_resolution": 16384,
+    "min_resolution": 64
+  }
+}

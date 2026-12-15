@@ -605,7 +605,7 @@ def test_h3_two_stage_defaults_neural_cas_audio_and_explicit_reject(
     assert list(fl_stages[1].sigmas or ()) == pytest.approx(expected_full[3:])
 
     ref_stages = make_minimax_h3_two_stage_stages(variant="ref2va")
-    assert (ref_stages[0].width, ref_stages[0].height) == (896, 512)
+    assert (ref_stages[0].width, ref_stages[0].height) == (672, 384)
     assert (ref_stages[1].width, ref_stages[1].height) == (1344, 768)
 
     # (2) schedule=None + total_steps=20 gracefully falls back to linear (legacy callers)
@@ -1287,4 +1287,156 @@ def test_h3_v027_4step_sharpness_progressive_and_two_stage_face_refine() -> None
     assert out_refined.audio is audio_sentinel
     assert stitch_seen == [1]
     assert np.allclose(out_refined.frames, 0.45, atol=1e-5)
+
+
+def test_h3_upscaler_v028_3d_native_handle_routing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify MiniMaxH3NeuralLatentUpscaler accepts backend='auto'|'python'|'native' & NativeUpscalerHandle gate."""
+    from quantfunc.native.errors import UnsupportedError
+    from quantfunc.pipelines import h3_upscaler as h3_up_mod
+
+    ckpt, _ = _build_tiny_h3_upscaler_ckpt(tmp_path / "h3_up_v028.safetensors")
+
+    # Reject unknown backend names fail-closed
+    with pytest.raises(ValueError, match="backend"):
+        MiniMaxH3NeuralLatentUpscaler(ckpt, backend="bogus")
+
+    # Requesting explicit backend='native' on CPU device fails closed
+    up_native_cpu = MiniMaxH3NeuralLatentUpscaler(ckpt, backend="native")
+    with pytest.raises(RuntimeError, match="CUDA device"):
+        up_native_cpu(LatentBundle(video_or_image=torch.randn(1, 24, 1, 4, 4)), target_height=128, target_width=128)
+
+    # Requesting explicit backend='native' on CUDA when engine lacks #64..#71 fails closed
+    from conftest import FakeQFLib
+
+    old_lib = FakeQFLib(engine_version=(0, 0, 27))
+    up_native_old = MiniMaxH3NeuralLatentUpscaler(ckpt, backend="native", device="cuda:0", _lib=old_lib)
+    with pytest.raises(UnsupportedError, match="qf_upscaler_"):
+        up_native_old(LatentBundle(video_or_image=torch.randn(1, 24, 1, 4, 4)), target_height=128, target_width=128)
+
+    # Requesting backend='native' on CUDA with missing engine fails closed
+    monkeypatch.setattr("quantfunc.native.installer.has_ready_so", lambda **_kw: False)
+    up_native_missing = MiniMaxH3NeuralLatentUpscaler(ckpt, backend="native", device="cuda:0")
+    with pytest.raises(RuntimeError, match="not installed"):
+        up_native_missing(LatentBundle(video_or_image=torch.randn(1, 24, 1, 4, 4)), target_height=128, target_width=128)
+
+    # Requesting explicit backend='native' on CUDA with 0.0.28 #64..#71 succeeds cleanly (config_json + QFUpscalerRunParams)
+    import ctypes
+    import json
+
+    from quantfunc.native import capi
+    from quantfunc.pipelines.h3_upscaler import H3_LATENTS_MEAN, H3_LATENTS_STD
+
+    seen_native: dict[str, Any] = {"destroyed": 0}
+
+    class _FakeNativeUpscalerLib:
+        _qf_engine_version = (0, 0, 28)
+
+        def qf_version(self) -> bytes:
+            return b"0.0.28"
+
+        def qf_last_error(self) -> bytes:
+            return b""
+
+        def qf_default_upscaler_create_params(self) -> capi.QFUpscalerCreateParams:
+            return capi.QFUpscalerCreateParams(struct_size=ctypes.sizeof(capi.QFUpscalerCreateParams))
+
+        def qf_upscaler_create(self, p_ptr: Any, out_ptr: Any) -> int:
+            p = p_ptr._obj
+            seen_native["weights_path"] = bytes(p.weights_path).decode("utf-8")
+            seen_native["device_id"] = int(p.device_id)
+            seen_native["config_json"] = bytes(p.config_json).decode("utf-8") if p.config_json else None
+            out_ptr._obj.value = 0x4444
+            return capi.QF_OK
+
+        def qf_default_upscaler_run_params(self) -> capi.QFUpscalerRunParams:
+            return capi.QFUpscalerRunParams(struct_size=ctypes.sizeof(capi.QFUpscalerRunParams))
+
+        def qf_upscaler_run(self, up: Any, rp_ptr: Any) -> int:
+            assert int(up.value if hasattr(up, "value") else up) == 0x4444
+            rp = rp_ptr._obj
+            seen_native["run_params"] = rp
+            dims = [int(rp.in_dims[i]) for i in range(5)]
+            assert dims == [1, 24, 1, 4, 4]
+            assert (int(rp.target_latent_t), int(rp.target_latent_h), int(rp.target_latent_w)) == (1, 8, 8)
+            n_out = dims[0] * dims[1] * int(rp.target_latent_t) * int(rp.target_latent_h) * int(rp.target_latent_w)
+            out_arr = (ctypes.c_float * n_out).from_address(int(rp.latent_out))
+            for i in range(n_out):
+                out_arr[i] = 0.5
+            return capi.QF_OK
+
+        def qf_upscaler_destroy(self, up: Any) -> int:
+            assert int(up.value if hasattr(up, "value") else up) == 0x4444
+            seen_native["destroyed"] += 1
+            return capi.QF_OK
+
+        def qf_upscaler_estimate_vram(self, _p_ptr: Any, out_est: Any) -> int:
+            _ = out_est
+            return capi.QF_OK
+
+        def qf_upscaler_unload_vram(self, _up: Any, _tgt: int, out_freed: Any) -> int:
+            if out_freed is not None:
+                out_freed._obj.value = 0
+            return capi.QF_OK
+
+        def qf_upscaler_resident_vram_bytes(self, _up: Any, out_bytes: Any) -> int:
+            if out_bytes is not None:
+                out_bytes._obj.value = 0
+            return capi.QF_OK
+
+    orig_tensor_to = torch.Tensor.to
+    orig_torch_empty = torch.empty
+
+    def _cpu_alias_to(self: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
+        new_args = [torch.device("cpu") if isinstance(a, torch.device) and a.type == "cuda" else a for a in args]
+        new_kw = {
+            k: (torch.device("cpu") if k == "device" and isinstance(v, torch.device) and v.type == "cuda" else v)
+            for k, v in kwargs.items()
+        }
+        return orig_tensor_to(self, *new_args, **new_kw)
+
+    def _cpu_alias_empty(*args: Any, **kwargs: Any) -> torch.Tensor:
+        if isinstance(kwargs.get("device"), torch.device) and kwargs["device"].type == "cuda":
+            kwargs = dict(kwargs)
+            kwargs["device"] = torch.device("cpu")
+        return orig_torch_empty(*args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(torch.cuda, "is_available", lambda: False)
+        mp.setattr(torch.Tensor, "to", _cpu_alias_to)
+        mp.setattr(torch, "empty", _cpu_alias_empty)
+        up_native = MiniMaxH3NeuralLatentUpscaler(ckpt, backend="native", device="cuda:0", _lib=_FakeNativeUpscalerLib())
+        out_native = up_native(
+            LatentBundle(video_or_image=torch.randn(1, 24, 1, 4, 4)),
+            target_height=128,
+            target_width=128,
+        )
+    assert seen_native["run_params"].producer_stream == 0
+
+    from types import SimpleNamespace
+
+    with monkeypatch.context() as mp:
+        mp.setattr(torch.cuda, "is_available", lambda: True)
+        mp.setattr(torch.cuda, "current_stream", lambda _d=None: SimpleNamespace(cuda_stream=0))
+        mp.setattr(torch.Tensor, "to", _cpu_alias_to)
+        mp.setattr(torch, "empty", _cpu_alias_empty)
+        up_native_s1 = MiniMaxH3NeuralLatentUpscaler(ckpt, backend="native", device="cuda:0", _lib=_FakeNativeUpscalerLib())
+        _ = up_native_s1(
+            LatentBundle(video_or_image=torch.randn(1, 24, 1, 4, 4)),
+            target_height=128,
+            target_width=128,
+        )
+    assert seen_native["run_params"].producer_stream == 1
+    assert up_native._last_arch == "native"
+    assert seen_native["device_id"] == 0 and seen_native["destroyed"] == 2
+    assert json.loads(seen_native["config_json"]) == {"offload_mode": "auto", "vram_budget_mb": 0}
+    assert isinstance(seen_native["run_params"], capi.QFUpscalerRunParams)
+    expected_ch = (0.5 * torch.tensor(H3_LATENTS_STD) + torch.tensor(H3_LATENTS_MEAN)).view(1, 24, 1, 1, 1)
+    assert tuple(out_native.video_or_image.shape) == (1, 24, 1, 8, 8)
+    assert torch.allclose(out_native.video_or_image, expected_ch.expand_as(out_native.video_or_image), atol=1e-5)
+
+    # Default backend='auto' smoothly falls back to pure-PyTorch FP32 execution when native is absent
+    up_auto = MiniMaxH3NeuralLatentUpscaler(ckpt, backend="auto")
+    out_b = up_auto(LatentBundle(video_or_image=torch.randn(1, 24, 1, 4, 4)), target_height=128, target_width=128)
+    assert tuple(out_b.video_or_image.shape) == (1, 24, 1, 8, 8)
+    assert h3_up_mod.DEFAULT_H3_3D_UPSCALER_SUBFOLDER == "minimax_h3_latent_upscaler_3d_conv_v1"
 

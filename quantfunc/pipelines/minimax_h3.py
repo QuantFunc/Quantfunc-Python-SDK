@@ -6,6 +6,7 @@ import contextlib
 import dataclasses
 import math
 import os
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -251,7 +252,12 @@ def _encode_h3_pixels_01_to_vae_input(vae: Any, px_01: torch.Tensor) -> torch.Te
     return px_01.float() * 2.0 - 1.0
 
 
-def _decode_h3_latent_to_01(vae: Any, latents: torch.Tensor) -> torch.Tensor:
+def _decode_h3_latent_to_01(
+    vae: Any,
+    latents: torch.Tensor,
+    *,
+    parallel_rank_pin: int | None = None,
+) -> torch.Tensor:
     """Decode normalized MiniMax-H3 latents into FP32 ``[0, 1]`` RGB pixels honoring ``pixel_norm_type``."""
     use_imagenet = _uses_imagenet_pixel_norm(vae)
     is_native_vae = getattr(vae, "_native_handle", None) is not None
@@ -266,8 +272,11 @@ def _decode_h3_latent_to_01(vae: Any, latents: torch.Tensor) -> torch.Tensor:
             z = z.to(dtype=vae_dtype)
 
     with torch.no_grad():
-        if use_imagenet and callable(getattr(vae, "decode_normalized_latents_to_pixels", None)):
-            return vae.decode_normalized_latents_to_pixels(z, clamp=True).detach().float()
+        dn_fn = getattr(vae, "decode_normalized_latents_to_pixels", None)
+        if use_imagenet and callable(dn_fn):
+            if parallel_rank_pin is not None and _callable_accepts_named_kwarg(dn_fn, "parallel_rank_pin"):
+                return dn_fn(z, clamp=True, parallel_rank_pin=parallel_rank_pin).detach().float()
+            return dn_fn(z, clamp=True).detach().float()
 
         denorm_lat_fn = getattr(vae, "denormalize_latents", None)
         if callable(denorm_lat_fn):
@@ -309,6 +318,9 @@ def _decode_h3_latent_to_01(vae: Any, latents: torch.Tensor) -> torch.Tensor:
         return (vid.detach().float() * 0.5 + 0.5).clamp(0.0, 1.0)
 
 
+_PY_VAE_LOCK = threading.Lock()
+
+
 def build_minimax_h3_refine_backend(
     pipe: Any,
     *,
@@ -327,16 +339,52 @@ def build_minimax_h3_refine_backend(
     - Honors ``vae.pixel_norm_type`` (ImageNet normalization vs ``[-1, 1]``).
     - Forces dense attention/cache isolation and ``data_direction=False`` during crop sampling.
     - Synthesizes a compliant ``[B, N_aud, audio_ch]`` silent placeholder audio latent and discards it after sampling.
-    - Supports per-track 5D ``anchor_crop`` injection via ``av_conditions`` (mirroring across CFG branches) and isolates stale full-frame keyframes.
+    - Guards FL2VA backbones against Face-Ref bleed, strips orphan Picture prefixes on CFG negative branches,
+      and exposes thread-local ``with_rank_pin(rank)`` views for zero-copy Layer A multi-GPU scaling.
     """
     vae = getattr(pipe, "vae", None)
     xfm = getattr(pipe, "transformer", None)
     if vae is None or xfm is None:
         raise ValueError("MiniMax-H3 refine backend requires pipe.vae and pipe.transformer.")
 
+    image_refs = _extract_h3_image_refs(minimax_refs, av_conditions)
+    explicit_av_keyframes = (
+        isinstance(av_conditions, Mapping) and bool(av_conditions.get("keyframes"))
+    ) or (
+        isinstance(av_conditions, Sequence)
+        and not isinstance(av_conditions, str | bytes)
+        and any(isinstance(b, Mapping) and bool(b.get("keyframes")) for b in av_conditions)
+    )
+    xfm_base = os.path.basename(
+        str(
+            getattr(xfm, "weights_path", "")
+            or getattr(xfm, "_weights_path", "")
+            or getattr(xfm, "name_or_path", "")
+            or ""
+        )
+    ).lower()
+    has_ref_tok = any(tok in xfm_base for tok in ("ref2va", "ref2av", "transformer_ref", "ref2v_"))
+    has_fl_tok = any(tok in xfm_base for tok in ("fl2va", "fl2av", "fl2v_"))
+    has_fl2va_backbone = (
+        bool(extra.get("fl2va"))
+        or (str(getattr(pipe, "_qf_variant", "") or "").lower() == "fl2va")
+        or (has_fl_tok and not has_ref_tok)
+        or (explicit_av_keyframes and not image_refs)
+    )
+
+    eff_prompt = prompt
+    if (
+        isinstance(eff_prompt, str)
+        and eff_prompt.strip()
+        and not has_fl2va_backbone
+        and "<Picture" not in eff_prompt
+    ):
+        eff_prompt = f"<Picture 1> {eff_prompt}"
+    neg_has_picture = isinstance(negative_prompt, str) and ("<Picture" in negative_prompt)
+
     resolved_ctx = resolve_refine_prompt_context(
         pipe,
-        prompt=prompt,
+        prompt=eff_prompt,
         negative_prompt=negative_prompt,
         prompt_embeds=prompt_embeds,
         negative_prompt_embeds=negative_prompt_embeds,
@@ -345,7 +393,11 @@ def build_minimax_h3_refine_backend(
     )
     eff_prompt_embeds = resolved_ctx["prompt_embeds"]
     eff_neg_embeds = resolved_ctx["negative_prompt_embeds"]
-    image_refs = _extract_h3_image_refs(minimax_refs, av_conditions)
+
+    par_cfg = getattr(xfm, "parallel_config", None)
+    par_devices = tuple(int(d) for d in par_cfg.devices) if (par_cfg is not None and par_cfg.devices) else (int(getattr(xfm, "_device_id", 0)),)
+    par_strategy = str(par_cfg.strategy) if par_cfg is not None else "auto"
+    can_pin_rank = callable(getattr(xfm, "create_rank_pinned_view", None)) and par_strategy != "stage_split"
 
     def _align_canvas(canvas_size: int, num_frames: int) -> tuple[int, int, int]:
         hw = align_canvas_up(canvas_size, 32)
@@ -353,209 +405,250 @@ def build_minimax_h3_refine_backend(
         pad_n = 5 if n <= 5 else 5 + ((n - 5 + 16) // 17) * 17
         return hw, hw, pad_n
 
-    def _encode_crops(crops_nhwc_f32: Any) -> torch.Tensor:
-        import numpy as np  # noqa: PLC0415
+    def _make_backend_for_xfm(cur_xfm: Any, *, rank_pin: int | None) -> CallbackRefineBackend:
+        is_native_vae = getattr(vae, "_native_handle", None) is not None
 
-        arr = np.ascontiguousarray(crops_nhwc_f32, dtype=np.float32)
-        if not arr.flags.writeable:
-            arr = arr.copy()
-        vid_01 = torch.from_numpy(arr).permute(3, 0, 1, 2).unsqueeze(0)
-        vid = _encode_h3_pixels_01_to_vae_input(vae, vid_01)
-        vae_dev, vae_dtype = infer_module_device_dtype(vae)
-        if vae_dev is not None:
-            vid = vid.to(device=vae_dev)
-        if vae_dtype is not None:
-            vid = vid.to(dtype=vae_dtype)
-        with torch.no_grad():
-            enc = vae.encode(vid)
-            if hasattr(enc, "latent_dist"):
-                lat = enc.latent_dist.mode() if callable(getattr(enc.latent_dist, "mode", None)) else enc.latent_dist.sample()
-            elif hasattr(enc, "latents"):
-                lat = enc.latents
-            elif isinstance(enc, tuple):
-                lat = enc[0]
-            else:
-                lat = enc
-            norm_lat_fn = getattr(vae, "normalize_latents", None)
-            if callable(norm_lat_fn):
-                lat = norm_lat_fn(lat)
-            else:
-                cfg_obj = getattr(vae, "config", None)
-                mean_raw = getattr(vae, "latents_mean", None)
-                if mean_raw is None and cfg_obj is not None:
-                    mean_raw = getattr(cfg_obj, "latents_mean", None)
-                std_raw = getattr(vae, "latents_std", None)
-                if std_raw is None and cfg_obj is not None:
-                    std_raw = getattr(cfg_obj, "latents_std", None)
-                if mean_raw is not None and std_raw is not None and lat.ndim == 5:
-                    ch = int(lat.shape[1])
-                    mean = _coerce_channel_stat_vector(mean_raw, ch, "latents_mean", require_positive=False).view(1, ch, 1, 1, 1).to(device=lat.device, dtype=lat.dtype)
-                    std = _coerce_channel_stat_vector(std_raw, ch, "latents_std", require_positive=True).view(1, ch, 1, 1, 1).to(device=lat.device, dtype=lat.dtype)
-                    lat = (lat - mean) / std
-            return lat
+        def _encode_crops(crops_nhwc_f32: Any) -> torch.Tensor:
+            import numpy as np  # noqa: PLC0415
 
-    _anchor_lat_cache: list[tuple[Any, Any, torch.Tensor]] = []
+            arr = np.ascontiguousarray(crops_nhwc_f32, dtype=np.float32)
+            if not arr.flags.writeable:
+                arr = arr.copy()
+            vid_01 = torch.from_numpy(arr).permute(3, 0, 1, 2).unsqueeze(0)
+            vid = _encode_h3_pixels_01_to_vae_input(vae, vid_01)
 
-    def _sample_crops(
-        latent: torch.Tensor,
-        *,
-        steps: int,
-        denoise: float,
-        seed: int,
-        cfg: float,
-        anchor_crop: Any = None,
-        latent_frame_offset: int = 0,
-    ) -> torch.Tensor:
-        dev = resolve_pipeline_execution_device(xfm, latents=latent, prompt_embeds=eff_prompt_embeds)
-        act_dtype = xfm.dtype if getattr(xfm, "dtype", None) in (torch.float16, torch.bfloat16, torch.float32) else latent.dtype
-        lat = latent.to(device=dev, dtype=act_dtype)
-        pos_ctx = eff_prompt_embeds.to(device=dev, dtype=act_dtype) if torch.is_tensor(eff_prompt_embeds) else None
-        neg_ctx = eff_neg_embeds.to(device=dev, dtype=act_dtype) if torch.is_tensor(eff_neg_embeds) else None
-        do_cfg = float(cfg) > 1.0 and neg_ctx is not None
+            def _do_encode() -> torch.Tensor:
+                vae_dev, vae_dtype = infer_module_device_dtype(vae)
+                nonlocal vid
+                if vae_dev is not None:
+                    vid = vid.to(device=vae_dev)
+                if vae_dtype is not None:
+                    vid = vid.to(dtype=vae_dtype)
+                with torch.no_grad():
+                    enc = vae.encode(vid)
+                    if hasattr(enc, "latent_dist"):
+                        lat = enc.latent_dist.mode() if callable(getattr(enc.latent_dist, "mode", None)) else enc.latent_dist.sample()
+                    elif hasattr(enc, "latents"):
+                        lat = enc.latents
+                    elif isinstance(enc, tuple):
+                        lat = enc[0]
+                    else:
+                        lat = enc
+                    norm_lat_fn = getattr(vae, "normalize_latents", None)
+                    if callable(norm_lat_fn):
+                        lat = norm_lat_fn(lat)
+                    else:
+                        cfg_obj = getattr(vae, "config", None)
+                        mean_raw = getattr(vae, "latents_mean", None)
+                        if mean_raw is None and cfg_obj is not None:
+                            mean_raw = getattr(cfg_obj, "latents_mean", None)
+                        std_raw = getattr(vae, "latents_std", None)
+                        if std_raw is None and cfg_obj is not None:
+                            std_raw = getattr(cfg_obj, "latents_std", None)
+                        if mean_raw is not None and std_raw is not None and lat.ndim == 5:
+                            ch = int(lat.shape[1])
+                            mean = _coerce_channel_stat_vector(mean_raw, ch, "latents_mean", require_positive=False).view(1, ch, 1, 1, 1).to(device=lat.device, dtype=lat.dtype)
+                            std = _coerce_channel_stat_vector(std_raw, ch, "latents_std", require_positive=True).view(1, ch, 1, 1, 1).to(device=lat.device, dtype=lat.dtype)
+                            lat = (lat - mean) / std
+                    return lat
 
-        if anchor_crop is not None:
-            if (
-                _anchor_lat_cache
-                and _anchor_lat_cache[0][0] is anchor_crop
-                and not getattr(getattr(anchor_crop, "flags", None), "writeable", True)
-            ):
-                a_lat = _anchor_lat_cache[0][2].to(device=dev, dtype=act_dtype)
-            else:
-                import numpy as np  # noqa: PLC0415
+            if rank_pin is not None and not is_native_vae:
+                with _PY_VAE_LOCK:
+                    return _do_encode()
+            return _do_encode()
 
-                a_arr = np.ascontiguousarray(anchor_crop, dtype=np.float32)
-                if a_arr.ndim == 3:
-                    a_arr = a_arr[None, ...]
-                a_key = np.ascontiguousarray(a_arr[:1], dtype=np.float32)
+        _anchor_lat_cache: list[tuple[Any, Any, torch.Tensor]] = []
+
+        def _sample_crops(
+            latent: torch.Tensor,
+            *,
+            steps: int,
+            denoise: float,
+            seed: int,
+            cfg: float,
+            anchor_crop: Any = None,
+            latent_frame_offset: int = 0,
+            refine_mode: str = "auto",
+            sample_sigmas: Sequence[float] | None = None,
+            repaint_mask: Any = None,
+        ) -> torch.Tensor:
+            dev = resolve_pipeline_execution_device(cur_xfm, latents=latent, prompt_embeds=eff_prompt_embeds)
+            act_dtype = cur_xfm.dtype if getattr(cur_xfm, "dtype", None) in (torch.float16, torch.bfloat16, torch.float32) else latent.dtype
+            lat = latent.to(device=dev, dtype=act_dtype)
+            pos_ctx = eff_prompt_embeds.to(device=dev, dtype=act_dtype) if torch.is_tensor(eff_prompt_embeds) else None
+            neg_ctx = eff_neg_embeds.to(device=dev, dtype=act_dtype) if torch.is_tensor(eff_neg_embeds) else None
+            do_cfg = float(cfg) > 1.0 and neg_ctx is not None
+
+            anchor_active = False
+            if has_fl2va_backbone:
+                _anchor_lat_cache.clear()
+                eff_refs: list[dict[str, Any]] = []
+            elif anchor_crop is not None:
                 if (
                     _anchor_lat_cache
-                    and _anchor_lat_cache[0][1].shape == a_key.shape
-                    and bool(np.array_equal(_anchor_lat_cache[0][1], a_key))
+                    and _anchor_lat_cache[0][0] is anchor_crop
+                    and not getattr(getattr(anchor_crop, "flags", None), "writeable", True)
                 ):
                     a_lat = _anchor_lat_cache[0][2].to(device=dev, dtype=act_dtype)
                 else:
-                    a_lat = _encode_crops(a_key).to(device=dev, dtype=act_dtype)
-                    if a_lat.ndim == 4:
-                        a_lat = a_lat.unsqueeze(2)
-                    elif a_lat.ndim == 5 and int(a_lat.shape[2]) > 1:
-                        a_lat = a_lat[:, :, :1]
-                    _anchor_lat_cache[:] = [(anchor_crop, a_key.copy(), a_lat.detach())]
-            eff_refs: list[dict[str, Any]] = [{"kind": "image", "latent": a_lat}]
-        else:
-            _anchor_lat_cache.clear()
-            eff_refs = list(image_refs)
+                    import numpy as np  # noqa: PLC0415
 
-        # Compliant [B, N_aud, audio_ch] silent placeholder audio latent (channel last, divisible by stereo).
-        audio_ch, stereo = _resolve_h3_audio_spec(xfm)
-        placeholder_audio: torch.Tensor | None = None
-        if audio_ch > 0:
-            lat_t = int(lat.shape[2]) if lat.ndim == 5 else 1
-            n_aud = max(1, lat_t) * stereo
-            placeholder_audio = torch.zeros((int(lat.shape[0]), n_aud, audio_ch), device=dev, dtype=act_dtype)
+                    a_arr = np.ascontiguousarray(anchor_crop, dtype=np.float32)
+                    if a_arr.ndim == 3:
+                        a_arr = a_arr[None, ...]
+                    a_key = np.ascontiguousarray(a_arr[:1], dtype=np.float32)
+                    if (
+                        _anchor_lat_cache
+                        and _anchor_lat_cache[0][1].shape == a_key.shape
+                        and bool(np.array_equal(_anchor_lat_cache[0][1], a_key))
+                    ):
+                        a_lat = _anchor_lat_cache[0][2].to(device=dev, dtype=act_dtype)
+                    else:
+                        a_lat = _encode_crops(a_key).to(device=dev, dtype=act_dtype)
+                        if a_lat.ndim == 4:
+                            a_lat = a_lat.unsqueeze(2)
+                        elif a_lat.ndim == 5 and int(a_lat.shape[2]) > 1:
+                            a_lat = a_lat[:, :, :1]
+                        _anchor_lat_cache[:] = [(anchor_crop, a_key.copy(), a_lat.detach())]
+                eff_refs = [{"kind": "image", "latent": a_lat}]
+                anchor_active = True
+            else:
+                _anchor_lat_cache.clear()
+                eff_refs = list(image_refs)
 
-        accepts_data_dir = _callable_accepts_kwarg(xfm, "data_direction")
-        accepts_av_cond = _callable_accepts_kwarg(xfm, "av_conditions")
-        accepts_legacy_refs = (not accepts_av_cond) and _callable_accepts_named_kwarg(xfm, "minimax_refs")
+            # Compliant [B, N_aud, audio_ch] silent placeholder audio latent (channel last, divisible by stereo).
+            audio_ch, stereo = _resolve_h3_audio_spec(cur_xfm)
+            placeholder_audio: torch.Tensor | None = None
+            if audio_ch > 0:
+                lat_t = int(lat.shape[2]) if lat.ndim == 5 else 1
+                n_aud = max(1, lat_t) * stereo
+                placeholder_audio = torch.zeros((int(lat.shape[0]), n_aud, audio_ch), device=dev, dtype=act_dtype)
 
-        def _invoke(x_cur: torch.Tensor, sigma: float, ctx: torch.Tensor | None, is_neg: bool) -> torch.Tensor:
-            kw: dict[str, Any] = {
-                "timestep": torch.tensor([sigma], device=dev, dtype=torch.float32),
-                "return_dict": True,
-            }
-            if accepts_data_dir:
-                kw["data_direction"] = False
-            if ctx is not None:
-                kw["encoder_hidden_states"] = ctx
-            if placeholder_audio is not None:
-                kw["audio_hidden_states"] = placeholder_audio
-            if eff_refs and (not is_neg or do_cfg):
-                if accepts_av_cond:
-                    kw["av_conditions"] = {"refs": eff_refs}
-                elif accepts_legacy_refs:
-                    kw["minimax_refs"] = eff_refs
-            try:
-                out = xfm(x_cur, **kw)
-            except TypeError:
-                kw.pop("av_conditions", None)
-                kw.pop("minimax_refs", None)
+            accepts_data_dir = _callable_accepts_kwarg(cur_xfm, "data_direction")
+            accepts_av_cond = _callable_accepts_kwarg(cur_xfm, "av_conditions")
+            accepts_legacy_refs = (not accepts_av_cond) and _callable_accepts_named_kwarg(cur_xfm, "minimax_refs")
+
+            def _invoke(x_cur: torch.Tensor, sigma: float, ctx: torch.Tensor | None, is_neg: bool) -> torch.Tensor:
+                kw: dict[str, Any] = {
+                    "timestep": torch.tensor([sigma], device=dev, dtype=torch.float32),
+                    "return_dict": True,
+                }
+                if accepts_data_dir:
+                    kw["data_direction"] = False
+                if ctx is not None:
+                    kw["encoder_hidden_states"] = ctx
+                if placeholder_audio is not None:
+                    kw["audio_hidden_states"] = placeholder_audio
+                send_refs = bool(eff_refs) and (
+                    not is_neg
+                    or (do_cfg and (not anchor_active or neg_has_picture or negative_prompt_embeds is not None))
+                )
+                if send_refs:
+                    if accepts_av_cond:
+                        kw["av_conditions"] = {"refs": eff_refs}
+                    elif accepts_legacy_refs:
+                        kw["minimax_refs"] = eff_refs
                 try:
-                    out = xfm(x_cur, **kw)
+                    out = cur_xfm(x_cur, **kw)
                 except TypeError:
-                    kw.pop("audio_hidden_states", None)
-                    kw.pop("data_direction", None)
-                    out = xfm(x_cur, **kw)
-            if hasattr(out, "sample"):
-                return out.sample
-            if isinstance(out, tuple):
-                return out[0]
-            return out
+                    kw.pop("av_conditions", None)
+                    kw.pop("minimax_refs", None)
+                    try:
+                        out = cur_xfm(x_cur, **kw)
+                    except TypeError:
+                        kw.pop("audio_hidden_states", None)
+                        kw.pop("data_direction", None)
+                        out = cur_xfm(x_cur, **kw)
+                if hasattr(out, "sample"):
+                    return out.sample
+                if isinstance(out, tuple):
+                    return out[0]
+                return out
 
-        def _predict(x_cur: torch.Tensor, sigma: float, _idx: int, _total: int) -> torch.Tensor:
-            if do_cfg:
-                pos_v = _invoke(x_cur, sigma, pos_ctx, False)
-                neg_v = _invoke(x_cur, sigma, neg_ctx, True)
-                return neg_v + float(cfg) * (pos_v - neg_v)
-            return _invoke(x_cur, sigma, pos_ctx, False)
+            def _predict(x_cur: torch.Tensor, sigma: float, _idx: int, _total: int) -> torch.Tensor:
+                if do_cfg:
+                    pos_v = _invoke(x_cur, sigma, pos_ctx, False)
+                    neg_v = _invoke(x_cur, sigma, neg_ctx, True)
+                    return neg_v + float(cfg) * (pos_v - neg_v)
+                return _invoke(x_cur, sigma, pos_ctx, False)
 
-        # Always clear pre-bound full-frame keyframes/refs before per-track sampling and restore in finally.
-        saved_bound_av: tuple[Any, Any, list[bool], bool, float] | None = None
-        if (
-            getattr(xfm, "_av_conditions", None) is not None
-            and callable(getattr(xfm, "clear_av_conditions", None))
-        ):
-            saved_bound_av = (
-                getattr(xfm, "_av_conditions", None),
-                getattr(xfm, "_av_cond_branches", None),
-                list(getattr(xfm, "_av_branch_has_audio", ())),
-                bool(getattr(xfm, "_av_seen_audio_split", False)),
-                float(getattr(xfm, "_audio_cond_noise_aug", 1.0)),
-            )
-            xfm.clear_av_conditions()
+            saved_bound_av: tuple[Any, Any, list[bool], bool, float] | None = None
+            if (
+                getattr(cur_xfm, "_av_conditions", None) is not None
+                and callable(getattr(cur_xfm, "clear_av_conditions", None))
+            ):
+                saved_bound_av = (
+                    getattr(cur_xfm, "_av_conditions", None),
+                    getattr(cur_xfm, "_av_cond_branches", None),
+                    list(getattr(cur_xfm, "_av_branch_has_audio", ())),
+                    bool(getattr(cur_xfm, "_av_seen_audio_split", False)),
+                    float(getattr(cur_xfm, "_audio_cond_noise_aug", 1.0)),
+                )
+                cur_xfm.clear_av_conditions()
 
-        try:
-            return run_dense_euler_crop_loop(
-                lat,
-                predict_velocity=_predict,
-                steps=steps,
-                denoise=denoise,
-                seed=seed,
-                shift=shift,
-                transformers=(xfm,),
-                latent_frame_offset=int(latent_frame_offset),
-            )
-        finally:
-            if saved_bound_av is not None:
-                xfm._av_conditions = saved_bound_av[0]
-                xfm._av_cond_branches = saved_bound_av[1]
-                xfm._av_branch_has_audio = saved_bound_av[2]
-                xfm._av_seen_audio_split = saved_bound_av[3]
-                xfm._audio_cond_noise_aug = saved_bound_av[4]
-                if hasattr(xfm, "_av_cond_version"):
-                    xfm._av_cond_version += 1
-                cache = getattr(xfm, "_av_cond_device_cache", None)
-                if isinstance(cache, dict):
-                    cache.clear()
+            try:
+                return run_dense_euler_crop_loop(
+                    lat,
+                    predict_velocity=_predict,
+                    steps=steps,
+                    denoise=denoise,
+                    seed=seed,
+                    sigmas=sample_sigmas,
+                    shift=shift,
+                    transformers=(cur_xfm,),
+                    latent_frame_offset=int(latent_frame_offset),
+                    refine_mode=refine_mode,
+                    repaint_mask=repaint_mask,
+                )
+            finally:
+                if saved_bound_av is not None:
+                    cur_xfm._av_conditions = saved_bound_av[0]
+                    cur_xfm._av_cond_branches = saved_bound_av[1]
+                    cur_xfm._av_branch_has_audio = saved_bound_av[2]
+                    cur_xfm._av_seen_audio_split = saved_bound_av[3]
+                    cur_xfm._audio_cond_noise_aug = saved_bound_av[4]
+                    if hasattr(cur_xfm, "_av_cond_version"):
+                        cur_xfm._av_cond_version += 1
+                    cache = getattr(cur_xfm, "_av_cond_device_cache", None)
+                    if isinstance(cache, dict):
+                        cache.clear()
 
-    def _decode_crops(refined_latent: torch.Tensor, num_frames: int) -> Any:
-        import numpy as np  # noqa: PLC0415
+        def _decode_crops(refined_latent: torch.Tensor, num_frames: int) -> Any:
+            import numpy as np  # noqa: PLC0415
 
-        vid_01 = _decode_h3_latent_to_01(vae, refined_latent)
-        if vid_01.ndim == 5:
-            vid_01 = vid_01[0].permute(1, 2, 3, 0)
-        elif vid_01.ndim == 4:
-            vid_01 = vid_01.permute(0, 2, 3, 1)
-        arr = np.ascontiguousarray(vid_01.cpu().numpy(), dtype=np.float32)
-        return arr[: int(num_frames)]
+            def _do_decode() -> Any:
+                vid_01 = _decode_h3_latent_to_01(vae, refined_latent, parallel_rank_pin=rank_pin)
+                if vid_01.ndim == 5:
+                    vid_01 = vid_01[0].permute(1, 2, 3, 0)
+                elif vid_01.ndim == 4:
+                    vid_01 = vid_01.permute(0, 2, 3, 1)
+                arr = np.ascontiguousarray(vid_01.cpu().numpy(), dtype=np.float32)
+                return arr[: int(num_frames)]
 
-    return CallbackRefineBackend(
-        align_canvas=_align_canvas,
-        encode_crops=_encode_crops,
-        sample_crops=_sample_crops,
-        decode_crops=_decode_crops,
-        temporal_chunk_spec=(17, 5, 5),
-        spatial_compression=16,
-        clear_anchor_cache=_anchor_lat_cache.clear,
-    )
+            if rank_pin is not None and not is_native_vae:
+                with _PY_VAE_LOCK:
+                    return _do_decode()
+            return _do_decode()
+
+        def _with_rank_pin(target_rank: int) -> CallbackRefineBackend:
+            pinned = xfm.create_rank_pinned_view(target_rank)
+            return _make_backend_for_xfm(pinned, rank_pin=target_rank)
+
+        return CallbackRefineBackend(
+            align_canvas=_align_canvas,
+            encode_crops=_encode_crops,
+            sample_crops=_sample_crops,
+            decode_crops=_decode_crops,
+            temporal_chunk_spec=(17, 5, 5),
+            spatial_compression=16,
+            clear_anchor_cache=_anchor_lat_cache.clear,
+            parallel_devices=par_devices,
+            parallel_strategy=par_strategy,
+            supports_rank_local=can_pin_rank,
+            with_rank_pin=_with_rank_pin if can_pin_rank else None,
+        )
+
+    return _make_backend_for_xfm(xfm, rank_pin=None)
 
 
 _build_refine_backend = build_minimax_h3_refine_backend
@@ -1193,7 +1286,7 @@ def make_minimax_h3_two_stage_stages(
         raise ValueError(f"variant must be 'fl2va' or 'ref2va', got {variant!r}.")
 
     if scale_by is None:
-        eff_scale = 1.5 if variant == "ref2va" else 2.0
+        eff_scale = 2.0
     else:
         if isinstance(scale_by, bool) or not isinstance(scale_by, int | float):
             raise ValueError(f"scale_by must be a positive finite float, got {scale_by!r}.")
@@ -1436,6 +1529,12 @@ def load_minimax_h3_pipeline(
     scheduler: str | None = "res_multistep",
     refs_speedup: bool = False,
     condition_select: ConditionSelectConfig | Mapping[str, Any] | None = None,
+    parallel: Any = None,
+    devices: Sequence[int] | None = None,
+    license_path: str | os.PathLike[str] | None = None,
+    refine_step_pct: float | None = None,
+    refine_algo: str | None = None,
+    refine_step_anchor: str | None = None,
     pipeline_cls: Any | None = None,
     **kwargs: Any,
 ) -> Any:
@@ -1475,6 +1574,8 @@ def load_minimax_h3_pipeline(
                 offload_mode=vae_offload_mode,
                 vram_budget_mb=vae_vram_budget_mb,
                 lazy=vae_lazy,
+                parallel=parallel,
+                devices=devices,
             )
             pipe_kwargs["vae"] = created_vae
 
@@ -1485,6 +1586,12 @@ def load_minimax_h3_pipeline(
                 attention_backend=attention_backend,
                 refs_speedup=refs_speedup,
                 condition_select=condition_select,
+                parallel=parallel,
+                devices=devices,
+                license_path=license_path,
+                refine_step_pct=refine_step_pct,
+                refine_algo=refine_algo,
+                refine_step_anchor=refine_step_anchor,
             )
             created_transformer = transformer
         else:

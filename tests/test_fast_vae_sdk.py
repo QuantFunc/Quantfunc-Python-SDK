@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import math
 import struct
 import sys
 import types
@@ -553,11 +554,19 @@ def test_detect_all_families_quant_and_rejections(tmp_path: Path) -> None:
         s_q21.truncates_unaligned_video_frames,
     ) == ("qwen_image21_causal3d", 64, 4, 16, 1, 1.0, False)
 
+    s_ltx = detect_fast_vae_checkpoint(
+        _write_safetensors(
+            tmp_path / "ltx_vid.safetensors",
+            {"decoder.conv_in_x_t.weight": ("BF16", [8, 4])},
+        )
+    )
+    assert (s_ltx.family, s_ltx.arch) == ("ltx25_video_na", "ltx25_video_na")
+
     # Rejection matrix
     for name, tensors, code in (
         ("fp8.safetensors", {"decoder.conv1.weight": ("F8_E4M3", [8, 16, 3, 3, 3])}, "VF_REJ_FP8"),
         ("aud.safetensors", {"pre_block.attn.zero_k_bias": ("F32", [8])}, "VF_REJ_AUD"),
-        ("ltx.safetensors", {"decoder.conv_in_x_t.weight": ("BF16", [8, 4])}, "VF_REJ_LTX"),
+        ("cog.safetensors", {"decoder.conv_in.conv.weight": ("F16", [512, 16, 3, 3, 3])}, "VF_REJ_COG"),
         ("seedvr2.safetensors", {"decoder.up_blocks.2.upsamplers.0.upscale_conv.weight": ("F32", [4, 4, 3, 3])}, "VF_REJ_SEEDVR2"),
         ("svd.safetensors", {"decoder.mid.block_1.mix_factor": ("F32", [1])}, "VF_REJ_SVD"),
         ("hv64.safetensors", {"decoder.conv_in.weight": ("BF16", [8, 64, 3, 3])}, "VF_REJ_HUNYUAN"),
@@ -924,4 +933,171 @@ def test_quantfunc_vae_diffusers_wan_qwen_compat_and_dir_loading(
         assert vae_repo.config.latents_std == custom_std
     finally:
         vae_repo.close()
+
+
+def test_ltx25_three_vae_single_sided_norm_audio_vae_and_rank_pin(
+    tmp_path: Path, fake_v027_lib: FakeV027VaeLib, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify LTX-2.5 3-VAE dispatch (video_na, video_conv, audio), single-sided denorm/norm, and parallel_rank_pin."""
+    from quantfunc.models.vae import QuantFuncAudioVAE
+
+    monkeypatch.setattr(vae_mod, "load_lib", lambda **_kw: fake_v027_lib)
+
+    # 1. ltx25_video_na & ltx25_video_conv detection
+    p_ltx_na = _write_safetensors(
+        tmp_path / "ltx_na.safetensors",
+        {
+            "decoder.conv_in_x_t.weight": ("BF16", [128, 128, 3, 3, 3]),
+            "encoder.conv_in.weight": ("BF16", [128, 3, 3, 3, 3]),
+            "per_channel_statistics.mean-of-means": ("F32", [128]),
+        },
+    )
+    info_na = detect_fast_vae_checkpoint(p_ltx_na)
+    assert info_na.family == "ltx25_video_na" and info_na.has_encoder is True
+
+    p_ltx_conv = _write_safetensors(
+        tmp_path / "ltx_conv.safetensors",
+        {
+            "decoder.conv_in.conv.weight": ("BF16", [1024, 128, 3, 3, 3]),
+            "decoder.up_blocks.0.res_blocks.0.conv1.conv.weight": ("BF16", [1024, 1024, 3, 3, 3]),
+            "encoder.conv_in.conv.weight": ("BF16", [128, 3, 3, 3, 3]),
+        },
+    )
+    info_conv = detect_fast_vae_checkpoint(p_ltx_conv)
+    assert info_conv.family == "ltx25_video_conv" and info_conv.latent_channels == 128
+
+    # Partial audio VAE without vocoder MUST fail closed with VF_REJ_AUD
+    p_aud_bad = _write_safetensors(
+        tmp_path / "ltx_aud_incomplete.safetensors",
+        {"audio_vae.decoder.conv_in.conv.weight": ("F32", [512, 8, 3, 3])},
+    )
+    with pytest.raises(UnsupportedError, match="VF_REJ_AUD"):
+        detect_fast_vae_checkpoint(p_aud_bad)
+
+    # Full LTX-2.5 audio + vocoder -> ltx25_audio -> fails closed on 0.0.27 / missing EX C-API, works on 0.0.28
+    p_ltx_aud = _write_safetensors(
+        tmp_path / "ltx_aud.safetensors",
+        {
+            "audio_vae.decoder.conv_in.conv.weight": ("F32", [512, 8, 3, 3]),
+            "audio_vae.encoder.conv_in.conv.weight": ("F32", [512, 2, 3, 3]),
+            "vocoder.vocoder.resblocks.0.convs1.0.weight": ("F32", [16, 16, 3]),
+            "audio_vae.per_channel_statistics.mean-of-means": ("F32", [8]),
+        },
+    )
+    info_aud = detect_fast_vae_checkpoint(p_ltx_aud)
+    assert info_aud.family == "ltx25_audio" and info_aud.has_encoder is True
+    with pytest.raises(UnsupportedError, match="0.0.28"):
+        load_vae(p_ltx_aud, device="cuda:0")
+
+    fake_v027_lib._version_bytes = b"0.0.28"
+    with pytest.raises(UnsupportedError, match="qf_audio_vae_"):
+        load_vae(p_ltx_aud, device="cuda:0")
+
+    aud_calls: dict[str, int] = {"decode_ex": 0, "encode_ex": 0, "destroy": 0}
+
+    def _aud_create(_p: Any, out_h: Any) -> int:
+        _deref(out_h).value = 0x9001
+        return capi.QF_OK
+
+    def _aud_query_info(_h: Any, info_p: Any) -> int:
+        inf = _deref(info_p)
+        inf.input_sample_rate = 16000
+        inf.output_sample_rate = 24000
+        inf.latent_channels = 8
+        inf.latent_freq_bins = 16
+        inf.mel_hop_length = 160
+        inf.latent_downsample_factor = 4
+        return capi.QF_OK
+
+    def _aud_query_out(_h: Any, _p: Any, ch_p: Any, ns_p: Any, ob_p: Any) -> int:
+        _deref(ch_p).value = 2
+        _deref(ns_p).value = 1920
+        _deref(ob_p).value = 2 * 1920 * 4
+        return capi.QF_OK
+
+    def _aud_decode_ex(_h: Any, _p: Any) -> int:
+        aud_calls["decode_ex"] += 1
+        return capi.QF_OK
+
+    def _aud_encode_ex(_h: Any, p_ptr: Any) -> int:
+        p = _deref(p_ptr)
+        sr_in = int(p.input_sample_rate)
+        n_raw = int(p.num_samples)
+        n_16k = n_raw if sr_in == 16000 else max(1, int(math.floor(float(n_raw) * 16000.0 / float(sr_in) + 0.5)))
+        mel_frames = (n_16k // 160) + 1
+        req_t = max(1, (mel_frames + 3) // 4)
+        elem_sz = 4 if int(p.out_dtype) == capi.QF_DTYPE_FP32 else 2
+        req_bytes = int(p.batch) * 8 * req_t * 16 * elem_sz
+        assert int(p.latent_out_capacity) >= req_bytes, (
+            f"LTX_AE_CAP: latent_out_capacity {p.latent_out_capacity} < required {req_bytes} (n_samp={n_raw}, t_lat={req_t})"
+        )
+        aud_calls["encode_ex"] += 1
+        return capi.QF_OK
+
+    def _aud_destroy(_h: Any) -> None:
+        aud_calls["destroy"] += 1
+
+    def _aud_ok(*_a: Any, **_kw: Any) -> int:
+        return capi.QF_OK
+
+    aud_impls: dict[str, Any] = {
+        "qf_default_audio_vae_create_params": lambda: capi.QFAudioVaeCreateParams(
+            struct_size=ctypes.sizeof(capi.QFAudioVaeCreateParams)
+        ),
+        "qf_default_audio_vae_decode_ex_params": lambda: capi.QFAudioVaeDecodeExParams(
+            struct_size=ctypes.sizeof(capi.QFAudioVaeDecodeExParams)
+        ),
+        "qf_default_audio_vae_encode_ex_params": lambda: capi.QFAudioVaeEncodeExParams(
+            struct_size=ctypes.sizeof(capi.QFAudioVaeEncodeExParams)
+        ),
+        "qf_audio_vae_create": _aud_create,
+        "qf_audio_vae_query_info": _aud_query_info,
+        "qf_audio_vae_query_output_shape": _aud_query_out,
+        "qf_audio_vae_decode_ex": _aud_decode_ex,
+        "qf_audio_vae_encode_ex": _aud_encode_ex,
+        "qf_audio_vae_destroy": _aud_destroy,
+    }
+    for sym_name, _, _ in (
+        capi._OPTIONAL_AUDIO_VAE_CAPI_SIGNATURES + capi._OPTIONAL_AUDIO_VAE_EX_CAPI_SIGNATURES
+    ):
+        setattr(fake_v027_lib, sym_name, _FakeSym(aud_impls.get(sym_name, _aud_ok)))
+
+    aud_vae = load_vae(p_ltx_aud, device="cuda:0")
+    try:
+        assert isinstance(aud_vae, QuantFuncAudioVAE)
+        assert info_aud.is_video is False and aud_vae._qf_is_native_audio_vae is True
+        assert aud_vae.output_sample_rate == 24000
+        dec_aud = aud_vae.decode(torch.zeros((1, 8, 2, 16), dtype=torch.bfloat16))
+        assert tuple(dec_aud[0].shape) == (1, 2, 1920)
+        enc_aud = aud_vae.encode(torch.zeros((1, 2, 1600), dtype=torch.float32))
+        assert tuple(enc_aud[0].shape) == (1, 8, 3, 16)
+        # Centered STFT (+1) boundary regression cases (n_samp=51200 -> 81, n_samp=640 -> 2, etc.)
+        for n_samp, expected_t in ((160, 1), (640, 2), (51100, 80), (51200, 81)):
+            enc_b = aud_vae.encode(torch.zeros((1, 2, n_samp), dtype=torch.float32))
+            assert tuple(enc_b[0].shape) == (1, 8, expected_t, 16)
+        enc_48k = aud_vae.encode(torch.zeros((1, 2, 153600), dtype=torch.float32), sample_rate=48000)
+        assert tuple(enc_48k[0].shape) == (1, 8, 81, 16)
+        assert aud_calls["decode_ex"] == 1 and aud_calls["encode_ex"] == 6
+    finally:
+        aud_vae.close()
+    assert aud_calls["destroy"] == 1
+
+    # 2. LTX-2.5 video sets APPLY_LATENT_DENORM / APPLY_LATENT_NORM, plus parallel_rank_pin forwarding
+    fake_v027_lib.decode_records.clear()
+    fake_v027_lib.encode_records.clear()
+    vae_na = load_vae(p_ltx_na, device="cuda:0", parallel={"devices": [0, 1], "strategy": "cfg_parallel"})
+    try:
+        z_ltx = torch.zeros((1, 128, 1, 2, 2), dtype=torch.bfloat16)
+        vae_na.decode(z_ltx, parallel_rank_pin=1)
+        rec_dec = fake_v027_lib.decode_records[-1]
+        assert (rec_dec["flags"] & capi.QF_VAE_FLAG_APPLY_LATENT_DENORM) != 0
+        # Explicitly passing apply_latent_denorm=False overrides single-sided denorm flag
+        vae_na.decode(z_ltx, apply_latent_denorm=False)
+        assert (fake_v027_lib.decode_records[-1]["flags"] & capi.QF_VAE_FLAG_APPLY_LATENT_DENORM) == 0
+
+        px_ltx = torch.zeros((1, 3, 1, 32, 32), dtype=torch.bfloat16)
+        vae_na.encode(px_ltx)
+        assert (fake_v027_lib.encode_records[-1]["flags"] & capi.QF_VAE_ENC_FLAG_APPLY_LATENT_NORM) != 0
+    finally:
+        vae_na.close()
 

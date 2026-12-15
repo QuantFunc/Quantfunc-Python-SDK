@@ -17,14 +17,26 @@ from typing import Any
 from . import installer
 from .capi import (
     _CAPI_SIGNATURES,
+    _OPTIONAL_AUDIO_VAE_CAPI_SIGNATURES,
+    _OPTIONAL_AUDIO_VAE_EX_CAPI_SIGNATURES,
+    _OPTIONAL_CLIP_CAPI_SIGNATURES,
+    _OPTIONAL_COMMERCIAL_TRUST_CAPI_SIGNATURES,
     _OPTIONAL_ENHANCE_CAPI_SIGNATURES,
+    _OPTIONAL_FLOW_LOCK_CAPI_SIGNATURES,
+    _OPTIONAL_OPENH3_REGEN_CAPI_SIGNATURES,
+    _OPTIONAL_OPENH3_REGEN_VSR_POST_CAPI_SIGNATURES,
+    _OPTIONAL_PSSR_CAPI_SIGNATURES,
+    _OPTIONAL_UPSCALER_CAPI_SIGNATURES,
     _OPTIONAL_VAE_CAPI_SIGNATURES,
     _OPTIONAL_VAE_ENCODE_CAPI_SIGNATURES,
+    _OPTIONAL_VSR_CAPI_SIGNATURES,
+    QF_ABI_VERSION,
     QF_CANCEL_CB_TYPE,
     QF_OK,
+    QF_SDK_EXPECTED_ENGINE_VERSION,
     QFDeviceCaps,
 )
-from .errors import console_safe, raise_for_status
+from .errors import EngineNotInstallable, console_safe, raise_for_status
 from .installer import (
     _BIN_SUBDIR,
     _ENGINE_KERNEL_RE,
@@ -42,6 +54,8 @@ from .installer import (
     install_engine,
     resolve_so_path,
 )
+
+EXPECTED_ENGINE_VERSION: str = QF_SDK_EXPECTED_ENGINE_VERSION
 
 _LIB: Any = None
 _LIB_PATH: str | None = None
@@ -115,10 +129,22 @@ def set_log_stderr(level: int) -> None:
 
 def last_err(lib: Any) -> str:
     """Return the engine's last error string, sanitized for the active console."""
-    raw = lib.qf_last_error()
+    fn = getattr(lib, "qf_last_error", None)
+    if not callable(fn):
+        return "(none)"
+    try:
+        raw = fn()
+    except Exception:  # noqa: BLE001
+        return "(none)"
     if isinstance(raw, bytes):
         return console_safe(raw.decode("utf-8", "replace")) if raw else "(none)"
     return console_safe(str(raw)) if raw else "(none)"
+
+
+def last_error_detail(lib: Any) -> str:
+    """Return formatted ``': <qf_last_error>'`` suffix when engine recorded a diagnostic."""
+    err = last_err(lib)
+    return f": {err}" if err and err != "(none)" else ""
 
 
 _HOST_OOM_CB_TYPE = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
@@ -294,6 +320,155 @@ def has_native_enhance_api(lib: Any = None) -> bool:
     return all(callable(getattr(target, name, None)) for name, _, _ in _OPTIONAL_ENHANCE_CAPI_SIGNATURES)
 
 
+def _bind_optional_signature_group(
+    lib: Any,
+    signatures: tuple[tuple[str, Any, list[Any]], ...],
+    attr_name: str,
+) -> bool:
+    """Non-intrusively probe and bind an optional C-API signature group without failing legacy engines."""
+    if lib is None:
+        return False
+    fns: list[tuple[Any, Any, Any]] = []
+    for name, restype, argtypes in signatures:
+        fn = getattr(lib, name, None)
+        if fn is None or not callable(fn):
+            try:
+                setattr(lib, attr_name, False)
+            except (AttributeError, TypeError):
+                pass
+            return False
+        fns.append((fn, restype, argtypes))
+    for fn, restype, argtypes in fns:
+        try:
+            fn.restype = restype
+            fn.argtypes = argtypes
+        except (AttributeError, TypeError):
+            pass
+    try:
+        setattr(lib, attr_name, True)
+    except (AttributeError, TypeError):
+        pass
+    return True
+
+
+def _has_optional_signature_group(
+    lib: Any,
+    signatures: tuple[tuple[str, Any, list[Any]], ...],
+) -> bool:
+    target = _LIB if lib is None else lib
+    if target is None:
+        return False
+    return all(callable(getattr(target, name, None)) for name, _, _ in signatures)
+
+
+def bind_optional_audio_vae(lib: Any) -> bool:
+    return _bind_optional_signature_group(lib, _OPTIONAL_AUDIO_VAE_CAPI_SIGNATURES, "_qf_has_audio_vae_api")
+
+
+def has_native_audio_vae_api(lib: Any = None) -> bool:
+    return _has_optional_signature_group(lib, _OPTIONAL_AUDIO_VAE_CAPI_SIGNATURES)
+
+
+def bind_optional_audio_vae_ex(lib: Any) -> bool:
+    return _bind_optional_signature_group(lib, _OPTIONAL_AUDIO_VAE_EX_CAPI_SIGNATURES, "_qf_has_audio_vae_ex_api")
+
+
+def has_native_audio_vae_ex_api(lib: Any = None) -> bool:
+    return _has_optional_signature_group(lib, _OPTIONAL_AUDIO_VAE_EX_CAPI_SIGNATURES)
+
+
+def bind_optional_upscaler(lib: Any) -> bool:
+    return _bind_optional_signature_group(lib, _OPTIONAL_UPSCALER_CAPI_SIGNATURES, "_qf_has_upscaler_api")
+
+
+def has_native_upscaler_api(lib: Any = None) -> bool:
+    return _has_optional_signature_group(lib, _OPTIONAL_UPSCALER_CAPI_SIGNATURES)
+
+
+def bind_optional_openh3_regen_vsr_post(lib: Any) -> bool:
+    return _bind_optional_signature_group(
+        lib,
+        _OPTIONAL_OPENH3_REGEN_VSR_POST_CAPI_SIGNATURES,
+        "_qf_has_openh3_regen_vsr_post_api",
+    )
+
+
+def has_native_openh3_regen_vsr_post_api(lib: Any = None) -> bool:
+    return _has_optional_signature_group(lib, _OPTIONAL_OPENH3_REGEN_VSR_POST_CAPI_SIGNATURES)
+
+
+def bind_optional_openh3_regen(lib: Any) -> bool:
+    return _bind_optional_signature_group(
+        lib,
+        _OPTIONAL_OPENH3_REGEN_CAPI_SIGNATURES,
+        "_qf_has_openh3_regen_api",
+    )
+
+
+def has_native_openh3_regen_api(lib: Any = None) -> bool:
+    return _has_optional_signature_group(lib, _OPTIONAL_OPENH3_REGEN_CAPI_SIGNATURES)
+
+
+def bind_optional_pssr(lib: Any) -> bool:
+    return _bind_optional_signature_group(
+        lib,
+        _OPTIONAL_PSSR_CAPI_SIGNATURES,
+        "_qf_has_pssr_api",
+    )
+
+
+def has_native_pssr_api(lib: Any = None) -> bool:
+    return _has_optional_signature_group(lib, _OPTIONAL_PSSR_CAPI_SIGNATURES)
+
+
+def bind_optional_vsr(lib: Any) -> bool:
+    return _bind_optional_signature_group(lib, _OPTIONAL_VSR_CAPI_SIGNATURES, "_qf_has_vsr_api")
+
+
+def has_native_vsr_api(lib: Any = None) -> bool:
+    return _has_optional_signature_group(lib, _OPTIONAL_VSR_CAPI_SIGNATURES)
+
+
+def bind_optional_flow_lock(lib: Any) -> bool:
+    return _bind_optional_signature_group(lib, _OPTIONAL_FLOW_LOCK_CAPI_SIGNATURES, "_qf_has_flow_lock_api")
+
+
+def has_native_flow_lock_api(lib: Any = None) -> bool:
+    return _has_optional_signature_group(lib, _OPTIONAL_FLOW_LOCK_CAPI_SIGNATURES)
+
+
+def bind_optional_commercial_trust(lib: Any) -> bool:
+    return _bind_optional_signature_group(
+        lib,
+        _OPTIONAL_COMMERCIAL_TRUST_CAPI_SIGNATURES,
+        "_qf_has_commercial_trust_api",
+    )
+
+
+def bind_optional_clip(lib: Any) -> bool:
+    """Non-intrusively probe and bind all 9 optional ``qf_clip_*`` symbols (#86..#94)."""
+    return _bind_optional_signature_group(
+        lib,
+        _OPTIONAL_CLIP_CAPI_SIGNATURES,
+        "_qf_has_clip_api",
+    )
+
+
+def has_native_clip_api(lib: Any = None) -> bool:
+    """Return True iff ``lib`` (or loaded ``_LIB``) exposes all 9 ``qf_clip_*`` symbols."""
+    return _has_optional_signature_group(lib, _OPTIONAL_CLIP_CAPI_SIGNATURES)
+
+
+def has_native_hardware_ids_api(lib: Any = None) -> bool:
+    target = _LIB if lib is None else lib
+    return target is not None and callable(getattr(target, "qf_query_hardware_ids", None))
+
+
+def has_native_license_tier_api(lib: Any = None) -> bool:
+    target = _LIB if lib is None else lib
+    return target is not None and callable(getattr(target, "qf_get_license_tier_info", None))
+
+
 _MIN_NATIVE_BF16_SM: int = 80
 _MIN_NATIVE_BF16_MAJOR: int = 8
 
@@ -368,6 +543,25 @@ def device_supports_native_bf16(
         except Exception:  # noqa: BLE001
             return False
     return dev_type != "cuda"
+
+
+def resolve_native_compute_dtype(
+    lib: Any = None,
+    *,
+    device: Any = None,
+    device_id: int | None = None,
+    sm_probe: Callable[[int], int | None] | None = None,
+    torch_mod: Any = None,
+) -> Any:
+    """Return native engine compute dtype: ``float16`` for SM < 80, ``bfloat16`` otherwise."""
+    if torch_mod is None:
+        import torch as torch_mod  # noqa: PLC0415
+    _, eff_id = _parse_device_index_and_type(device, device_id)
+    if sm_probe is not None:
+        probed = sm_probe(eff_id)
+        if probed is not None:
+            return torch_mod.float16 if int(probed) < _MIN_NATIVE_BF16_SM else torch_mod.bfloat16
+    return torch_mod.bfloat16 if device_supports_native_bf16(device, lib=lib, device_id=eff_id) else torch_mod.float16
 
 
 _CANCEL_CB_LOCK = threading.RLock()
@@ -928,9 +1122,17 @@ def _bind(lib: Any) -> Any:
     _register_host_oom_reclaim_cb(lib)
     _bind_optional_vae(lib)
     _bind_optional_vae_encode(lib)
+    bind_optional_audio_vae(lib)
     bind_optional_cancel_cb(lib)
     bind_optional_load_progress_cb(lib)
     bind_optional_enhance(lib)
+    bind_optional_audio_vae_ex(lib)
+    bind_optional_upscaler(lib)
+    bind_optional_openh3_regen_vsr_post(lib)
+    bind_optional_vsr(lib)
+    bind_optional_flow_lock(lib)
+    bind_optional_commercial_trust(lib)
+    bind_optional_clip(lib)
     return lib
 
 
@@ -1057,7 +1259,7 @@ def load_lib(
     auto_install: bool = False,
     check_updates: bool = False,
 ) -> Any:
-    """Load and bind the 57-symbol QuantFunc native host library (25 required core + optional VAE/callback/4 enhance extensions) once per process.
+    """Load and bind the 94-symbol QuantFunc native host library (25 required core + optional VAE/callback/enhance/VSR/CLIP extensions) once per process.
 
     - Never runs on bare ``import quantfunc``.
     - Default offline fail-closed: performs zero network requests and launches zero background
@@ -1169,6 +1371,14 @@ def load_lib(
         return _LIB
 
 
+def try_load_lib(device_id: int | None = None) -> tuple[Any | None, Exception | None]:
+    """Attempt offline ``load_lib`` auto-discovery without failing on missing uninstalled engines."""
+    try:
+        return load_lib(device_id=device_id, auto_install=False, check_updates=False), None
+    except (FileNotFoundError, OSError, EngineNotInstallable, RuntimeError) as exc:
+        return None, exc
+
+
 def query_device_caps(lib: Any, device_id: int = 0) -> QFDeviceCaps:
     """Query hardware capabilities via ``qf_device_query_caps``."""
     caps = QFDeviceCaps(struct_size=ctypes.sizeof(QFDeviceCaps))
@@ -1178,20 +1388,46 @@ def query_device_caps(lib: Any, device_id: int = 0) -> QFDeviceCaps:
 
 
 __all__ = [
+    "QF_ABI_VERSION",
+    "EXPECTED_ENGINE_VERSION",
     "load_lib",
+    "try_load_lib",
     "loaded_so_path",
     "library_identity",
     "set_log_level",
     "get_log_level",
     "set_log_stderr",
     "last_err",
+    "last_error_detail",
     "parse_engine_version_string",
     "resolve_effective_engine_version",
     "describe_engine_version",
     "query_device_caps",
     "device_supports_native_bf16",
+    "resolve_native_compute_dtype",
     "has_native_vae_api",
     "has_native_vae_encode_api",
+    "bind_optional_audio_vae",
+    "has_native_audio_vae_api",
+    "bind_optional_audio_vae_ex",
+    "has_native_audio_vae_ex_api",
+    "bind_optional_upscaler",
+    "has_native_upscaler_api",
+    "bind_optional_openh3_regen_vsr_post",
+    "has_native_openh3_regen_vsr_post_api",
+    "bind_optional_openh3_regen",
+    "has_native_openh3_regen_api",
+    "bind_optional_pssr",
+    "has_native_pssr_api",
+    "bind_optional_vsr",
+    "has_native_vsr_api",
+    "bind_optional_flow_lock",
+    "has_native_flow_lock_api",
+    "bind_optional_commercial_trust",
+    "bind_optional_clip",
+    "has_native_clip_api",
+    "has_native_hardware_ids_api",
+    "has_native_license_tier_api",
     "bind_optional_enhance",
     "has_native_enhance_api",
     "has_cancel_callback_api",

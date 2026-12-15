@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import hashlib
 import importlib
 import inspect
 import json
@@ -11,8 +12,12 @@ import math
 import os
 import platform
 import re
+import shutil
+import struct
 import subprocess
 import sys
+import urllib.error
+import urllib.request
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
@@ -20,16 +25,38 @@ from typing import Any
 
 from quantfunc import __version__
 from quantfunc.core.config import (
+    DEFAULT_SERVER_URL,
     OFFLOAD_MODES,
+    PARALLEL_STRATEGIES,
+    REFINE_ALGOS,
+    REFINE_STEP_ANCHORS,
+    _atomic_write_config_json,
+    default_config_path,
     redact_api_key,
     resolve_auth,
     save_api_key,
     validate_api_key,
+    validate_refine_options,
 )
 from quantfunc.core.lora import convert_lora_file
 from quantfunc.core.registry import list_registered_models
-from quantfunc.native.errors import console_safe
-from quantfunc.native.handle import estimate_vram, make_create_params
+from quantfunc.native.errors import (
+    _CODE_METADATA,
+    _DEFAULT_ACCOUNT_URL,
+    _DEFAULT_UPGRADE_URL,
+    AuthError,
+    console_safe,
+    is_allowed_guidance_url,
+    normalize_guidance_code,
+    redact_auth_secrets,
+    sanitize_guidance_text,
+)
+from quantfunc.native.handle import (
+    estimate_vram,
+    get_license_tier_info,
+    make_create_params,
+    query_hardware_ids,
+)
 from quantfunc.native.installer import (
     _ENGINE_VERSION_RE,
     _normalize_cuda_major,
@@ -42,9 +69,12 @@ from quantfunc.native.installer import (
     engine_install_status,
     install_engine,
     resolve_so_path,
+    validate_https_url,
 )
 from quantfunc.native.loader import (
     device_supports_native_bf16,
+    has_native_hardware_ids_api,
+    has_native_license_tier_api,
     has_native_vae_api,
     has_native_vae_encode_api,
     load_lib,
@@ -84,6 +114,93 @@ def _sanitize_text(text: str, raw_secret: str | None = None) -> str:
         cleaned = cleaned.replace(raw_secret, redact_api_key(raw_secret))
     cleaned = _RAW_KEY_PATTERN.sub(lambda m: redact_api_key(m.group(0)), cleaned)
     return console_safe(cleaned)
+
+
+_UUID_CANON_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+
+def _normalize_gpu_uuid(raw: str) -> str:
+    cleaned = str(raw).strip().lower()
+    if cleaned.startswith("gpu-"):
+        cleaned = cleaned[4:]
+    return cleaned
+
+
+def compute_machine_gpu_uuid(raw_uuids: Sequence[str]) -> tuple[str, str, list[str]]:
+    """Compute canonical whole-machine UUIDv5 from physical GPU UUIDs."""
+    normalized = sorted({_normalize_gpu_uuid(u) for u in raw_uuids if str(u).strip()})
+    buf = bytearray(b"QF-MACHINE-GPU-V1\x00")
+    buf.extend(struct.pack("<I", len(normalized)))
+    for u in normalized:
+        ub = u.encode("ascii")
+        buf.extend(struct.pack("<I", len(ub)))
+        buf.extend(ub)
+    digest = hashlib.sha256(buf).digest()
+    raw16 = bytearray(digest[:16])
+    raw16[6] = (raw16[6] & 0x0F) | 0x50
+    raw16[8] = (raw16[8] & 0x3F) | 0x80
+    hx = raw16.hex()
+    uuid_str = f"{hx[0:8]}-{hx[8:12]}-{hx[12:16]}-{hx[16:20]}-{hx[20:32]}"
+    return uuid_str, digest.hex(), normalized
+
+
+def _probe_machine_gpu_uuid(device_id: int = 0) -> dict[str, Any]:
+    """Probe whole-machine physical GPU binding UUID via native ABI 17 or nvidia-smi fallback."""
+    try:
+        from quantfunc.native import loader as _loader
+
+        lib = getattr(_loader, "_LIB", None)
+        if lib is None:
+            so_path = resolve_so_path()
+            if so_path:
+                lib = load_lib(so_path)
+        if lib is not None and has_native_hardware_ids_api(lib):
+            info = query_hardware_ids(lib, device_id=max(0, int(device_id)))
+            mach_uuid = info.machine_gpu_uuid.decode("utf-8", errors="replace").split("\x00", 1)[0].strip().lower()
+            fp_hex = info.machine_fingerprint_sha256.decode("utf-8", errors="replace").split("\x00", 1)[0].strip().lower()
+            if mach_uuid:
+                return {
+                    "machine_gpu_uuid": mach_uuid,
+                    "machine_fingerprint_sha256": fp_hex,
+                    "physical_gpu_count": int(info.physical_gpu_count),
+                    "visible_gpu_count": int(info.visible_gpu_count),
+                    "used_nvml": bool(info.used_nvml),
+                    "source": "native_abi17",
+                }
+    except Exception:
+        pass
+
+    uuids: list[str] = []
+    nvsmi = shutil.which("nvidia-smi")
+    if nvsmi:
+        try:
+            out = subprocess.check_output(
+                [nvsmi, "--query-gpu=uuid", "--format=csv,noheader"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+            )
+            uuids = [line.strip() for line in out.splitlines() if line.strip()]
+        except Exception:
+            uuids = []
+    if uuids:
+        mach_uuid, fp_hex, norm = compute_machine_gpu_uuid(uuids)
+        return {
+            "machine_gpu_uuid": mach_uuid,
+            "machine_fingerprint_sha256": fp_hex,
+            "physical_gpu_count": len(norm),
+            "visible_gpu_count": len(norm),
+            "used_nvml": False,
+            "source": "nvidia_smi",
+        }
+    return {
+        "machine_gpu_uuid": None,
+        "machine_fingerprint_sha256": None,
+        "physical_gpu_count": 0,
+        "visible_gpu_count": 0,
+        "used_nvml": False,
+        "source": "unavailable",
+    }
 
 
 def _serialize_update_info(info: Any) -> dict[str, Any]:
@@ -162,12 +279,14 @@ def _preflight_update_args(args: argparse.Namespace) -> dict[str, Any]:
             raise ValueError(f"Invalid --version {version!r}: expected X.Y.Z")
         version = version.strip()
     source = str(getattr(args, "source", "auto") or "auto").strip().lower()
+    mirror = str(getattr(args, "mirror", "auto") or "auto").strip().lower()
     base_url = getattr(args, "base_url", None)
     allow_private_mirror = bool(getattr(args, "allow_private_mirror", False))
     sources = _resolve_engine_sources(
         source=source,
         base_url=base_url,
         allow_private_mirror=allow_private_mirror,
+        mirror=mirror,
     )
     pkg_spec_raw = getattr(args, "pkg_spec", None)
     upgrade_pkg = bool(getattr(args, "upgrade_pkg", False))
@@ -188,6 +307,7 @@ def _preflight_update_args(args: argparse.Namespace) -> dict[str, Any]:
         "sm": sm,
         "version": version,
         "source": source,
+        "mirror": mirror,
         "base_url": base_url,
         "allow_private_mirror": allow_private_mirror,
         "sources": sources,
@@ -263,6 +383,11 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         pass
     if update_payload is not None:
         report["engine_update"] = update_payload
+    hw_payload: dict[str, Any] | None = None
+    if bool(getattr(args, "print_gpu_id", False)):
+        hw_payload = _probe_machine_gpu_uuid()
+        report["hardware_id"] = hw_payload
+        report["machine_gpu_uuid"] = hw_payload.get("machine_gpu_uuid")
 
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))
@@ -276,6 +401,11 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             f"  Auth:          {auth_status} (source={auth_source}, key={auth_preview or 'none'})"
         )
         print(f"  Models:        {', '.join(report['registered_models']) or 'none'}")
+        if hw_payload is not None:
+            print(
+                f"  Machine GPU ID: {hw_payload.get('machine_gpu_uuid') or 'unavailable'} "
+                f"(gpus={hw_payload.get('physical_gpu_count', 0)}, source={hw_payload.get('source')})"
+            )
         if update_payload is not None:
             if "error" in update_payload and update_payload["error"]:
                 print(f"  Engine update: error ({update_payload['error']})")
@@ -502,6 +632,8 @@ def _cmd_install_engine(args: argparse.Namespace) -> int:
             install_kw["version"] = pre["version"]
         if pre["source"] != "auto":
             install_kw["source"] = pre["source"]
+        if pre["mirror"] != "auto":
+            install_kw["mirror"] = pre["mirror"]
         if pre["cuda_major"] is not None:
             install_kw["cuda_major"] = pre["cuda_major"]
         if pre["sm"] is not None:
@@ -564,6 +696,8 @@ def _cmd_update_engine(args: argparse.Namespace) -> int:
                 check_kw["version"] = pre["version"]
             if pre["source"] != "auto":
                 check_kw["source"] = pre["source"]
+            if pre["mirror"] != "auto":
+                check_kw["mirror"] = pre["mirror"]
             if pre["cuda_major"] is not None:
                 check_kw["cuda_major"] = pre["cuda_major"]
             if pre["sm"] is not None:
@@ -596,6 +730,8 @@ def _cmd_update_engine(args: argparse.Namespace) -> int:
             install_kw["version"] = pre["version"]
         if pre["source"] != "auto":
             install_kw["source"] = pre["source"]
+        if pre["mirror"] != "auto":
+            install_kw["mirror"] = pre["mirror"]
         if pre["cuda_major"] is not None:
             install_kw["cuda_major"] = pre["cuda_major"]
         if pre["sm"] is not None:
@@ -634,6 +770,8 @@ def _build_engine_phase_argv(args: argparse.Namespace) -> list[str]:
         argv.extend(["--version", str(args.version)])
     if args.source and args.source != "auto":
         argv.extend(["--source", str(args.source)])
+    if getattr(args, "mirror", None) and args.mirror != "auto":
+        argv.extend(["--mirror", str(args.mirror)])
     if args.cuda is not None:
         argv.extend(["--cuda", str(args.cuda)])
     if args.sm is not None:
@@ -818,6 +956,7 @@ def _cmd_update(args: argparse.Namespace) -> int:
                 engine_dir=args.engine_dir,
                 base_url=pre["base_url"],
                 source=pre["source"],
+                mirror=pre["mirror"],
                 version=pre["version"],
                 cuda_major=pre["cuda_major"],
                 sm=pre["sm"],
@@ -856,6 +995,7 @@ def _cmd_update(args: argparse.Namespace) -> int:
             base_url=pre["base_url"],
             version=pre["version"],
             source=pre["source"],
+            mirror=pre["mirror"],
             cuda_major=pre["cuda_major"],
             sm=pre["sm"],
             allow_private_mirror=pre["allow_private_mirror"],
@@ -917,6 +1057,12 @@ def _cmd_convert_checkpoint(args: argparse.Namespace) -> int:
     from quantfunc.core.checkpoint_convert import run_parsed_args
 
     return int(run_parsed_args(args))
+
+
+def _cmd_clip_convert(args: argparse.Namespace) -> int:
+    from quantfunc.tools.clip_convert import run_clip_convert_args
+
+    return int(run_clip_convert_args(args))
 
 
 def _cmd_estimate_vram(args: argparse.Namespace) -> int:
@@ -1055,6 +1201,355 @@ def _cmd_auth_clear_key(args: argparse.Namespace) -> int:
     return 0
 
 
+def _default_license_file_path(explicit: str | os.PathLike[str] | None = None) -> Path:
+    if explicit is not None and str(explicit).strip():
+        return Path(os.path.abspath(os.path.expanduser(os.fspath(explicit))))
+    env_lic = os.environ.get("QF_LICENSE_PATH", "").strip()
+    if env_lic:
+        return Path(os.path.abspath(os.path.expanduser(env_lic)))
+    if platform.system() == "Windows":
+        appdata = os.environ.get("APPDATA", "").strip()
+        if appdata:
+            return Path(appdata) / "quantfunc" / ".qf_license"
+    return Path(default_config_path()).parent / ".qf_license"
+
+
+def _post_license_json(
+    server_url: str,
+    endpoint: str,
+    payload: Mapping[str, Any],
+    *,
+    api_key: str = "",
+) -> tuple[int, dict[str, Any]]:
+    base = validate_https_url(server_url.rstrip("/")).rstrip("/")
+    url = validate_https_url(f"{base}{endpoint}")
+    body_bytes = json.dumps(dict(payload), allow_nan=False, separators=(",", ":")).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "User-Agent": f"quantfunc-sdk/{__version__}",
+    }
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    req = urllib.request.Request(url, data=body_bytes, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            status = int(getattr(resp, "status", 200))
+            raw = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as err:
+        status = int(err.code)
+        raw = err.read().decode("utf-8", errors="replace") if err.fp is not None else ""
+    try:
+        parsed = json.loads(raw) if raw.strip() else {}
+    except ValueError:
+        parsed = {"message": raw.strip()}
+    if not isinstance(parsed, dict):
+        parsed = {"message": str(parsed)}
+    return status, parsed
+
+
+def _format_cli_auth_error(exc: AuthError) -> str:
+    if exc.guidance is not None:
+        msg = sanitize_guidance_text(exc.guidance.message)
+        up = exc.upgrade_url or exc.guidance.upgrade_url or _DEFAULT_UPGRADE_URL
+        acc = exc.account_url or exc.guidance.account_url or _DEFAULT_ACCOUNT_URL
+        return f"[{exc.guidance.error_code}] {msg} (pricing: {up} | account: {acc})"
+    clean = _sanitize_text(redact_auth_secrets(str(exc)))
+    if exc.error_code:
+        up = exc.upgrade_url or _DEFAULT_UPGRADE_URL
+        acc = exc.account_url or _DEFAULT_ACCOUNT_URL
+        return f"[{exc.error_code}] {clean} (pricing: {up} | account: {acc})"
+    return clean
+
+
+def _format_license_http_error(status_code: int, body: Mapping[str, Any]) -> str:
+    sources: list[Mapping[str, Any]] = [body]
+    for nest_key in ("data", "error", "detail"):
+        nested = body.get(nest_key)
+        if isinstance(nested, Mapping):
+            sources.append(nested)
+
+    def _pick(keys: tuple[str, ...]) -> Any:
+        for src in sources:
+            for key in keys:
+                val = src.get(key)
+                if val not in (None, ""):
+                    return val
+        return None
+
+    raw_code = _pick(("error_code", "code", "error"))
+    norm_code = normalize_guidance_code(raw_code)
+    if not norm_code:
+        norm_code = {401: "API_KEY_REQUIRED", 409: "MACHINE_LIMIT_REACHED", 426: "UPGRADE_REQUIRED"}.get(
+            int(status_code), ""
+        )
+    meta = _CODE_METADATA.get(norm_code)
+    if meta is not None:
+        _, _, def_upgrade, def_account, def_msg = meta
+    else:
+        def_upgrade, def_account, def_msg = (
+            _DEFAULT_UPGRADE_URL,
+            _DEFAULT_ACCOUNT_URL,
+            f"Authorization notice ({status_code}).",
+        )
+
+    raw_upgrade = _pick(("upgrade_url",))
+    raw_account = _pick(("account_url",))
+    upgrade_url = (
+        str(raw_upgrade).strip()
+        if isinstance(raw_upgrade, str) and is_allowed_guidance_url(str(raw_upgrade).strip())
+        else def_upgrade
+    )
+    account_url = (
+        str(raw_account).strip()
+        if isinstance(raw_account, str) and is_allowed_guidance_url(str(raw_account).strip())
+        else def_account
+    )
+
+    if status_code == 409 or norm_code in ("MACHINE_LIMIT_REACHED", "TRIAL_ALREADY_USED"):
+        if norm_code == "TRIAL_ALREADY_USED":
+            base_msg = "Trial already activated for this account or machine GPU UUID (409 TRIAL_ALREADY_USED)."
+            return f"{sanitize_guidance_text(base_msg)} (pricing: {upgrade_url} | account: {account_url})"
+        tier = sanitize_guidance_text(str(_pick(("tier", "plan")) or "current")) or "current"
+        used = _pick(("slots_used",))
+        limit = _pick(("slots_limit", "max_machines"))
+        slot_txt = f"{used}/{limit} " if (used is not None and limit is not None) else ""
+        msg = (
+            f"Machine limit reached for your {tier} plan ({slot_txt}device slots bound to account). "
+            "Unbind a device in the Account Portal or upgrade your plan."
+        )
+        machines = _pick(("bound_machines", "machines"))
+        if isinstance(machines, Sequence) and not isinstance(machines, str | bytes) and machines:
+            labels = ", ".join(sanitize_guidance_text(str(m)) for m in machines[:5])
+            msg = f"{msg} Bound devices: [{labels}]."
+        return f"{sanitize_guidance_text(msg)} (pricing: {upgrade_url} | account: {account_url})"
+
+    raw_msg = _pick(("user_message", "message", "detail"))
+    clean_detail = (
+        sanitize_guidance_text(str(raw_msg))
+        if isinstance(raw_msg, str) and raw_msg.strip()
+        else sanitize_guidance_text(def_msg)
+    )
+    if not clean_detail:
+        clean_detail = sanitize_guidance_text(def_msg)
+    if norm_code:
+        return f"[{norm_code}] {clean_detail} (pricing: {upgrade_url} | account: {account_url})"
+    return _sanitize_text(
+        f"License server error ({status_code}): {clean_detail} (pricing: {upgrade_url} | account: {account_url})"
+    )
+
+
+def _extract_signed_license_doc(resp_body: Mapping[str, Any]) -> dict[str, Any]:
+    candidate = resp_body.get("license") if isinstance(resp_body.get("license"), Mapping) else resp_body
+    if not isinstance(candidate, Mapping) or "payload" not in candidate or not isinstance(candidate.get("payload"), Mapping):
+        raise ValueError("Server response did not contain a valid license document")
+    return dict(candidate)
+
+
+def _cmd_license_status(args: argparse.Namespace) -> int:
+    lic_path = _default_license_file_path(getattr(args, "license_path", None))
+    file_doc: dict[str, Any] | None = None
+    file_error: str | None = None
+    if lic_path.is_file():
+        try:
+            raw = json.loads(lic_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                file_doc = raw
+            else:
+                file_error = "License file must contain a JSON object"
+        except Exception as exc:
+            file_error = _sanitize_text(str(exc))
+
+    native_info: dict[str, Any] | None = None
+    try:
+        from quantfunc.native import loader as _loader
+
+        lib = getattr(_loader, "_LIB", None)
+        if lib is None:
+            so_path = resolve_so_path()
+            if so_path:
+                lib = load_lib(so_path)
+        if lib is not None and has_native_license_tier_api(lib):
+            info = get_license_tier_info(lib, device_id=int(getattr(args, "device", 0)), license_path=str(lic_path))
+            native_info = {
+                "valid": bool(info.valid),
+                "in_grace_period": bool(info.in_grace_period),
+                "days_until_hard_cutoff": int(info.days_until_hard_cutoff),
+                "gpu_count_bound": int(info.gpu_count_bound),
+                "allow_pro_cards": bool(info.allow_pro_cards),
+                "binding_epoch": int(info.binding_epoch),
+                "lease_seq": int(info.lease_seq),
+                "soft_refresh_at": int(info.soft_refresh_at),
+                "hard_expire_at": int(info.hard_expire_at),
+                "entitlement_end_at": int(info.entitlement_end_at),
+                "tier": info.tier.decode("utf-8", errors="replace").split("\x00", 1)[0],
+                "mode": info.mode.decode("utf-8", errors="replace").split("\x00", 1)[0],
+                "status_code": info.status_code.decode("utf-8", errors="replace").split("\x00", 1)[0],
+            }
+    except Exception:
+        native_info = None
+
+    p_doc = file_doc.get("payload", {}) if isinstance(file_doc, dict) else {}
+    report: dict[str, Any] = {
+        "license_path": str(lic_path),
+        "present": bool(file_doc is not None),
+        "binding_scope": "uid",
+        "tier": p_doc.get("tier") if isinstance(p_doc, Mapping) else None,
+        "mode": p_doc.get("mode") if isinstance(p_doc, Mapping) else None,
+        "license_id": p_doc.get("license_id") if isinstance(p_doc, Mapping) else None,
+        "machine_gpu_uuid": p_doc.get("machine_gpu_uuid") if isinstance(p_doc, Mapping) else None,
+        "gpu_count_bound": p_doc.get("gpu_count_bound") if isinstance(p_doc, Mapping) else None,
+        "binding_epoch": p_doc.get("binding_epoch") if isinstance(p_doc, Mapping) else None,
+        "lease_seq": p_doc.get("lease_seq") if isinstance(p_doc, Mapping) else None,
+        "soft_refresh_at": p_doc.get("soft_refresh_at") if isinstance(p_doc, Mapping) else None,
+        "hard_expire_at": p_doc.get("hard_expire_at") if isinstance(p_doc, Mapping) else None,
+        "entitlement_end_at": p_doc.get("entitlement_end_at") if isinstance(p_doc, Mapping) else None,
+        "file_error": file_error,
+        "native_status": native_info,
+    }
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        state_str = "present" if report["present"] else "not found"
+        print(f"License status: {state_str} ({lic_path})")
+        if report["present"]:
+            print(
+                f"  Tier / Mode:  {report['tier'] or 'unknown'} / {report['mode'] or 'unknown'} "
+                "(bound to account)"
+            )
+            print(f"  Machine UUID: {report['machine_gpu_uuid'] or 'unknown'} (gpus={report['gpu_count_bound']})")
+        if native_info is not None:
+            print(
+                f"  Native check: valid={native_info['valid']}, status={native_info['status_code']}, "
+                f"grace={native_info['in_grace_period']}"
+            )
+        if file_error:
+            print(f"  Warning:      {file_error}", file=sys.stderr)
+    return 1 if file_error else 0
+
+
+def _cmd_license_activate(args: argparse.Namespace) -> int:
+    lic_path = _default_license_file_path(getattr(args, "license_path", None))
+    raw_key = ""
+    try:
+        is_trial = bool(getattr(args, "trial", False))
+        auth = resolve_auth(
+            keyfile=getattr(args, "keyfile", None),
+            server_url=getattr(args, "server_url", None),
+            required=not is_trial,
+        )
+        raw_key = auth.api_key if auth is not None else ""
+        server_url = auth.server_url if auth is not None else DEFAULT_SERVER_URL
+        explicit_uuid = getattr(args, "machine_gpu_uuid", None)
+        if explicit_uuid is not None:
+            norm_uuid = _normalize_gpu_uuid(explicit_uuid)
+            if not _UUID_CANON_RE.fullmatch(norm_uuid):
+                raise ValueError(f"Invalid --machine-gpu-uuid {explicit_uuid!r}")
+            hw = {"machine_gpu_uuid": norm_uuid, "physical_gpu_count": 1, "source": "explicit"}
+        else:
+            hw = _probe_machine_gpu_uuid()
+            norm_uuid = hw.get("machine_gpu_uuid")
+            if not norm_uuid:
+                raise RuntimeError(
+                    "No GPU UUID detected for machine activation. Run on a CUDA host or pass --machine-gpu-uuid."
+                )
+
+        endpoint = "/api/v1/license/trial/activate" if is_trial else "/api/v1/license/bind"
+        req_body: dict[str, Any] = {
+            "machine_gpu_uuid": norm_uuid,
+            "gpu_count": int(hw.get("physical_gpu_count") or 1),
+            "client_version": __version__,
+        }
+        gpu_label = getattr(args, "gpu_label", None)
+        if gpu_label:
+            req_body["gpu_models_summary" if is_trial else "gpu_label"] = str(gpu_label)
+
+        status, resp_body = _post_license_json(server_url, endpoint, req_body, api_key=raw_key)
+        if status >= 400:
+            print(_format_license_http_error(status, resp_body), file=sys.stderr)
+            return 1
+        doc = _extract_signed_license_doc(resp_body)
+        _atomic_write_config_json(str(lic_path), doc)
+        p = doc.get("payload", {})
+        out = {
+            "ok": True,
+            "license_path": str(lic_path),
+            "binding_scope": "uid",
+            "tier": p.get("tier"),
+            "mode": p.get("mode"),
+            "license_id": p.get("license_id"),
+            "machine_gpu_uuid": p.get("machine_gpu_uuid"),
+            "binding_epoch": p.get("binding_epoch"),
+            "lease_seq": p.get("lease_seq"),
+        }
+        if getattr(args, "json", False):
+            print(json.dumps(out, indent=2, sort_keys=True))
+        else:
+            print(
+                f"Activated {out['tier']} license {out['license_id']} for machine {out['machine_gpu_uuid']} "
+                f"-> {lic_path}"
+            )
+        return 0
+    except Exception as exc:
+        print(f"License activation failed: {_sanitize_text(str(exc), raw_secret=raw_key)}", file=sys.stderr)
+        return 1
+
+
+def _cmd_license_refresh(args: argparse.Namespace) -> int:
+    lic_path = _default_license_file_path(getattr(args, "license_path", None))
+    raw_key = ""
+    try:
+        if not lic_path.is_file():
+            raise FileNotFoundError(
+                f"No license file found at {lic_path}. Run `quantfunc license activate` first."
+            )
+        cur_doc = json.loads(lic_path.read_text(encoding="utf-8"))
+        if not isinstance(cur_doc, dict) or not isinstance(cur_doc.get("payload"), dict):
+            raise ValueError(f"Invalid license JSON in {lic_path}")
+        cur_payload = cur_doc["payload"]
+        auth = resolve_auth(
+            keyfile=getattr(args, "keyfile", None),
+            server_url=getattr(args, "server_url", None),
+            required=False,
+        )
+        raw_key = auth.api_key if auth is not None else ""
+        server_url = auth.server_url if auth is not None else DEFAULT_SERVER_URL
+        req_body = {
+            "license_id": cur_payload.get("license_id"),
+            "machine_gpu_uuid": cur_payload.get("machine_gpu_uuid"),
+            "binding_epoch": cur_payload.get("binding_epoch"),
+            "lease_seq": cur_payload.get("lease_seq"),
+            "gpu_count": cur_payload.get("gpu_count_bound", 1),
+            "client_version": __version__,
+            "current_sig_ed25519": cur_doc.get("sig_ed25519", ""),
+        }
+        status, resp_body = _post_license_json(server_url, "/api/v1/license/checkin", req_body, api_key=raw_key)
+        if status >= 400:
+            print(_format_license_http_error(status, resp_body), file=sys.stderr)
+            return 1
+        new_doc = _extract_signed_license_doc(resp_body)
+        _atomic_write_config_json(str(lic_path), new_doc)
+        p = new_doc.get("payload", {})
+        out = {
+            "ok": True,
+            "license_path": str(lic_path),
+            "binding_scope": "uid",
+            "tier": p.get("tier"),
+            "license_id": p.get("license_id"),
+            "machine_gpu_uuid": p.get("machine_gpu_uuid"),
+            "lease_seq": p.get("lease_seq"),
+            "hard_expire_at": p.get("hard_expire_at"),
+        }
+        if getattr(args, "json", False):
+            print(json.dumps(out, indent=2, sort_keys=True))
+        else:
+            print(f"Refreshed {out['tier']} license {out['license_id']} -> {lic_path}")
+        return 0
+    except Exception as exc:
+        print(f"License refresh failed: {_sanitize_text(str(exc), raw_secret=raw_key)}", file=sys.stderr)
+        return 1
+
+
 _SUPPORTED_CLI_MODELS: tuple[str, ...] = (
     "minimax_h3",
     "minimax_h3_image",
@@ -1069,6 +1564,11 @@ _SUPPORTED_CLI_MODELS: tuple[str, ...] = (
     "ideogram46",
     "zimage",
     "fibo2",
+    "pssr",
+    "openh3_regenerate",
+    "seedvr2",
+    "relayvsr",
+    "flashvsr",
 )
 _CLI_MODEL_ALIASES: dict[str, str] = {
     "minimax_h3": "minimax_h3",
@@ -1117,6 +1617,18 @@ _CLI_MODEL_ALIASES: dict[str, str] = {
     "fibo-2": "fibo2",
     "fibo-2.0": "fibo2",
     "fibo_2": "fibo2",
+    "pssr": "pssr",
+    "openh3_regenerate": "openh3_regenerate",
+    "openh3-regenerate": "openh3_regenerate",
+    "openh3_regen": "openh3_regenerate",
+    "openh3-regen": "openh3_regenerate",
+    "seedvr2": "seedvr2",
+    "seedvr-2": "seedvr2",
+    "relayvsr": "relayvsr",
+    "relay-vsr": "relayvsr",
+    "flashvsr": "flashvsr",
+    "flash-vsr": "flashvsr",
+    "flashvsr+": "flashvsr",
 }
 _VAE_PATH_SUPPORTED_MODELS: frozenset[str] = frozenset(
     {
@@ -1130,8 +1642,14 @@ _VAE_PATH_SUPPORTED_MODELS: frozenset[str] = frozenset(
         "ideogram46",
         "zimage",
         "fibo2",
+        "pssr",
+        "openh3_regenerate",
+        "seedvr2",
+        "relayvsr",
+        "flashvsr",
     }
 )
+_UPSCALER_CLI_MODELS: frozenset[str] = frozenset({"pssr", "openh3_regenerate", "seedvr2", "relayvsr", "flashvsr"})
 _REFS_SPEEDUP_SUPPORTED_MODELS: frozenset[str] = frozenset(
     {
         "minimax_h3",
@@ -1203,6 +1721,26 @@ def _normalize_cli_model(raw: str) -> str:
     return canonical
 
 
+def _parse_cli_devices(raw: str | None) -> list[int] | None:
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        raise ValueError("--devices must be a non-empty comma-separated list of GPU indices (e.g. '0,1').")
+    out: list[int] = []
+    seen: set[int] = set()
+    for part in text.split(","):
+        tok = part.strip()
+        if not tok or not tok.isdigit():
+            raise ValueError(f"Invalid GPU index {part!r} in --devices={raw!r}")
+        idx = int(tok)
+        if idx in seen:
+            raise ValueError(f"Duplicate GPU index {idx} in --devices={raw!r}")
+        seen.add(idx)
+        out.append(idx)
+    return out
+
+
 def _validate_cli_model_options(
     arch: str,
     *,
@@ -1215,6 +1753,12 @@ def _validate_cli_model_options(
     refs_speedup: bool = False,
     split_step: int | None = None,
     use_two_stage: bool = False,
+    devices: str | Sequence[int] | None = None,
+    parallel_strategy: str | None = None,
+    refine_step_pct: float | None = None,
+    refine_algo: str | None = None,
+    refine_step_anchor: str | None = None,
+    upscale_factor: int | None = None,
 ) -> dict[str, float] | None:
     from quantfunc.native.errors import InvalidArgError
     from quantfunc.native.handle import validate_session_options
@@ -1272,6 +1816,25 @@ def _validate_cli_model_options(
             raise ValueError(
                 f"--audio-cond-noise-aug must be in [0.0, 1.0], got {audio_cond_noise_aug!r}"
             )
+    parsed_devs = _parse_cli_devices(devices) if isinstance(devices, str) else list(devices) if devices is not None else None
+    if parsed_devs is not None or parallel_strategy is not None:
+        from quantfunc.core.config import ParallelConfig
+
+        ParallelConfig(
+            devices=parsed_devs or (0,),
+            strategy=parallel_strategy or "auto",
+        )
+    if refine_step_pct is not None or refine_algo is not None or refine_step_anchor is not None:
+        validate_refine_options(
+            refine_step_pct=refine_step_pct,
+            refine_algo=refine_algo,
+            refine_step_anchor=refine_step_anchor,
+        )
+    if upscale_factor is not None:
+        if arch not in ("relayvsr", "flashvsr"):
+            raise ValueError("--upscale-factor is only supported for --model relayvsr or flashvsr.")
+        if isinstance(upscale_factor, bool) or int(upscale_factor) not in (2, 4):
+            raise ValueError(f"--upscale-factor must be 2 or 4, got {upscale_factor!r}")
     return rope_opts
 
 
@@ -1352,6 +1915,15 @@ def _load_cli_pipeline(
     rope_scale_x: float | None = None,
     rope_scale_y: float | None = None,
     refs_speedup: bool = False,
+    devices: Sequence[int] | None = None,
+    parallel_strategy: str | None = None,
+    refine_step_pct: float | None = None,
+    refine_algo: str | None = None,
+    refine_step_anchor: str | None = None,
+    license_path: str | None = None,
+    upscale_factor: int | None = None,
+    upscaler_path: str | None = None,
+    draft_path: str | None = None,
 ) -> Any:
     from quantfunc.accelerate.hooks import apply_sol_on_pipe
     from quantfunc.core.config import normalize_attention_backend
@@ -1370,7 +1942,32 @@ def _load_cli_pipeline(
         rope_scale_x=rope_scale_x,
         rope_scale_y=rope_scale_y,
         refs_speedup=refs_speedup,
+        devices=devices,
+        parallel_strategy=parallel_strategy,
+        refine_step_pct=refine_step_pct,
+        refine_algo=refine_algo,
+        refine_step_anchor=refine_step_anchor,
+        upscale_factor=upscale_factor,
     )
+    eff_parallel: dict[str, Any] | None = None
+    if devices is not None or parallel_strategy is not None:
+        eff_parallel = {}
+        if devices is not None:
+            eff_parallel["devices"] = list(devices)
+        if parallel_strategy is not None:
+            eff_parallel["strategy"] = parallel_strategy
+
+    def _inject_shared_extras(fn: Any, target_kw: dict[str, Any]) -> None:
+        for opt_k, opt_v in (
+            ("parallel", eff_parallel),
+            ("devices", list(devices) if devices is not None else None),
+            ("license_path", license_path),
+            ("refine_step_pct", refine_step_pct),
+            ("refine_algo", refine_algo),
+            ("refine_step_anchor", refine_step_anchor),
+        ):
+            if opt_v is not None and _pipe_accepts_kwarg(fn, opt_k):
+                target_kw[opt_k] = opt_v
 
     if arch == "minimax_h3":
         from quantfunc.pipelines.minimax_h3 import load_minimax_h3_pipeline
@@ -1387,6 +1984,7 @@ def _load_cli_pipeline(
             h3_kw["vae_path"] = vae_path
         if refs_speedup:
             h3_kw["refs_speedup"] = True
+        _inject_shared_extras(load_minimax_h3_pipeline, h3_kw)
         pipe = load_minimax_h3_pipeline(model_id, **h3_kw)
     elif arch == "minimax_h3_image":
         from quantfunc.pipelines.minimax_h3_image import load_minimax_h3_image_pipeline
@@ -1403,6 +2001,7 @@ def _load_cli_pipeline(
             h3i_kw["vae_path"] = vae_path
         if refs_speedup:
             h3i_kw["refs_speedup"] = True
+        _inject_shared_extras(load_minimax_h3_image_pipeline, h3i_kw)
         pipe = load_minimax_h3_image_pipeline(model_id, **h3i_kw)
     elif arch == "moss_image":
         from quantfunc.pipelines.moss_image import load_moss_image_pipeline
@@ -1419,6 +2018,7 @@ def _load_cli_pipeline(
             moss_kw["vae_path"] = vae_path
         if refs_speedup:
             moss_kw["refs_speedup"] = True
+        _inject_shared_extras(load_moss_image_pipeline, moss_kw)
         pipe = load_moss_image_pipeline(model_id, **moss_kw)
         _apply_moss_persistent_defaults(
             pipe,
@@ -1428,29 +2028,31 @@ def _load_cli_pipeline(
     elif arch == "ltx25":
         from quantfunc.pipelines.ltx25 import load_ltx25_pipeline
 
-        pipe = load_ltx25_pipeline(
-            model_id,
-            transformer_path=transformer_path,
-            connectors_path=connectors_path,
-            torch_dtype=torch_dtype,
-            attention_backend=eff_attn,
-            offload_mode=eff_offload,
-            scheduler=sampler,
-            deterministic_scheduler=True,
-            attach_hooks=True,
-        )
+        ltx_kw: dict[str, Any] = {
+            "transformer_path": transformer_path,
+            "connectors_path": connectors_path,
+            "torch_dtype": torch_dtype,
+            "attention_backend": eff_attn,
+            "offload_mode": eff_offload,
+            "scheduler": sampler,
+            "deterministic_scheduler": True,
+            "attach_hooks": True,
+        }
+        _inject_shared_extras(load_ltx25_pipeline, ltx_kw)
+        pipe = load_ltx25_pipeline(model_id, **ltx_kw)
     elif arch == "krea2":
         from quantfunc.pipelines.krea2 import load_krea2_pipeline
 
-        pipe = load_krea2_pipeline(
-            model_id,
-            transformer_path=transformer_path,
-            torch_dtype=torch_dtype,
-            attention_backend=eff_attn,
-            offload_mode=eff_offload,
-            scheduler=sampler,
-            attach_hooks=True,
-        )
+        krea_kw: dict[str, Any] = {
+            "transformer_path": transformer_path,
+            "torch_dtype": torch_dtype,
+            "attention_backend": eff_attn,
+            "offload_mode": eff_offload,
+            "scheduler": sampler,
+            "attach_hooks": True,
+        }
+        _inject_shared_extras(load_krea2_pipeline, krea_kw)
+        pipe = load_krea2_pipeline(model_id, **krea_kw)
     elif arch == "qwenimage21":
         from quantfunc.pipelines.qwenimage21 import load_qwenimage21_pipeline
 
@@ -1465,6 +2067,7 @@ def _load_cli_pipeline(
         }
         if refs_speedup:
             qwen_kw["refs_speedup"] = True
+        _inject_shared_extras(load_qwenimage21_pipeline, qwen_kw)
         pipe = load_qwenimage21_pipeline(model_id, **qwen_kw)
     elif arch in ("qwen_image", "wan", "flux2", "flux3", "ideogram46", "zimage", "fibo2"):
         _loader_map = {
@@ -1492,6 +2095,7 @@ def _load_cli_pipeline(
             new_kw["refs_speedup"] = True
         if variant is not None and arch in ("fibo2", "qwen_image", "wan"):
             new_kw["variant"] = variant
+        _inject_shared_extras(loader_fn, new_kw)
         primary_arg = model_id if model_id else transformer_path
         pipe = loader_fn(primary_arg, **new_kw)
         if arch in _REF_LATENTS_METHOD_MODELS or arch in _ROPE_SCALE_MODELS:
@@ -1500,8 +2104,82 @@ def _load_cli_pipeline(
                 ref_latents_method=ref_latents_method,
                 rope_opts=rope_opts,
             )
+    elif arch == "pssr":
+        from quantfunc.pipelines.pssr import load_pssr_pipeline
+
+        pssr_kw: dict[str, Any] = {
+            "draft_model_path": draft_path,
+            "vae_path": vae_path,
+            "attention_backend": eff_attn,
+            "offload_mode": eff_offload or "auto",
+            "parallel": eff_parallel,
+            "devices": list(devices) if devices is not None else None,
+        }
+        _inject_shared_extras(load_pssr_pipeline, pssr_kw)
+        pipe = load_pssr_pipeline(transformer_path or model_id, **pssr_kw)
+    elif arch == "openh3_regenerate":
+        from quantfunc.pipelines.openh3_regenerate import load_openh3_regenerate_pipeline
+
+        regen_kw: dict[str, Any] = {
+            "variant": variant or "regenerate_2k",
+            "upscale_model_path": upscaler_path or (model_id if (transformer_path is not None and vae_path is not None) else None) or transformer_path or model_id,
+            "parallel": eff_parallel,
+            "devices": list(devices) if devices is not None else None,
+        }
+        if transformer_path is not None or vae_path is not None:
+            from quantfunc.pipelines.minimax_h3 import load_minimax_h3_pipeline
+
+            base_h3_kw: dict[str, Any] = {
+                "transformer_path": transformer_path,
+                "torch_dtype": torch_dtype,
+                "attention_backend": eff_attn,
+                "offload_mode": eff_offload,
+            }
+            if vae_path is not None:
+                base_h3_kw["vae_path"] = vae_path
+            _inject_shared_extras(load_minimax_h3_pipeline, base_h3_kw)
+            base_h3 = load_minimax_h3_pipeline(model_id or transformer_path or vae_path or "", **base_h3_kw)
+            regen_kw["transformer"] = getattr(base_h3, "transformer", None)
+            regen_kw["vae"] = getattr(base_h3, "vae", None)
+        _inject_shared_extras(load_openh3_regenerate_pipeline, regen_kw)
+        pipe = load_openh3_regenerate_pipeline(**regen_kw)
+    elif arch in ("seedvr2", "relayvsr", "flashvsr"):
+        from quantfunc.pipelines.vsr import (
+            QuantFuncFlashVSRPipeline,
+            QuantFuncRelayVSRPipeline,
+            QuantFuncSeedVR2Pipeline,
+        )
+
+        vsr_cls_map = {
+            "seedvr2": QuantFuncSeedVR2Pipeline,
+            "relayvsr": QuantFuncRelayVSRPipeline,
+            "flashvsr": QuantFuncFlashVSRPipeline,
+        }
+        vsr_cls = vsr_cls_map[arch]
+        vsr_kw: dict[str, Any] = {
+            "attention_backend": eff_attn,
+            "offload_mode": eff_offload or "auto",
+        }
+        if eff_parallel is not None:
+            vsr_kw["parallel_config"] = eff_parallel
+        if license_path is not None and _pipe_accepts_kwarg(vsr_cls.from_pretrained, "license_path"):
+            vsr_kw["license_path"] = license_path
+        if arch == "seedvr2" and variant is not None:
+            vsr_kw["variant"] = variant
+        if arch in ("relayvsr", "flashvsr") and upscale_factor is not None:
+            vsr_kw["upscale_factor"] = int(upscale_factor)
+        pipe = vsr_cls.from_pretrained(transformer_path or model_id, vae_path or model_id, **vsr_kw)
     else:  # pragma: no cover - defensive
         raise ValueError(f"Unsupported model architecture {arch!r}")
+
+    if refine_step_pct is not None or refine_algo is not None or refine_step_anchor is not None:
+        xfm = getattr(pipe, "transformer", None)
+        if xfm is not None and callable(getattr(xfm, "set_refine_options", None)):
+            xfm.set_refine_options(
+                refine_step_pct=refine_step_pct,
+                refine_algo=refine_algo,
+                refine_step_anchor=refine_step_anchor,
+            )
 
     if sol_cfg is not None:
         apply_sol_on_pipe(pipe, sol_cfg)
@@ -1556,6 +2234,12 @@ def _build_serving_pipeline_from_args(args: argparse.Namespace) -> tuple[str, An
     rope_scale_x = getattr(args, "rope_scale_x", None)
     rope_scale_y = getattr(args, "rope_scale_y", None)
     refs_speedup = bool(getattr(args, "refs_speedup", False))
+    parsed_devices = _parse_cli_devices(getattr(args, "devices", None))
+    parallel_strategy = getattr(args, "parallel_strategy", None)
+    refine_step_pct = getattr(args, "refine_step_pct", None)
+    refine_algo = getattr(args, "refine_algo", None)
+    refine_step_anchor = getattr(args, "refine_step_anchor", None)
+    license_path = getattr(args, "license_path", None)
     _validate_cli_model_options(
         arch,
         connectors_path=args.connectors,
@@ -1564,6 +2248,11 @@ def _build_serving_pipeline_from_args(args: argparse.Namespace) -> tuple[str, An
         rope_scale_x=rope_scale_x,
         rope_scale_y=rope_scale_y,
         refs_speedup=refs_speedup,
+        devices=parsed_devices,
+        parallel_strategy=parallel_strategy,
+        refine_step_pct=refine_step_pct,
+        refine_algo=refine_algo,
+        refine_step_anchor=refine_step_anchor,
     )
     if isinstance(args.port, bool) or not isinstance(args.port, int) or not (0 <= args.port <= _MAX_TCP_PORT):
         raise ValueError(f"--port must be an integer in [0, {_MAX_TCP_PORT}], got {args.port!r}")
@@ -1601,6 +2290,18 @@ def _build_serving_pipeline_from_args(args: argparse.Namespace) -> tuple[str, An
         load_kw["rope_scale_y"] = rope_scale_y
     if refs_speedup:
         load_kw["refs_speedup"] = True
+    if parsed_devices is not None:
+        load_kw["devices"] = parsed_devices
+    if parallel_strategy is not None:
+        load_kw["parallel_strategy"] = parallel_strategy
+    if refine_step_pct is not None:
+        load_kw["refine_step_pct"] = refine_step_pct
+    if refine_algo is not None:
+        load_kw["refine_algo"] = refine_algo
+    if refine_step_anchor is not None:
+        load_kw["refine_step_anchor"] = refine_step_anchor
+    if license_path is not None:
+        load_kw["license_path"] = license_path
 
     pipe = _load_cli_pipeline(arch, **load_kw)
     server = ServingPipeline(
@@ -1618,6 +2319,8 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 
     try:
         arch, server = _build_serving_pipeline_from_args(args)
+    except AuthError:
+        raise
     except Exception as exc:
         print(f"Failed to start serve runtime: {_sanitize_text(str(exc))}", file=sys.stderr)
         return 1
@@ -1746,7 +2449,16 @@ def _cmd_render(args: argparse.Namespace) -> int:
         rope_scale_x = getattr(args, "rope_scale_x", None)
         rope_scale_y = getattr(args, "rope_scale_y", None)
         refs_speedup = bool(getattr(args, "refs_speedup", False))
+        parsed_devices = _parse_cli_devices(getattr(args, "devices", None))
+        parallel_strategy = getattr(args, "parallel_strategy", None)
+        refine_step_pct = getattr(args, "refine_step_pct", None)
+        refine_algo = getattr(args, "refine_algo", None)
+        refine_step_anchor = getattr(args, "refine_step_anchor", None)
+        license_path = getattr(args, "license_path", None)
+        upscale_factor = getattr(args, "upscale_factor", None)
         split_step_arg = getattr(args, "split_step", None)
+        if arch not in _UPSCALER_CLI_MODELS and not (getattr(args, "prompt", None) or "").strip():
+            raise ValueError(f"--prompt is required for --model {arch}")
         use_two_stage_flag = bool(
             args.two_stage or args.two_stage_sharp or args.upscaler == "neural" or args.upscaler_path
         )
@@ -1761,6 +2473,12 @@ def _cmd_render(args: argparse.Namespace) -> int:
             refs_speedup=refs_speedup,
             split_step=split_step_arg,
             use_two_stage=use_two_stage_flag,
+            devices=parsed_devices,
+            parallel_strategy=parallel_strategy,
+            refine_step_pct=refine_step_pct,
+            refine_algo=refine_algo,
+            refine_step_anchor=refine_step_anchor,
+            upscale_factor=upscale_factor,
         )
         if (args.width is None) != (args.height is None):
             raise ValueError("Pass both --width and --height, or omit both.")
@@ -1803,7 +2521,7 @@ def _cmd_render(args: argparse.Namespace) -> int:
                 raise FileNotFoundError(f"--ref-image file not found: {ref_val}")
 
         if args.resolution is not None:
-            default_scale = 1.5 if (args.variant == "ref2va" or (args.ref_image and not args.first_frame)) else 2.0
+            default_scale = 2.0
             eff_scale = args.scale if args.scale is not None else default_scale
             resolved_vr = resolve_video_resolution(
                 args.resolution,
@@ -1847,6 +2565,24 @@ def _cmd_render(args: argparse.Namespace) -> int:
             render_load_kw["rope_scale_y"] = rope_scale_y
         if refs_speedup:
             render_load_kw["refs_speedup"] = True
+        if parsed_devices is not None:
+            render_load_kw["devices"] = parsed_devices
+        if parallel_strategy is not None:
+            render_load_kw["parallel_strategy"] = parallel_strategy
+        if refine_step_pct is not None:
+            render_load_kw["refine_step_pct"] = refine_step_pct
+        if refine_algo is not None:
+            render_load_kw["refine_algo"] = refine_algo
+        if refine_step_anchor is not None:
+            render_load_kw["refine_step_anchor"] = refine_step_anchor
+        if license_path is not None:
+            render_load_kw["license_path"] = license_path
+        if upscale_factor is not None:
+            render_load_kw["upscale_factor"] = upscale_factor
+        if args.upscaler_path is not None:
+            render_load_kw["upscaler_path"] = args.upscaler_path
+        if getattr(args, "draft_path", None) is not None:
+            render_load_kw["draft_path"] = args.draft_path
 
         pipe = _load_cli_pipeline(arch, **render_load_kw)
 
@@ -1862,7 +2598,7 @@ def _cmd_render(args: argparse.Namespace) -> int:
             pipe.transformer.set_audio_cond_noise_aug(args.audio_cond_noise_aug)
 
         generator = torch.Generator(device="cpu").manual_seed(int(args.seed))
-        default_out = "output.mp4" if arch in ("minimax_h3", "ltx25", "wan") else "output.png"
+        default_out = "output.mp4" if arch in ("minimax_h3", "ltx25", "wan", *_UPSCALER_CLI_MODELS) else "output.png"
         out_path = Path(args.output or default_out)
 
         if arch == "minimax_h3":
@@ -1878,7 +2614,7 @@ def _cmd_render(args: argparse.Namespace) -> int:
                 if eff_variant in ("fl2va", "ref2va")
                 else ("ref2va" if args.ref_image and not args.first_frame else "fl2va")
             )
-            eff_scale = float(args.scale) if args.scale is not None else (1.5 if h3_variant == "ref2va" else 2.0)
+            eff_scale = float(args.scale) if args.scale is not None else 2.0
             if args.width is not None and args.height is not None:
                 stage1_w, stage1_h = int(args.width), int(args.height)
             else:
@@ -2267,6 +3003,99 @@ def _cmd_render(args: argparse.Namespace) -> int:
             print(f"Rendered {arch} image to {out_path}")
             return 0
 
+        if arch in _UPSCALER_CLI_MODELS:
+            src_path = getattr(args, "input_path", None) or args.first_frame or (args.ref_image[0] if args.ref_image else None)
+            if src_path is None:
+                raise ValueError(f"--model {arch} requires --input <video_or_image_path>")
+            expanded_src = Path(os.path.expanduser(src_path))
+            if not expanded_src.is_file():
+                raise FileNotFoundError(f"Input file not found: {src_path}")
+            if arch == "openh3_regenerate":
+                from quantfunc.pipelines.minimax_h3 import _encode_h3_pixels_01_to_vae_input
+                from quantfunc.pipelines.vsr import _read_video_with_audio
+
+                frames_in, src_fps, src_audio, src_sr = _read_video_with_audio(str(expanded_src), torch)
+                vid_bcthw = frames_in.permute(3, 0, 1, 2).unsqueeze(0).contiguous()
+                pipe_vae = getattr(pipe, "vae", None)
+                if pipe_vae is not None and callable(getattr(pipe_vae, "encode_pixels_to_normalized_latents", None)):
+                    lat_in = pipe_vae.encode_pixels_to_normalized_latents(vid_bcthw)
+                    res = pipe(latents=lat_in, seed=int(args.seed))
+                elif pipe_vae is not None and callable(getattr(pipe_vae, "encode", None)):
+                    enc_in = _encode_h3_pixels_01_to_vae_input(pipe_vae, vid_bcthw)
+                    enc = pipe_vae.encode(enc_in)
+                    if isinstance(enc, tuple):
+                        enc = enc[0]
+                    if hasattr(enc, "latent_dist") and callable(getattr(enc.latent_dist, "mode", None)):
+                        lat_in = enc.latent_dist.mode()
+                    elif hasattr(enc, "latent_dist") and callable(getattr(enc.latent_dist, "sample", None)):
+                        lat_in = enc.latent_dist.sample()
+                    elif hasattr(enc, "sample"):
+                        lat_in = enc.sample
+                    else:
+                        lat_in = enc
+                    norm_lat_fn = getattr(pipe_vae, "normalize_latents", None)
+                    if callable(norm_lat_fn):
+                        lat_in = norm_lat_fn(lat_in)
+                    res = pipe(latents=lat_in, seed=int(args.seed))
+                elif _pipe_accepts_kwarg(pipe, "video_frames"):
+                    res = pipe(video_frames=frames_in, seed=int(args.seed))
+                else:
+                    raise RuntimeError(
+                        "Open-H3-Regenerate CLI requires a pipeline with vae.encode() or video_frames input; "
+                        "cannot forward raw RGB frames as latents."
+                    )
+                frames_out: Any = None
+                if isinstance(res, Mapping):
+                    for _k in ("frames", "videos", "images"):
+                        if res.get(_k) is not None:
+                            frames_out = res[_k]
+                            break
+                elif hasattr(res, "frames") or hasattr(res, "videos") or hasattr(res, "images"):
+                    for _k in ("frames", "videos", "images"):
+                        _val = getattr(res, _k, None)
+                        if _val is not None:
+                            frames_out = _val
+                            break
+                else:
+                    frames_out = _extract_media_frames(res)
+                if frames_out is None:
+                    raise RuntimeError(
+                        "Open-H3-Regenerate pipeline did not produce decoded frames for MP4 export."
+                    )
+                out_audio = _extract_media_audio(res)
+                if out_audio is None:
+                    out_audio = src_audio
+                export_av_mp4(
+                    frames_out,
+                    audio=out_audio,
+                    output_path=out_path,
+                    fps=float(src_fps or args.fps),
+                    audio_sample_rate=int(src_sr or 24000),
+                )
+                print(f"Executed Open-H3-Regenerate pipeline -> {out_path}")
+                return 0
+            if arch in ("seedvr2", "relayvsr", "flashvsr"):
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                pipe.upscale_video(str(expanded_src), str(out_path))
+                print(f"Upscaled video via {arch} to {out_path}")
+                return 0
+            from quantfunc.pipelines.vsr import _read_video_with_audio
+
+            frames_in, src_fps, src_audio, src_sr = _read_video_with_audio(str(expanded_src), torch)
+            pssr_kw: dict[str, Any] = {"mode": eff_variant or "fast"}
+            if args.scale is not None:
+                pssr_kw["scale"] = float(args.scale)
+            res = pipe(frames_in, audio=src_audio, **pssr_kw)
+            export_av_mp4(
+                _extract_media_frames(res),
+                audio=src_audio,
+                output_path=out_path,
+                fps=float(src_fps or args.fps),
+                audio_sample_rate=int(src_sr or 24000),
+            )
+            print(f"Upscaled video via PSSR to {out_path}")
+            return 0
+
         # qwenimage21
         default_qwen_steps = 25 if eff_variant == "transparent" else (8 if eff_variant == "edit" else 6)
         call_kw = {
@@ -2309,6 +3138,8 @@ def _cmd_render(args: argparse.Namespace) -> int:
         result.images[0].save(out_path)
         print(f"Rendered Qwen-Image-2.1 image to {out_path}")
         return 0
+    except AuthError:
+        raise
     except Exception as exc:
         print(f"Render failed: {_sanitize_text(str(exc))}", file=sys.stderr)
         return 1
@@ -2337,6 +3168,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="Query remote release metadata for a newer native engine version.",
+    )
+    p_doctor.add_argument(
+        "--print-gpu-id",
+        action="store_true",
+        default=False,
+        help="Print whole-machine physical GPU binding UUID.",
     )
     p_doctor.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_doctor.set_defaults(func=_cmd_doctor)
@@ -2383,6 +3220,12 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
         help="Engine release source preference (default: auto).",
     )
+    p_upd.add_argument(
+        "--mirror",
+        choices=("auto", "global", "cn"),
+        default="auto",
+        help="Mirror routing preference (global=GitHub first, cn=ModelScope first).",
+    )
     p_upd.add_argument("--cuda", default=None, help="Override CUDA major version (e.g. 12 or 13).")
     p_upd.add_argument("--sm", default=None, help="Override target GPU SM architecture (e.g. 89 or sm89).")
     p_upd.add_argument("--device", type=int, default=0, help="Target CUDA device index (default: 0).")
@@ -2412,6 +3255,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("auto", "github", "modelscope"),
         default="auto",
         help="Engine release source preference (default: auto).",
+    )
+    p_install.add_argument(
+        "--mirror",
+        choices=("auto", "global", "cn"),
+        default="auto",
+        help="Mirror routing preference (global=GitHub first, cn=ModelScope first).",
     )
     p_install.add_argument("--cuda", default=None, help="Override CUDA major version (e.g. 12 or 13).")
     p_install.add_argument("--sm", default=None, help="Override target GPU SM architecture (e.g. 89).")
@@ -2451,6 +3300,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("auto", "github", "modelscope"),
         default="auto",
         help="Engine release source preference (default: auto).",
+    )
+    p_update.add_argument(
+        "--mirror",
+        choices=("auto", "global", "cn"),
+        default="auto",
+        help="Mirror routing preference (global=GitHub first, cn=ModelScope first).",
     )
     p_update.add_argument("--cuda", default=None, help="Override CUDA major version (e.g. 12 or 13).")
     p_update.add_argument("--sm", default=None, help="Override target GPU SM architecture (e.g. 89).")
@@ -2496,6 +3351,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     add_convert_arguments(p_ckpt)
     p_ckpt.set_defaults(func=_cmd_convert_checkpoint)
+
+    # clip-convert
+    from quantfunc.tools.clip_convert import add_clip_convert_arguments
+
+    p_clip_conv = subparsers.add_parser(
+        "clip-convert",
+        help="Convert a Fast CLIP text-encoder checkpoint into int8_convrot or a8w4 format.",
+    )
+    add_clip_convert_arguments(p_clip_conv)
+    p_clip_conv.set_defaults(func=_cmd_clip_convert)
 
     # estimate-vram
     p_vram = subparsers.add_parser(
@@ -2568,6 +3433,45 @@ def build_parser() -> argparse.ArgumentParser:
     p_auth_clear.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_auth_clear.set_defaults(func=_cmd_auth_clear_key)
 
+    # license
+    p_lic = subparsers.add_parser(
+        "license",
+        help="Manage local machine license files.",
+    )
+    lic_sub = p_lic.add_subparsers(dest="license_command", required=True)
+
+    p_lic_status = lic_sub.add_parser(
+        "status",
+        help="Inspect local license metadata and optional native tier state.",
+    )
+    p_lic_status.add_argument("--license-path", default=None, help="Explicit license file path override.")
+    p_lic_status.add_argument("--device", type=int, default=0, help="Target CUDA device index (default: 0).")
+    p_lic_status.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_lic_status.set_defaults(func=_cmd_license_status)
+
+    p_lic_act = lic_sub.add_parser(
+        "activate",
+        help="Activate a 7-day trial (--trial) or bind this machine to your account.",
+    )
+    p_lic_act.add_argument("--trial", action="store_true", default=False, help="Activate 7-day free trial instead of paid bind.")
+    p_lic_act.add_argument("--license-path", default=None, help="Target license file path.")
+    p_lic_act.add_argument("--keyfile", default=None, help="Optional config.json path.")
+    p_lic_act.add_argument("--server-url", default=None, help="Override QuantFunc HTTPS server URL.")
+    p_lic_act.add_argument("--machine-gpu-uuid", default=None, help="Explicit canonical machine GPU UUID.")
+    p_lic_act.add_argument("--gpu-label", default=None, help="Optional human-readable GPU label for portal.")
+    p_lic_act.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_lic_act.set_defaults(func=_cmd_license_activate)
+
+    p_lic_ref = lic_sub.add_parser(
+        "refresh",
+        help="Renew local machine license file.",
+    )
+    p_lic_ref.add_argument("--license-path", default=None, help="Target license file path.")
+    p_lic_ref.add_argument("--keyfile", default=None, help="Optional config.json path.")
+    p_lic_ref.add_argument("--server-url", default=None, help="Override QuantFunc HTTPS server URL.")
+    p_lic_ref.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_lic_ref.set_defaults(func=_cmd_license_refresh)
+
     # serve
     p_serve = subparsers.add_parser(
         "serve",
@@ -2605,6 +3509,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--media-dir", action="append", default=None, help="Authorized root directory for local media inputs.")
     p_serve.add_argument("--busy-timeout", type=float, default=30.0, help="Lock acquisition timeout in seconds (default: 30.0).")
     p_serve.add_argument("--stdlib", action="store_true", default=False, help="Force stdlib ThreadingHTTPServer instead of FastAPI/uvicorn.")
+    p_serve.add_argument("--devices", default=None, help="Comma-separated multi-GPU device indices (e.g. '0,1').")
+    p_serve.add_argument("--parallel-strategy", choices=PARALLEL_STRATEGIES, default=None, help="Multi-GPU parallel strategy.")
+    p_serve.add_argument("--refine-step-pct", type=float, default=None, help="Step-level activation refine percentage in [0, 100].")
+    p_serve.add_argument("--refine-algo", choices=REFINE_ALGOS, default=None, help="Step-level activation refine algorithm.")
+    p_serve.add_argument("--refine-step-anchor", choices=REFINE_STEP_ANCHORS, default=None, help="Step-level refine anchor mode.")
+    p_serve.add_argument("--license-path", default=None, help="Optional explicit license file path.")
     p_serve.set_defaults(func=_cmd_serve)
 
     # render
@@ -2624,7 +3534,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_render.add_argument("--ref-latents-method", default=None, help="ref_latents placement method (moss_image, qwen_image, flux2, flux3).")
     p_render.add_argument("--rope-scale-x", type=float, default=None, help="RoPE X scale (moss_image, wan, flux2, fibo2).")
     p_render.add_argument("--rope-scale-y", type=float, default=None, help="RoPE Y scale (moss_image, wan, flux2, fibo2).")
-    p_render.add_argument("--prompt", required=True, help="Text prompt.")
+    p_render.add_argument("--prompt", default=None, help="Text prompt (required for generative models).")
+    p_render.add_argument("--input", dest="input_path", default=None, help="Input video/image path for upscaler models (PSSR, VSR).")
+    p_render.add_argument("--draft-path", default=None, help="Optional PSSR Draft 10L checkpoint path.")
+    p_render.add_argument("--upscale-factor", type=int, default=None, help="Upscale factor for RelayVSR/FlashVSR (2 or 4).")
+    p_render.add_argument("--devices", default=None, help="Comma-separated multi-GPU device indices (e.g. '0,1').")
+    p_render.add_argument("--parallel-strategy", choices=PARALLEL_STRATEGIES, default=None, help="Multi-GPU parallel strategy.")
+    p_render.add_argument("--refine-step-pct", type=float, default=None, help="Step-level activation refine percentage in [0, 100].")
+    p_render.add_argument("--refine-algo", choices=REFINE_ALGOS, default=None, help="Step-level activation refine algorithm.")
+    p_render.add_argument("--refine-step-anchor", choices=REFINE_STEP_ANCHORS, default=None, help="Step-level refine anchor mode.")
+    p_render.add_argument("--license-path", default=None, help="Optional explicit license file path.")
     p_render.add_argument("--negative-prompt", default=None, help="Optional negative prompt.")
     p_render.add_argument("--output", default=None, help="Output file path (.mp4 for video, .png for image).")
     p_render.add_argument("--resolution", default=None, help="Target resolution tier (320p, 480p, 720p, 768p, 1080p).")
@@ -2698,7 +3617,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return int(convert_checkpoint_main(raw_argv[1:], prog=f"quantfunc {raw_argv[0]}"))
     parser = build_parser()
     args = parser.parse_args(raw_argv)
-    return int(args.func(args))
+    try:
+        return int(args.func(args))
+    except AuthError as exc:
+        print(_format_cli_auth_error(exc), file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

@@ -4,14 +4,22 @@ from __future__ import annotations
 
 import json
 import math
+import operator
 import os
 import re
 import secrets
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from quantfunc.native.handle import CREATE_CONFIG_ALLOWLIST, VALID_KEEP_HOST_BACKUP_POLICIES
+from quantfunc.native.handle import (
+    CREATE_CONFIG_ALLOWLIST,
+    VALID_KEEP_HOST_BACKUP_POLICIES,
+    VALID_REFINE_ALGOS,
+    VALID_REFINE_STEP_ANCHORS,
+    configure_native_auth,
+    probe_multigpu_entitlement,
+)
 from quantfunc.native.installer import validate_https_url
 
 DEFAULT_TIMESTEP_SCALE: float = 1000.0
@@ -35,6 +43,21 @@ OFFLOAD_MODES: tuple[str, ...] = ("auto", "resident", "block_offload")
 PRODUCER_STREAM_MODES: tuple[str, ...] = ("sync", "torch_current")
 MAX_VRAM_BUDGET_MB: int = (1 << 44) - 1  # floor(UINT64_MAX / 1 MiB)
 MAX_CACHE_THRESH: float = 100.0
+REFINE_ALGOS: tuple[str, ...] = tuple(sorted(VALID_REFINE_ALGOS))
+REFINE_STEP_ANCHORS: tuple[str, ...] = ("auto", "first", "last")
+
+PARALLEL_MAX_WORLD: int = 8
+PARALLEL_MIN_TIMEOUT_MS: int = 1000
+PARALLEL_MAX_TIMEOUT_MS: int = 86_400_000
+PARALLEL_DEFAULT_TIMEOUT_MS: int = 120_000
+PARALLEL_STRATEGIES: tuple[str, ...] = ("auto", "ulysses_sp", "stage_split", "cfg_parallel", "hybrid_cfg_sp")
+_PARALLEL_STRATEGY_ALIASES: dict[str, str] = {"pipeline_split": "stage_split"}
+PARALLEL_VAE_STRATEGIES: tuple[str, ...] = ("auto", "vae_spatial_tile", "vae_temporal", "vae_batch", "single")
+PARALLEL_TRANSPORTS: tuple[str, ...] = ("auto", "p2p", "host_staging", "nccl")
+PARALLEL_WIRE_DTYPES: tuple[str, ...] = ("auto", "native", "int8_g64")
+PARALLEL_BALANCE_MODES: tuple[str, ...] = ("auto", "static", "dynamic_ema")
+_INT32_MAX: int = (1 << 31) - 1
+_ENV_LICENSE_PATH = "QF_LICENSE_PATH"
 
 _API_KEY_RE = re.compile(r"qf_[0-9a-f]{64}")
 _ENV_API_KEY = "QUANTFUNC_API_KEY"
@@ -152,9 +175,229 @@ class QualityConfig:
         return 1.0 if self.quality_enhance else float(self.default_ratio)
 
 
+def validate_refine_options(
+    *,
+    refine_step_pct: Any = None,
+    refine_algo: Any = None,
+    refine_step_anchor: Any = None,
+) -> dict[str, Any]:
+    """Fail-closed validation for step-level activation refinement session parameters."""
+    opts: dict[str, Any] = {}
+    if refine_step_pct is not None:
+        opts["refine_step_pct"] = _validate_finite_range(refine_step_pct, "refine_step_pct", 0.0, 100.0)
+    if refine_algo is not None:
+        if not isinstance(refine_algo, str) or refine_algo not in VALID_REFINE_ALGOS:
+            raise ValueError(
+                f"refine_algo must be one of {tuple(sorted(VALID_REFINE_ALGOS))}, got {refine_algo!r}"
+            )
+        opts["refine_algo"] = refine_algo
+    if refine_step_anchor is not None:
+        if not isinstance(refine_step_anchor, str) or refine_step_anchor not in VALID_REFINE_STEP_ANCHORS:
+            raise ValueError(
+                f"refine_step_anchor must be one of {tuple(sorted(VALID_REFINE_STEP_ANCHORS))}, "
+                f"got {refine_step_anchor!r}"
+            )
+        opts["refine_step_anchor"] = refine_step_anchor
+    return opts
+
+
+def _normalize_parallel_devices(raw: Sequence[int] | None) -> tuple[int, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, str | bytes | bytearray) or not isinstance(raw, Sequence):
+        raise ValueError(f"devices must be a sequence of integers, got {type(raw).__name__}")
+    if len(raw) > PARALLEL_MAX_WORLD:
+        raise ValueError(f"devices length must be <= {PARALLEL_MAX_WORLD}, got {len(raw)}")
+    out: list[int] = []
+    seen: set[int] = set()
+    for dev in raw:
+        if isinstance(dev, bool) or not isinstance(dev, int):
+            raise ValueError(f"device index must be an int (not bool), got {dev!r}")
+        if dev < 0 or dev > _INT32_MAX:
+            raise ValueError(f"device index out of int32 range: {dev}")
+        if dev in seen:
+            raise ValueError(f"duplicate device index {dev}")
+        seen.add(dev)
+        out.append(int(dev))
+    return tuple(out)
+
+
+def _normalize_parallel_strategy(value: Any, *, world_size: int) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"strategy must be a string, got {type(value).__name__}")
+    norm = _PARALLEL_STRATEGY_ALIASES.get(value.strip().lower(), value.strip().lower())
+    if norm not in PARALLEL_STRATEGIES:
+        raise ValueError(f"strategy must be one of {PARALLEL_STRATEGIES}, got {value!r}")
+    if world_size > 1:
+        if norm == "cfg_parallel" and world_size != 2:
+            raise ValueError(f"cfg_parallel requires 2 devices, got {world_size}")
+        if norm == "hybrid_cfg_sp" and (world_size < 4 or world_size % 2 != 0):
+            raise ValueError(f"hybrid_cfg_sp requires an even number >= 4 devices, got {world_size}")
+    return norm
+
+
+def _normalize_parallel_choice(value: Any, allowed: tuple[str, ...], name: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be a string, got {type(value).__name__}")
+    norm = value.strip().lower()
+    if norm not in allowed:
+        raise ValueError(f"{name} must be one of {allowed}, got {value!r}")
+    return norm
+
+
+def _normalize_vram_weights(raw: Sequence[float] | None, *, world_size: int) -> tuple[float, ...]:
+    if not raw:
+        return ()
+    if isinstance(raw, str | bytes | bytearray) or not isinstance(raw, Sequence):
+        raise ValueError(f"vram_weights must be a sequence of numbers, got {type(raw).__name__}")
+    out: list[float] = []
+    for w in raw:
+        if isinstance(w, bool) or not isinstance(w, int | float):
+            raise ValueError(f"vram_weights entries must be numbers (not bool), got {w!r}")
+        wf = float(w)
+        if not math.isfinite(wf) or wf <= 0.0:
+            raise ValueError(f"vram_weights entries must be finite and > 0, got {w!r}")
+        out.append(wf)
+    try:
+        total = math.fsum(out)
+    except OverflowError as exc:
+        raise ValueError("vram_weights sum overflows IEEE-754 double") from exc
+    if not math.isfinite(total) or total <= 0.0:
+        raise ValueError("vram_weights sum must be finite and > 0")
+    if world_size > 0 and len(out) != world_size:
+        raise ValueError(f"vram_weights length ({len(out)}) must match devices length ({world_size})")
+    return tuple(out)
+
+
+@dataclass(frozen=True)
+class ParallelConfig:
+    """Model-agnostic multi-GPU execution configuration matching native ``ParallelSpec``."""
+
+    devices: tuple[int, ...] = ()
+    strategy: str = "auto"
+    vae_strategy: str = "auto"
+    transport: str = "auto"
+    wire_dtype: str = "auto"
+    balance_mode: str = "auto"
+    timeout_ms: int = PARALLEL_DEFAULT_TIMEOUT_MS
+    prefix_guard: bool = True
+    vram_weights: tuple[float, ...] = ()
+
+    def __post_init__(self) -> None:
+        devs = _normalize_parallel_devices(self.devices)
+        object.__setattr__(self, "devices", devs)
+        object.__setattr__(self, "strategy", _normalize_parallel_strategy(self.strategy, world_size=len(devs)))
+        object.__setattr__(
+            self,
+            "vae_strategy",
+            _normalize_parallel_choice(self.vae_strategy, PARALLEL_VAE_STRATEGIES, "vae_strategy"),
+        )
+        object.__setattr__(
+            self,
+            "transport",
+            _normalize_parallel_choice(self.transport, PARALLEL_TRANSPORTS, "transport"),
+        )
+        object.__setattr__(
+            self,
+            "wire_dtype",
+            _normalize_parallel_choice(self.wire_dtype, PARALLEL_WIRE_DTYPES, "wire_dtype"),
+        )
+        object.__setattr__(
+            self,
+            "balance_mode",
+            _normalize_parallel_choice(self.balance_mode, PARALLEL_BALANCE_MODES, "balance_mode"),
+        )
+        if isinstance(self.timeout_ms, bool) or not isinstance(self.timeout_ms, int):
+            raise ValueError(f"timeout_ms must be an integer (not bool), got {self.timeout_ms!r}")
+        if not (PARALLEL_MIN_TIMEOUT_MS <= self.timeout_ms <= PARALLEL_MAX_TIMEOUT_MS):
+            raise ValueError(
+                f"timeout_ms must be within [{PARALLEL_MIN_TIMEOUT_MS}, {PARALLEL_MAX_TIMEOUT_MS}], got {self.timeout_ms}"
+            )
+        if not isinstance(self.prefix_guard, bool):
+            raise ValueError(f"prefix_guard must be bool, got {self.prefix_guard!r}")
+        object.__setattr__(self, "vram_weights", _normalize_vram_weights(self.vram_weights, world_size=len(devs)))
+
+    @property
+    def is_distributed(self) -> bool:
+        return len(self.devices) > 1
+
+    @property
+    def primary_device(self) -> int:
+        return self.devices[0] if self.devices else 0
+
+    def to_wire_dict(self, *, role: str = "transformer") -> dict[str, Any] | None:
+        if role not in ("transformer", "vae"):
+            raise ValueError(f"role must be 'transformer' or 'vae', got {role!r}")
+        if not self.is_distributed:
+            return None
+        if role == "vae":
+            if self.vae_strategy == "single":
+                return None
+            selected_strategy = self.vae_strategy
+        else:
+            selected_strategy = self.strategy
+        return {
+            "devices": list(self.devices),
+            "strategy": selected_strategy,
+            "transport": self.transport,
+            "wire_dtype": self.wire_dtype,
+            "balance_mode": self.balance_mode,
+            "timeout_ms": self.timeout_ms,
+            "prefix_guard": self.prefix_guard,
+            "vram_weights": list(self.vram_weights),
+        }
+
+
+def normalize_parallel_config(
+    parallel: ParallelConfig | Mapping[str, Any] | None = None,
+    *,
+    devices: Sequence[int] | None = None,
+    parallel_config: ParallelConfig | Mapping[str, Any] | None = None,
+    strategy: str | None = None,
+    wire_dtype: str | None = None,
+) -> ParallelConfig | None:
+    """Coerce ``ParallelConfig``, mapping, or ``devices`` sequence into a validated ``ParallelConfig``."""
+    src = parallel if parallel is not None else parallel_config
+    if src is None and devices is None and strategy is None and wire_dtype is None:
+        return None
+    if isinstance(src, ParallelConfig):
+        if devices is None and strategy is None and wire_dtype is None:
+            return src
+        return ParallelConfig(
+            devices=tuple(devices) if devices is not None else src.devices,
+            strategy=strategy if strategy is not None else src.strategy,
+            vae_strategy=src.vae_strategy,
+            transport=src.transport,
+            wire_dtype=wire_dtype if wire_dtype is not None else src.wire_dtype,
+            balance_mode=src.balance_mode,
+            timeout_ms=src.timeout_ms,
+            prefix_guard=src.prefix_guard,
+            vram_weights=src.vram_weights,
+        )
+    if src is not None:
+        if not isinstance(src, Mapping):
+            raise TypeError(f"parallel must be ParallelConfig, mapping, or None, got {type(src).__name__}")
+        kw = dict(src)
+        if devices is not None:
+            kw["devices"] = tuple(devices)
+        if strategy is not None:
+            kw["strategy"] = strategy
+        if wire_dtype is not None:
+            kw["wire_dtype"] = wire_dtype
+        return ParallelConfig(**kw)
+    kw_only: dict[str, Any] = {}
+    if devices is not None:
+        kw_only["devices"] = tuple(devices)
+    if strategy is not None:
+        kw_only["strategy"] = strategy
+    if wire_dtype is not None:
+        kw_only["wire_dtype"] = wire_dtype
+    return ParallelConfig(**kw_only)
+
+
 @dataclass
 class EngineConfig:
-    """Create-time engine configuration covering the strict 13-key C-API create allowlist."""
+    """Create-time engine configuration covering the strict 22-key C-API create allowlist."""
 
     model_arch: str = "auto"
     config_path: str | None = None
@@ -171,6 +414,8 @@ class EngineConfig:
     keep_host_backup: str | None = None
     device_id: int = 0
     producer_stream_mode: str = "torch_current"
+    parallel: ParallelConfig | Mapping[str, Any] | None = None
+    license_path: str | os.PathLike[str] | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.model_arch, str) or not self.model_arch.strip():
@@ -214,8 +459,18 @@ class EngineConfig:
         if self.api_key is not None and self.api_key != "":
             validate_api_key(self.api_key)
 
+        if self.parallel is not None:
+            self.parallel = normalize_parallel_config(self.parallel)
+            if self.parallel is not None and self.device_id == 0 and self.parallel.devices:
+                self.device_id = self.parallel.primary_device
+
+        if self.license_path is not None:
+            raw_lic = os.fspath(self.license_path)
+            if not isinstance(raw_lic, str) or not raw_lic.strip() or "\x00" in raw_lic:
+                raise ValueError(f"license_path must be a non-empty string without NUL bytes, got {self.license_path!r}")
+
     def to_create_dict(self) -> dict[str, Any]:
-        """Serialize strictly to the 13-key C-API create ``config_json`` dictionary."""
+        """Serialize strictly to the 22-key C-API create ``config_json`` dictionary."""
         raw: dict[str, Any] = {
             "model_arch": self.model_arch,
             "attention_backend": self.attention_backend,
@@ -239,6 +494,12 @@ class EngineConfig:
             raw["cache_dir"] = os.fspath(self.cache_dir)
         if self.keep_host_backup is not None:
             raw["keep_host_backup"] = self.keep_host_backup
+        if isinstance(self.parallel, ParallelConfig):
+            wire_parallel = self.parallel.to_wire_dict(role="transformer")
+            if wire_parallel is not None:
+                raw["parallel"] = wire_parallel
+        if self.license_path:
+            raw["license_path"] = os.fspath(self.license_path)
         return {k: v for k, v in raw.items() if k in CREATE_CONFIG_ALLOWLIST}
 
 
@@ -455,6 +716,50 @@ def clear_api_key(
     return True
 
 
+def sync_native_auth_config(
+    lib: Any,
+    auth_cfg: AuthConfig | None = None,
+    *,
+    device_id: int = 0,
+) -> AuthConfig:
+    """Resolve (when ``auth_cfg`` is None) and forward auth settings into the native library."""
+    if auth_cfg is None:
+        eff_auth = resolve_auth(required=False)
+    elif isinstance(auth_cfg, AuthConfig):
+        eff_auth = auth_cfg
+    else:
+        raise TypeError(f"auth_cfg must be AuthConfig or None, got {type(auth_cfg).__name__}")
+
+    eff_url = (eff_auth.server_url or DEFAULT_SERVER_URL).strip()
+    validate_https_url(eff_url)
+    eff_cache = (eff_auth.cache_dir or "").strip() or default_cache_dir()
+    configure_native_auth(
+        lib,
+        server_url=eff_url,
+        api_key=eff_auth.api_key or "",
+        cache_dir=eff_cache,
+        device_id=device_id,
+    )
+    return eff_auth
+
+
+def enforce_multigpu_entitlement(
+    lib: Any,
+    world_size: int,
+    *,
+    auth_cfg: AuthConfig | None = None,
+    device_id: int = 0,
+) -> None:
+    """Sync auth config and enforce native multi-GPU entitlement when ``world_size > 1``."""
+    if isinstance(world_size, bool):
+        raise ValueError("world_size must be an integer, not bool")
+    ws = operator.index(world_size)
+    if ws <= 1:
+        return
+    sync_native_auth_config(lib, auth_cfg, device_id=device_id)
+    probe_multigpu_entitlement(lib, ws, device_id=device_id)
+
+
 __all__ = [
     "DEFAULT_TIMESTEP_SCALE",
     "DEFAULT_MAX_CONTEXT_SEQ",
@@ -465,15 +770,31 @@ __all__ = [
     "OFFLOAD_MODES",
     "PRODUCER_STREAM_MODES",
     "MAX_VRAM_BUDGET_MB",
+    "REFINE_ALGOS",
+    "REFINE_STEP_ANCHORS",
+    "PARALLEL_MAX_WORLD",
+    "PARALLEL_MIN_TIMEOUT_MS",
+    "PARALLEL_MAX_TIMEOUT_MS",
+    "PARALLEL_DEFAULT_TIMEOUT_MS",
+    "PARALLEL_STRATEGIES",
+    "PARALLEL_VAE_STRATEGIES",
+    "PARALLEL_TRANSPORTS",
+    "PARALLEL_WIRE_DTYPES",
+    "PARALLEL_BALANCE_MODES",
     "default_config_path",
     "default_cache_dir",
     "normalize_attention_backend",
     "validate_runtime_memory_options",
+    "validate_refine_options",
+    "normalize_parallel_config",
     "CacheConfig",
     "QualityConfig",
+    "ParallelConfig",
     "EngineConfig",
     "AuthConfig",
     "resolve_auth",
+    "sync_native_auth_config",
+    "enforce_multigpu_entitlement",
     "validate_api_key",
     "redact_api_key",
     "save_api_key",

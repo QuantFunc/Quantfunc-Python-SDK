@@ -704,21 +704,23 @@ def test_pe_guard_windows_dll_dir_dlinfo_and_log_level(
 
 
 def test_allowlists_legacy_rejection_and_json_bounds(fake_qf_lib: FakeQFLib) -> None:
-    assert len(handle.CREATE_CONFIG_ALLOWLIST) == 13
+    assert len(handle.CREATE_CONFIG_ALLOWLIST) == 22
     assert "keep_host_backup" in handle.CREATE_CONFIG_ALLOWLIST
     assert len(handle.FORBIDDEN_CREATE_KEYS) == 25
-    assert len(handle.SESSION_OPTIONS_ALLOWLIST) == 33
+    assert len(handle.SESSION_OPTIONS_ALLOWLIST) == 43
     assert "attn_head_chunks" in handle.SESSION_OPTIONS_ALLOWLIST
     assert handle.TRACK2_IMAGE_SESSION_KEYS.issubset(handle.SESSION_OPTIONS_ALLOWLIST)
     assert handle.T16_COND_SELECT_SESSION_KEYS.issubset(handle.SESSION_OPTIONS_ALLOWLIST)
     assert handle.V027_FLUX_SESSION_KEYS.issubset(handle.SESSION_OPTIONS_ALLOWLIST)
     assert handle.V027_QWEN_IMAGE_SESSION_KEYS.issubset(handle.SESSION_OPTIONS_ALLOWLIST)
     assert handle.DUAL_XFM_SESSION_KEYS.issubset(handle.SESSION_OPTIONS_ALLOWLIST)
+    assert handle.V028_SESSION_KEYS.issubset(handle.SESSION_OPTIONS_ALLOWLIST)
     assert (
         len(
             handle.SESSION_OPTIONS_ALLOWLIST
             - handle.TRACK2_IMAGE_SESSION_KEYS
             - handle.T16_COND_SELECT_SESSION_KEYS
+            - handle.V028_SESSION_KEYS
         )
         == 26
     )
@@ -2176,7 +2178,7 @@ def test_s08_version_bump_l0_zero_torch_and_0_0_19_compat_matrix(
 ) -> None:
     import quantfunc
 
-    assert quantfunc.__version__ == "0.1.8"
+    assert quantfunc.__version__ == "0.1.9"
     assert installer.ENGINE_COMPAT_VERSION == "0.0.08"
 
     # L0 pure-stdlib direct import check with torch + all 7 optional deps blocked
@@ -4518,7 +4520,7 @@ def test_native_exports_superset_and_exact_cpp_session_parity(fake_qf_lib: FakeQ
 
     # 5. All remaining native C-API per-arch capability gates (positive & negative across full concrete arch set)
     concrete_arches = sorted(qf_native.VALID_MODEL_ARCHES - {"auto"})
-    assert len(concrete_arches) == 13
+    assert len(concrete_arches) == 17
     valid_b64_4 = "BQ=="  # 4 tokens: bits 1,0,1,0 (canonical base64, non-zero)
     per_arch_matrix: list[tuple[str, dict[str, Any], set[str]]] = [
         ("sample_sigmas", {"sample_sigmas": [1.0, 0.0]}, {"minimax_h3", "minimax_h3_image", "flux3"}),
@@ -4536,7 +4538,7 @@ def test_native_exports_superset_and_exact_cpp_session_parity(fake_qf_lib: FakeQ
         ("audio_cond_noise_aug", {"audio_cond_noise_aug": 0.25}, {"minimax_h3"}),
         ("audio_dims", {"audio_dims": [1, 32, 2, 10]}, {"minimax_h3", "ltx25"}),
         ("audio_frame_t_scales", {"audio_frame_t_scales": [1.0]}, {"minimax_h3", "ltx25"}),
-        ("frame_t_scales", {"frame_t_scales": [1.0]}, {"minimax_h3", "ltx25", "wan"}),
+        ("frame_t_scales", {"frame_t_scales": [1.0]}, {"minimax_h3", "ltx25", "wan", "pssr", "seedvr2", "relayvsr", "flashvsr"}),
         (
             "step_ref_keep_masks",
             {"step_ref_keep_masks": [{"orig_tokens": 4, "keep_mask_b64": valid_b64_4}]},
@@ -4743,5 +4745,115 @@ def test_optional_enhance_4_symbol_abi_and_mutation_ms1(
         mp.setattr(loader, "_CAPI_SIGNATURES", mutated_core)
         with pytest.raises(RuntimeError, match="qf_enhance_plan_regions"):
             loader._bind(legacy_lib)
+
+
+def test_v028_abi17_symbols_safe_fallback_and_refine_validation(fake_qf_lib: FakeQFLib) -> None:
+    """Verify ABI v17 (#58..#85) optional groups degrade cleanly on <0.0.28 and validate v0.0.28 session/create contracts."""
+    from types import SimpleNamespace
+
+    from quantfunc.core.config import ParallelConfig, validate_refine_options
+
+    assert capi.QF_ABI_VERSION == 17
+    assert capi.QF_SDK_EXPECTED_ENGINE_VERSION == "0.0.28"
+
+    # Optional v0.0.28 C-API groups must degrade cleanly to False on a 57-symbol engine
+    legacy_57 = SimpleNamespace()
+    for name, _, _ in capi._CAPI_SIGNATURES:
+        setattr(legacy_57, name, getattr(fake_qf_lib, name))
+    loader._bind(legacy_57)
+    assert loader.has_native_audio_vae_ex_api(legacy_57) is False
+    assert loader.has_native_upscaler_api(legacy_57) is False
+    assert loader.has_native_openh3_regen_vsr_post_api(legacy_57) is False
+    assert loader.has_native_vsr_api(legacy_57) is False
+    assert loader.has_native_flow_lock_api(legacy_57) is False
+    assert loader.has_native_hardware_ids_api(legacy_57) is False
+    assert loader.has_native_license_tier_api(legacy_57) is False
+
+    with pytest.raises(errors.UnsupportedError, match="0.0.28"):
+        handle.query_hardware_ids(legacy_57)
+    with pytest.raises(errors.UnsupportedError, match="0.0.28"):
+        handle.get_license_tier_info(legacy_57)
+
+    # Full ABI 17 signature binding when optional #58..#85 symbols exist
+    def _mk_fn():
+        class _F:
+            restype = None
+            argtypes = None
+
+            def __call__(self, *_a: Any, **_kw: Any) -> int:
+                return capi.QF_OK
+
+        return _F()
+
+    lib17 = SimpleNamespace()
+    for name, _, _ in capi._CAPI_SIGNATURES:
+        setattr(lib17, name, getattr(fake_qf_lib, name))
+    for grp in (
+        capi._OPTIONAL_AUDIO_VAE_CAPI_SIGNATURES,
+        capi._OPTIONAL_AUDIO_VAE_EX_CAPI_SIGNATURES,
+        capi._OPTIONAL_UPSCALER_CAPI_SIGNATURES,
+        capi._OPTIONAL_OPENH3_REGEN_VSR_POST_CAPI_SIGNATURES,
+        capi._OPTIONAL_VSR_CAPI_SIGNATURES,
+        capi._OPTIONAL_FLOW_LOCK_CAPI_SIGNATURES,
+        capi._OPTIONAL_COMMERCIAL_TRUST_CAPI_SIGNATURES,
+        capi._OPTIONAL_CLIP_CAPI_SIGNATURES,
+    ):
+        for name, _, _ in grp:
+            setattr(lib17, name, _mk_fn())
+    loader._bind(lib17)
+    assert loader.has_native_audio_vae_ex_api(lib17) is True
+    assert loader.has_native_upscaler_api(lib17) is True
+    assert loader.has_native_openh3_regen_vsr_post_api(lib17) is True
+    assert loader.has_native_vsr_api(lib17) is True
+    assert loader.has_native_flow_lock_api(lib17) is True
+    assert loader.has_native_hardware_ids_api(lib17) is True
+    assert loader.has_native_license_tier_api(lib17) is True
+    assert loader.has_native_clip_api(lib17) is True
+
+    # Fail-closed validation of step-level refine options & ParallelConfig create gate
+    assert validate_refine_options(refine_step_pct=25.0, refine_algo="int8convrot", refine_step_anchor="first") == {
+        "refine_step_pct": 25.0,
+        "refine_algo": "int8convrot",
+        "refine_step_anchor": "first",
+    }
+    for bad_pct in (-1.0, 100.5, True, float("nan"), "25"):
+        with pytest.raises((ValueError, TypeError)):
+            validate_refine_options(refine_step_pct=bad_pct)
+    with pytest.raises(ValueError, match="refine_algo"):
+        validate_refine_options(refine_algo="invalid_algo")
+    with pytest.raises(ValueError, match="refine_step_anchor"):
+        validate_refine_options(refine_step_anchor="middle")
+
+    with pytest.raises(errors.UnsupportedError, match="0.0.28"):
+        handle.validate_session_options({"refine_step_pct": 25.0}, engine_version=(0, 0, 27))
+    assert handle.validate_session_options({"refine_step_pct": 25.0, "refine_algo": "2xq4"}, engine_version=(0, 0, 28)) is not None
+
+    parallel_cfg = {"parallel": ParallelConfig(devices=(0, 1)).to_wire_dict()}
+    assert handle.validate_create_config(parallel_cfg) is not None
+    with pytest.raises(errors.UnsupportedError, match="0.0.28"):
+        handle.QFEngineHandle.create(
+            FakeQFLib(engine_version=(0, 0, 27)),
+            weights_path="dummy.safetensors",
+            device_id=0,
+            create_cfg=parallel_cfg,
+        )
+    ok_h = handle.QFEngineHandle.create(
+        fake_qf_lib,
+        weights_path="dummy.safetensors",
+        device_id=0,
+        create_cfg=parallel_cfg,
+    )
+    ok_h.destroy()
+
+    # RankPinnedEngineHandle isolates step_count & session pointer without destroying parent xfm
+    parent_h = handle.QFEngineHandle(fake_qf_lib, 0x1234)
+    view_h = parent_h.fork_rank_view(rank=1, device_id=1)
+    assert view_h.xfm == parent_h.xfm and view_h.device_id == 1
+    view_h.current_session = 0x9999
+    view_h.step_count = 3
+    assert parent_h.current_session is None and parent_h.step_count == 0
+    view_h.destroy()
+    assert parent_h.xfm == 0x1234
+    parent_h.xfm = None
 
 

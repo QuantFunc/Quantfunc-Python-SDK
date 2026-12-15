@@ -529,7 +529,7 @@ def test_providers() -> None:
 
 
 def test_handle_and_lora(tmp_path: Path, fake_qf_lib: FakeQFLib) -> None:
-    assert len(SESSION_OPTIONS_ALLOWLIST) == 33
+    assert len(SESSION_OPTIONS_ALLOWLIST) == 43
     assert T16_COND_SELECT_SESSION_KEYS == frozenset(
         {"text_keep_plan", "step_ref_keep_masks", "cond_select_schedule"}
     )

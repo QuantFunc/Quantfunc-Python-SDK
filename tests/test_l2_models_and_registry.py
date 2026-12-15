@@ -3094,3 +3094,287 @@ def test_h3_ref2v_lora_trunk_preflight_parity(
     finally:
         m_fl.close()
         m_ref.close()
+
+
+def test_minimax_h3_forward_stages_cpu_inputs_to_cuda_and_returns_cpu(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify MiniMax-H3 forward stages CPU inputs to cuda:0 on CUDA models/engines (prevents QF:K_RT_15)."""
+    from types import SimpleNamespace
+
+    from quantfunc.core.checkpoint import PresetMetadata
+    from quantfunc.core.config import EngineConfig
+    from quantfunc.native.handle import QFEngineHandle
+
+    class _FakeCudaTensor(torch.Tensor):
+        _fake_device: torch.device = torch.device("cuda:0")
+
+        @staticmethod
+        def _wrap(t: torch.Tensor) -> _FakeCudaTensor:
+            raw = t.as_subclass(torch.Tensor) if isinstance(t, _FakeCudaTensor) else t
+            return raw.as_subclass(_FakeCudaTensor)
+
+        @property
+        def device(self) -> torch.device:  # type: ignore[override]
+            return self._fake_device
+
+        @property
+        def is_cuda(self) -> bool:  # type: ignore[override]
+            return True
+
+    orig_to = torch.Tensor.to
+    orig_empty = torch.empty
+    orig_zeros = torch.zeros
+
+    def _parse_to(args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[torch.device | None, torch.dtype | None]:
+        t_dev = kwargs.get("device")
+        t_dt = kwargs.get("dtype")
+        if isinstance(t_dev, str):
+            t_dev = torch.device(t_dev)
+        for arg in args:
+            if isinstance(arg, torch.device | str):
+                t_dev = torch.device(arg)
+            elif isinstance(arg, torch.dtype):
+                t_dt = arg
+            elif torch.is_tensor(arg):
+                t_dev = arg.device
+                t_dt = arg.dtype
+        return t_dev, t_dt
+
+    def _patched_to(self: Any, *args: Any, **kwargs: Any) -> Any:
+        t_dev, t_dt = _parse_to(args, kwargs)
+        raw = self.as_subclass(torch.Tensor) if isinstance(self, _FakeCudaTensor) else self
+        if t_dev is not None and t_dev.type == "cuda":
+            res = orig_to(raw, device="cpu", dtype=t_dt) if t_dt is not None else orig_to(raw, device="cpu")
+            return _FakeCudaTensor._wrap(res)
+        if t_dev is not None and t_dev.type == "cpu":
+            return orig_to(raw, device="cpu", dtype=t_dt) if t_dt is not None else orig_to(raw, device="cpu")
+        res = orig_to(raw, *args, **kwargs)
+        return _FakeCudaTensor._wrap(res) if isinstance(self, _FakeCudaTensor) else res
+
+    def _patched_empty(*args: Any, **kwargs: Any) -> Any:
+        kw = dict(kwargs)
+        d = kw.get("device")
+        d_obj = torch.device(d) if isinstance(d, str | torch.device) else None
+        if d_obj is not None and d_obj.type == "cuda":
+            kw["device"] = "cpu"
+            return _FakeCudaTensor._wrap(orig_empty(*args, **kw))
+        return orig_empty(*args, **kwargs)
+
+    def _patched_zeros(*args: Any, **kwargs: Any) -> Any:
+        kw = dict(kwargs)
+        d = kw.get("device")
+        d_obj = torch.device(d) if isinstance(d, str | torch.device) else None
+        if d_obj is not None and d_obj.type == "cuda":
+            kw["device"] = "cpu"
+            return _FakeCudaTensor._wrap(orig_zeros(*args, **kw))
+        return orig_zeros(*args, **kwargs)
+
+    _FakeCudaTensor.to = _patched_to  # type: ignore[method-assign]
+
+    h3_ckpt = _make_dummy_checkpoint(tmp_path / "minimax-h3-device-test.safetensors")
+    h3_cfg = {
+        "in_channels": 24,
+        "patch_size": [1, 2, 2],
+        "text_dim": 64,
+        "default_fps": 24.0,
+        "default_video_sigma_shift": 12.0,
+        "default_audio_sigma_shift": 3.0,
+        "audio_in_channels": 32,
+        "audio_channels": 2,
+        "frame_grid": {"base_frames": 5, "frame_stride": 17, "base_latent_t": 2, "latent_t_stride": 5},
+    }
+    h3_preset = PresetMetadata.from_file(checkpoint.bundled_preset_dir("minimax_h3") / "preset.json")
+
+    lib = FakeQFLib(echo_scale=1.0)
+    handle = QFEngineHandle.create(
+        lib,
+        weights_path=str(h3_ckpt),
+        device_id=0,
+        create_cfg={"model_arch": "minimax_h3"},
+    )
+    xfm = QuantFuncMiniMaxH3Transformer3DModel(
+        handle=handle,
+        config=h3_cfg,
+        preset=h3_preset,
+        engine_config=EngineConfig(model_arch="minimax_h3"),
+        torch_dtype=torch.float32,
+    )
+    try:
+        # Simulate model placed on cuda:0 safely on 0-GPU or multi-GPU hosts without real VRAM allocation
+        with monkeypatch.context() as mp_to:
+            mp_to.setattr(torch.cuda, "is_available", lambda: False)
+            xfm.to("cuda:0")
+        assert xfm.device == torch.device("cuda:0")
+
+        step_param_devs: list[dict[str, Any]] = []
+        av_param_devs: list[dict[str, Any]] = []
+        c_step_checks: list[dict[str, Any]] = []
+        orig_build = QuantFuncBaseTransformer._build_step_params
+        orig_run_av = xfm._run_step_av
+        orig_qf_step = lib.qf_xfm_step._fn
+        orig_qf_step_av = lib.qf_xfm_step_av._fn
+
+        def _spy_build(**kw: Any) -> Any:
+            ctx_t = kw.get("context")
+            rec = {
+                "latent_in_dev": kw["latent_in"].device,
+                "latent_in_ptr": int(kw["latent_in"].data_ptr()),
+                "velocity_out_dev": kw["velocity_out"].device,
+                "velocity_out_ptr": int(kw["velocity_out"].data_ptr()),
+                "context_dev": ctx_t.device if ctx_t is not None else None,
+                "context_ptr": int(ctx_t.data_ptr()) if ctx_t is not None else 0,
+            }
+            step_param_devs.append(rec)
+            return orig_build(**kw)
+
+        def _spy_run_av(**kw: Any) -> None:
+            av_param_devs.append(
+                {
+                    "audio_in_dev": kw["audio_latent_in"].device,
+                    "audio_out_dev": kw["audio_velocity_out"].device,
+                }
+            )
+            orig_run_av(**kw)
+
+        def _spy_qf_step(sess: Any, params_ptr: Any) -> int:
+            p = params_ptr._obj if hasattr(params_ptr, "_obj") else params_ptr.contents
+            rec = step_param_devs[-1]
+            assert int(p.latent_in) == rec["latent_in_ptr"]
+            assert int(p.velocity_out) == rec["velocity_out_ptr"]
+            assert int(p.context) == rec["context_ptr"]
+            c_step_checks.append(
+                {
+                    "latent_in_dev": rec["latent_in_dev"],
+                    "velocity_out_dev": rec["velocity_out_dev"],
+                    "context_dev": rec["context_dev"],
+                    "producer_stream": int(p.producer_stream),
+                }
+            )
+            return orig_qf_step(sess, params_ptr)
+
+        def _spy_qf_step_av(sess: Any, av_ptr: Any) -> int:
+            av = av_ptr._obj if hasattr(av_ptr, "_obj") else av_ptr.contents
+            rec = step_param_devs[-1]
+            av_rec = av_param_devs[-1]
+            assert int(av.base.latent_in) == rec["latent_in_ptr"]
+            assert int(av.base.velocity_out) == rec["velocity_out_ptr"]
+            assert int(av.base.context) == rec["context_ptr"]
+            c_step_checks.append(
+                {
+                    "latent_in_dev": rec["latent_in_dev"],
+                    "velocity_out_dev": rec["velocity_out_dev"],
+                    "context_dev": rec["context_dev"],
+                    "audio_in_dev": av_rec["audio_in_dev"],
+                    "audio_out_dev": av_rec["audio_out_dev"],
+                    "producer_stream": int(av.base.producer_stream),
+                }
+            )
+            return orig_qf_step_av(sess, av_ptr)
+
+        cpu_x = torch.ones((1, 24, 2, 4, 4), dtype=torch.float32)
+        cpu_ctx = torch.ones((1, 2, 64), dtype=torch.float32)
+        cpu_aud = torch.full((1, 32, 2, 4), 2.0, dtype=torch.float32)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(torch.cuda, "is_available", lambda: True)
+            mp.setattr(torch.cuda, "current_stream", lambda _d=None: SimpleNamespace(cuda_stream=0))
+            mp.setattr(torch.Tensor, "to", _patched_to)
+            mp.setattr(torch, "empty", _patched_empty)
+            mp.setattr(torch, "zeros", _patched_zeros)
+            mp.setattr(QuantFuncBaseTransformer, "_build_step_params", staticmethod(_spy_build))
+            mp.setattr(xfm, "_run_step_av", _spy_run_av)
+            mp.setattr(lib.qf_xfm_step, "_fn", _spy_qf_step)
+            mp.setattr(lib.qf_xfm_step_av, "_fn", _spy_qf_step_av)
+
+            # 1) Video-only qf_xfm_step with CPU hidden_states & CPU encoder_hidden_states
+            out_vid = xfm(cpu_x, encoder_hidden_states=cpu_ctx, timestep=0.5)
+            assert isinstance(out_vid, Transformer2DModelOutput)
+            assert out_vid.sample.device == torch.device("cpu")
+            assert torch.allclose(out_vid.sample, -cpu_x)
+            assert c_step_checks[-1] == {
+                "latent_in_dev": torch.device("cuda:0"),
+                "velocity_out_dev": torch.device("cuda:0"),
+                "context_dev": torch.device("cuda:0"),
+                "producer_stream": 1,
+            }
+
+            # 2) Joint AV qf_xfm_step_av with CPU audio_hidden_states as well
+            vid_out, aud_out = xfm(
+                cpu_x,
+                audio_hidden_states=cpu_aud,
+                encoder_hidden_states=cpu_ctx,
+                timestep=0.5,
+            )
+            assert vid_out.device == torch.device("cpu")
+            assert aud_out.device == torch.device("cpu")
+            assert c_step_checks[-1] == {
+                "latent_in_dev": torch.device("cuda:0"),
+                "velocity_out_dev": torch.device("cuda:0"),
+                "context_dev": torch.device("cuda:0"),
+                "audio_in_dev": torch.device("cuda:0"),
+                "audio_out_dev": torch.device("cuda:0"),
+                "producer_stream": 1,
+            }
+
+            # 3) Fresh model with device==cpu + _qf_requires_device_ptrs=True stages to cuda:0
+            lib_cdll = FakeQFLib(echo_scale=1.0)
+            lib_cdll._qf_requires_device_ptrs = True  # type: ignore[attr-defined]
+            h_cdll = QFEngineHandle.create(
+                lib_cdll,
+                weights_path=str(h3_ckpt),
+                device_id=0,
+                create_cfg={"model_arch": "minimax_h3"},
+            )
+            xfm_cdll = QuantFuncMiniMaxH3Transformer3DModel(
+                handle=h_cdll,
+                config=h3_cfg,
+                preset=h3_preset,
+                engine_config=EngineConfig(model_arch="minimax_h3"),
+                torch_dtype=torch.float32,
+            )
+            try:
+                assert xfm_cdll.device == torch.device("cpu")
+                cdll_devs: list[tuple[torch.device, torch.device, torch.device | None]] = []
+                orig_cdll_step = lib_cdll.qf_xfm_step._fn
+                mp.setattr(
+                    lib_cdll.qf_xfm_step,
+                    "_fn",
+                    lambda sess, pp: (
+                        cdll_devs.append(
+                            (
+                                step_param_devs[-1]["latent_in_dev"],
+                                step_param_devs[-1]["velocity_out_dev"],
+                                step_param_devs[-1]["context_dev"],
+                            )
+                        ),
+                        orig_cdll_step(sess, pp),
+                    )[1],
+                )
+                out_cdll = xfm_cdll(cpu_x, encoder_hidden_states=cpu_ctx, timestep=0.5)
+                assert out_cdll.sample.device == torch.device("cpu")
+                assert cdll_devs == [
+                    (torch.device("cuda:0"), torch.device("cuda:0"), torch.device("cuda:0"))
+                ]
+
+                # 4) Mutation check: reverting _resolve_forward_device to hidden_states.device leaks CPU ptrs
+                mp.setattr(xfm_cdll, "_resolve_forward_device", lambda hs: hs.device)
+                cdll_devs.clear()
+                _ = xfm_cdll(cpu_x, encoder_hidden_states=cpu_ctx, timestep=0.5)
+                assert cdll_devs == [(torch.device("cpu"), torch.device("cpu"), torch.device("cpu"))]
+            finally:
+                xfm_cdll.close()
+
+        # 5) Negative/Control: when torch.cuda.is_available() is False, stay safely on CPU without crashing
+        step_param_devs.clear()
+        with monkeypatch.context() as mp_nocuda:
+            mp_nocuda.setattr(torch.cuda, "is_available", lambda: False)
+            mp_nocuda.setattr(QuantFuncBaseTransformer, "_build_step_params", staticmethod(_spy_build))
+            out_nocuda = xfm(cpu_x, encoder_hidden_states=cpu_ctx, timestep=0.5)
+            assert out_nocuda.sample.device == torch.device("cpu")
+            assert step_param_devs[-1]["latent_in_dev"] == torch.device("cpu")
+            assert step_param_devs[-1]["velocity_out_dev"] == torch.device("cpu")
+            assert step_param_devs[-1]["context_dev"] == torch.device("cpu")
+    finally:
+        xfm.close()

@@ -24,6 +24,8 @@ from quantfunc.pipelines.flux3 import (
     load_flux3_pipeline,
 )
 from quantfunc.pipelines.h3_upscaler import (
+    DEFAULT_H3_3D_UPSCALER_FILENAME,
+    DEFAULT_H3_3D_UPSCALER_SUBFOLDER,
     DEFAULT_H3_UPSCALER_FILENAME,
     DEFAULT_H3_UPSCALER_REPO,
     DEFAULT_H3_UPSCALER_SUBFOLDER,
@@ -86,6 +88,11 @@ from quantfunc.pipelines.moss_image import (
     build_moss_image_sigmas,
     load_moss_image_pipeline,
 )
+from quantfunc.pipelines.openh3_regenerate import (
+    QuantFuncOpenH3RegeneratePipeline,
+    load_openh3_regenerate_pipeline,
+)
+from quantfunc.pipelines.pssr import QuantFuncPSSRPipeline, load_pssr_pipeline
 from quantfunc.pipelines.qwen_image import (
     QuantFuncQwenImagePipeline,
     build_qwen_image_sigmas,
@@ -95,6 +102,11 @@ from quantfunc.pipelines.qwen_image import (
 )
 from quantfunc.pipelines.qwenimage21 import encode_qwen3_vl_pre_norm, load_qwenimage21_pipeline
 from quantfunc.pipelines.serving import ServingPipeline
+from quantfunc.pipelines.vsr import (
+    QuantFuncFlashVSRPipeline,
+    QuantFuncRelayVSRPipeline,
+    QuantFuncSeedVR2Pipeline,
+)
 from quantfunc.pipelines.wan import (
     QuantFuncWanPipeline,
     build_wan22_sigmas,
@@ -111,6 +123,8 @@ from quantfunc.pipelines.zimage import (
 )
 
 __all__ = [
+    "DEFAULT_H3_3D_UPSCALER_FILENAME",
+    "DEFAULT_H3_3D_UPSCALER_SUBFOLDER",
     "DEFAULT_H3_UPSCALER_FILENAME",
     "DEFAULT_H3_UPSCALER_REPO",
     "DEFAULT_H3_UPSCALER_SUBFOLDER",
@@ -123,12 +137,17 @@ __all__ = [
     "LTX2NeuralLatentUpscaler",
     "MiniMaxH3NeuralLatentUpscaler",
     "QuantFuncFibo2Pipeline",
+    "QuantFuncFlashVSRPipeline",
     "QuantFuncFlux2Pipeline",
     "QuantFuncFlux3Pipeline",
     "QuantFuncIdeogram46Pipeline",
     "QuantFuncMOSSImagePipeline",
     "QuantFuncMiniMaxH3ImagePipeline",
+    "QuantFuncOpenH3RegeneratePipeline",
+    "QuantFuncPSSRPipeline",
     "QuantFuncQwenImagePipeline",
+    "QuantFuncRelayVSRPipeline",
+    "QuantFuncSeedVR2Pipeline",
     "QuantFuncWanPipeline",
     "QuantFuncZImagePipeline",
     "ServingHTTPController",
@@ -181,6 +200,8 @@ __all__ = [
     "load_minimax_h3_image_pipeline",
     "load_minimax_h3_pipeline",
     "load_moss_image_pipeline",
+    "load_openh3_regenerate_pipeline",
+    "load_pssr_pipeline",
     "load_qwen_image_pipeline",
     "load_qwenimage21_pipeline",
     "load_wan_pipeline",

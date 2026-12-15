@@ -9,6 +9,7 @@ Zero top-level optional-dependency imports (``huggingface_hub`` and
 
 from __future__ import annotations
 
+import ctypes
 import json
 import logging
 import math
@@ -24,7 +25,12 @@ from typing import Any
 
 import torch
 
-from quantfunc.core.config import default_cache_dir
+from quantfunc.core.config import (
+    ParallelConfig,
+    default_cache_dir,
+    normalize_parallel_config,
+    sync_native_auth_config,
+)
 from quantfunc.sampling.bundle import LatentBundle
 
 _log = logging.getLogger(__name__)
@@ -32,6 +38,10 @@ _log = logging.getLogger(__name__)
 DEFAULT_H3_UPSCALER_REPO: str = "LBH-123-AI/Minimax_h3_latent_Upscaler"
 DEFAULT_H3_UPSCALER_SUBFOLDER: str = "minimax_h3_latent_upscaler_2d_conv_v1"
 DEFAULT_H3_UPSCALER_FILENAME: str = "minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors"
+DEFAULT_H3_3D_UPSCALER_SUBFOLDER: str = "minimax_h3_latent_upscaler_3d_conv_v1"
+DEFAULT_H3_3D_UPSCALER_FILENAME: str = "minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors"
+VALID_UPSCALER_BACKENDS: tuple[str, ...] = ("auto", "python", "native")
+_CUDA_STREAM_LEGACY: int = 1
 
 # 24-channel MiniMax-H3 video VAE latent normalization statistics
 H3_LATENTS_MEAN: tuple[float, ...] = (
@@ -1656,9 +1666,24 @@ class MiniMaxH3NeuralLatentUpscaler:
         cache_dir: str | os.PathLike[str] | None = None,
         local_files_only: bool = False,
         spatial_compression: int = _DEFAULT_SPATIAL_COMPRESSION,
+        backend: str = "auto",
+        offload_mode: str = "auto",
+        vram_budget_mb: int = 0,
+        parallel: ParallelConfig | dict[str, Any] | None = None,
+        devices: Sequence[int] | None = None,
+        _lib: Any = None,
     ) -> None:
         self.model_path = model_path
         self.sharpness = _validate_sharpness(sharpness)
+        if not isinstance(backend, str) or backend not in VALID_UPSCALER_BACKENDS:
+            raise ValueError(
+                f"MiniMax-H3 neural upscaler: backend must be one of {VALID_UPSCALER_BACKENDS}, got {backend!r}."
+            )
+        self.backend = backend
+        self.offload_mode = str(offload_mode)
+        self.vram_budget_mb = int(vram_budget_mb)
+        self.parallel_config = normalize_parallel_config(parallel, devices=devices)
+        self._lib = _lib
         if isinstance(chunk_frames, bool) or not isinstance(chunk_frames, int) or chunk_frames < 1:
             raise ValueError(
                 f"MiniMax-H3 neural upscaler: chunk_frames must be an int >= 1, got {chunk_frames!r}."
@@ -1708,15 +1733,15 @@ class MiniMaxH3NeuralLatentUpscaler:
         if raw_mean is None:
             if expected_channels != len(H3_LATENTS_MEAN):
                 raise ValueError(
-                    f"MiniMax-H3 neural upscaler: default H3_LATENTS_MEAN has {len(H3_LATENTS_MEAN)} "
-                    f"channels, got {expected_channels}; pass explicit latents_mean/latents_std."
+                    f"MiniMax-H3 neural upscaler: expects {len(H3_LATENTS_MEAN)} latent channels "
+                    f"for default H3_LATENTS_MEAN, got {expected_channels}; pass explicit latents_mean/latents_std."
                 )
             raw_mean = H3_LATENTS_MEAN
         if raw_std is None:
             if expected_channels != len(H3_LATENTS_STD):
                 raise ValueError(
-                    f"MiniMax-H3 neural upscaler: default H3_LATENTS_STD has {len(H3_LATENTS_STD)} "
-                    f"channels, got {expected_channels}; pass explicit latents_mean/latents_std."
+                    f"MiniMax-H3 neural upscaler: expects {len(H3_LATENTS_STD)} latent channels "
+                    f"for default H3_LATENTS_STD, got {expected_channels}; pass explicit latents_mean/latents_std."
                 )
             raw_std = H3_LATENTS_STD
 
@@ -1794,13 +1819,26 @@ class MiniMaxH3NeuralLatentUpscaler:
             cache_dir=self.cache_dir,
             local_files_only=self.local_files_only,
         )
-        model = _load_cached_upscaler(ckpt_path, expected_in_channels=int(c), compute_dtype=eff_compute_dtype)
-        mean_cpu, std_cpu = self._resolve_norm_stats_cpu(int(c))
 
         if lat_h == in_h and lat_w == in_w:
             new_meta = dict(bundle.meta)
             new_meta["reference_latent"] = video
             return LatentBundle(video_or_image=video.clone(), audio=bundle.audio, meta=new_meta)
+
+        native_out = self._try_run_native(
+            video,
+            ckpt_path=ckpt_path,
+            run_dev=run_dev,
+            target_hw=(lat_h, lat_w),
+            norm_stats=self._resolve_norm_stats_cpu(int(c)),
+        )
+        if native_out is not None:
+            new_meta = dict(bundle.meta)
+            new_meta["reference_latent"] = video
+            return LatentBundle(video_or_image=native_out, audio=bundle.audio, meta=new_meta)
+
+        model = _load_cached_upscaler(ckpt_path, expected_in_channels=int(c), compute_dtype=eff_compute_dtype)
+        mean_cpu, std_cpu = self._resolve_norm_stats_cpu(int(c))
 
         resizer_attr = getattr(model, "resizer", None)
         is_3d = getattr(model, "_qf_upscaler_arch", None) == "3d" or (
@@ -1876,9 +1914,144 @@ class MiniMaxH3NeuralLatentUpscaler:
         new_meta["reference_latent"] = video
         return LatentBundle(video_or_image=out, audio=bundle.audio, meta=new_meta)
 
+    def _try_run_native(
+        self,
+        video: torch.Tensor,
+        *,
+        ckpt_path: Path,
+        run_dev: torch.device,
+        target_hw: tuple[int, int],
+        norm_stats: tuple[torch.Tensor, torch.Tensor],
+    ) -> torch.Tensor | None:
+        if self.backend == "python":
+            return None
+        require_native = self.backend == "native"
+        if run_dev.type != "cuda":
+            if require_native:
+                raise RuntimeError(
+                    f"MiniMax-H3 neural upscaler: backend='native' requires CUDA device, got {run_dev}."
+                )
+            return None
+
+        from quantfunc.native.capi import (  # noqa: PLC0415
+            QF_DTYPE_BF16,
+            QF_DTYPE_FP16,
+            QF_DTYPE_FP32,
+            QF_UPSCALER_FLAG_INPUT_IS_HOST,
+            QF_UPSCALER_FLAG_OUTPUT_IS_HOST,
+        )
+        from quantfunc.native.errors import UnsupportedError  # noqa: PLC0415
+        from quantfunc.native.handle import (  # noqa: PLC0415
+            MIN_ENGINE_VERSION_FOR_MULTIGPU,
+            NativeUpscalerHandle,
+        )
+        from quantfunc.native.installer import has_ready_so  # noqa: PLC0415
+        from quantfunc.native.loader import (  # noqa: PLC0415
+            describe_engine_version,
+            has_native_upscaler_api,
+            load_lib,
+            resolve_effective_engine_version,
+        )
+
+        dev_id = (
+            int(run_dev.index)
+            if run_dev.index is not None
+            else (
+                int(self.parallel_config.primary_device)
+                if (self.parallel_config is not None and self.parallel_config.devices)
+                else (int(torch.cuda.current_device()) if torch.cuda.is_available() else 0)
+            )
+        )
+        lib = self._lib
+        if lib is None:
+            if not has_ready_so(device_id=dev_id):
+                if require_native:
+                    raise RuntimeError("MiniMax-H3 neural upscaler: backend='native' but QuantFunc engine is not installed.")
+                return None
+            lib = load_lib(device_id=dev_id, auto_install=False, check_updates=False)
+        if not has_native_upscaler_api(lib):
+            if require_native:
+                raise UnsupportedError("Loaded QuantFunc engine lacks qf_upscaler_* C-API (#64..#71)")
+            return None
+
+        cfg: dict[str, Any] = {
+            "offload_mode": self.offload_mode,
+            "vram_budget_mb": self.vram_budget_mb,
+        }
+        if self.parallel_config is not None:
+            vae_wire = self.parallel_config.to_wire_dict(role="vae")
+            if vae_wire is not None:
+                eff_ver = resolve_effective_engine_version(lib)
+                if eff_ver is None or eff_ver < MIN_ENGINE_VERSION_FOR_MULTIGPU:
+                    raise UnsupportedError(
+                        f"Multi-GPU upscaler requires QuantFunc Engine >= {MIN_ENGINE_VERSION_FOR_MULTIGPU}, "
+                        f"found {describe_engine_version(lib, eff_ver)}"
+                    )
+                cfg["parallel"] = vae_wire
+
+        orig_device, orig_dtype = video.device, video.dtype
+        mean_cpu, std_cpu = norm_stats
+        b, c, t, in_h, in_w = video.shape
+        lat_h, lat_w = target_hw
+        sync_native_auth_config(lib, device_id=dev_id)
+        handle = NativeUpscalerHandle.create(
+            lib,
+            weights_path=ckpt_path,
+            device_id=dev_id,
+            config_json=cfg,
+        )
+        try:
+            with torch.no_grad():
+                norm_mean = mean_cpu.to(device=run_dev, dtype=torch.float32)
+                norm_std = std_cpu.to(device=run_dev, dtype=torch.float32)
+                x_norm = ((video.to(device=run_dev, dtype=torch.float32) - norm_mean) / norm_std).contiguous()
+                y_norm = torch.empty((b, c, t, lat_h, lat_w), device=run_dev, dtype=torch.float32)
+                dt_map = {torch.float32: QF_DTYPE_FP32, torch.float16: QF_DTYPE_FP16, torch.bfloat16: QF_DTYPE_BF16}
+                qf_dt = dt_map.get(x_norm.dtype, QF_DTYPE_FP32)
+                if torch.cuda.is_available() and run_dev.type == "cuda":
+                    raw_stream = int(torch.cuda.current_stream(run_dev).cuda_stream)
+                    stream_ptr = raw_stream if raw_stream != 0 else _CUDA_STREAM_LEGACY
+                else:
+                    stream_ptr = 0
+                run_params = handle.new_run_params()
+                run_params.latent_in = int(x_norm.data_ptr())
+                run_params.latent_in_bytes = int(x_norm.numel() * x_norm.element_size())
+                run_params.latent_out = int(y_norm.data_ptr())
+                run_params.latent_out_capacity = int(y_norm.numel() * y_norm.element_size())
+                run_params.in_dims = (ctypes.c_int32 * 5)(int(b), int(c), int(t), int(in_h), int(in_w))
+                run_params.target_latent_t = int(t)
+                run_params.target_latent_h = int(lat_h)
+                run_params.target_latent_w = int(lat_w)
+                run_params.scale_override = 0.0
+                run_params.in_dtype = int(qf_dt)
+                run_params.out_dtype = int(qf_dt)
+                run_params.sharpness = int(self.sharpness)
+                run_params.tile_h = 0
+                run_params.tile_w = 0
+                run_params.tile_overlap = 0
+                run_params.chunk_t = 0
+                flags = 0
+                if not x_norm.is_cuda:
+                    flags |= QF_UPSCALER_FLAG_INPUT_IS_HOST
+                if not y_norm.is_cuda:
+                    flags |= QF_UPSCALER_FLAG_OUTPUT_IS_HOST
+                run_params.flags = int(flags)
+                run_params.producer_stream = int(stream_ptr)
+                run_params.options_json = None
+                handle.run(run_params)
+                y = y_norm * norm_std + norm_mean
+                if not bool(torch.isfinite(y).all()):
+                    raise RuntimeError("Native MiniMax-H3 upscaler produced non-finite values.")
+                self._last_arch = "native"
+                return y.to(device=orig_device, dtype=orig_dtype)
+        finally:
+            handle.destroy()
+
 
 __all__ = [
     "DEFAULT_CHUNK_FRAMES",
+    "DEFAULT_H3_3D_UPSCALER_FILENAME",
+    "DEFAULT_H3_3D_UPSCALER_SUBFOLDER",
     "DEFAULT_H3_UPSCALER_FILENAME",
     "DEFAULT_H3_UPSCALER_REPO",
     "DEFAULT_H3_UPSCALER_SUBFOLDER",
@@ -1887,6 +2060,7 @@ __all__ = [
     "SHARPNESS_DEFAULT",
     "SHARPNESS_MAX",
     "SHARPNESS_MIN",
+    "VALID_UPSCALER_BACKENDS",
     "MiniMaxH3NeuralLatentUpscaler",
     "clear_h3_upscaler_cache",
     "resolve_h3_upscaler_path",

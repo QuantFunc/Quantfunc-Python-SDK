@@ -1,7 +1,7 @@
 """MiniMax-H3 Ref2VA two-stage high-resolution refinement example.
 
 Splits Flex or linear sigmas via ``make_minimax_h3_two_stage_stages``, upscales
-only the visual stream by 1.5x via LBH 2D v1 ``MiniMaxH3NeuralLatentUpscaler``
+only the visual stream by 2.0x via LBH 3D/2D ``MiniMaxH3NeuralLatentUpscaler``
 or interpolation, drops stale Stage-1 spatial references via
 ``reuse_h3_stage2_conditioning``, rebuilds high-resolution reference conditions
 in ``stage2_conditioning_builder``, applies post-decode ``apply_image_cas``, and
@@ -51,7 +51,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--width", type=int, default=None, help="Explicit Stage-1 width override (pairs with --height).")
     parser.add_argument("--height", type=int, default=None, help="Explicit Stage-1 height override (pairs with --width).")
     parser.add_argument("--num-frames", type=int, default=124)
-    parser.add_argument("--scale", type=float, default=1.5, help="Stage-1 to Stage-2 spatial upscale factor (default 1.5 for Ref2VA).")
+    parser.add_argument("--scale", type=float, default=2.0, help="Stage-1 to Stage-2 spatial upscale factor (default 2.0 for Ref2VA).")
     parser.add_argument("--total-steps", type=int, default=None, help="Total two-stage steps (default 6 with --flex-6step, else 8).")
     parser.add_argument("--split-step", type=int, default=None, help="Stage 1->2 handoff step (default 3 for 6..10-step schedules).")
     parser.add_argument("--flex-6step", action="store_true", help="Use Flex 6-step (3+3) schedule (defaults --sampler to lcm).")
@@ -123,7 +123,7 @@ def main() -> None:
     args = parse_args()
     api_key = os.environ.get("QUANTFUNC_API_KEY")
 
-    scale = float(getattr(args, "scale", 1.5))
+    scale = float(getattr(args, "scale", 2.0))
     req_w = getattr(args, "width", None)
     req_h = getattr(args, "height", None)
     if (req_w is None) != (req_h is None):

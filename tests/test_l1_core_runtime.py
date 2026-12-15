@@ -539,7 +539,7 @@ def test_session_cursor_indexing_empty_sigmas_and_schedule_scale(fake_qf_lib: Fa
 
 
 def test_registry_5th_model_and_presets(tmp_path: Path) -> None:
-    # All 13 bundled presets load cleanly including frame_grid, default_fps & modality fields
+    # All 16 bundled presets load cleanly including frame_grid, default_fps & modality fields
     arches = checkpoint.list_bundled_presets()
     assert set(arches) == {
         "krea2",
@@ -555,6 +555,9 @@ def test_registry_5th_model_and_presets(tmp_path: Path) -> None:
         "ideogram46",
         "zimage",
         "fibo2",
+        "seedvr2",
+        "relayvsr",
+        "flashvsr",
     }
 
     h3 = checkpoint.PresetMetadata.from_arch("minimax_h3")
@@ -1348,7 +1351,7 @@ def test_producer_stream_mode_default_and_legacy_sentinel(
     assert set(cd_default.keys()).issubset(CREATE_CONFIG_ALLOWLIST)
     assert "producer_stream_mode" not in cd_default
     assert "keep_host_backup" not in cd_default
-    assert len(CREATE_CONFIG_ALLOWLIST) == 13
+    assert len(CREATE_CONFIG_ALLOWLIST) == 22
     for policy in ("auto", "off", "on"):
         cd_khb = config.EngineConfig(keep_host_backup=policy).to_create_dict()
         assert cd_khb["keep_host_backup"] == policy
@@ -2582,7 +2585,7 @@ def test_f4c_lora_safe_header_preflight_bounds_and_malformed_guards(
 
 def test_registry_6_presets_exclude_hints_and_meta_safety(tmp_path: Path) -> None:
     arches = checkpoint.list_bundled_presets()
-    assert len(arches) == 13
+    assert len(arches) == 16
     assert set(arches) == {
         "krea2",
         "ltx25",
@@ -2597,6 +2600,9 @@ def test_registry_6_presets_exclude_hints_and_meta_safety(tmp_path: Path) -> Non
         "ideogram46",
         "zimage",
         "fibo2",
+        "seedvr2",
+        "relayvsr",
+        "flashvsr",
     }
 
     # Verify v0.0.27 all_tensor_hints / require_header_check / detect_priority semantics

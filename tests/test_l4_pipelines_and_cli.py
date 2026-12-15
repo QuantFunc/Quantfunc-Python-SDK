@@ -1188,7 +1188,7 @@ def test_cli_v027_seven_new_models_and_aliases() -> None:
         ])
         assert cli._normalize_cli_model(ns.model) == expected_canon
         assert expected_canon in cli._SUPPORTED_CLI_MODELS
-    assert len(cli._SUPPORTED_CLI_MODELS) == 13
+    assert len(cli._SUPPORTED_CLI_MODELS) == 18
     assert len(cli._REFS_SPEEDUP_SUPPORTED_MODELS) == 10
     # Legacy negative-test invariant preserved: ltx25/krea2/qwenimage21 remain excluded from --vae-path
     for excluded in ("ltx25", "krea2", "qwenimage21"):
@@ -3677,5 +3677,216 @@ def test_r4_serving_ideogram46_ref_images_and_anchor_encode_cache() -> None:
     assert z_be.spatial_compression() == 8
     h3_ts_be.sample_crops(h3_z, steps=2, denoise=0.35, seed=0, cfg=1.0)
     assert h3_sig_log == pytest.approx([0.60, 0.288])
+
+
+def test_cli_v028_upscalers_multigpu_and_refine_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    """Verify v0.0.28 CLI parser & validation accept 18 models, multi-GPU, refine dials, and reject bad flags."""
+    parser = cli.build_parser()
+    for alias, canon in (
+        ("pssr", "pssr"),
+        ("openh3_regenerate", "openh3_regenerate"),
+        ("openh3-regen", "openh3_regenerate"),
+        ("seedvr2", "seedvr2"),
+        ("relayvsr", "relayvsr"),
+        ("flashvsr+", "flashvsr"),
+    ):
+        ns = parser.parse_args(
+            [
+                "render",
+                "--model",
+                alias,
+                "--model-id",
+                "dummy/model",
+                "--devices",
+                "0,1",
+                "--parallel-strategy",
+                "ulysses_sp",
+                "--refine-step-pct",
+                "25.0",
+                "--refine-algo",
+                "int8convrot",
+                "--refine-step-anchor",
+                "first",
+                "--license-path",
+                str(tmp_path / ".qf_license"),
+            ]
+        )
+        assert cli._normalize_cli_model(ns.model) == canon
+        assert cli._parse_cli_devices(ns.devices) == [0, 1]
+
+    # Forwarding check via _load_cli_pipeline for PSSR
+    pssr_calls: list[dict[str, Any]] = []
+    import quantfunc.pipelines.pssr as pssr_mod
+
+    monkeypatch.setattr(
+        pssr_mod,
+        "load_pssr_pipeline",
+        lambda path, **kw: pssr_calls.append({"path": path, **kw}) or SimpleNamespace(transformer=None),
+    )
+    cli._load_cli_pipeline(
+        "pssr",
+        model_id="org/pssr",
+        transformer_path="/tmp/pssr.safetensors",
+        connectors_path=None,
+        attention_backend="auto",
+        offload="auto",
+        dtype_name="bfloat16",
+        sampler="euler",
+        sol_profile=None,
+        devices=[0, 1],
+        parallel_strategy="ulysses_sp",
+        license_path="/tmp/user.qf_license",
+    )
+    assert pssr_calls[-1]["devices"] == [0, 1]
+    assert pssr_calls[-1]["parallel"]["strategy"] == "ulysses_sp"
+    assert pssr_calls[-1]["license_path"] == "/tmp/user.qf_license"
+
+    # CR #5: license_path reaches openh3_regenerate + seedvr2 + relayvsr + flashvsr too
+    import quantfunc.pipelines.openh3_regenerate as ohr_mod
+    import quantfunc.pipelines.vsr as vsr_mod
+
+    regen_calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        ohr_mod,
+        "load_openh3_regenerate_pipeline",
+        lambda **kw: regen_calls.append(dict(kw)) or SimpleNamespace(transformer=None),
+    )
+    cli._load_cli_pipeline(
+        "openh3_regenerate",
+        model_id="org/h3regen",
+        transformer_path=None,
+        connectors_path=None,
+        attention_backend="auto",
+        offload="auto",
+        dtype_name="bfloat16",
+        sampler="euler",
+        sol_profile=None,
+        license_path="/tmp/user.qf_license",
+    )
+    assert regen_calls[-1]["license_path"] == "/tmp/user.qf_license"
+
+    # Auto-loading MiniMax-H3 transformer + vae when upscaler_path is omitted
+    import quantfunc.pipelines.minimax_h3 as h3_mod
+
+    h3_sentinel_xfm = object()
+    h3_sentinel_vae = object()
+    h3_load_calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        h3_mod,
+        "load_minimax_h3_pipeline",
+        lambda m_id, **kw: (
+            h3_load_calls.append({"model_id": m_id, **kw})
+            or SimpleNamespace(transformer=h3_sentinel_xfm, vae=h3_sentinel_vae)
+        ),
+    )
+    cli._load_cli_pipeline(
+        "openh3_regenerate",
+        model_id="MiniMaxAI/MiniMax-H3",
+        transformer_path="/tmp/h3.safetensors",
+        vae_path="/tmp/h3_vae.safetensors",
+        upscaler_path=None,
+        connectors_path=None,
+        attention_backend="auto",
+        offload="auto",
+        dtype_name="bfloat16",
+        sampler="euler",
+        sol_profile=None,
+        license_path="/tmp/user.qf_license",
+    )
+    assert len(h3_load_calls) == 1
+    assert regen_calls[-1]["transformer"] is h3_sentinel_xfm
+    assert regen_calls[-1]["vae"] is h3_sentinel_vae
+    assert regen_calls[-1]["upscale_model_path"] == "MiniMaxAI/MiniMax-H3"
+
+    for vsr_arch, cls_name in (
+        ("seedvr2", "QuantFuncSeedVR2Pipeline"),
+        ("relayvsr", "QuantFuncRelayVSRPipeline"),
+        ("flashvsr", "QuantFuncFlashVSRPipeline"),
+    ):
+        vsr_calls: list[dict[str, Any]] = []
+        vsr_cls = getattr(vsr_mod, cls_name)
+        monkeypatch.setattr(
+            vsr_cls,
+            "from_pretrained",
+            classmethod(
+                lambda _cls, d_p, v_p, _vc=vsr_calls, **kw: (
+                    _vc.append({"d": d_p, "v": v_p, **kw}) or SimpleNamespace(transformer=None)
+                )
+            ),
+        )
+        cli._load_cli_pipeline(
+            vsr_arch,
+            model_id=f"org/{vsr_arch}",
+            transformer_path=None,
+            connectors_path=None,
+            attention_backend="auto",
+            offload="auto",
+            dtype_name="bfloat16",
+            sampler="euler",
+            sol_profile=None,
+            license_path="/tmp/user.qf_license",
+        )
+        assert vsr_calls[-1]["license_path"] == "/tmp/user.qf_license", vsr_arch
+
+    # CR #3: CLI render --model openh3_regenerate encodes via vae.encode(), exports MP4, and fails closed on frames=None
+    import quantfunc.pipelines.media as media_mod
+
+    in_vid = tmp_path / "in.mp4"
+    in_vid.write_bytes(b"stub")
+    out_vid = tmp_path / "regen_out.mp4"
+    encoded_calls: list[tuple[int, ...]] = []
+    exported_calls: list[dict[str, Any]] = []
+    aud_stub = torch.zeros((2, 160), dtype=torch.float32)
+
+    monkeypatch.setattr(
+        vsr_mod,
+        "_read_video_with_audio",
+        lambda _p, torch_mod: (torch_mod.rand((4, 32, 32, 3), dtype=torch_mod.float32), 24.0, aud_stub, 32000),
+    )
+    monkeypatch.setattr(
+        media_mod,
+        "export_av_mp4",
+        lambda frames, audio=None, output_path="out.mp4", **kw: exported_calls.append(
+            {"frames": frames, "audio": audio, "output_path": str(output_path), **kw}
+        ),
+    )
+
+    class _FakeRegenVae:
+        def encode(self, x: torch.Tensor) -> SimpleNamespace:
+            encoded_calls.append(tuple(int(d) for d in x.shape))
+            return SimpleNamespace(latent_dist=SimpleNamespace(sample=lambda: torch.ones((1, 24, 2, 4, 4))))
+
+    class _FakeRegenPipe:
+        transformer = None
+        vae = _FakeRegenVae()
+
+        def __init__(self, *, return_frames: bool) -> None:
+            self.return_frames = return_frames
+
+        def __call__(self, *, latents: torch.Tensor, seed: int = 42) -> SimpleNamespace:
+            assert tuple(latents.shape) == (1, 24, 2, 4, 4)
+            frames = torch.ones((1, 3, 4, 32, 32)) if self.return_frames else None
+            return SimpleNamespace(latents=latents, frames=frames)
+
+    monkeypatch.setattr(cli, "_load_cli_pipeline", lambda *_a, **_kw: _FakeRegenPipe(return_frames=True))
+    rc_ok = cli.main(["render", "--model", "openh3_regenerate", "--model-id", "m", "--input", str(in_vid), "--output", str(out_vid)])
+    assert rc_ok == 0
+    assert encoded_calls == [(1, 3, 4, 32, 32)]
+    assert len(exported_calls) == 1 and exported_calls[0]["output_path"] == str(out_vid)
+    assert exported_calls[0]["audio"] is aud_stub and exported_calls[0]["audio_sample_rate"] == 32000
+
+    # Must fail closed (return 1, never silently skip export_av_mp4 returning 0) when frames is None!
+    monkeypatch.setattr(cli, "_load_cli_pipeline", lambda *_a, **_kw: _FakeRegenPipe(return_frames=False))
+    rc_none = cli.main(["render", "--model", "openh3_regenerate", "--model-id", "m", "--input", str(in_vid), "--output", str(out_vid)])
+    assert rc_none == 1
+    assert len(exported_calls) == 1
+
+    # Negative guards
+    assert cli.main(["render", "--model", "pssr", "--model-id", "m", "--devices", "0,0", "--input", "x.mp4"]) == 1
+    assert cli.main(["render", "--model", "relayvsr", "--model-id", "m", "--upscale-factor", "3", "--input", "x.mp4"]) == 1
+    assert cli.main(["render", "--model", "krea2", "--model-id", "m", "--prompt", "hi", "--refine-step-pct", "105"]) == 1
+    capsys.readouterr()
 
 

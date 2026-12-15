@@ -127,7 +127,7 @@ def resolve_pipeline_execution_device(
 ) -> torch.device:
     """Resolve pipeline execution device without downgrading CUDA inputs or native engine handles to CPU."""
     for candidate in (latents, prompt_embeds):
-        if torch.is_tensor(candidate) and candidate.device.type != "meta":
+        if torch.is_tensor(candidate) and candidate.device.type not in ("cpu", "meta"):
             return candidate.device
 
     if getattr(transformer, "_handle", None) is None and getattr(transformer, "transformer", None) is not None:
@@ -143,8 +143,13 @@ def resolve_pipeline_execution_device(
     native_lib = getattr(transformer, "_lib", None)
     if native_lib is None and handle is not None:
         native_lib = getattr(handle, "lib", None)
-    if isinstance(native_lib, ctypes.CDLL) and torch.cuda.is_available():
-        dev_id = int(getattr(transformer, "_device_id", 0))
+    if (
+        isinstance(native_lib, ctypes.CDLL) or bool(getattr(native_lib, "_qf_requires_device_ptrs", False))
+    ) and torch.cuda.is_available():
+        raw_dev_id = getattr(transformer, "_device_id", None)
+        if raw_dev_id is None and handle is not None:
+            raw_dev_id = getattr(handle, "device_id", None)
+        dev_id = int(raw_dev_id) if raw_dev_id is not None and int(raw_dev_id) >= 0 else 0
         return torch.device(f"cuda:{dev_id}")
 
     return torch.device("cpu")
@@ -1203,6 +1208,8 @@ def run_dense_euler_crop_loop(
     shift: float = 1.0,
     transformers: Sequence[Any] = (),
     latent_frame_offset: int = 0,
+    refine_mode: str = "auto",
+    repaint_mask: Any = None,
 ) -> torch.Tensor:
     """Deterministic low-denoise Flow-Matching Euler loop with dense transformer isolation.
 
@@ -1217,6 +1224,11 @@ def run_dense_euler_crop_loop(
         sched = [float(s) for s in sigmas]
         if len(sched) < 2:
             raise ValueError(f"sigmas must contain at least 2 entries, got {len(sched)}")
+        eff_steps = len(sched) - 1
+    elif str(refine_mode).strip().lower() in ("refine", "redraw"):
+        from quantfunc.enhance import build_refine_sigmas  # noqa: PLC0415
+
+        sched = build_refine_sigmas(int(steps), float(denoise), mode=str(refine_mode).strip().lower())
         eff_steps = len(sched) - 1
     else:
         sched = _build_low_denoise_sigmas(int(steps), float(denoise), shift=float(shift))
@@ -1240,7 +1252,21 @@ def run_dense_euler_crop_loop(
         gen.manual_seed(base_seed)
         noise = torch.randn(latent.shape, generator=gen, dtype=torch.float32).to(device=latent.device)
     s0 = float(sched[0])
-    x = (1.0 - s0) * latent.detach().to(dtype=torch.float32) + s0 * noise
+    orig_f32 = latent.detach().to(dtype=torch.float32)
+    x = (1.0 - s0) * orig_f32 + s0 * noise
+
+    m_lat: torch.Tensor | None = None
+    if repaint_mask is not None:
+        m_t = repaint_mask if torch.is_tensor(repaint_mask) else torch.as_tensor(repaint_mask)
+        m_t = m_t.to(device=latent.device, dtype=torch.float32).clamp(0.0, 1.0)
+        if m_t.ndim == 2:
+            m_t = m_t.view(*((1,) * (x.ndim - 2)), int(m_t.shape[0]), int(m_t.shape[1]))
+        elif m_t.ndim == 3 and x.ndim == 5:
+            m_t = m_t.unsqueeze(0).unsqueeze(0)
+        elif m_t.ndim < x.ndim:
+            m_t = m_t.view(*((1,) * (x.ndim - m_t.ndim)), *m_t.shape)
+        m_lat = m_t
+
     wants_sigmas = _callable_accepts_named_kwarg(predict_velocity, "sample_sigmas")
 
     with temporary_dense_transformers(*transformers), torch.no_grad():
@@ -1258,6 +1284,9 @@ def run_dense_euler_crop_loop(
             else:
                 vel = predict_velocity(x.to(dtype=latent.dtype), sigma, step_idx, eff_steps)
             x = x + (sigma_next - sigma) * vel.detach().to(device=x.device, dtype=torch.float32)
+            if m_lat is not None:
+                x_known = (1.0 - sigma_next) * orig_f32 + sigma_next * noise
+                x = m_lat * x + (1.0 - m_lat) * x_known
 
     return x.to(device=latent.device, dtype=latent.dtype)
 
