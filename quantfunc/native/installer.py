@@ -283,12 +283,18 @@ def _expand_ip_candidates(
     return out
 
 
+_TUN_FAKE_IP_V4 = ipaddress.IPv4Network("198.18.0.0/15")
+
+
 def _assert_allowed_ip(
     ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
     *,
     allow_private_mirror: bool = False,
+    allow_tun_fake_ip: bool = False,
 ) -> None:
     """Enforce Anti-SSRF IP policy, always blocking cloud metadata/link-local addresses."""
+    if allow_tun_fake_ip and isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _TUN_FAKE_IP_V4:
+        return
     for eff in _expand_ip_candidates(ip_obj):
         if eff in _CLOUD_METADATA_IPS or eff.is_link_local or eff.is_multicast or eff.is_unspecified:
             raise ValueError(f"Refusing forbidden cloud metadata or non-routable IP address: {ip_obj}")
@@ -391,6 +397,11 @@ def _resolve_and_validate_host_ips(
         _validate_host_string(host, allow_private_mirror=allow_private_mirror)
     except ValueError as exc:
         raise RuntimeError(f"Refusing unsafe target host {host!r}: {exc}") from exc
+    try:
+        ipaddress.ip_address(host.rstrip(".").split("%", 1)[0])
+        host_is_ip = True
+    except ValueError:
+        host_is_ip = False
     infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     if not infos:
         raise RuntimeError(f"DNS lookup returned no addresses for {host!r}")
@@ -398,7 +409,11 @@ def _resolve_and_validate_host_ips(
         addr_str = str(sockaddr[0]).split("%", 1)[0]
         try:
             ip_obj = ipaddress.ip_address(addr_str)
-            _assert_allowed_ip(ip_obj, allow_private_mirror=allow_private_mirror)
+            _assert_allowed_ip(
+                ip_obj,
+                allow_private_mirror=allow_private_mirror,
+                allow_tun_fake_ip=(not host_is_ip),
+            )
         except ValueError as exc:
             raise RuntimeError(f"Refusing resolved IP {addr_str!r} for host {host!r}: {exc}") from exc
     return infos

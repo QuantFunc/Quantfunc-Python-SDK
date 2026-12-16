@@ -4334,6 +4334,59 @@ def test_installer_anti_ssrf_dual_stack_proxy_tunnel_and_private_mirror(
     proxy_handlers = [h for h in seen_handlers[-1] if isinstance(h, _ur.ProxyHandler)]
     assert proxy_handlers and proxy_handlers[0].proxies == {}
 
+    # 6. RFC 2544 TUN Fake-IP (198.18.0.0/15, e.g. Clash/Mihomo/sing-box):
+    # allowed ONLY for DNS-resolved public hostnames (both direct TUN and HTTPS_PROXY),
+    # while IP literal https://198.18.0.192/..., default _assert_allowed_ip, and ::ffff:198.18.0.192 are rejected.
+    import http.client as _hc
+    import ipaddress as _ipaddr
+
+    with pytest.raises(ValueError, match="non-public|private|non-routable"):
+        installer.validate_https_url("https://198.18.0.192/engine/latest_manifest.json", allow_private_mirror=False)
+    with pytest.raises(ValueError, match="non-public|private|non-routable"):
+        installer._assert_allowed_ip(_ipaddr.ip_address("198.18.0.192"), allow_private_mirror=False)
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.0.192", port))],
+    )
+    attempted_addrs.clear()
+    tun_conn = installer._SafeHTTPSConnection("releases.quantfunc.com", 443, allow_private_mirror=False)
+    monkeypatch.setattr(tun_conn._context, "wrap_socket", lambda sock, server_hostname=None: (sock, server_hostname))
+    tun_conn.connect()
+    assert attempted_addrs == [("198.18.0.192", 443)]
+    assert tun_conn.sock[1] == "releases.quantfunc.com"
+    proxy_tunnels: list[tuple[str, str | None]] = []
+    monkeypatch.setattr(
+        _hc.HTTPConnection,
+        "connect",
+        lambda self_c: (proxy_tunnels.append((self_c.host, self_c._tunnel_host)), setattr(self_c, "sock", object())),
+    )
+    tun_px = installer._SafeHTTPSConnection("127.0.0.1", 7891, allow_private_mirror=False)
+    tun_px.set_tunnel("releases.quantfunc.com", 443)
+    monkeypatch.setattr(tun_px._context, "wrap_socket", lambda sock, server_hostname=None: (sock, server_hostname))
+    tun_px.connect()
+    assert proxy_tunnels == [("127.0.0.1", "releases.quantfunc.com")]
+    assert tun_px.sock[1] == "releases.quantfunc.com"
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::ffff:198.18.0.192", port, 0, 0))
+        ],
+    )
+    with pytest.raises(RuntimeError, match="Refusing resolved IP|non-public"):
+        installer._resolve_and_validate_host_ips("releases.quantfunc.com", 443, allow_private_mirror=False)
+    # Mutation: removing _TUN_FAKE_IP_V4 allowance rejects Clash Fake-IP DNS resolution for releases.quantfunc.com
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *a, **kw: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.0.192", port))],
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(installer, "_TUN_FAKE_IP_V4", _ipaddr.IPv4Network("0.0.0.0/32"))
+        with pytest.raises(RuntimeError, match="Refusing resolved IP|non-public"):
+            installer._resolve_and_validate_host_ips("releases.quantfunc.com", 443, allow_private_mirror=False)
+
 
 def test_v027_per_arch_session_validation_and_version_gate(fake_qf_lib: FakeQFLib) -> None:
     """Track D1/D2/D4/D6 U22 + M8: Global allowlists preserved; per-arch extensions & < (0,0,27) fail-closed."""
