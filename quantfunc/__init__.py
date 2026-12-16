@@ -39,6 +39,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "has_ready_so": ("quantfunc.native.installer", "has_ready_so"),
     "resolve_so_path": ("quantfunc.native.installer", "resolve_so_path"),
     "load_lib": ("quantfunc.native.loader", "load_lib"),
+    "get_device_id": ("quantfunc.native.loader", "get_device_id"),
     "set_log_level": ("quantfunc.native.loader", "set_log_level"),
     "get_log_level": ("quantfunc.native.loader", "get_log_level"),
     "query_device_caps": ("quantfunc.native.loader", "query_device_caps"),

@@ -1355,3 +1355,295 @@ def test_sdk_all_non_xfm_auth_sync_vsr_pssr_order_and_multigpu(
     finally:
         spy_lib.fail_auth_symbol = None
 
+
+def test_device_id_default_visibility_loader_and_privacy_mutations(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """100% branch/path/negative/mutation coverage for anonymous Device ID visibility across loader & CLI."""
+    import logging
+    import re
+
+    import quantfunc
+    import quantfunc.cli as cli
+    from quantfunc.native import errors, loader
+
+    g1_uuid = "3a0e1295-7e34-5cb3-b44a-2f1e391e5be1"
+    g1_sha = "3a0e12957e34ecb3344a2f1e391e5be14214d82cb5494f1b90b646eecc5777c5"
+    g2_uuid = "9a6c01e9-a43f-5a24-b81c-f83e09777484"
+
+    # 1. SSOT check: cli reuses L0 loader helpers directly (no duplicated implementation)
+    assert cli.compute_machine_gpu_uuid is loader.compute_machine_gpu_uuid
+    assert cli.sanitize_device_id is loader.sanitize_device_id
+    assert quantfunc.get_device_id is loader.get_device_id
+
+    # 2. Direct unmocked `cli._probe_machine_gpu_uuid()` production paths:
+    #    (a) native_abi17 auto-load uses keyword so_path= (catches positional device_id=so_path bug)
+    load_calls: list[dict[str, Any]] = []
+
+    class _GoodNativeLib:
+        def qf_query_hardware_ids(self, _dev: int, out_p: Any) -> int:
+            out_p._obj.machine_gpu_uuid = g2_uuid.upper().encode("ascii")
+            out_p._obj.machine_fingerprint_sha256 = b"aa" * 32
+            out_p._obj.physical_gpu_count = 1
+            out_p._obj.visible_gpu_count = 1
+            out_p._obj.used_nvml = 1
+            return 0
+
+    with monkeypatch.context() as mp:
+        mp.setattr(loader, "_LIB", None)
+        mp.setattr(loader, "resolve_so_path", lambda: "/tmp/fake_libquantfunc.so")
+
+        def _spy_load_lib(*args: Any, **kwargs: Any) -> _GoodNativeLib:
+            assert args == (), f"load_lib must be called with keyword so_path=, got positional {args!r}"
+            assert kwargs.get("so_path") == "/tmp/fake_libquantfunc.so"
+            load_calls.append(dict(kwargs))
+            return _GoodNativeLib()
+
+        mp.setattr(loader, "load_lib", _spy_load_lib)
+        mp.setattr(loader, "bind_optional_commercial_trust", lambda _l: True)
+        mp.setattr(loader, "has_native_hardware_ids_api", lambda _l: True)
+        hw_nat = cli._probe_machine_gpu_uuid()
+        assert len(load_calls) == 1
+        assert hw_nat["source"] == "native_abi17"
+        assert hw_nat["machine_gpu_uuid"] == g2_uuid
+
+    #    (b) native returning OS hostname is REJECTED and falls back to nvidia-smi (POSIX + Windows path)
+    class _HostnameLib:
+        def qf_query_hardware_ids(self, _dev: int, out_p: Any) -> int:
+            out_p._obj.machine_gpu_uuid = b"WORKSTATION-ALICE.local"
+            out_p._obj.physical_gpu_count = 1
+            return 0
+
+    with monkeypatch.context() as mp:
+        mp.setattr(loader, "_LIB", _HostnameLib())
+        mp.setattr(loader, "bind_optional_commercial_trust", lambda _l: True)
+        mp.setattr(loader, "has_native_hardware_ids_api", lambda _l: True)
+        mp.setattr(loader.shutil, "which", lambda _name: None)
+        mp.setattr(loader, "_IS_WINDOWS", True)
+        win_root = tmp_path / "WinRoot"
+        win_smi = win_root / "System32" / "nvidia-smi.exe"
+        win_smi.parent.mkdir(parents=True)
+        win_smi.write_text("", encoding="utf-8")
+        mp.setenv("SystemRoot", str(win_root))
+        mp.setattr(
+            loader.subprocess,
+            "check_output",
+            lambda cmd, **_kw: (
+                "GPU-9F8E7D6C-5B4A-3210-FEDC-BA9876543210\n"
+                "11223344-5566-7788-99aa-bbccddeeff00\n"
+                if cmd[0] == str(win_smi)
+                else ""
+            ),
+        )
+        hw_fb = cli._probe_machine_gpu_uuid()
+        assert hw_fb["source"] == "nvidia_smi"
+        assert hw_fb["machine_gpu_uuid"] == g1_uuid
+
+    #    (c) non-ASCII garbled OR plain ASCII non-UUID nvidia-smi output does NOT crash or forge a UUID
+    for bad_smi in ("无法初始化 GPU\ufffd\n", "No devices were found\n", "[Not Supported]\n", "N/A\n"):
+        with monkeypatch.context() as mp:
+            mp.setattr(loader, "_LIB", None)
+            mp.setattr(loader, "_CACHED_DEVICE_ID", None)
+            mp.setattr(loader, "resolve_so_path", lambda: None)
+            mp.setattr(loader, "_find_nvidia_smi", lambda: "/usr/bin/nvidia-smi")
+            mp.setattr(loader.subprocess, "check_output", lambda *_a, _b=bad_smi, **_kw: _b)
+            hw_bad = cli._probe_machine_gpu_uuid()
+            assert hw_bad["source"] == "unavailable", bad_smi
+            assert hw_bad["machine_gpu_uuid"] is None, bad_smi
+            assert cli.main(["doctor"]) == 0
+            out_unavail = capsys.readouterr().out
+            assert "Device ID:     unavailable" in out_unavail
+
+    # 3. `quantfunc doctor` & `license status`: valid, unavailable, and poisoned hostname defense
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            cli,
+            "_probe_machine_gpu_uuid",
+            lambda device_id=0: {
+                "machine_gpu_uuid": g1_uuid,
+                "machine_fingerprint_sha256": g1_sha,
+                "physical_gpu_count": 2,
+                "visible_gpu_count": 2,
+                "used_nvml": True,
+                "source": "mock",
+            },
+        )
+        assert cli.main(["doctor"]) == 0
+        assert f"Device ID:     {g1_uuid}" in capsys.readouterr().out
+
+        assert cli.main(["doctor", "--json"]) == 0
+        doc_json = json.loads(capsys.readouterr().out)
+        assert doc_json["device_id"] == g1_uuid
+        assert doc_json["machine_gpu_uuid"] == g1_uuid
+
+        # `license status` without file shows local Device ID
+        missing_lic = tmp_path / "missing_lic.json"
+        assert cli.main(["license", "status", "--license-path", str(missing_lic)]) == 0
+        assert f"Device ID:    {g1_uuid}" in capsys.readouterr().out
+        assert cli.main(["license", "status", "--license-path", str(missing_lic), "--json"]) == 0
+        st_missing_json = json.loads(capsys.readouterr().out)
+        assert st_missing_json["present"] is False
+        assert st_missing_json["device_id"] == g1_uuid
+
+        # `license status` with valid existing license file shows canonical Device ID
+        valid_lic = tmp_path / "valid_lic.json"
+        valid_lic.write_text(
+            json.dumps({"version": 2, "key_id": "k1", "payload": {"tier": "vip", "mode": "offline_file", "machine_gpu_uuid": g2_uuid}}),
+            encoding="utf-8",
+        )
+        assert cli.main(["license", "status", "--license-path", str(valid_lic), "--json"]) == 0
+        st_valid_json = json.loads(capsys.readouterr().out)
+        assert st_valid_json["present"] is True
+        assert st_valid_json["device_id"] == g1_uuid
+
+    # Poisoned hostname from probe or disk license file MUST NEVER leak into doctor / license status
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            cli,
+            "_probe_machine_gpu_uuid",
+            lambda device_id=0: {"machine_gpu_uuid": "WORKSTATION-ALICE.local", "physical_gpu_count": 1, "source": "mock"},
+        )
+        assert cli.main(["doctor", "--json"]) == 0
+        poison_doc = json.loads(capsys.readouterr().out)
+        assert poison_doc["device_id"] is None
+        assert poison_doc["machine_gpu_uuid"] is None
+
+        poison_lic = tmp_path / "poison_lic.json"
+        poison_lic.write_text(
+            json.dumps({"version": 2, "key_id": "k1", "payload": {"tier": "vip", "mode": "offline_file", "machine_gpu_uuid": "WORKSTATION-ALICE.local"}}),
+            encoding="utf-8",
+        )
+        assert cli.main(["license", "status", "--license-path", str(poison_lic), "--json"]) == 0
+        st_poison_json = json.loads(capsys.readouterr().out)
+        assert st_poison_json["device_id"] is None
+
+        # Verify `license status` native load path passes keyword so_path=
+        status_loads: list[dict[str, Any]] = []
+        mp.setattr(loader, "_LIB", None)
+        mp.setattr(cli, "resolve_so_path", lambda: "/tmp/fake_status.so")
+
+        def _spy_status_load(*args: Any, **kwargs: Any) -> Any:
+            assert args == () and kwargs.get("so_path") == "/tmp/fake_status.so"
+            status_loads.append(dict(kwargs))
+            return SimpleNamespace()
+
+        mp.setattr(cli, "load_lib", _spy_status_load)
+        mp.setattr(cli, "has_native_license_tier_api", lambda _l: False)
+        assert cli.main(["license", "status", "--license-path", str(poison_lic)]) == 0
+        capsys.readouterr()
+        assert len(status_loads) == 1
+
+    # 4. `_format_cli_auth_error` all 3 branches (guidance, error_code-only, bare message) + unavailable/hostname suppression
+    with monkeypatch.context() as mp:
+        mp.setattr(cli, "_probe_machine_gpu_uuid", lambda device_id=0: {"machine_gpu_uuid": g1_uuid})
+        auth_detail = (
+            "[QF_GUIDANCE:MACHINE_LIMIT_REACHED] Seat quota reached. "
+            "(pricing: https://www.quantfunc.com/#pricing | account: https://www.quantfunc.com/account)"
+        )
+        auth_err = errors.status_to_exception(7, context="render", detail=auth_detail)
+        mp.setattr(cli, "_normalize_cli_model", lambda _m: (_ for _ in ()).throw(auth_err))
+        assert cli.main(["render", "--model", "minimax_h3", "--model-id", "dummy", "--prompt", "hi"]) == 1
+        assert f"device_id: {g1_uuid}" in capsys.readouterr().err
+
+        err_code_only = errors.AuthError("Quota reached", error_code="MACHINE_LIMIT_REACHED")
+        fmt_code_only = cli._format_cli_auth_error(err_code_only)
+        assert "[MACHINE_LIMIT_REACHED]" in fmt_code_only and f"device_id: {g1_uuid}" in fmt_code_only
+
+        err_bare = errors.AuthError("Auth failed")
+        fmt_bare = cli._format_cli_auth_error(err_bare)
+        assert f"(device_id: {g1_uuid})" in fmt_bare
+
+        mp.setattr(cli, "_probe_machine_gpu_uuid", lambda device_id=0: {"machine_gpu_uuid": "WORKSTATION-ALICE.local"})
+        assert "device_id" not in cli._format_cli_auth_error(err_code_only)
+        assert "device_id" not in cli._format_cli_auth_error(err_bare)
+
+    # 5. Real `load_lib()` integration: runs `_announce_device_id_once` ONCE outside `_LIB_LOCK`, plus `get_device_id()` cache/refresh/none
+    fake_so = tmp_path / "libquantfunc.so"
+    fake_so.write_bytes(b"\x7fELF")
+    lock_states_at_announce: list[bool] = []
+    real_announce = loader._announce_device_id_once
+
+    class _FakeLoadedLib:
+        def qf_set_log_level(self, _lvl: int) -> None:
+            return None
+
+        def qf_set_log_stderr(self, _lvl: int) -> None:
+            return None
+
+        def qf_query_hardware_ids(self, _dev: int, out_p: Any) -> int:
+            out_p._obj.machine_gpu_uuid = g1_uuid.encode("ascii")
+            out_p._obj.physical_gpu_count = 2
+            out_p._obj.visible_gpu_count = 2
+            out_p._obj.used_nvml = 1
+            return 0
+
+    with monkeypatch.context() as mp:
+        mp.setattr(loader, "_LIB", None)
+        mp.setattr(loader, "_LIB_PATH", None)
+        mp.setattr(loader, "_CACHED_DEVICE_ID", None)
+        mp.setattr(loader, "_DEVICE_ID_LOGGED", False)
+        mp.setattr(loader, "_IS_WINDOWS", False)
+        mp.setattr(loader, "assert_toolchain_compatible", lambda *_a, **_kw: None)
+        mp.setattr(loader, "elf_needed", lambda _p: [])
+        mp.setattr(loader, "_torch_cuda_plan", lambda *_a, **_kw: ([], [], []))
+        mp.setattr(loader, "_engine_load_ok", lambda _p: None)
+        mp.setattr(loader, "_assert_torch_cuda_family", lambda *_a, **_kw: None)
+        mp.setattr(loader, "_resolve_engine_version", lambda *_a, **_kw: (0, 0, 28))
+        mp.setattr(loader.ctypes, "CDLL", lambda *_a, **_kw: object())
+        mp.setattr(loader, "_bind", lambda _raw: _FakeLoadedLib())
+        mp.setattr(loader, "bind_optional_commercial_trust", lambda _l: True)
+        mp.setattr(loader, "has_native_hardware_ids_api", lambda _l: True)
+
+        def _wrapped_announce(lib: Any = None, device_id: int = 0) -> str | None:
+            lock_states_at_announce.append(loader._LIB_LOCK.locked())
+            return real_announce(lib=lib, device_id=device_id)
+
+        mp.setattr(loader, "_announce_device_id_once", _wrapped_announce)
+        with caplog.at_level(logging.INFO, logger="quantfunc"):
+            lib1 = loader.load_lib(so_path=str(fake_so))
+            lib2 = loader.load_lib(so_path=str(fake_so))
+        assert lib1 is lib2
+        assert lock_states_at_announce == [False]
+        assert capsys.readouterr().out == ""
+        dev_logs = [rec.getMessage() for rec in caplog.records if g1_uuid in rec.getMessage()]
+        assert len(dev_logs) == 1
+        assert "https://www.quantfunc.com/account" in dev_logs[0]
+
+    # Public `quantfunc.get_device_id()` with `lib=None`: nvidia-smi, cache hit, force_refresh, and unavailable None
+    smi_calls = 0
+
+    def _counting_smi(*_a: Any, **_kw: Any) -> str:
+        nonlocal smi_calls
+        smi_calls += 1
+        return "01234567-89ab-cdef-0123-456789abcdef\n"
+
+    with monkeypatch.context() as mp:
+        mp.setattr(loader, "_LIB", None)
+        mp.setattr(loader, "_CACHED_DEVICE_ID", None)
+        mp.setattr(loader, "_find_nvidia_smi", lambda: "/usr/bin/nvidia-smi")
+        mp.setattr(loader.subprocess, "check_output", _counting_smi)
+        assert quantfunc.get_device_id() == g2_uuid
+        assert quantfunc.get_device_id() == g2_uuid
+        assert smi_calls == 1
+        assert quantfunc.get_device_id(force_refresh=True) == g2_uuid
+        assert smi_calls == 2
+        mp.setattr(loader, "_CACHED_DEVICE_ID", None)
+        mp.setattr(loader, "_find_nvidia_smi", lambda: None)
+        assert quantfunc.get_device_id() is None
+
+    # 6. Mutation check: relaxing `_DEVICE_ID_UUID_RE` leaks OS hostname in both `get_device_id` and `doctor`
+    with monkeypatch.context() as mp:
+        mp.setattr(loader, "_CACHED_DEVICE_ID", None)
+        mp.setattr(loader, "_find_nvidia_smi", lambda: None)
+        mp.setattr(loader, "bind_optional_commercial_trust", lambda _l: True)
+        mp.setattr(loader, "has_native_hardware_ids_api", lambda _l: True)
+        assert loader.get_device_id(lib=_HostnameLib(), force_refresh=True) is None
+        mp.setattr(loader, "_DEVICE_ID_UUID_RE", re.compile(r"^.+$"))
+        assert loader.get_device_id(lib=_HostnameLib(), force_refresh=True) == "workstation-alice.local"
+        mp.setattr(cli, "_probe_machine_gpu_uuid", lambda device_id=0: {"machine_gpu_uuid": "WORKSTATION-ALICE.local", "source": "mock"})
+        assert cli.main(["doctor", "--json"]) == 0
+        assert json.loads(capsys.readouterr().out)["device_id"] == "workstation-alice.local"
+

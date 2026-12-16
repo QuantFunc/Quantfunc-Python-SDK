@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import getpass
-import hashlib
 import importlib
 import inspect
 import json
@@ -12,8 +11,6 @@ import math
 import os
 import platform
 import re
-import shutil
-import struct
 import subprocess
 import sys
 import urllib.error
@@ -55,7 +52,6 @@ from quantfunc.native.handle import (
     estimate_vram,
     get_license_tier_info,
     make_create_params,
-    query_hardware_ids,
 )
 from quantfunc.native.installer import (
     _ENGINE_VERSION_RE,
@@ -74,13 +70,23 @@ from quantfunc.native.installer import (
     validate_https_url,
 )
 from quantfunc.native.loader import (
+    _DEVICE_ID_UUID_RE as _UUID_CANON_RE,
+)
+from quantfunc.native.loader import (
+    _normalize_gpu_uuid,
     device_supports_native_bf16,
-    has_native_hardware_ids_api,
     has_native_license_tier_api,
     has_native_vae_api,
     has_native_vae_encode_api,
     load_lib,
     resolve_effective_engine_version,
+    sanitize_device_id,
+)
+from quantfunc.native.loader import (
+    compute_machine_gpu_uuid as compute_machine_gpu_uuid,
+)
+from quantfunc.native.loader import (
+    probe_machine_gpu_uuid as _loader_probe_machine_gpu_uuid,
 )
 
 _RAW_KEY_PATTERN = re.compile(r"qf_[0-9a-fA-F]{8,}")
@@ -118,91 +124,17 @@ def _sanitize_text(text: str, raw_secret: str | None = None) -> str:
     return console_safe(cleaned)
 
 
-_UUID_CANON_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
-
-
-def _normalize_gpu_uuid(raw: str) -> str:
-    cleaned = str(raw).strip().lower()
-    if cleaned.startswith("gpu-"):
-        cleaned = cleaned[4:]
-    return cleaned
-
-
-def compute_machine_gpu_uuid(raw_uuids: Sequence[str]) -> tuple[str, str, list[str]]:
-    """Compute canonical whole-machine UUIDv5 from physical GPU UUIDs."""
-    normalized = sorted({_normalize_gpu_uuid(u) for u in raw_uuids if str(u).strip()})
-    buf = bytearray(b"QF-MACHINE-GPU-V1\x00")
-    buf.extend(struct.pack("<I", len(normalized)))
-    for u in normalized:
-        ub = u.encode("ascii")
-        buf.extend(struct.pack("<I", len(ub)))
-        buf.extend(ub)
-    digest = hashlib.sha256(buf).digest()
-    raw16 = bytearray(digest[:16])
-    raw16[6] = (raw16[6] & 0x0F) | 0x50
-    raw16[8] = (raw16[8] & 0x3F) | 0x80
-    hx = raw16.hex()
-    uuid_str = f"{hx[0:8]}-{hx[8:12]}-{hx[12:16]}-{hx[16:20]}-{hx[20:32]}"
-    return uuid_str, digest.hex(), normalized
-
-
 def _probe_machine_gpu_uuid(device_id: int = 0) -> dict[str, Any]:
-    """Probe whole-machine physical GPU binding UUID via native ABI 17 or nvidia-smi fallback."""
+    """Probe whole-machine anonymous Device ID via L0 native ABI 17 or offline nvidia-smi fallback."""
+    return _loader_probe_machine_gpu_uuid(device_id=device_id, allow_load=True)
+
+
+def _safe_local_device_id() -> str | None:
     try:
-        from quantfunc.native import loader as _loader
-
-        lib = getattr(_loader, "_LIB", None)
-        if lib is None:
-            so_path = resolve_so_path()
-            if so_path:
-                lib = load_lib(so_path)
-        if lib is not None and has_native_hardware_ids_api(lib):
-            info = query_hardware_ids(lib, device_id=max(0, int(device_id)))
-            mach_uuid = info.machine_gpu_uuid.decode("utf-8", errors="replace").split("\x00", 1)[0].strip().lower()
-            fp_hex = info.machine_fingerprint_sha256.decode("utf-8", errors="replace").split("\x00", 1)[0].strip().lower()
-            if mach_uuid:
-                return {
-                    "machine_gpu_uuid": mach_uuid,
-                    "machine_fingerprint_sha256": fp_hex,
-                    "physical_gpu_count": int(info.physical_gpu_count),
-                    "visible_gpu_count": int(info.visible_gpu_count),
-                    "used_nvml": bool(info.used_nvml),
-                    "source": "native_abi17",
-                }
+        hw = _probe_machine_gpu_uuid()
+        return sanitize_device_id(hw.get("machine_gpu_uuid") if isinstance(hw, Mapping) else None)
     except Exception:
-        pass
-
-    uuids: list[str] = []
-    nvsmi = shutil.which("nvidia-smi")
-    if nvsmi:
-        try:
-            out = subprocess.check_output(
-                [nvsmi, "--query-gpu=uuid", "--format=csv,noheader"],
-                text=True,
-                stderr=subprocess.DEVNULL,
-                timeout=5,
-            )
-            uuids = [line.strip() for line in out.splitlines() if line.strip()]
-        except Exception:
-            uuids = []
-    if uuids:
-        mach_uuid, fp_hex, norm = compute_machine_gpu_uuid(uuids)
-        return {
-            "machine_gpu_uuid": mach_uuid,
-            "machine_fingerprint_sha256": fp_hex,
-            "physical_gpu_count": len(norm),
-            "visible_gpu_count": len(norm),
-            "used_nvml": False,
-            "source": "nvidia_smi",
-        }
-    return {
-        "machine_gpu_uuid": None,
-        "machine_fingerprint_sha256": None,
-        "physical_gpu_count": 0,
-        "visible_gpu_count": 0,
-        "used_nvml": False,
-        "source": "unavailable",
-    }
+        return None
 
 
 def _serialize_update_info(info: Any) -> dict[str, Any]:
@@ -422,11 +354,23 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         pass
     if update_payload is not None:
         report["engine_update"] = update_payload
-    hw_payload: dict[str, Any] | None = None
-    if bool(getattr(args, "print_gpu_id", False)):
-        hw_payload = _probe_machine_gpu_uuid()
-        report["hardware_id"] = hw_payload
-        report["machine_gpu_uuid"] = hw_payload.get("machine_gpu_uuid")
+    try:
+        raw_hw = _probe_machine_gpu_uuid()
+        hw_payload: dict[str, Any] = dict(raw_hw) if isinstance(raw_hw, Mapping) else {}
+    except Exception:
+        hw_payload = {}
+    clean_dev_id = sanitize_device_id(hw_payload.get("machine_gpu_uuid"))
+    hw_payload = {
+        "machine_gpu_uuid": clean_dev_id,
+        "machine_fingerprint_sha256": hw_payload.get("machine_fingerprint_sha256") if clean_dev_id else None,
+        "physical_gpu_count": int(hw_payload.get("physical_gpu_count") or 0) if clean_dev_id else 0,
+        "visible_gpu_count": int(hw_payload.get("visible_gpu_count") or 0) if clean_dev_id else 0,
+        "used_nvml": bool(hw_payload.get("used_nvml", False)) if clean_dev_id else False,
+        "source": str(hw_payload.get("source") or "unavailable") if clean_dev_id else "unavailable",
+    }
+    report["hardware_id"] = hw_payload
+    report["machine_gpu_uuid"] = clean_dev_id
+    report["device_id"] = clean_dev_id
 
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))
@@ -440,11 +384,10 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             f"  Auth:          {auth_status} (source={auth_source}, key={auth_preview or 'none'})"
         )
         print(f"  Models:        {', '.join(report['registered_models']) or 'none'}")
-        if hw_payload is not None:
-            print(
-                f"  Machine GPU ID: {hw_payload.get('machine_gpu_uuid') or 'unavailable'} "
-                f"(gpus={hw_payload.get('physical_gpu_count', 0)}, source={hw_payload.get('source')})"
-            )
+        print(
+            f"  Device ID:     {clean_dev_id or 'unavailable'} "
+            f"(gpus={hw_payload.get('physical_gpu_count', 0)}, source={hw_payload.get('source')})"
+        )
         if update_payload is not None:
             if "error" in update_payload and update_payload["error"]:
                 print(f"  Engine update: error ({update_payload['error']})")
@@ -1280,17 +1223,19 @@ def _post_license_json(
 
 
 def _format_cli_auth_error(exc: AuthError) -> str:
+    dev_id = _safe_local_device_id()
+    dev_suffix = f" | device_id: {dev_id}" if dev_id else ""
     if exc.guidance is not None:
         msg = sanitize_guidance_text(exc.guidance.message)
         up = exc.upgrade_url or exc.guidance.upgrade_url or _DEFAULT_UPGRADE_URL
         acc = exc.account_url or exc.guidance.account_url or _DEFAULT_ACCOUNT_URL
-        return f"[{exc.guidance.error_code}] {msg} (pricing: {up} | account: {acc})"
+        return f"[{exc.guidance.error_code}] {msg} (pricing: {up} | account: {acc}{dev_suffix})"
     clean = _sanitize_text(redact_auth_secrets(str(exc)))
     if exc.error_code:
         up = exc.upgrade_url or _DEFAULT_UPGRADE_URL
         acc = exc.account_url or _DEFAULT_ACCOUNT_URL
-        return f"[{exc.error_code}] {clean} (pricing: {up} | account: {acc})"
-    return clean
+        return f"[{exc.error_code}] {clean} (pricing: {up} | account: {acc}{dev_suffix})"
+    return f"{clean} (device_id: {dev_id})" if dev_id else clean
 
 
 def _format_license_http_error(status_code: int, body: Mapping[str, Any]) -> str:
@@ -1399,7 +1344,7 @@ def _cmd_license_status(args: argparse.Namespace) -> int:
         if lib is None:
             so_path = resolve_so_path()
             if so_path:
-                lib = load_lib(so_path)
+                lib = load_lib(so_path=so_path)
         if lib is not None and has_native_license_tier_api(lib):
             info = get_license_tier_info(lib, device_id=int(getattr(args, "device", 0)), license_path=str(lic_path))
             native_info = {
@@ -1421,14 +1366,18 @@ def _cmd_license_status(args: argparse.Namespace) -> int:
         native_info = None
 
     p_doc = file_doc.get("payload", {}) if isinstance(file_doc, dict) else {}
+    local_dev_id = _safe_local_device_id()
+    bound_uuid = p_doc.get("machine_gpu_uuid") if isinstance(p_doc, Mapping) else None
+    clean_bound_uuid = sanitize_device_id(bound_uuid)
     report: dict[str, Any] = {
         "license_path": str(lic_path),
         "present": bool(file_doc is not None),
         "binding_scope": "uid",
+        "device_id": local_dev_id or clean_bound_uuid,
         "tier": p_doc.get("tier") if isinstance(p_doc, Mapping) else None,
         "mode": p_doc.get("mode") if isinstance(p_doc, Mapping) else None,
         "license_id": p_doc.get("license_id") if isinstance(p_doc, Mapping) else None,
-        "machine_gpu_uuid": p_doc.get("machine_gpu_uuid") if isinstance(p_doc, Mapping) else None,
+        "machine_gpu_uuid": bound_uuid,
         "gpu_count_bound": p_doc.get("gpu_count_bound") if isinstance(p_doc, Mapping) else None,
         "binding_epoch": p_doc.get("binding_epoch") if isinstance(p_doc, Mapping) else None,
         "lease_seq": p_doc.get("lease_seq") if isinstance(p_doc, Mapping) else None,
@@ -1443,6 +1392,7 @@ def _cmd_license_status(args: argparse.Namespace) -> int:
     else:
         state_str = "present" if report["present"] else "not found"
         print(f"License status: {state_str} ({lic_path})")
+        print(f"  Device ID:    {report['device_id'] or 'unavailable'}")
         if report["present"]:
             print(
                 f"  Tier / Mode:  {report['tier'] or 'unknown'} / {report['mode'] or 'unknown'} "
@@ -3204,7 +3154,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--print-gpu-id",
         action="store_true",
         default=False,
-        help="Print whole-machine physical GPU binding UUID.",
+        help="Include anonymous Device ID (included by default; kept for compatibility).",
     )
     p_doctor.add_argument("--json", action="store_true", help="Emit JSON output.")
     p_doctor.set_defaults(func=_cmd_doctor)
