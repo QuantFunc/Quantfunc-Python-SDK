@@ -4857,3 +4857,64 @@ def test_v028_abi17_symbols_safe_fallback_and_refine_validation(fake_qf_lib: Fak
     parent_h.xfm = None
 
 
+def test_engine_http_open_sets_custom_user_agent_for_cloudflare_r2(monkeypatch):
+    """_engine_http_open must send QuantFunc-SDK/* User-Agent (never bare Python-urllib) for Cloudflare R2."""
+    captured: dict[str, object] = {}
+
+    class _FakeResp:
+        def __init__(self, url: str) -> None:
+            self._url = url
+
+        def geturl(self) -> str:
+            return self._url
+
+        def close(self) -> None:
+            pass
+
+    class _FakeOpener:
+        def __init__(self) -> None:
+            self.addheaders: list[tuple[str, str]] = []
+
+        def open(self, req_obj, timeout=None):
+            captured["addheaders"] = list(self.addheaders)
+            captured["req_type"] = type(req_obj).__name__
+            if isinstance(req_obj, str):
+                captured["url"] = req_obj
+                return _FakeResp(req_obj)
+            captured["ua"] = req_obj.get_header("User-agent")
+            captured["range"] = req_obj.get_header("Range")
+            return _FakeResp(req_obj.full_url)
+
+    monkeypatch.setattr(installer.urllib.request, "build_opener", lambda *h: _FakeOpener())
+    expected_ua = f"QuantFunc-SDK/{installer.QF_SDK_EXPECTED_ENGINE_VERSION}"
+    assert installer._ENGINE_HTTP_USER_AGENT == expected_ua == "QuantFunc-SDK/0.0.28"
+    resp = installer._engine_http_open(
+        "https://releases.quantfunc.com/engine/latest_manifest.json",
+        headers={"Range": "bytes=0-15"},
+    )
+    resp.close()
+    assert captured["range"] == "bytes=0-15"
+    assert any(
+        k.lower() == "user-agent" and v == expected_ua and "python-urllib" not in v.lower()
+        for k, v in captured["addheaders"]  # type: ignore[union-attr]
+    )
+
+    captured.clear()
+    resp_plain = installer._engine_http_open("https://releases.quantfunc.com/engine/latest_manifest.json")
+    resp_plain.close()
+    assert captured["req_type"] == "str"
+    assert any(
+        k.lower() == "user-agent" and v == expected_ua
+        for k, v in captured["addheaders"]  # type: ignore[union-attr]
+    )
+
+    captured.clear()
+    resp2 = installer._engine_http_open(
+        "https://releases.quantfunc.com/engine/latest_manifest.json",
+        headers={"User-Agent": "Explicit-Caller/2.0"},
+    )
+    resp2.close()
+    assert captured["ua"] == "Explicit-Caller/2.0"
+
+
+

@@ -37,6 +37,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from .capi import QF_SDK_EXPECTED_ENGINE_VERSION
 from .errors import EngineNotInstallable, console_safe
 
 ENGINE_COMPAT_VERSION = "0.0.08"
@@ -546,6 +547,9 @@ def _is_strong_etag(etag: Any) -> bool:
     return not cleaned.lower().startswith("w/")
 
 
+_ENGINE_HTTP_USER_AGENT = f"QuantFunc-SDK/{QF_SDK_EXPECTED_ENGINE_VERSION}"
+
+
 def _engine_http_open(url: str, headers: Mapping[str, str] | None = None):
     allow_private = _ALLOW_PRIVATE_MIRROR_CTX.get()
     validate_https_url(url, allow_private_mirror=allow_private)
@@ -555,6 +559,7 @@ def _engine_http_open(url: str, headers: Mapping[str, str] | None = None):
     handlers.append(_SafeHTTPSHandler(allow_private_mirror=allow_private))
     handlers.append(_HttpsOnlyRedirectHandler)
     opener = urllib.request.build_opener(*handlers)
+    opener.addheaders = [("User-Agent", _ENGINE_HTTP_USER_AGENT)]
     req_target: Any = urllib.request.Request(url, headers=dict(headers)) if headers else url
     resp = opener.open(req_target, timeout=_ENGINE_HTTP_TIMEOUT_S)
     final_url = resp.geturl()
