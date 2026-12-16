@@ -32,15 +32,53 @@ def audit_wheel_archive(wheel_path: Path) -> list[str]:
     return errors
 
 
+def audit_publish_pypi_workflow(text: str) -> list[str]:
+    """Validate publish-pypi.yml OIDC publishing, zero static secrets, CI test deps, and opt-in gate."""
+    errors: list[str] = []
+    active_lines = [line.strip() for line in text.splitlines() if line.strip() and not line.strip().startswith("#")]
+    active = "\n".join(active_lines)
+    if "pypa/gh-action-pypi-publish@release/v1" not in active:
+        errors.append("missing pypa/gh-action-pypi-publish@release/v1")
+    if "id-token: write" not in active:
+        errors.append("missing id-token: write")
+    if "TWINE_PASSWORD" in text or "PYPI_API_TOKEN" in text:
+        errors.append("forbidden static PyPI secret reference")
+    if "api.github.com" in text.lower():
+        errors.append("forbidden api.github.com reference")
+    if "test_pypi_compliance.py" not in active:
+        errors.append("missing test_pypi_compliance.py gate")
+    if not any("--index-url https://download.pytorch.org/whl/cpu" in ln and "torch>=2.4" in ln for ln in active_lines):
+        errors.append("missing CPU torch>=2.4 install in build-and-audit")
+    if not any("safetensors>=0.4.0" in ln for ln in active_lines):
+        errors.append("missing safetensors>=0.4.0 install in build-and-audit")
+    if not any(
+        ln.startswith("if:") and "startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_PYPI_PUBLISH == 'true'" in ln
+        for ln in active_lines
+    ):
+        errors.append("missing exact fail-closed publish-pypi if-gate (&& vars.ENABLE_PYPI_PUBLISH == 'true')")
+    return errors
+
+
 def test_publish_pypi_workflow_oidc_and_zero_static_secrets() -> None:
     assert WORKFLOW_PATH.is_file(), f"Missing PyPI workflow: {WORKFLOW_PATH}"
     text = WORKFLOW_PATH.read_text(encoding="utf-8")
-    assert "pypa/gh-action-pypi-publish@release/v1" in text
-    assert "id-token: write" in text
-    assert "TWINE_PASSWORD" not in text
-    assert "PYPI_API_TOKEN" not in text
-    assert "api.github.com" not in text.lower()
-    assert "test_pypi_compliance.py" in text
+    assert audit_publish_pypi_workflow(text) == []
+
+    # Mutation 1: weakening && to || on ENABLE_PYPI_PUBLISH must fail
+    mut_or = text.replace("&& vars.ENABLE_PYPI_PUBLISH == 'true'", "|| vars.ENABLE_PYPI_PUBLISH == 'true'")
+    assert mut_or != text
+    assert any("if-gate" in e for e in audit_publish_pypi_workflow(mut_or))
+
+    # Mutation 2: dropping safetensors>=0.4.0 must fail
+    mut_no_st = text.replace('"safetensors>=0.4.0"', "")
+    assert any("safetensors>=0.4.0" in e for e in audit_publish_pypi_workflow(mut_no_st))
+
+    # Mutation 3: commenting out CPU torch>=2.4 must fail
+    mut_no_torch = text.replace(
+        'python3 -m pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.4"',
+        '# python3 -m pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.4"',
+    )
+    assert any("torch>=2.4" in e for e in audit_publish_pypi_workflow(mut_no_torch))
 
 
 def test_clean_import_zero_network_and_zero_disk_writes(tmp_path: Path) -> None:
