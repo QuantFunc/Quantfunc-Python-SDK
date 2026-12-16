@@ -240,6 +240,7 @@ def test_sdk_engine_manifest_schema_and_sibling_parity() -> None:
     doc = json.loads(raw)
     assert doc["schema"] == 2
     assert doc["engine_version"] == "0.0.28"
+    assert doc["status"] == "RELEASED"
     assert doc["min_comfy_version"] == "0.0.22"
     assert doc["min_sdk_version"] == "0.1.9"
     assert doc["release_notes_url"] == "https://releases.quantfunc.com/engine/0.0.28/RELEASE_NOTES.md"
@@ -249,22 +250,33 @@ def test_sdk_engine_manifest_schema_and_sibling_parity() -> None:
         "mirror_order": {"global": ["r2"], "cn": ["cn", "r2"]},
     }
     assert VALID_TAG_ASSET_RE.fullmatch(doc["release_tag"])
-    assert doc["windows_authenticode"]["subject_org"] == "MYNDEER LLC"
-    assert doc["windows_authenticode"]["require_chain"] is True
-    assert doc["windows_authenticode"]["require_timestamp"] is True
+    wauth = doc["windows_authenticode"]
+    assert isinstance(wauth["required"], bool) and wauth["required"] is False
+    assert wauth["subject_org"] == "MYNDEER LLC"
+    assert isinstance(wauth["require_chain"], bool)
+    assert isinstance(wauth["require_timestamp"], bool)
     assert doc["consumer_sms"] == [75, 86, 89, 120]
 
+    asset_count = 0
     for plat in ("linux", "win32"):
         expected_os_seg = "linux" if plat == "linux" else "windows"
         majors = doc["platforms"][plat]["cuda_majors"]
         assert {"12", "13"}.issubset(majors)
         for major, entry in majors.items():
-            assert VALID_TAG_ASSET_RE.fullmatch(entry["host"]["asset_name"])
-            assert entry["host"]["rel_path"].startswith(f"0.0.28/{expected_os_seg}/")
+            host_e = entry["host"]
+            assert VALID_TAG_ASSET_RE.fullmatch(host_e["asset_name"])
+            assert host_e["rel_path"].startswith(f"0.0.28/{expected_os_seg}/")
+            assert isinstance(host_e["sha256"], str) and SHA256_HEX_RE.fullmatch(host_e["sha256"])
+            assert type(host_e["size_bytes"]) is int and host_e["size_bytes"] > 0
+            asset_count += 1
             assert set(entry["kernels"]) == {"sm75", "sm86", "sm89", "sm120a"}
             for sm_name, k_entry in entry["kernels"].items():
                 assert VALID_TAG_ASSET_RE.fullmatch(k_entry["asset_name"]), (plat, major, sm_name)
                 assert k_entry["rel_path"].startswith(f"0.0.28/{expected_os_seg}/{sm_name}/")
+                assert isinstance(k_entry["sha256"], str) and SHA256_HEX_RE.fullmatch(k_entry["sha256"])
+                assert type(k_entry["size_bytes"]) is int and k_entry["size_bytes"] > 0
+                asset_count += 1
+    assert asset_count == 20
 
     sibling_manifest = REPO_ROOT.parent / "comfyui-quantfunc-v028" / "configs" / "engine_manifest.json"
     if sibling_manifest.is_file():
@@ -317,7 +329,8 @@ def test_mirror_ordering_regex_guards_and_tamper_refusal(tmp_path: Path) -> None
     tampered = tmp_path / "quantfunc_tampered.dll"
     tampered.write_bytes(payload[:-1] + b"Z")
     assert hashlib.sha256(tampered.read_bytes()).hexdigest() != expected
-    assert asset["sha256"] is None  # Pending Stage 1 release hashes must stay null until signed
+    assert isinstance(asset["sha256"], str) and SHA256_HEX_RE.fullmatch(asset["sha256"])
+    assert type(asset["size_bytes"]) is int and asset["size_bytes"] > 0
 
     # SDK installer source resolution honors explicit private mirror & non-null R2 sources
     assert qf_inst._ENGINE_SOURCES == {"r2": "https://releases.quantfunc.com/engine"}
@@ -499,10 +512,27 @@ def test_windows_winverifytrust_ctypes_mock_and_mirror_routing(
 def test_manifest_driven_install_check_and_pending_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Verify installer consumes active static manifest digests with tamper refusal, and falls back explicitly when pending."""
+    """Verify installer consumes finalized static manifest digests with tamper refusal, and falls back explicitly when pending."""
     raw_doc = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
-    assert raw_doc["status"] == "PENDING_STAGE1_RELEASE"
-    assert qf_inst.resolve_manifest_release(raw_doc, plat_key="linux", major=12, sm=89, mirror="cn") is None
+    assert raw_doc["status"] == "RELEASED"
+    bundled_rel = qf_inst.resolve_manifest_release(raw_doc, plat_key="linux", major=12, sm=89, mirror="cn")
+    assert bundled_rel is not None and bundled_rel["version"] == "0.0.28"
+    assert SHA256_HEX_RE.fullmatch(bundled_rel["host"]["sha256"])
+    assert bundled_rel["host"]["urls"][0][1].startswith("https://releases.quantfunc.com/engine/")
+
+    # Synthetic PENDING_STAGE1_RELEASE copy with null digests must return None from resolve_manifest_release
+    pending_doc = copy.deepcopy(raw_doc)
+    pending_doc["status"] = "PENDING_STAGE1_RELEASE"
+    for plat_doc in pending_doc["platforms"].values():
+        for maj_doc in plat_doc["cuda_majors"].values():
+            maj_doc["host"]["sha256"] = None
+            maj_doc["host"]["size_bytes"] = None
+            for k_entry in maj_doc["kernels"].values():
+                k_entry["sha256"] = None
+                k_entry["size_bytes"] = None
+    pending_manifest = tmp_path / "pending_manifest.json"
+    pending_manifest.write_text(json.dumps(pending_doc), encoding="utf-8")
+    assert qf_inst.resolve_manifest_release(pending_doc, plat_key="linux", major=12, sm=89, mirror="cn") is None
 
     host_bytes = b"\x7fELF-quantfunc-host-028"
     kern_bytes = b"\x7fELF-quantfunc-kern-sm89-028"
@@ -596,7 +626,8 @@ def test_manifest_driven_install_check_and_pending_fallback(
 
     # 4. Pre-release PENDING_STAGE1_RELEASE status falls back explicitly with 'fallback' hook when NOT offline
     monkeypatch.delenv("QF_ENGINE_OFFLINE_MANIFEST", raising=False)
-    monkeypatch.setattr(qf_inst, "_ENGINE_MANIFEST_PATH", str(MANIFEST_PATH))
+    monkeypatch.setattr(qf_inst, "_ENGINE_MANIFEST_PATH", str(pending_manifest))
+    monkeypatch.setattr(qf_inst, "_MANIFEST_VERIFY_PUBKEYS", {"qf-manifest-ed25519-2026-v1": ""})
     statuses: list[tuple[str, str]] = []
     monkeypatch.setattr(qf_inst, "_engine_status", lambda st, msg="": statuses.append((st, msg)))
     monkeypatch.setattr(
@@ -740,11 +771,30 @@ def test_sdk_r2_envelope_state_machine_rollback_and_sources(
     monkeypatch.setenv("QF_ENGINE_OFFLINE_MANIFEST", "1")
 
     # Pending bundled manifest -> RuntimeError, 0 HTTP
-    monkeypatch.setattr(qf_inst, "_ENGINE_MANIFEST_PATH", str(MANIFEST_PATH))
+    pending_28_doc = copy.deepcopy(doc_28)
+    pending_28_doc["status"] = "PENDING_STAGE1_RELEASE"
+    for plat_doc in pending_28_doc["platforms"].values():
+        for maj_doc in plat_doc["cuda_majors"].values():
+            maj_doc["host"]["sha256"] = None
+            maj_doc["host"]["size_bytes"] = None
+            for k_entry in maj_doc["kernels"].values():
+                k_entry["sha256"] = None
+                k_entry["size_bytes"] = None
+    pending_28_path = tmp_path / "pending_28.json"
+    pending_28_path.write_text(json.dumps(pending_28_doc), encoding="utf-8")
+    monkeypatch.setattr(qf_inst, "_ENGINE_MANIFEST_PATH", str(pending_28_path))
     with pytest.raises(RuntimeError, match="Offline manifest mode"):
         qf_inst.check_engine_update(engine_dir=tmp_path / "airgap1")
     with pytest.raises(RuntimeError, match="Offline manifest mode"):
         qf_inst.install_engine(engine_dir=tmp_path / "airgap1")
+    assert http_hits == []
+
+    # Finalized bundled RELEASED manifest -> offline air-gap succeeds with 0 HTTP egress
+    monkeypatch.setattr(qf_inst, "_ENGINE_MANIFEST_PATH", str(MANIFEST_PATH))
+    upd_airgap_ok = qf_inst.check_engine_update(engine_dir=tmp_path / "airgap_ok")
+    assert upd_airgap_ok.update_available is True
+    assert upd_airgap_ok.latest_version == "0.0.28"
+    assert upd_airgap_ok.manifest_source == "bundled"
     assert http_hits == []
 
     # Missing bundled manifest -> RuntimeError, 0 HTTP
@@ -784,7 +834,7 @@ def test_sdk_r2_envelope_state_machine_rollback_and_sources(
         return _ScriptedResponse(url, [body], status=200, headers={"Content-Length": str(len(body)), "ETag": '"e1"'})
 
     monkeypatch.setattr(qf_inst, "_engine_http_open", _mock_open)
-    monkeypatch.setattr(qf_inst, "_ENGINE_MANIFEST_PATH", str(MANIFEST_PATH))
+    monkeypatch.setattr(qf_inst, "_ENGINE_MANIFEST_PATH", str(pending_28_path))
     eng_dir = tmp_path / "state3_eng"
 
     upd29 = qf_inst.check_engine_update(engine_dir=eng_dir)
@@ -1976,3 +2026,304 @@ def test_branch_b_resolve_so_path_without_torch(
     monkeypatch.setenv("QF_NATIVE_SO_PATH", str(target_so))
     assert qf_inst.resolve_so_path(engine_dir=eng_dir) == str(target_so.resolve())
     assert qf_inst.has_ready_so(engine_dir=eng_dir) is True
+
+
+# ── #27: Stage-2A Pinned Production Pubkey & Signed-Manifest Windows Authenticode Policy ──
+
+
+def test_stage2a_pinned_pubkey_and_manifest_windows_authenticode_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify real pinned production key and fail-closed signed-manifest windows_authenticode enforcement."""
+    expected_prod_hex = "2fe961c957bfbedb431f111b20c706d1156db7d95a0606e7b9cebafc4f7ea42b"
+    assert qf_inst._MANIFEST_VERIFY_PUBKEYS["qf-manifest-ed25519-2026-v1"] == expected_prod_hex
+    active_prod = qf_inst._active_manifest_verify_pubkeys()
+    assert active_prod["qf-manifest-ed25519-2026-v1"] == bytes.fromhex(expected_prod_hex)
+
+    # 1. _resolve_windows_authenticode_policy fail-closed unit matrix
+    assert qf_inst._resolve_windows_authenticode_policy(None) == (True, "MYNDEER LLC")
+    assert qf_inst._resolve_windows_authenticode_policy("bad") == (True, "MYNDEER LLC")
+    assert qf_inst._resolve_windows_authenticode_policy({}) == (True, "MYNDEER LLC")
+    for falsy_non_bool in (0, "", None, "false"):
+        assert qf_inst._resolve_windows_authenticode_policy({"required": falsy_non_bool}) == (True, "MYNDEER LLC")
+    assert qf_inst._resolve_windows_authenticode_policy({"required": True, "subject_org": "myndeer LLC"}) == (
+        True,
+        "myndeer LLC",
+    )
+    assert qf_inst._resolve_windows_authenticode_policy({"required": False, "subject_org": "myndeer LLC"}) == (
+        False,
+        "myndeer LLC",
+    )
+    for bad_org in ("", " MYNDEER LLC ", "MYNDEER\nLLC", "MYNDEER\x7fLLC", "MYNDEER\u2122", "A" * 129, 42):
+        assert qf_inst._resolve_windows_authenticode_policy({"required": True, "subject_org": bad_org}) == (
+            True,
+            "MYNDEER LLC",
+        )
+
+    # 2. validate_engine_manifest fail-closed windows_authenticode validation
+    base_doc = _make_populated_r2_manifest(engine_version="0.0.29")
+    for bad_wa in (
+        [],
+        "true",
+        {"required": 0},
+        {"required": "false"},
+        {"required": None},
+        {"required": True, "require_chain": 0},
+        {"required": True, "require_timestamp": "yes"},
+        {"required": True, "require_chain": False},
+        {"required": True, "require_timestamp": False},
+        {"require_chain": False},  # omitted required defaults to True -> must reject
+        {"require_timestamp": False},
+        {"required": True, "subject_org": ""},
+        {"required": True, "subject_org": " MYNDEER LLC "},
+        {"required": True, "subject_org": "MYNDEER\nLLC"},
+        {"required": True, "subject_org": "MYNDEER\u2122"},
+        {"required": True, "subject_org": "A" * 129},
+        {"required": True, "subject_org": 123},
+    ):
+        mut_doc = copy.deepcopy(base_doc)
+        mut_doc["windows_authenticode"] = bad_wa
+        with pytest.raises(ValueError, match="windows_authenticode"):
+            qf_inst.validate_engine_manifest(mut_doc, require_hashes=True)
+
+    # Valid required=False policy (allows require_chain/require_timestamp booleans) and omitted policy both validate
+    doc_wa_false = copy.deepcopy(base_doc)
+    doc_wa_false["windows_authenticode"] = {
+        "required": False,
+        "subject_org": "MYNDEER LLC",
+        "require_chain": False,
+        "require_timestamp": False,
+    }
+    qf_inst.validate_engine_manifest(doc_wa_false, require_hashes=True)
+
+    doc_wa_omitted = copy.deepcopy(base_doc)
+    doc_wa_omitted.pop("windows_authenticode", None)
+    qf_inst.validate_engine_manifest(doc_wa_omitted, require_hashes=True)
+
+    # 3. End-to-end Windows install enforcement (required=False skip, required=True + custom org, omitted fail-closed, legacy verify.json)
+    seed_v1 = bytes.fromhex(_RFC8032_VECTORS[0][0])
+    pk_v1_hex = _RFC8032_VECTORS[0][1]
+    test_pubkeys = {"qf-manifest-ed25519-2026-v1": pk_v1_hex}
+
+    host_win = b"MZ-WIN-HOST-0029"
+    kern_win = b"MZ-WIN-KERN-0029"
+    monkeypatch.setattr(qf_inst, "_BIN_SUBDIR", "windows")
+    monkeypatch.setattr(qf_inst, "_IS_WINDOWS", True)
+    monkeypatch.setattr(qf_inst, "_install_lock", lambda _p: qf_inst.contextlib.nullcontext())
+    monkeypatch.setattr(qf_inst, "engine_choice", lambda *_a, **_kw: (13, 89))
+    monkeypatch.setattr(
+        qf_inst,
+        "_engine_platform",
+        lambda: {
+            "key": "win32",
+            "arches": ("AMD64",),
+            "kernel": True,
+            "hosts": {12: "quantfunc-12.dll", 13: "quantfunc.dll"},
+        },
+    )
+    monkeypatch.setattr(qf_inst.platform, "machine", lambda: "AMD64")
+    monkeypatch.setattr(qf_inst, "_MANIFEST_VERIFY_PUBKEYS", dict(test_pubkeys))
+    monkeypatch.setattr(qf_inst, "_ENGINE_MANIFEST_PATH", str(MANIFEST_PATH))
+    monkeypatch.delenv("QF_NATIVE_SO_PATH", raising=False)
+    monkeypatch.delenv("QF_ENGINE_OFFLINE_MANIFEST", raising=False)
+    monkeypatch.delenv("QF_ENGINE_BASE_URL", raising=False)
+
+    host_cuda_leaks: list[str] = []
+    monkeypatch.setattr(qf_inst, "_host_forbidden_cuda_pe", lambda _p: list(host_cuda_leaks))
+
+    auth_calls: list[tuple[str, str]] = []
+    auth_result: list[tuple[bool | None, str]] = [(True, "verified")]
+
+    def _spy_win_auth(path: Any, *, expected_org: str = "MYNDEER LLC", **_kw: Any) -> tuple[bool | None, str]:
+        auth_calls.append((Path(path).name, expected_org))
+        return auth_result[0]
+
+    monkeypatch.setattr(qf_inst, "verify_windows_authenticode", _spy_win_auth)
+
+    active_routes: dict[str, bytes] = {
+        "https://releases.quantfunc.com/engine/0.0.29/windows/quantfunc.dll": host_win,
+        "https://releases.quantfunc.com/engine/0.0.29/windows/sm89/libquantfunc_kernels.dll": kern_win,
+    }
+
+    def _open_win(url: str, headers: dict[str, str] | None = None) -> _ScriptedResponse:
+        if url not in active_routes:
+            raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+        body = active_routes[url]
+        return _ScriptedResponse(url, [body], status=200, headers={"Content-Length": str(len(body)), "ETag": '"w1"'})
+
+    monkeypatch.setattr(qf_inst, "_engine_http_open", _open_win)
+
+    # (a) Positive: signed manifest with windows_authenticode.required=False skips WinVerifyTrust
+    doc_skip = _make_populated_r2_manifest(engine_version="0.0.29", host_bytes=host_win, kern_bytes=kern_win)
+    doc_skip["windows_authenticode"] = {
+        "required": False,
+        "subject_org": "MYNDEER LLC",
+        "require_chain": True,
+        "require_timestamp": True,
+    }
+    active_routes["https://releases.quantfunc.com/engine/latest_manifest.json"] = _make_signed_envelope(doc_skip, seed_v1)
+    auth_calls.clear()
+    res_skip = qf_inst.install_engine(engine_dir=tmp_path / "win_skip_ok")
+    assert res_skip is not None and res_skip["version"] == "0.0.29"
+    assert auth_calls == []
+
+    # Even when required=False, PE zero-CUDA host import guard STILL enforces fail-closed!
+    host_cuda_leaks[:] = ["cudart64_13.dll"]
+    with pytest.raises(RuntimeError, match="zero CUDA PE imports"):
+        qf_inst.install_engine(engine_dir=tmp_path / "win_skip_cuda_leak")
+    host_cuda_leaks.clear()
+
+    # (b) Negative & positive: signed manifest with required=True + custom org casing 'myndeer LLC'
+    doc_req_custom = _make_populated_r2_manifest(engine_version="0.0.29", host_bytes=host_win, kern_bytes=kern_win)
+    doc_req_custom["windows_authenticode"] = {
+        "required": True,
+        "subject_org": "myndeer LLC",
+        "require_chain": True,
+        "require_timestamp": True,
+    }
+    active_routes["https://releases.quantfunc.com/engine/latest_manifest.json"] = _make_signed_envelope(
+        doc_req_custom, seed_v1
+    )
+    auth_calls.clear()
+    auth_result[0] = (True, "ok")
+    res_custom = qf_inst.install_engine(engine_dir=tmp_path / "win_req_ok")
+    assert res_custom is not None and res_custom["version"] == "0.0.29"
+    assert len(auth_calls) == 2 and all(org == "myndeer LLC" for _n, org in auth_calls)
+
+    # Rejects BOTH ok_auth is False AND ok_auth is None (fail-closed!)
+    for bad_res in ((False, "bad signature"), (None, "UNVERIFIED: unavailable")):
+        auth_calls.clear()
+        auth_result[0] = bad_res
+        with pytest.raises(RuntimeError, match="Windows Authenticode verification failed"):
+            qf_inst.install_engine(engine_dir=tmp_path / f"win_req_fail_{bad_res[0]}")
+        assert len(auth_calls) == 1 and auth_calls[0][1] == "myndeer LLC"
+
+    # (c) Missing windows_authenticode in signed manifest defaults fail-closed to (True, 'MYNDEER LLC')
+    doc_missing_wa = _make_populated_r2_manifest(engine_version="0.0.29", host_bytes=host_win, kern_bytes=kern_win)
+    doc_missing_wa.pop("windows_authenticode", None)
+    active_routes["https://releases.quantfunc.com/engine/latest_manifest.json"] = _make_signed_envelope(
+        doc_missing_wa, seed_v1
+    )
+    auth_calls.clear()
+    auth_result[0] = (False, "unsigned")
+    with pytest.raises(RuntimeError, match="Windows Authenticode verification failed"):
+        qf_inst.install_engine(engine_dir=tmp_path / "win_omitted_fail")
+    assert len(auth_calls) == 1 and auth_calls[0][1] == "MYNDEER LLC"
+
+    # (d) Host-only Windows path (kernel=None) in _verify_and_commit_installed_pair still enforces Authenticode
+    ho_bin = tmp_path / "win_host_only_bin"
+    ho_pair = ho_bin / "0.0.29-sm89-cu13"
+    ho_pair.mkdir(parents=True)
+    ho_part = ho_pair / ".quantfunc.dll.part-test"
+    ho_part.write_bytes(host_win)
+    auth_calls.clear()
+    auth_result[0] = (False, "unsigned host-only")
+    with pytest.raises(RuntimeError, match="Windows Authenticode verification failed"):
+        qf_inst._verify_and_commit_installed_pair(
+            bin_dir=str(ho_bin),
+            pair=str(ho_pair),
+            marker=str(ho_bin / ".engine-sm89-cu13.json"),
+            m={"version": "0.0.29", "set": "sm89", "cuda": 13, "sms": [89], "host": "quantfunc.dll", "kernel": None, "sha256": {}},
+            order=["quantfunc.dll"],
+            part_by_name={"quantfunc.dll": str(ho_part)},
+            have=None,
+            known_bad=None,
+            engine_dir=tmp_path / "win_host_only_eng",
+            host="quantfunc.dll",
+            kernel=None,
+            version="0.0.29",
+            gpu_set="sm89",
+            major=13,
+            sms=[89],
+            authenticode_policy=None,
+        )
+    assert len(auth_calls) == 1 and auth_calls[0][1] == "MYNDEER LLC"
+
+    # (e) Legacy unsigned verify.json (_install_pair) ALWAYS enforces Windows Authenticode fail-closed!
+    legacy_base = "https://10.0.0.60/legacy"
+    sets_raw = json.dumps({"schema": 2, "sets": {"sm89": [89]}}).encode("utf-8")
+    ver_raw = json.dumps(
+        {
+            "win32": {
+                "0.0.29": {
+                    "sdk": "0.0.08",
+                    "comfy": "0.0.08",
+                    "lib": "0.0.29",
+                    "kernel_so": True,
+                }
+            }
+        }
+    ).encode("utf-8")
+    verify_raw = json.dumps(
+        {
+            "schema": 1,
+            "win32": {
+                "sets.json": hashlib.sha256(sets_raw).hexdigest(),
+                "quantfunc.dll": hashlib.sha256(host_win).hexdigest(),
+                "sm89/libquantfunc_kernels.dll": hashlib.sha256(kern_win).hexdigest(),
+            },
+        }
+    ).encode("utf-8")
+    active_routes.update(
+        {
+            f"{legacy_base}/version.json": ver_raw,
+            f"{legacy_base}/0.0.29/verify.json": verify_raw,
+            f"{legacy_base}/0.0.29/windows/sets.json": sets_raw,
+            f"{legacy_base}/0.0.29/windows/quantfunc.dll": host_win,
+            f"{legacy_base}/0.0.29/windows/sm89/libquantfunc_kernels.dll": kern_win,
+        }
+    )
+    auth_calls.clear()
+    auth_result[0] = (None, "UNVERIFIED: no trust")
+    with pytest.raises(RuntimeError, match="Windows Authenticode verification failed"):
+        qf_inst.install_engine(engine_dir=tmp_path / "win_legacy_fail", base_url=legacy_base, allow_private_mirror=True)
+    assert len(auth_calls) == 1 and auth_calls[0][1] == "MYNDEER LLC"
+
+    # (f) AST mutation kill: deleting `ok_auth is not True` guard in _verify_and_commit_installed_pair breaks enforcement
+    mut_wa = _load_mutated_installer(
+        "_verify_and_commit_installed_pair",
+        lambda n: ast.unparse(n.test) == "ok_auth is not True",
+    )
+    mut_wa._BIN_SUBDIR = "windows"
+    mut_wa._IS_WINDOWS = True
+    mut_wa._host_forbidden_cuda_pe = lambda _p: []
+    mut_wa.verify_windows_authenticode = lambda _p, expected_org="MYNDEER LLC": (False, "forged")
+    mut_eng = tmp_path / "mut_wa_eng"
+    mut_bin = mut_eng / "windows"
+    mut_pair = mut_bin / "0.0.29-sm89-cu13"
+    mut_pair.mkdir(parents=True)
+    mut_h = mut_pair / ".quantfunc.dll.part-m"
+    mut_k = mut_pair / ".libquantfunc_kernels.dll.part-m"
+    mut_h.write_bytes(host_win)
+    mut_k.write_bytes(kern_win)
+    mut_m = {
+        "version": "0.0.29",
+        "set": "sm89",
+        "cuda": 13,
+        "sms": [89],
+        "host": "quantfunc.dll",
+        "kernel": "libquantfunc_kernels.dll",
+        "sha256": {
+            "quantfunc.dll": hashlib.sha256(host_win).hexdigest(),
+            "libquantfunc_kernels.dll": hashlib.sha256(kern_win).hexdigest(),
+        },
+    }
+    res_mut_wa = mut_wa._verify_and_commit_installed_pair(
+        bin_dir=str(mut_bin),
+        pair=str(mut_pair),
+        marker=str(mut_bin / ".engine-sm89-cu13.json"),
+        m=mut_m,
+        order=["libquantfunc_kernels.dll", "quantfunc.dll"],
+        part_by_name={"quantfunc.dll": str(mut_h), "libquantfunc_kernels.dll": str(mut_k)},
+        have=None,
+        known_bad=None,
+        engine_dir=mut_eng,
+        host="quantfunc.dll",
+        kernel="libquantfunc_kernels.dll",
+        version="0.0.29",
+        gpu_set="sm89",
+        major=13,
+        sms=[89],
+        authenticode_policy={"required": True, "subject_org": "MYNDEER LLC"},
+    )
+    assert res_mut_wa["version"] == "0.0.29"

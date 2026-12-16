@@ -74,7 +74,7 @@ _MANIFEST_SIGNING_DOMAIN_STR = "QF-ENGINE-MANIFEST-V2"
 _ENGINE_LATEST_MANIFEST_NAME = "latest_manifest.json"
 _ENGINE_VERSIONED_MANIFEST_NAME = "signed_manifest.json"
 _MANIFEST_VERIFY_PUBKEYS: dict[str, str] = {
-    "qf-manifest-ed25519-2026-v1": "",
+    "qf-manifest-ed25519-2026-v1": "2fe961c957bfbedb431f111b20c706d1156db7d95a0606e7b9cebafc4f7ea42b",
 }
 _MANIFEST_KEY_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$", re.ASCII)
 _MANIFEST_SIGNED_AT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$", re.ASCII)
@@ -1257,6 +1257,27 @@ def _validate_manifest_asset_entry(entry: Any, *, require_hashes: bool) -> None:
             raise ValueError(f"Finalized manifest asset {fname!r} missing valid sha256 or size_bytes")
 
 
+def _is_valid_windows_subject_org(org: Any) -> bool:
+    return (
+        isinstance(org, str)
+        and 1 <= len(org) <= 128
+        and org == org.strip()
+        and org.isascii()
+        and not any(ord(ch) < 32 or ord(ch) == 127 for ch in org)
+    )
+
+
+def _resolve_windows_authenticode_policy(policy: Any) -> tuple[bool, str]:
+    """Resolve signed-manifest ``windows_authenticode`` policy fail-closed (default: required=True)."""
+    if not isinstance(policy, Mapping):
+        return True, _EXPECTED_WINDOWS_ORG
+    org = policy.get("subject_org")
+    eff_org = org if _is_valid_windows_subject_org(org) else _EXPECTED_WINDOWS_ORG
+    if policy.get("required") is False:
+        return False, eff_org
+    return True, eff_org
+
+
 def validate_engine_manifest(doc: Any, *, require_hashes: bool = False) -> dict[str, Any]:
     """Validate Schema v2 R2 ``engine_manifest.json`` structure, URLs, and optional digest completeness."""
     if not isinstance(doc, dict):
@@ -1308,6 +1329,38 @@ def validate_engine_manifest(doc: Any, *, require_hashes: bool = False) -> dict[
             seq = mirror_order.get(m_key)
             if not (isinstance(seq, list) and seq and all(isinstance(s, str) and s in ("r2", "cn") for s in seq)):
                 raise ValueError(f"Invalid sources.mirror_order[{m_key!r}] in engine_manifest.json")
+
+    win_auth = doc.get("windows_authenticode")
+    if win_auth is not None:
+        if not isinstance(win_auth, dict):
+            raise ValueError("Invalid windows_authenticode in engine_manifest.json: must be a JSON object")
+        raw_req = win_auth.get("required")
+        if "required" in win_auth and not isinstance(raw_req, bool):
+            raise ValueError(
+                f"Invalid windows_authenticode.required in engine_manifest.json: expected bool, got {raw_req!r}"
+            )
+        for bool_field in ("require_chain", "require_timestamp"):
+            if bool_field in win_auth and not isinstance(win_auth[bool_field], bool):
+                raise ValueError(
+                    f"Invalid windows_authenticode.{bool_field} in engine_manifest.json: "
+                    f"expected bool, got {win_auth[bool_field]!r}"
+                )
+        eff_required = "required" not in win_auth or raw_req is True
+        if eff_required:
+            if win_auth.get("require_chain") is False:
+                raise ValueError(
+                    "Invalid windows_authenticode in engine_manifest.json: "
+                    "require_chain cannot be false when required is true"
+                )
+            if win_auth.get("require_timestamp") is False:
+                raise ValueError(
+                    "Invalid windows_authenticode in engine_manifest.json: "
+                    "require_timestamp cannot be false when required is true"
+                )
+        if "subject_org" in win_auth and not _is_valid_windows_subject_org(win_auth["subject_org"]):
+            raise ValueError(
+                f"Invalid windows_authenticode.subject_org in engine_manifest.json: {win_auth['subject_org']!r}"
+            )
 
     sets_map = doc.get("sets")
     if not isinstance(sets_map, dict) or not sets_map:
@@ -1626,6 +1679,7 @@ def _extract_manifest_plan(
         "cuda_major": int(major),
         "host": resolved_assets["host"],
         "kernel": resolved_assets["kernel"],
+        "windows_authenticode": dict(validated.get("windows_authenticode") or {}),
         "sdk_update_required": False,
         "required_sdk_version": min_sdk or None,
         "release_notes_url": notes_url,
@@ -3119,14 +3173,15 @@ def _verify_and_commit_installed_pair(
     major: int,
     sms: list[int],
     addons_ctx: tuple[dict[str, Any], dict[str, str], str] | None = None,
+    authenticode_policy: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     backups: dict[str, str] = {}
     stales: dict[str, str] = {}
     replaced: list[str] = []
     rollback_failed = False
     try:
+        host_part = part_by_name[host]
         if kernel:
-            host_part = part_by_name[host]
             kernel_part = part_by_name[kernel]
             if _BIN_SUBDIR == "windows":
                 host_cuda = _host_forbidden_cuda_pe(host_part)
@@ -3135,14 +3190,6 @@ def _verify_and_commit_installed_pair(
                         f"Release {version} host library unexpectedly imports CUDA ({', '.join(host_cuda)}); "
                         "PC Engine host must have zero CUDA PE imports"
                     )
-                if _IS_WINDOWS:
-                    for bin_part in (host_part, kernel_part):
-                        ok_auth, auth_msg = verify_windows_authenticode(bin_part)
-                        if ok_auth is False:
-                            raise RuntimeError(
-                                f"Release {version} Windows Authenticode verification failed for "
-                                f"{os.path.basename(bin_part)}: {auth_msg}"
-                            )
             else:
                 host_cuda = _host_forbidden_cuda(host_part)
                 if host_cuda:
@@ -3156,6 +3203,17 @@ def _verify_and_commit_installed_pair(
                         f"Release {version} host and kernel libraries are not from one build "
                         f"(pair ids {ids[0]} / {ids[1]}); nothing was installed"
                     )
+        if _BIN_SUBDIR == "windows" and _IS_WINDOWS:
+            req_auth, expected_org = _resolve_windows_authenticode_policy(authenticode_policy)
+            if req_auth:
+                win_parts = (host_part, part_by_name[kernel]) if kernel else (host_part,)
+                for bin_part in win_parts:
+                    ok_auth, auth_msg = verify_windows_authenticode(bin_part, expected_org=expected_org)
+                    if ok_auth is not True:
+                        raise RuntimeError(
+                            f"Release {version} Windows Authenticode verification failed for "
+                            f"{os.path.basename(bin_part)}: {auth_msg}"
+                        )
         for n in order:
             dst = os.path.join(pair, n)
             if os.path.exists(dst):
@@ -3359,6 +3417,7 @@ def _install_pair_from_manifest(
         major=major,
         sms=sms,
         addons_ctx=addons_ctx,
+        authenticode_policy=manifest_release.get("windows_authenticode"),
     )
 
 
@@ -3484,6 +3543,7 @@ def _install_pair(
         major=major,
         sms=sets[gpu_set],
         addons_ctx=addons_ctx,
+        authenticode_policy=None,
     )
 
 

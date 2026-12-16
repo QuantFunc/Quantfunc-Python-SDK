@@ -7,7 +7,7 @@ description: "Install QuantFunc Python SDK (v0.1.9) and cryptographically verifi
 
 Use this skill to install the **QuantFunc Python SDK** (`pip` / `uv` / `conda`) and its **Engine `0.0.28`** native libraries on Linux or Windows (`x86_64` / `AMD64`, consumer & workstation GPUs **SM75 / SM86 / SM89 / SM120**, CUDA `12` or `13`).
 
-- **Official Engine Release Endpoint:** `https://releases.quantfunc.com/engine` (Cloudflare R2 with cryptographically signed manifest envelopes, SHA-256 digest checks, and Windows `WinVerifyTrust` `MYNDEER LLC` publisher checks).
+- **Official Engine Release Endpoint:** `https://releases.quantfunc.com/engine` (Cloudflare R2 — **live now (`v0.0.28`)**: signed single-file manifest verified offline against pinned release public keys, dual-floor anti-downgrade, strong-`ETag` HTTP Range resume (`206 Partial Content`), and whole-file SHA-256 verification; **coming soon (next release)**: hardware-backed **Google Cloud & SSL.com** Windows `MYNDEER LLC` Authenticode + RFC 3161 timestamp, automatically enforced via native Win32 `WinVerifyTrust` once enabled in the signed release manifest with zero client update required).
 - **No Monolithic Runtime Archive:** Engine `0.0.28` no longer depends on legacy monolithic CUDA math/vision runtime archives.
 - **Zero Auto-Pull:** `import quantfunc` and `load_lib()` never download binaries automatically. All engine installs happen via explicit `quantfunc update` / `quantfunc install-engine` into a user-writable cache (never into `site-packages`).
 

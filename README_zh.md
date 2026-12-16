@@ -39,13 +39,20 @@
 
 ## 核心亮点
 
-面向 `torch` 与 `diffusers` 的原生 C++/CUDA 加速运行时（`L0 -> L4` 分层架构，纯 Python Wheel `py3-none-any`），由 **QuantFunc PC Engine `0.0.28`** 驱动，覆盖 **SM75 / SM86 / SM89 / SM120**（支持单卡与多卡并行，Linux & Windows，CUDA 12/13），**1–3 行代码接入 13 大原生扩散生成系列、5 大视频超分与 4K 放大模型、全 13/13 高速 VAE 与通用高速文本编码器（`FastClipEncoder`）**。
+面向 `torch` 与 `diffusers` 的 `L0 -> L4` 原生 C++/CUDA 加速运行时（`py3-none-any`），由 **Engine `0.0.28`** 驱动，覆盖 **SM75 / SM86 / SM89 / SM120**（Linux & Windows，CUDA 12/13）—— **1–3 行代码**原生支持 **18 大系列 / 架构、共 40 款细分模型（13 大扩散生成系列 · 27 款模型 + 5 大视频超分/4K 架构 · 13 款模型），配套全 13/13 原生 FastVAE 与 12 款具名 FastCLIP 文本编码器（7 大原生架构）**。
 
-- **全格式极速推理：** `AutoQuantFuncTransformer` 1–3 行零转换加载 `QuantFunc INT4` 与官方 `INT8 ConvRot` / `A8W4` / `NVFP4` 权重 —— 较 Diffusers 快 **`1.50×–2.86×`**、较 Stock ComfyUI 快 **`1.09×–4.26×`**（SM75 T4 最高达 **`11.30×`**）；RTX 50 系（SM120）上 `QuantFunc INT4` 持平甚至反超原生 `NVFP4`（`1,008` vs `1,003 TFLOPS`，MiniMax-H3 `3.13 s` vs `4.06 s`），横扫 **17/17 GEMM** 与 **48/48 注意力**（较 ComfyUI `INT8` 快至 **`1.75×`**、较 SDPA **`5.33×`**，Blackwell 达 **`1,065 TFLOPS`**）。
-- **低显存稳跑零 OOM：** 显存压降 **`4.5×`**（33B 驻留 **`14.6 GiB`**），`enable_offload(pipe, mode="low_vram")` 在 **`5.5 GiB`** 可用显存下零 OOM，RTX 5060 Ti 8 GB **`11/11`** 端到端通过。
-- **全 13/13 `QuantFuncFastVAE` + 通用高速文本编码器（`FastClipEncoder` / `load_fast_clip`，全 4 代卡实测 `1.87×–29.41×`，Engine 0.0.28 新增）：** 一行接入全部 13/13 2D/3D/音频 VAE（**新增 LTX-2.5 完整 3-VAE 原生加速**：SM86 A10 实测 **`1.26×–1.43×`** 且峰值显存 `<= 5,632 MiB`，SM75/SM89/SM120 合并实测待最终实测补齐；轻量 H3 视频 VAE 解码提速 **`1.31×–6.24×`** [`52.47–54.83 dB`]，标准视频 VAE 峰值显存降 **`1.95×–2.15×`**）。**`FastClipEncoder`**（`load_fast_clip`）以 **7 套原生文本编码器架构**加速主流模型系列对应编码器（`Qwen3-4B/8B`、`Qwen3-VL-4B/8B/32B`、`Qwen2.5-VL-7B`、`Mistral-Small-3.1-24B`、`Llama-3-8B`、`Gemma-3-12B`、`Gemma-4-12B/31B`、`UMT5-XXL`；`Qwen3.5-9B` 暂未纳入 Phase 1 原生 Fast CLIP），覆盖全部 4 代 GPU 实测提速 **`1.87×–29.41×`**（`Gemma3-12B` 在 T4 仅 `881.2 ms` [`0-OOM`] 跑通而原生 OOM），支持 INT8 注意力、`NVFP4` / `INT8 ConvRot` / `A8W4`、可选稀疏注意力（`off` / `balanced` / `fast`）、6 GB+ 流式运行与离线转换 `quantfunc clip-convert`。
-- **全 5 大视频超分与 4K 放大、4-SM 原生 `LatentResizer3D`、模块化多卡与 Face Refine v2：** 内置 **NVIDIA `Open-H3-Regenerate`**（`2K` / `2K-IC` / **原生 4K**，已通过 SM120/SM89/SM86 实测：SM120 **`1.74×`**、SM89 **`1.57×` 稳态 / `1.44×` 冷启**〔`115.97 s → 73.93 s`，`PSNR 25.78 dB`、`SSIM 0.8962`、`LPIPS 0.054`（48 GB 2-tile VAE 解码），6 GB 压测 `4.78 GiB` 增量 / `5.75 GiB` 总峰值 `0-OOM`〕、SM86 `226.39 s` `0-OOM`；SM75 `UNVERIFIED:`〔原生 OOM；超过 40 分钟测试上限〕）、**`PS-SR`**（`fast` / `quality`，SM120 **`1.90×`** [`40.70 dB` PSNR] / SM89 **`2.02×`** / SM86 & SM75 `0-OOM`，另 `2× L40S` **`1.27×`** [`47.00 dB` PSNR]）、**`SeedVR2`**（`3B` / `7B` / `7B-sharp`，SM120 **`2.63×`** / SM89 **`2.72×`** / SM86 **`1.09×` 稳态 [`1.38×` 冷启]** / SM75 `96.74 s` `0-OOM`，6 GB 压测 **`4.83–5.55 GiB` PASS 4/4 SM**〔`T4 4.83` / `A10G 4.92` / `L40S 5.33` / `RTX PRO 6000 5.55`〕）、**`RelayVSR`**（`x2` / `x4`，`x4` 全 4 代卡实测稳态 **`1.32×–1.57×`** / 冷启 **`1.75×–8.12×`**，**`45.18–47.03 dB`** PSNR）、**`FlashVSR` / `FlashVSR+`**（`tiny_long` / `full` + 原生 `TCDecoder`，SM120 **`7.98×`** / SM89 **`4.66×`** / SM86 & SM75 `0-OOM`）、4-SM 原生 **`LatentResizer3D`**（Ref2VA 两阶段默认 `2.0×`；Python SDK 默认值；ComfyUI 已保存示例工作流为保持向后兼容仍保留 `1.5×`）、模块化多卡并行（`ParallelConfig` / `world_size > 1`，消费级无 NVLink 多卡最高提速 **`1.6–1.8×`**；`2× L40S` 实测 MiniMax-H3 FL2VA **`1.85×`**、PS-SR **`1.27×`**、Face Refine v2 **`1.15×`**）以及 **Face Refine v2**（多人物 1:1 参考图锁脸、远景小脸自适应修复、多卡并行且单卡零退化）。
-- **线上服务、静态可信更新与 Plan A 离线优先授权：** 无侵入 `attach_session_hooks`、`1.8 ms` LoRA 热切换、`0.27 s` 中途取消（`768p`）、`MultiStageRunner` + `export_av_mp4` 及线程安全 `ServingPipeline` / `quantfunc serve`（`~0.19 s` 冷启动、`0.54–1.49 s` NVMe 加载，支持自托管及 Studio/Team/Enterprise 经授权商业部署）。彻底移除后台静默拉取且零遥测，通过 `quantfunc update` 显式升级（静态清单 SHA-256 与 AWS 代码签名 / Windows `MYNDEER LLC` 发布者签名校验）；单卡官方格式、既有免费 4-bit（`LTX-2.5`、`Krea-2`）与 4 大严格非商用模型（`Ideogram 4.6 dev`、`Bria FIBO 2.0`、`Qwen-Image-2.1`、`FLUX.2 [dev]` & `[klein] 9B`）**全程永久免费（`$0`）、纯离线零校验、零主机名采集、无需 API Key**；**`QuantFunc Pro 4-bit`** 与 **多卡并行推理** 自带 **7 天免 API Key GPU 试用**，正式订阅采用 **Plan A 加权 GPU 席位制**（`1 席 = 最多 2 张 GPU`：**Personal `$12/月` (`$120/年`) 1 席 `<= 2` 张消费卡含 T4** / **Studio `$69/月` (`$690/年`) 6 席 `<= 4` 卡含 4-SM 专业卡与 30 天锁槽离线运行** / **Team `$219/月` (`$2,190/年`) 20 席 `<= 8` 卡** / **Enterprise 企业定制**），支持 `QF_LICENSE_MODE=cloud_lease` 与门户自助解绑设备。
+| 核心能力 | 四代显卡真机实测亮点 | 关键结论 |
+|---|---|---|
+| **`QuantFunc INT4 v3`** *（新算法与融合内核）* | **`1.41×–2.12×`** DiT 分块提速（对比 `INT8`）· **`1,007.5 TFLOPS`** GEMM（`17/17`）· **`1,065 TFLOPS`** 注意力（`48/48`） | 跨 4 代 SM 统一权重；持平/反超 SM120 `NVFP4`；**旧版 `INT4 v2` 已淘汰（后续不再支持）** |
+| **端到端对比 Diffusers & ComfyUI** | **`1.50×–2.86×`** 对比 Diffusers · **`1.09×–23.46×`** 对比 ComfyUI · **`4.5×`** 显存压降 | 33B MiniMax-H3 仅 **`13.8–14.6 GiB`**；**`6 GB+`** 显卡零 OOM（实测 `11/11`） |
+| **FastCLIP 与 FastVAE（`0.0.28`）** | **`1.87×–29.41×`** `FastClipEncoder`（`7` 套架构，全 4 代卡）· **`13/13`** FastVAE（`LTX-2.5` 3-VAE `1.26×–1.43×` SM86） | `Gemma3-12B` 在 T4 仅 **`881 ms`** 零 OOM；`6 GB` 流式仅 **`1.11–1.39 GiB`** |
+| **5 大超分 / 4K 与多卡并行（`0.0.28`）** | **`1.32×–7.98×`** 超分/4K（`Open-H3 4K` / `PS-SR` / `SeedVR2` / `RelayVSR` / `FlashVSR`）· **`1.85×`**（`2× L40S`） | `6 GB+` 流式零 OOM + Face Refine v2 + 4-SM `LatentResizer3D` |
+| **线上服务、纯离线与 R2 签名更新** | **`0`** 启动联网 · **`$0`** 单卡官方格式永久免费离线 · **`1.8 ms`** LoRA 热切换 | `releases.quantfunc.com` 签名清单 + SHA-256*（Google Cloud & SSL.com Windows Authenticode 即将上线）*；Pro 4-bit 与多卡自带 **7 天免 Key 试用** |
+
+### `QuantFunc INT4 v3`
+
+- **新一代算法与 4-SM 融合原生内核：** 覆盖 SM75 / SM86 / SM89 / SM120 的跨架构统一 4-bit 权重，消除旧版辅助分支开销 —— 实测 **`1.41×–2.12×`** DiT 分块提速（对比 `INT8 ConvRot`）、**`1,007.5 TFLOPS`** GEMM（`17/17`）与 **`1,065 TFLOPS`** 注意力（`48/48`，较 SDPA `5.33×`）。
+- **旧版 `QuantFunc INT4 v2` 淘汰说明：** 早期第一代 **`QuantFunc INT4 v2`** 系列权重已进入淘汰阶段，**后续版本将不再提供支持** —— 所有新发布及后续 4-bit 权重均统一采用 **`QuantFunc INT4 v3`**。
 
 ---
 
@@ -55,23 +62,23 @@
 
 | # | 模型系列 | 关键变体与任务 | `QuantFunc INT4` | 高速 VAE 与高速文本编码器（`0.0.28`） |
 |---|---|---|:---:|---|
-| 1 | **FLUX.2** | **`Klein 4B`** / **`Klein 9B`** *（全 4 代卡实测最高 **`23.46×`**）* / **`Dev` (32B)** — 文生图 + 多图编辑 + `refs_speedup` | *Klein 9B & Dev：免费 (`$0` 非商)* | `QuantFuncVAE`（`flux2-vae`）· `FastClipEncoder`（`Qwen3-4B/8B`、`Mistral-Small-3.1-24B`） |
-| 2 | **FLUX.3 Image** | **`5.6B Base`** / **`Distilled`** — 文生图 + 多图参考编辑 + `refs_speedup` | *敬请期待* | `QuantFuncVAE`（`flux2-vae`）· `FastClipEncoder`（`Qwen3-VL-4B`） |
-| 3 | **MiniMax-H3** *(33B AV)* | **`Ref2VA`** / **`FL2VA`**（4 步 / 6 步 Flex、渐进音视频、多卡并行） | **✅ 已发布** | `QuantFuncMiniMaxH3VideoVAE` · `FastClipEncoder`（`Qwen3-VL-32B`） |
-| 4 | **MiniMax-H3-Image** | 文生图 / 多参考图编辑（`refs_speedup`） | *敬请期待* | `QuantFuncMiniMaxH3VideoVAE` · `FastClipEncoder`（`Qwen3-VL-4B`） |
-| 5 | **MOSS-Image** | **`T2I`** / **`Edit`**（4 步 / 20 步，`refs_speedup`） | *敬请期待* | `QuantFuncVAE`（`flux2-vae`）· `FastClipEncoder`（`Qwen3.5-9B`，Phase 1 暂未纳入原生 Fast CLIP） |
-| 6 | **LTX-2.5** *(22B AV)* | 22B 音视频 DiT + 96 层 Connectors、多卡并行 | **✅ 已发布（`$0` 既有免费）** | `QuantFuncVAE` + `QuantFuncAudioVAE`（**完整 3-VAE**：Video NA/Conv + 48 kHz Audio & HiFi-GAN BWE）· `FastClipEncoder`（`Gemma-3-12B`） |
-| 7 | **Qwen-Image / Qwen-Image-Edit 2511 (60L)** | `2512` 文生图 / `Edit 2509` & **`2511`** / Layered（`refs_speedup`） | *敬请期待* | `QuantFuncVAE`（`load_vae`）· `FastClipEncoder`（`Qwen2.5-VL-7B`） |
-| 8 | **Qwen-Image-2.1** | 文生图 / 编辑 / 透明通道 RGBA（`refs_speedup`） | **✅ 已发布（`$0` 非商免费）** | `QuantFuncVAE`（`load_vae` · RGBA）· `FastClipEncoder`（`Qwen3-VL-8B`） |
-| 9 | **Krea-2** | **`Turbo`** / **`Base`**（单阶段与 8+3 两阶段） | **✅ 已发布（`$0` 既有免费）** | `QuantFuncVAE`（`load_vae`）· `FastClipEncoder`（`Qwen3-VL-4B`） |
-| 10 | **Wan 2.2** *(14B 双专家)* | **`A14B` 高/低噪双专家**（T2V/I2V、多卡并行）与 **`TI2V-5B`** *（仅支持 Wan 2.2）* | *敬请期待* | `QuantFuncVAE`（Wan 2.1 & 2.2）· `FastClipEncoder`（`UMT5-XXL`） |
-| 11 | **Z-Image** | **`Turbo`** / **`Base`** / **`Omni`** 多图编辑（`refs_speedup`） | *敬请期待* | `QuantFuncVAE`（`load_vae`）· `FastClipEncoder`（`Qwen3-4B`） |
-| 12 | **Ideogram 4.6 dev** | 12 步免 CFG 文生图 + 多图编辑 *（仅支持 4.6 dev，`refs_speedup`）* | *免费 (`$0` 非商)* | `QuantFuncVAE`（`load_vae`）· `FastClipEncoder`（`Qwen3-VL-8B`） |
-| 13 | **FIBO 2.0** | **`dev`** 与 **`edit-turbo`**（4 步，`refs_speedup`） | *免费 (`$0` 非商)* | `QuantFuncVAE`（`load_vae`）· `FastClipEncoder`（`Qwen3-VL-4B`） |
+| 1 | **FLUX.2** | **`Klein 4B`** / **`Klein 9B`** *（全 4 代卡实测最高 **`23.46×`**）* / **`Dev` (32B)** — 文生图 + 多图编辑 + `refs_speedup` | *Klein 9B & Dev：免费 v3 (`$0` 非商)* | `QuantFuncVAE`（`flux2-vae`）· `FastClipEncoder`（`Qwen3-4B/8B`、`Mistral-Small-3.1-24B`） |
+| 2 | **FLUX.3 Image** | **`5.6B Base`** / **`Distilled`** — 文生图 + 多图参考编辑 + `refs_speedup` | *v3 敬请期待* | `QuantFuncVAE`（`flux2-vae`）· `FastClipEncoder`（`Qwen3-VL-4B`） |
+| 3 | **MiniMax-H3** *(33B AV)* | **`Ref2VA`** / **`FL2VA`**（4 步 / 6 步 Flex、渐进音视频、多卡并行） | **✅ 已发布 (v2)** | `QuantFuncMiniMaxH3VideoVAE` · `FastClipEncoder`（`Qwen3-VL-32B`） |
+| 4 | **MiniMax-H3-Image** | 文生图 / 多参考图编辑（`refs_speedup`） | *v3 敬请期待* | `QuantFuncMiniMaxH3VideoVAE` · `FastClipEncoder`（`Qwen3-VL-4B`） |
+| 5 | **MOSS-Image** | **`T2I`** / **`Edit`**（4 步 / 20 步，`refs_speedup`） | *v3 敬请期待* | `QuantFuncVAE`（`flux2-vae`）· `FastClipEncoder`（`Qwen3.5-9B`，Phase 1 暂未纳入原生 Fast CLIP） |
+| 6 | **LTX-2.5** *(22B AV)* | 22B 音视频 DiT + 96 层 Connectors、多卡并行 | **✅ 已发布 (v2 · `$0` 既有免费)** | `QuantFuncVAE` + `QuantFuncAudioVAE`（**完整 3-VAE**：Video NA/Conv + 48 kHz Audio & HiFi-GAN BWE）· `FastClipEncoder`（`Gemma-3-12B`） |
+| 7 | **Qwen-Image / Qwen-Image-Edit 2511 (60L)** | `2512` 文生图 / `Edit 2509` & **`2511`** / Layered（`refs_speedup`） | *v3 敬请期待* | `QuantFuncVAE`（`load_vae`）· `FastClipEncoder`（`Qwen2.5-VL-7B`） |
+| 8 | **Qwen-Image-2.1** | 文生图 / 编辑 / 透明通道 RGBA（`refs_speedup`） | **✅ 已发布 (v2 · `$0` 非商免费)** | `QuantFuncVAE`（`load_vae` · RGBA）· `FastClipEncoder`（`Qwen3-VL-8B`） |
+| 9 | **Krea-2** | **`Turbo`** / **`Base`**（单阶段与 8+3 两阶段） | **✅ 已发布 (v2 · `$0` 既有免费)** | `QuantFuncVAE`（`load_vae`）· `FastClipEncoder`（`Qwen3-VL-4B`） |
+| 10 | **Wan 2.2** *(14B 双专家)* | **`A14B` 高/低噪双专家**（T2V/I2V、多卡并行）与 **`TI2V-5B`** *（仅支持 Wan 2.2）* | *v3 敬请期待* | `QuantFuncVAE`（Wan 2.1 & 2.2）· `FastClipEncoder`（`UMT5-XXL`） |
+| 11 | **Z-Image** | **`Turbo`** / **`Base`** / **`Omni`** 多图编辑（`refs_speedup`） | *v3 敬请期待* | `QuantFuncVAE`（`load_vae`）· `FastClipEncoder`（`Qwen3-4B`） |
+| 12 | **Ideogram 4.6 dev** | 12 步免 CFG 文生图 + 多图编辑 *（仅支持 4.6 dev，`refs_speedup`）* | *免费 v3 (`$0` 非商)* | `QuantFuncVAE`（`load_vae`）· `FastClipEncoder`（`Qwen3-VL-8B`） |
+| 13 | **FIBO 2.0** | **`dev`** 与 **`edit-turbo`**（4 步，`refs_speedup`） | *免费 v3 (`$0` 非商)* | `QuantFuncVAE`（`load_vae`）· `FastClipEncoder`（`Qwen3-VL-4B`） |
 
 ### 2. 全 5 大视频超分与 4K 放大管线（SDK 0.1.9 / Engine 0.0.28 新增）
 
-全系支持 SM75 / SM86 / SM89 / SM120、模块化多卡并行（`ParallelConfig`）与无损 RGBA / 音轨透传*（全 4 代卡同权重实测：`PS-SR` SM120 **`1.90×`** / SM89 **`2.02×`** / SM86 & SM75 `0-OOM`，`40.70 dB` PSNR 且 `2× L40S` **`1.27×`** [`47.00 dB`]；`RelayVSR x4` 全 4 代卡稳态 **`1.32×–1.57×`** / 冷启 **`1.75×–8.12×`**，**`45.18–47.03 dB`**；`SeedVR2 3B` SM120 **`2.63×`** / SM89 **`2.72×`** / SM86 **`1.09×`** 稳态 / SM75 `96.74 s` `0-OOM`〔6 GB 压测 **`4.83–5.55 GiB` PASS 4/4 SM**：`T4 4.83` / `A10G 4.92` / `L40S 5.33` / `RTX PRO 6000 5.55`〕；`FlashVSR` SM120 **`7.98×`** / SM89 **`4.66×`** / SM86 & SM75 `0-OOM`；`Open-H3 4K` 已通过 SM120/SM89/SM86 实测：SM120 **`1.74×`** / SM89 **`1.57×` 稳态〔`1.44×` 冷启〕**〔`115.97 s → 73.93 s`，`PSNR 25.78 dB`、`SSIM 0.8962`、`LPIPS 0.054`（48 GB 2-tile VAE 解码），6 GB 压测 `4.78 GiB` 增量 / `5.75 GiB` 总峰值 `0-OOM`〕/ SM86 `226.39 s` `0-OOM`；SM75 `UNVERIFIED:`〔原生 OOM；超过 40 分钟测试上限〕）*：
+全系支持 **SM75 / SM86 / SM89 / SM120**、模块化多卡并行（`ParallelConfig`）、`6 GB+` 低显存流式运行与无损 RGBA / 音轨透传 —— 完整分卡耗时、画质与显存实测见下方[第 5 节](#5-engine-0028-已验证基准测试fastclip-全-4-代卡4-bit-dit-分块视频超分--4kltx-25-3-vae-与多卡并行)：
 
 | 视频超分 / 4K 放大模型 | 变体与模式 | SDK 管线与模型类 |
 |---|---|---|
@@ -81,7 +88,7 @@
 | **`RelayVSR`** | **`x2`** / **`x4`** 稀疏关键帧高清超分 | `QuantFuncRelayVSRPipeline` · `QuantFuncRelayVSRTransformer` |
 | **`FlashVSR` / `FlashVSR+`** | **`tiny_long`** / **`full`** + 原生 **`TCDecoder`** | `QuantFuncFlashVSRPipeline` · `QuantFuncFlashVSRTransformer` |
 
-> **通用核心加速模块（Engine `0.0.28` / SDK `0.1.9`）：** **`FastClipEncoder` / `load_fast_clip`**（对应 ComfyUI `QuantFuncFastCLIP`：**7 套原生文本编码器架构**覆盖 `Qwen3-4B/8B`、`Qwen3-VL-4B/8B/32B`、`Qwen2.5-VL-7B`、`Mistral-Small-3.1-24B`、`Llama-3-8B`、`Gemma-3-12B`、`Gemma-4-12B/31B`、`UMT5-XXL`，`Qwen3.5-9B` 暂未纳入 Phase 1 —— 全四代 GPU 实测提速 **`1.87×–29.41×`** 且 T4 上 `Gemma3-12B` 仅 `881.2 ms` [`0-OOM`] 跑通而原生 OOM），**全 13/13 `QuantFuncFastVAE`**（LTX-2.5 完整 3-VAE SM86 A10 实测 **`1.26×–1.43×`** 且 `<= 5,632 MiB`，SM75/SM89/SM120 待最终实测补齐），**Face Refine v2**（多人物 1:1 参考图锁脸、`2× L40S` **`1.15×`** / `99.0 dB`、单卡零退化），**`ParallelConfig`** 多卡并行（消费级无 NVLink 最高提速 **`1.6–1.8×`**；`2× L40S` MiniMax-H3 FL2VA **`1.85×`**、PS-SR **`1.27×`**）以及 4-SM 原生 **`LatentResizer3D`**（`Ref2VA 2.0×`；Python SDK 默认值；ComfyUI 已保存示例工作流为保持向后兼容仍保留 `1.5×`）。全部 **10 款**参考条件模型继续支持 `refs_speedup` 一键提速。下方为全 **13 大模型家族 × 4 代 SM** 端到端实测基准。
+> **通用核心加速模块（`Engine 0.0.28` / `SDK 0.1.9`）：** **`FastClipEncoder`**（`7` 套原生文本编码器架构，全 4 代卡 `1.87×–29.41×`；`Qwen3.5-9B` 暂未纳入 Phase 1）、**13/13 `QuantFuncFastVAE`**（含 LTX-2.5 3-VAE）、**Face Refine v2**（`FaceRefineConfig`）、**`ParallelConfig`** 多卡并行、4-SM **`LatentResizer3D`**（`Ref2VA 2.0×` SDK 默认；ComfyUI 旧工作流保留 `1.5×`）与全部 10 款参考模型一键 **`refs_speedup`**。
 
 ---
 
@@ -92,26 +99,28 @@
 > **核心结论 —— 覆盖 SM75 / SM86 / SM89 / SM120 全四代显卡，端到端最高快至 `23.46×`：**
 > 结合 **`QuantFuncFastVAE`** 等核心优化，**4 款已发布 `QuantFunc INT4` 模型**（`MiniMax-H3`，及永久免费旧版 `LTX-2.5` / `Krea-2` / `Qwen-Image-2.1`）在四代显卡上较 Stock ComfyUI `INT8` 实现 **`1.26×–5.20×`** 端到端提速，并最高节省 **`13.5 GiB`** 峰值显存；**新支持模型**（其中严格非商业上游模型保持 **`$0` 单卡永久免费**，Ideogram 4.6 dev 仅支持自备官方权重）在官方权重上亦于 SM120/SM89/SM86 实现 **`1.10×–23.46×`** 加速（`FLUX.2 Klein 9B` SM120 达 **`23.46×`**、SM89 **`3.32×`**），在 SM75 Tesla T4 上更达 **`11.30×`**（`FIBO 2.0`）、**`7.94×`**（`Qwen-Image / Qwen-Image-Edit 2511 (60L)`）、**`2.58×`**（`FLUX.2 Klein 4B`）与 **`2.04×`**（`FLUX.2 Klein 9B`）。
 
+> **版本说明：** 下表已发布的 4 款 4-bit 数据为早期 **QuantFunc INT4 v2** 系列基准；新一代 **QuantFunc INT4 v3** 正在全面取代 v2，请重点关注下方 **QuantFunc INT4 v3 对比实测表**。
+
 Engine `0.0.28` + `QuantFuncFastVAE` 对比 Stock ComfyUI 稳态端到端总耗时（**DiT + VAE 编解码**）与峰值显存，覆盖 **SM120（RTX PRO 6000 96 GB）**、**SM89（L40S 48 GB）**、**SM86（A10G 24 GB）** 与 **SM75（Tesla T4 16 GB）**：
 
 <table width="100%">
   <thead>
     <tr>
       <th align="left" width="175">模型系列</th>
-      <th align="center" width="110"><code>QuantFunc INT4</code></th>
-      <th align="right" width="180">SM120 · RTX PRO 6000</th>
-      <th align="right" width="180">SM89 · L40S</th>
-      <th align="right" width="180">SM86 · A10G</th>
+      <th align="center" width="125"><code>QuantFunc INT4</code></th>
+      <th align="right" width="175">SM120 · RTX PRO 6000</th>
+      <th align="right" width="175">SM89 · L40S</th>
+      <th align="right" width="175">SM86 · A10G</th>
       <th align="right" width="175">SM75 · Tesla T4</th>
     </tr>
   </thead>
   <tbody>
     <tr>
-      <td colspan="6" align="left"><strong>已发布 <code>QuantFunc INT4</code> 模型（4 大系列 · <code>QuantFunc INT4</code> + Fast VAE 对比 Stock ComfyUI <code>INT8</code>）</strong></td>
+      <td colspan="6" align="left"><strong>已发布 <code>QuantFunc INT4 v2</code> 模型（4 大系列 · 早期 <code>v2</code> + Fast VAE 对比 Stock ComfyUI <code>INT8</code>）</strong></td>
     </tr>
     <tr>
       <td align="left"><b>MiniMax-H3 FL2VA</b><br><i>(640²×73 帧 · 4 步 · FastVAE)</i></td>
-      <td align="center"><b>✅ 已发布</b></td>
+      <td align="center"><b>✅ 已发布 (v2)</b></td>
       <td align="right">$\color{#D92D20}{\mathbf{3.32\textsf{ s} \cdot 1.48\times}}$<br><i>(vs 4.92 s · 21.8 vs 25.2 G)</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{5.75\textsf{ s} \cdot 1.56\times}}$<br><i>(vs 8.97 s · 21.1 vs 24.9 G)</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{16.52\textsf{ s} \cdot 1.81\times}}$<br><i>(vs 29.91 s · 14.8 vs 21.6 G)</i></td>
@@ -119,7 +128,7 @@ Engine `0.0.28` + `QuantFuncFastVAE` 对比 Stock ComfyUI 稳态端到端总耗�
     </tr>
     <tr>
       <td align="left"><b>LTX-2.5 (22B AV)</b>*<br><i>(768×512×49 帧 · 4 步 · 原生 VAE)</i></td>
-      <td align="center"><b>✅ 已发布</b></td>
+      <td align="center"><b>✅ 已发布 (v2)</b></td>
       <td align="right">$\color{#D92D20}{\mathbf{0.83\textsf{ s} \cdot 1.43\times}}$<br><i>(16.6 vs 30.1 G · <b>省 13.5 G</b>)</i></td>
       <td align="right"><b>1.44 s · 1.78×</b>*<br><i>(vs 2.56 s · INT8)</i></td>
       <td align="right"><b>4.71 s</b>*<br><i>(3.49–3.61 G 低显存流式)</i></td>
@@ -127,7 +136,7 @@ Engine `0.0.28` + `QuantFuncFastVAE` 对比 Stock ComfyUI 稳态端到端总耗�
     </tr>
     <tr>
       <td align="left"><b>Qwen-Image-2.1</b><br><i>(1024² · 6 步 · FastVAE)</i></td>
-      <td align="center"><b>✅ 已发布</b></td>
+      <td align="center"><b>✅ 已发布 (v2)</b></td>
       <td align="right">$\color{#D92D20}{\mathbf{0.69\textsf{ s} \cdot 1.26\times}}$<br><i>(vs 0.88 s · 10.0 vs 10.7 G)</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{1.10\textsf{ s} \cdot 1.29\times}}$<br><i>(vs 1.42 s · 9.6 vs 10.8 G)</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{3.37\textsf{ s} \cdot 1.32\times}}$<br><i>(vs 4.44 s · 9.2 vs 10.0 G)</i></td>
@@ -135,7 +144,7 @@ Engine `0.0.28` + `QuantFuncFastVAE` 对比 Stock ComfyUI 稳态端到端总耗�
     </tr>
     <tr>
       <td align="left"><b>Krea-2 Turbo</b><br><i>(1024² · 8 步 · FastVAE)</i></td>
-      <td align="center"><b>✅ 已发布</b></td>
+      <td align="center"><b>✅ 已发布 (v2)</b></td>
       <td align="right">$\color{#D92D20}{\mathbf{1.19\textsf{ s} \cdot 1.75\times}}$<br><i>(vs 2.07 s · 12.5 vs 16.3 G)</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{1.97\textsf{ s} \cdot 1.80\times}}$<br><i>(vs 3.54 s · 11.8 vs 16.1 G)</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{6.22\textsf{ s} \cdot 1.62\times}}$<br><i>(vs 10.10 s · 11.4 vs 15.7 G)</i></td>
@@ -146,7 +155,7 @@ Engine `0.0.28` + `QuantFuncFastVAE` 对比 Stock ComfyUI 稳态端到端总耗�
     </tr>
     <tr>
       <td align="left"><b>MiniMax-H3-Image</b><br><i>(1024² · 6 步 · FastVAE)</i></td>
-      <td align="center"><i>敬请期待</i></td>
+      <td align="center"><i>v3 敬请期待</i></td>
       <td align="right"><b>0.48 s · 1.49×</b><br><i>(vs 0.71 s · 22.6 G)</i></td>
       <td align="right"><b>0.72 s · 1.36×</b><br><i>(vs 0.98 s · 22.4 G)</i></td>
       <td align="right">4.89 s · 0.80×<br><i>(vs 3.93 s · 20.7 vs 21.7 G)</i></td>
@@ -154,7 +163,7 @@ Engine `0.0.28` + `QuantFuncFastVAE` 对比 Stock ComfyUI 稳态端到端总耗�
     </tr>
     <tr>
       <td align="left"><b>MOSS-Image</b><br><i>(1024² · 20 步 · FastVAE)</i></td>
-      <td align="center"><i>敬请期待</i></td>
+      <td align="center"><i>v3 敬请期待</i></td>
       <td align="right"><b>3.40 s · 1.10×</b><br><i>(vs 3.75 s · 8.5 G)</i></td>
       <td align="right"><b>4.97 s · 1.18×</b><br><i>(vs 5.86 s · 8.3 G)</i></td>
       <td align="right"><b>16.94 s · 1.19×</b><br><i>(vs 20.11 s · 7.9 G)</i></td>
@@ -162,7 +171,7 @@ Engine `0.0.28` + `QuantFuncFastVAE` 对比 Stock ComfyUI 稳态端到端总耗�
     </tr>
     <tr>
       <td align="left"><b>FLUX.2 (Klein 4B)</b><br><i>(4 步 · refs_on · FastVAE)</i></td>
-      <td align="center"><i>敬请期待</i></td>
+      <td align="center"><i>v3 敬请期待</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{0.49\textsf{ s} \cdot 1.96\times}}$<br><i>(vs 0.96 s · 9.8 G)</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{0.76\textsf{ s} \cdot 1.94\times}}$<br><i>(vs 1.47 s · 9.6 G)</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{2.43\textsf{ s} \cdot 1.88\times}}$<br><i>(vs 4.56 s · 9.3 G)</i></td>
@@ -170,7 +179,7 @@ Engine `0.0.28` + `QuantFuncFastVAE` 对比 Stock ComfyUI 稳态端到端总耗�
     </tr>
     <tr>
       <td align="left"><b>FLUX.2 (Klein 9B)</b><br><i>(4 步 · refs_on · FastVAE)</i></td>
-      <td align="center"><i>免费 (<code>$0</code>)</i></td>
+      <td align="center"><i>免费 v3 (<code>$0</code>)</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{0.50\textsf{ s} \cdot 23.46\times}}$<br><i>(vs 11.71 s 原生回退路径 · 16.51 GiB 峰值 / 10.04 GiB 增量 vs 原生峰值 10.83 GiB)</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{0.77\textsf{ s} \cdot 3.32\times}}$<br><i>(vs 2.56 s · 16.24 GiB 峰值 / 10.02 GiB 增量 vs 原生峰值 10.57 GiB)</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{2.59\textsf{ s} \cdot 1.99\times}}$<br><i>(vs 5.16 s · 15.92 GiB 峰值 / 10.04 GiB 增量 vs 原生峰值 10.20 GiB)</i></td>
@@ -178,7 +187,7 @@ Engine `0.0.28` + `QuantFuncFastVAE` 对比 Stock ComfyUI 稳态端到端总耗�
     </tr>
     <tr>
       <td align="left"><b>FLUX.3 (Image 5.6B)</b><br><i>(4 步 · refs_on · FastVAE)</i></td>
-      <td align="center"><i>敬请期待</i></td>
+      <td align="center"><i>v3 敬请期待</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{0.56\textsf{ s} \cdot 1.51\times}}$<br><i>(vs 0.85 s · 10.4 G)</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{0.86\textsf{ s} \cdot 1.54\times}}$<br><i>(vs 1.32 s · 10.1 G)</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{2.80\textsf{ s} \cdot 1.55\times}}$<br><i>(vs 4.33 s · 9.9 G)</i></td>
@@ -186,7 +195,7 @@ Engine `0.0.28` + `QuantFuncFastVAE` 对比 Stock ComfyUI 稳态端到端总耗�
     </tr>
     <tr>
       <td align="left"><b>Qwen-Image / Qwen-Image-Edit 2511 (60L)</b>‡<br><i>(20 步 · refs_on · FastVAE)</i></td>
-      <td align="center"><i>敬请期待</i></td>
+      <td align="center"><i>v3 敬请期待</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{6.78\textsf{ s} \cdot 2.33\times}}$<br><i>(vs 15.76 s · 22.5 vs 23.4 G)</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{11.37\textsf{ s} \cdot 2.34\times}}$<br><i>(vs 26.64 s · 22.3 vs 23.2 G)</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{34.65\textsf{ s} \cdot 2.27\times}}$<br><i>(vs 78.67 s · 21.3 G)</i></td>
@@ -194,7 +203,7 @@ Engine `0.0.28` + `QuantFuncFastVAE` 对比 Stock ComfyUI 稳态端到端总耗�
     </tr>
     <tr>
       <td align="left"><b>Wan 2.2 (A14B 双专家)</b><br><i>(20 步 · 双 Xfm · FastVAE)</i></td>
-      <td align="center"><i>敬请期待</i></td>
+      <td align="center"><i>v3 敬请期待</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{15.24\textsf{ s} \cdot 1.58\times}}$<br><i>(vs 24.03 s · 23.0 vs 26.3 G)</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{27.22\textsf{ s} \cdot 1.58\times}}$<br><i>(vs 43.06 s · 22.8 vs 26.4 G)</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{84.28\textsf{ s} \cdot 1.41\times}}$<br><i>(vs 118.91 s · 21.2 G)</i></td>
@@ -202,7 +211,7 @@ Engine `0.0.28` + `QuantFuncFastVAE` 对比 Stock ComfyUI 稳态端到端总耗�
     </tr>
     <tr>
       <td align="left"><b>Z-Image (Turbo/Omni)</b><br><i>(8 步 · refs_on · FastVAE)</i></td>
-      <td align="center"><i>敬请期待</i></td>
+      <td align="center"><i>v3 敬请期待</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{0.98\textsf{ s} \cdot 1.85\times}}$<br><i>(vs 1.81 s · 10.1 vs 10.7 G)</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{1.54\textsf{ s} \cdot 1.83\times}}$<br><i>(vs 2.83 s · 9.9 vs 10.4 G)</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{5.10\textsf{ s} \cdot 1.74\times}}$<br><i>(vs 8.85 s · 9.7 vs 10.2 G)</i></td>
@@ -210,7 +219,7 @@ Engine `0.0.28` + `QuantFuncFastVAE` 对比 Stock ComfyUI 稳态端到端总耗�
     </tr>
     <tr>
       <td align="left"><b>FIBO 2.0 (edit-turbo)</b><br><i>(4 步 · refs_on · FastVAE)</i></td>
-      <td align="center"><i>免费 (<code>$0</code> 非商)</i></td>
+      <td align="center"><i>免费 v3 (<code>$0</code>)</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{0.99\textsf{ s} \cdot 1.83\times}}$<br><i>(vs 1.81 s · 10.5 G)</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{1.66\textsf{ s} \cdot 1.88\times}}$<br><i>(vs 3.12 s · 10.3 G)</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{5.23\textsf{ s} \cdot 1.80\times}}$<br><i>(vs 9.44 s · 10.1 G)</i></td>
@@ -231,6 +240,15 @@ Engine `0.0.28` + `QuantFuncFastVAE` 对比 Stock ComfyUI 稳态端到端总耗�
 *†Ideogram 4.6 dev 受 Ideogram 4.6 非商业许可协议约束（仅支持`$0`非商业/自备官方权重，永久排除出商业付费 `INT4` 档位）；用户需按上游许可自行准备官方权重，四代 SM 端到端实测数据将在后续补充。*  
 *‡基准测试采用官方 `Qwen-Image-Edit 2511` 权重（`qwen_image_edit_2511_int8_convrot.safetensors`）并开启 `refs_speedup` 实测，原生兼容 Qwen-Image (60L) 与 Qwen-Image-Edit 架构。*  
 *SM75（T4 16 GB）上 Stock ComfyUI 在大模型场景会回退重度 CPU 卸载 / FP32 计算（`MiniMax-H3` `286.30 s`、`Qwen-Image / Qwen-Image-Edit 2511 (60L)` `768.59 s`、`FIBO 2.0` `165.86 s`），而 QuantFunc 直接运行原生 SM75 FP16 + INT4/INT8 Tensor Core（端到端提速 **`5.20×`** / **`7.94×`** / **`11.30×`**）。*
+
+#### QuantFunc INT4 v3 对比 v2 / INT8 ConvRot 实测表（四代显卡真机实测）
+
+| GPU 平台 | `QuantFunc INT4 v2` *（早期 · MiniMax-H3 DiT 对比 QF `INT8` / Stock `INT8`）* | **`QuantFunc INT4 v3`** *（新一代 · 整块 DiT 对比 `INT8 ConvRot` — Engine `0.0.28` 实测）* | `v3` 核心突破与说明 |
+|---|---|---|---|
+| **SM75 · Tesla T4** | `44.0 s`（较 QF `INT8` `1.52×` / 较 Stock FP32 `14.5×`） | **`1.53×–2.12×`** | 彻底消除旧版辅助分支开销；跨 4 代 SM 统一权重 |
+| **SM86 · NVIDIA A10 / A10G** | `15.47 s`（较 QF `INT8` `1.48×` / 较 Stock `INT8` `1.56×`） | **`1.41×–1.93×`** | 跨 4 代 SM 统一权重；`6 GB+` 显存零 OOM 流式稳跑 |
+| **SM89 · NVIDIA L40S** | `5.38 s`（较 `INT8` `1.44×`） | **`1.47×–1.80×`** | 旧版 `v2` 已淘汰，后续版本不再提供支持 |
+| **SM120 · RTX PRO 6000** | `3.13 s`（较 Stock `INT8` `1.44×` / 快于原生 `NVFP4` `4.06 s`） | **`1.49×–1.84×`** *（`4-bit / NVFP4` 路径）* | 各模型端到端 `v3` 数据将随 `v3` 权重发布陆续更新 |
 
 ### 2. MiniMax-H3 FL2VA 四平台端到端延迟与峰值显存（对比 Diffusers）
 
@@ -451,17 +469,30 @@ Engine `0.0.28` + `QuantFuncFastVAE` 对比 Stock ComfyUI 稳态端到端总耗�
 
 以下均为 **SM120（RTX PRO 6000）**、**SM89（L40S）**、**SM86（A10G / A10）** 与 **SM75（Tesla T4 16 GB）** 上同权重同调度真机实测数据*（未实测单元格均明确标为待补齐，绝不外推）*：
 
-- **通用高速文本编码器 `FastClipEncoder`（全 4 代卡实测提速 `1.87×–29.41×` 对比 Stock ComfyUI，同权重 SHA-256）：**
-  - **`Qwen3-8B (INT8)`** *（FLUX.2 Klein / Qwen-Image-2.1 / Z-Image）*：SM75 **`9.11×`**（`207.5 ms` vs `1889.9 ms`）、SM86 **`10.58×`**（`76.1 ms` vs `804.9 ms`）、SM89 **`8.91×`**（`37.4 ms` vs `333.5 ms`）、SM120 **`7.09×`**（`24.5 ms` vs `173.8 ms`）；**`A8W4`** 4-SM **`8.70×–10.46×`**（SM75 `8.70×` / SM86 `10.13×` / SM89 `10.46×` / SM120 `8.88×`；6 GB 压测 delta peak `1.23–1.33 GiB`，`0-OOM`）。
-  - **`Qwen3-VL-32B (INT8)`** *（MiniMax-H3 / Image）*：SM75 **`1.87×`**（`1958.8 ms` vs `3657.3 ms`）、SM86 **`5.82×`**（`200.9 ms` vs `1169.0 ms`）、SM89 **`13.02×`**（`46.6 ms` vs `606.6 ms`）、SM120 **`9.75×`**（`26.9 ms` vs `262.2 ms`）；Blackwell SM120 **`NVFP4`** **`14.57×`**（`18.2 ms` vs `265.6 ms`，6 GB 压测 delta peak `1.21–1.23 GiB`，`0-OOM`）。
-  - **`Gemma3-12B (INT8)`** *（LTX-2.5）*：SM120 **`3.76×`**（`150.9 ms` vs `567.2 ms`）、SM89 **`3.72×`**（`268.7 ms` vs `1000.3 ms`）、SM86 **`5.09×`**（`468.1 ms` vs `2383.6 ms`），**SM75 T4 仅 `881.2 ms`（`0-OOM`；6 GB 压测 delta peak `1.11 GiB`）成功跑通，而原生 ComfyUI OOM**。
-  - **`Mistral3-24B (INT8)`** *（FLUX.2 Dev）*：SM75 **`2.80×`**（`812.0 ms` vs `2269.6 ms`）、SM86 **`15.92×`**（`48.7 ms` vs `775.5 ms`）、SM89 **`11.22×`**（`33.4 ms` vs `374.4 ms`）、SM120 **`9.93×`**（`19.9 ms` vs `198.0 ms`；6 GB 压测 delta peak `1.39 GiB`，`0-OOM`）。
-  - **`UMT5-XXL (INT8)`** *（Wan 2.2）*：SM75 **`29.26×`**（`41.9 ms` vs `1226.3 ms`）、SM86 **`29.41×`**（`18.0 ms` vs `528.8 ms`）、SM89 **`16.78×`**（`12.8 ms` vs `214.6 ms`）、SM120 **`13.07×`**（`8.8 ms` vs `114.7 ms`；6 GB 压测 delta peak `1.15–1.16 GiB`，`0-OOM`）。
-- **`QuantFunc Pro 4-bit` DiT 分块实测提速（对比 `INT8 ConvRot`，全 4 代卡实测）：** SM75 **`1.53×–2.12×`**、SM86 **`1.41×–1.93×`**、SM89 **`1.47×–1.80×`**、SM120 `NVFP4` **`1.49×–1.84×`** *（`MOSS-Image` 与 `MiniMax-H3` 新版 4-bit 全流程端到端实测待最终补齐）*。
-- **视频超分 / 4K、LTX-2.5 3-VAE 与多卡并行（`ParallelConfig`）：**
-  - **5 大超分 / 4K 管线（全 4 代卡同权重实测）：** **`PS-SR`**（`21f × 1440×1440`）：SM120 **`1.90×`**（`6.85 s` vs `13.01 s`，**`40.70 dB` PSNR / `0.9840` SSIM**）、SM89 **`2.02×`**（`11.73 s` vs `23.67 s`，`39.78 dB`），SM86（`30.36 s`）/ SM75（`73.79 s`）`0-OOM` 跑通（原生 OOM），4/4 SM 6 GB 压测 `3.24–3.95 GiB` 通过，`2× L40S` 多卡 **`1.27×`**（`47.00 dB` PSNR）；**`RelayVSR x4`**（`21f × 2048×2048`，全 4 代卡实测）：SM120 **`1.57×` 稳态 / `2.67×` 冷启**（`0.58 s` vs `0.91 s`，**`45.18 dB` PSNR / `0.9911` SSIM**）、SM89 **`1.36×` 稳态 / `8.12×` 冷启**（`0.90 s` vs `1.22 s`）、SM86 **`1.32×` 稳态 / `2.33×` 冷启**（`2.74 s` vs `3.61 s`）、SM75 **`1.57×` 稳态 / `1.75×` 冷启**（`7.68 s` vs `12.04 s`，**`47.03 dB` PSNR / `0.9928` SSIM**），4/4 SM 6 GB 压测 `5.35–5.55 GiB` 通过；**`SeedVR2 3B`**（`17f × 1088×1088`）：SM120 **`2.63×`**（`4.58 s` vs `12.06 s`，`32.13 dB` PSNR）、SM89 **`2.72×`**（`7.09 s` vs `19.29 s`，`32.07 dB` PSNR）、SM86 **`1.09×` 稳态 / `1.38×` 冷启**（`29.93 s` vs `32.71 s`）、SM75 `96.74 s` `0-OOM` 跑通（原生 OOM），6 GB 压测 **`4.83–5.55 GiB` PASS 4/4 SM**（`T4 4.83` / `A10G 4.92` / `L40S 5.33` / `RTX PRO 6000 5.55`）；**`FlashVSR`**（`21f × 2048×2048`）：SM120 **`7.98×`**（`10.03 s` vs `80.06 s`）、SM89 **`4.66×`**（`13.73 s` vs `63.96 s`），SM86（`31.60 s`）/ SM75（`55.17 s`）`0-OOM` 跑通（原生 OOM），SM86/SM89/SM120 6 GB 压测 `4.47–5.08 GiB` 通过；**`Open-H3-Regenerate 原生 4K`**（`56f × 1440×2560`，已通过 SM120/SM89/SM86 实测）：SM120 **`1.74×`**（`36.81 s` vs `63.99 s`，`27.97 dB` PSNR / `0.9402` SSIM，6 GB 压测 `5.43 GiB` 通过）、SM89 **`1.57×` 稳态 / `1.44×` 冷启**（`115.97 s → 73.93 s`，`PSNR 25.78 dB` / `SSIM 0.8962` / `LPIPS 0.054`（48 GB 2-tile VAE 解码），6 GB 压测 `4.78 GiB` 增量 / `5.75 GiB` 总峰值 `0-OOM`）、SM86 `226.39 s` `0-OOM`（6 GB `5.32 GiB`，原生 OOM），SM75 `UNVERIFIED:`（原生 OOM；超过 40 分钟测试上限）。
-  - **LTX-2.5 全 3-VAE FastVAE：** **SM86 (A10 24 GB)** 实测 **`1.26×–1.43×`** 提速且峰值显存 **`<= 5,632 MiB`** *（SM75 / SM89 / SM120 合并实测待最终补齐）*。
-  - **多卡并行推理（`2× L40S`，无需 NVLink）：** 消费级多卡最高加速比 **`1.6–1.8×`**；`2× L40S` 实测 **`MiniMax-H3 FL2VA`** **`1.85×`**（`4.87 s` vs `9.01 s`）、**`PS-SR`** **`1.27×`**（`4.42 s` vs `5.62 s`）与 **`Face Refine v2`** **`1.15×`**（`763.4 ms` vs `877.8 ms`，`99.0 dB` PSNR）*（`Open-H3 4K` 双卡扩展实测：待最终实测补齐）*。
+#### 通用高速文本编码器 `FastClipEncoder`（全 4 代卡实测 `1.87×–29.41×` 对比 Stock ComfyUI，同权重 SHA-256）
+
+| 文本编码器 *（精度 · 适用家族）* | SM120 · RTX PRO 6000 | SM89 · L40S | SM86 · A10G | SM75 · Tesla T4 | 6 GB 增量峰值 |
+|---|---:|---:|---:|---:|---:|
+| **`Qwen3-8B`（`INT8`）** *（FLUX.2 Klein / Qwen-Image-2.1 / Z-Image）* | **`7.09×`**（`24.5` vs `173.8 ms`） | **`8.91×`**（`37.4` vs `333.5 ms`） | **`10.58×`**（`76.1` vs `804.9 ms`） | **`9.11×`**（`207.5` vs `1889.9 ms`） | `1.23–1.33 GiB`（`0-OOM`） |
+| **`Qwen3-8B`（`A8W4`）** *（全 4 代卡）* | **`8.88×`** | **`10.46×`** | **`10.13×`** | **`8.70×`** | `1.23–1.33 GiB`（`0-OOM`） |
+| **`Qwen3-VL-32B`（`INT8` / `NVFP4`）** *（MiniMax-H3 / Image）* | **`9.75×`**（`26.9` vs `262.2 ms`）· `NVFP4` **`14.57×`**（`18.2` vs `265.6 ms`） | **`13.02×`**（`46.6` vs `606.6 ms`） | **`5.82×`**（`200.9` vs `1169.0 ms`） | **`1.87×`**（`1958.8` vs `3657.3 ms`） | `1.21–1.23 GiB`（`0-OOM`） |
+| **`Gemma3-12B`（`INT8`）** *（LTX-2.5）* | **`3.76×`**（`150.9` vs `567.2 ms`） | **`3.72×`**（`268.7` vs `1000.3 ms`） | **`5.09×`**（`468.1` vs `2383.6 ms`） | **`881.2 ms` `0-OOM`** *（原生 OOM）* | `1.11 GiB`（`0-OOM`） |
+| **`Mistral3-24B`（`INT8`）** *（FLUX.2 Dev）* | **`9.93×`**（`19.9` vs `198.0 ms`） | **`11.22×`**（`33.4` vs `374.4 ms`） | **`15.92×`**（`48.7` vs `775.5 ms`） | **`2.80×`**（`812.0` vs `2269.6 ms`） | `1.39 GiB`（`0-OOM`） |
+| **`UMT5-XXL`（`INT8`）** *（Wan 2.2）* | **`13.07×`**（`8.8` vs `114.7 ms`） | **`16.78×`**（`12.8` vs `214.6 ms`） | **`29.41×`**（`18.0` vs `528.8 ms`） | **`29.26×`**（`41.9` vs `1226.3 ms`） | `1.15–1.16 GiB`（`0-OOM`） |
+
+#### 全 5 大原生视频超分 / 4K 管线（全 4 代卡同权重实测）
+
+| 超分 / 4K 管线 *（测试规格）* | SM120 · RTX PRO 6000 | SM89 · L40S | SM86 · A10G | SM75 · Tesla T4 | 6 GB 压测与画质 |
+|---|---:|---:|---:|---:|---|
+| **`PS-SR`** *（21f × 1440²）* | **`1.90×`**（`6.85` vs `13.01 s`，`40.70 dB` / `0.9840`） | **`2.02×`**（`11.73` vs `23.67 s`，`39.78 dB`） | **`30.36 s` `0-OOM`** *（原生 OOM）* | **`73.79 s` `0-OOM`** *（原生 OOM）* | `3.24–3.95 GiB` 通过 4/4 SM · `2× L40S` **`1.27×`**（`47.00 dB`） |
+| **`RelayVSR x4`** *（21f × 2048²）* | **`1.57×`** 稳态 / **`2.67×`** 冷启（`0.58` vs `0.91 s`） | **`1.36×`** 稳态 / **`8.12×`** 冷启（`0.90` vs `1.22 s`） | **`1.32×`** 稳态 / **`2.33×`** 冷启（`2.74` vs `3.61 s`） | **`1.57×`** 稳态 / **`1.75×`** 冷启（`7.68` vs `12.04 s`） | `5.35–5.55 GiB` 通过 4/4 SM · **`45.18–47.03 dB`**（`0.9911–0.9928` SSIM） |
+| **`SeedVR2 3B`** *（17f × 1088²）* | **`2.63×`**（`4.58` vs `12.06 s`，`32.13 dB`） | **`2.72×`**（`7.09` vs `19.29 s`，`32.07 dB`） | **`1.09×`** 稳态 / **`1.38×`** 冷启（`29.93` vs `32.71 s`） | **`96.74 s` `0-OOM`** *（原生 OOM）* | **`4.83–5.55 GiB`** 通过 4/4 SM（`T4 4.83` / `A10G 4.92` / `L40S 5.33` / `SM120 5.55`） |
+| **`FlashVSR`** *（21f × 2048²）* | **`7.98×`**（`10.03` vs `80.06 s`） | **`4.66×`**（`13.73` vs `63.96 s`） | **`31.60 s` `0-OOM`** *（原生 OOM）* | **`55.17 s` `0-OOM`** *（原生 OOM）* | `4.47–5.08 GiB` 通过（SM86 / SM89 / SM120） |
+| **`Open-H3-Regenerate 4K`** *（56f × 1440×2560）* | **`1.74×`**（`36.81` vs `63.99 s`，`27.97 dB` / `0.9402`，6 GB `5.43 GiB`） | **`1.57×`** 稳态 / **`1.44×`** 冷启（`73.93` vs `115.97 s`，`25.78 dB` / `0.8962` / `LPIPS 0.054` 2-tile） | **`226.39 s` `0-OOM`** *（6 GB `5.32 GiB`，原生 OOM）* | `UNVERIFIED:` *（原生 OOM；超过 40 分钟测试上限）* | SM89 6 GB `4.78 GiB` 增量 / `5.75 GiB` 总峰值 `0-OOM` |
+
+- **`QuantFunc INT4 v3` / `QuantFunc Pro 4-bit` DiT 分块实测提速（对比 `INT8 ConvRot`，全 4 代卡实测）：** SM75 **`1.53×–2.12×`**、SM86 **`1.41×–1.93×`**、SM89 **`1.47×–1.80×`**、SM120 `NVFP4` **`1.49×–1.84×`** *（`MOSS-Image` 与 `MiniMax-H3` 新版 4-bit 全流程端到端实测待最终补齐）*。
+- **LTX-2.5 全 3-VAE FastVAE：** **SM86 (A10 24 GB)** 实测 **`1.26×–1.43×`** 提速且峰值显存 **`<= 5,632 MiB`** *（SM75 / SM89 / SM120 合并实测待最终补齐）*。
+- **多卡并行推理（`2× L40S`，无需 NVLink）：** 消费级多卡最高加速比 **`1.6–1.8×`**；`2× L40S` 实测 **`MiniMax-H3 FL2VA`** **`1.85×`**（`4.87 s` vs `9.01 s`）、**`PS-SR`** **`1.27×`**（`4.42 s` vs `5.62 s`）与 **`Face Refine v2`** **`1.15×`**（`763.4 ms` vs `877.8 ms`，`99.0 dB` PSNR）*（`Open-H3 4K` 双卡扩展实测：待最终实测补齐）*。
 
 ---
 
@@ -539,7 +570,7 @@ quantfunc license activate [--trial]      # 激活 QuantFunc Pro 4-bit 与多卡
 # QF_LICENSE_MODE=cloud_lease QUANTFUNC_API_KEY=... quantfunc render ...
 ```
 
-**手动引擎更新、R2 签名清单与缓存路径（零后台自动拉取）：** `import quantfunc`、`load_lib()` 与 `from_pretrained()` 默认 100% 离线、绝不静默下载或启动后台线程（`auto_install=False`）。按需执行 `quantfunc update`（或 `quantfunc install-engine` / `quantfunc update-engine`；支持 `--upgrade-pkg` 先升级 SDK、`--check`、`--dry-run`），从 Cloudflare R2 专属域名（`https://releases.quantfunc.com/engine`，零 GitHub REST API 调用、支持强 `ETag` 断点续传与 `--mirror auto|global|cn` / `QF_ENGINE_MIRROR`）拉取自包含签名清单信封并自动匹配 CUDA 12/13 的 Engine `0.0.28`，执行密码学验签、双下限防降级、SHA-256 与 Windows 原生 `WinVerifyTrust`（校验发布主体 `MYNDEER LLC`，零外部 Shell 子进程）校验后仅写入用户可写缓存目录（绝不写入 `site-packages`）：
+**手动引擎更新、R2 签名清单与缓存路径（零后台自动拉取）：** `import quantfunc`、`load_lib()` 与 `from_pretrained()` 默认 100% 离线、绝不静默下载或启动后台线程（`auto_install=False`）。按需执行 `quantfunc update`（或 `quantfunc install-engine` / `quantfunc update-engine`；支持 `--upgrade-pkg` 先升级 SDK、`--check`、`--dry-run`），从 Cloudflare R2 专属域名（`https://releases.quantfunc.com/engine`，零 GitHub REST API 调用，支持 `--mirror auto|global|cn` / `QF_ENGINE_MIRROR`）拉取自动匹配 CUDA 12/13 的 Engine `0.0.28`。**现已上线（`v0.0.28`）：** 自包含签名清单离线公钥验签 + 双下限防降级 + HTTP 字节区间断点续传（支持强 `ETag` 与 `206 Partial Content`）+ 全文件 SHA-256 校验，仅写入用户可写缓存目录（绝不写入 `site-packages`）。**即将上线（下个版本）：** 由 **Google Cloud 与 SSL.com** 硬件托管联合认证的 Windows Authenticode 代码签名（`MYNDEER LLC` + RFC 3161 时间戳），待签名清单开启后通过原生 Win32 `WinVerifyTrust`（零外部 Shell 子进程）自动强制校验，无需更新客户端：
 - **Linux：** `~/.cache/quantfunc/engine/`（若设置 `XDG_CACHE_HOME` 则为 `$XDG_CACHE_HOME/quantfunc/engine/`）
 - **Windows：** `%LOCALAPPDATA%\quantfunc\engine\`
 - **镜像源、回退与离线隔离：** 支持 `--source auto|r2|cn`（旧 `github`/`modelscope` 引擎源已退役并显式报错；可选 `[modelscope]` 分组仍保留用于按需下载模型权重）、`--version X.Y.Z`（R2 签名回退）、`--base-url <https://...>`（企业内网 HTTPS 镜像加 `--allow-private-mirror` / `QF_ALLOW_PRIVATE_MIRROR=1`）、`QF_ENGINE_OFFLINE_MANIFEST=1`（严格零外网离线模式）、`QF_ENGINE_DIR` 或 `QF_NATIVE_SO_PATH`。（`QF_AUTO_UPDATE=0` 保留为已废弃的兼容 no-op。）
@@ -638,7 +669,7 @@ quantfunc license activate [--trial]      # 激活 QuantFunc Pro 4-bit 与多卡
     <tr>
       <td align="left"><b>引擎手动安装 / 更新</b></td>
       <td align="left">仅显式 CLI 执行（HTTPS + SHA-256）</td>
-      <td align="left"><code>import quantfunc</code>、<code>load_lib()</code> 与 <code>from_pretrained()</code> 零自动拉取；手动运行 <code>quantfunc update</code> 从 Cloudflare R2（<code>https://releases.quantfunc.com/engine</code>）拉取并验签更新（自包含签名清单 + SHA-256 + AWS 代码签名与 Windows <code>MYNDEER LLC</code> 发布者签名校验；<code>QF_ENGINE_OFFLINE_MANIFEST=1</code> 严格零外网离线；<code>QF_AUTO_UPDATE=0</code> 保留为废弃兼容 no-op，可用 <code>QF_NATIVE_SO_PATH</code> 覆写）。</td>
+      <td align="left"><code>import quantfunc</code>、<code>load_lib()</code> 与 <code>from_pretrained()</code> 零自动拉取；手动运行 <code>quantfunc update</code> 从 Cloudflare R2（<code>https://releases.quantfunc.com/engine</code>）拉取并验签更新 —— <b>现已上线（<code>v0.0.28</code>）</b>：自包含签名清单离线公钥验签 + 双下限防降级 + HTTP 字节区间断点续传（支持强 <code>ETag</code> 与 <code>206 Partial Content</code>）+ 全文件 SHA-256；<b>即将上线（下个版本）</b>：<b>Google Cloud 与 SSL.com</b> 硬件托管联合认证的 Windows <code>MYNDEER LLC</code> Authenticode + RFC 3161 时间戳，待签名清单开启后通过原生 Win32 <code>WinVerifyTrust</code> 自动强制校验（无需更新客户端）；<code>QF_ENGINE_OFFLINE_MANIFEST=1</code> 严格零外网离线；<code>QF_AUTO_UPDATE=0</code> 保留为废弃兼容 no-op，可用 <code>QF_NATIVE_SO_PATH</code> 覆写。</td>
     </tr>
   </tbody>
 </table>
@@ -663,7 +694,7 @@ quantfunc license activate [--trial]      # 激活 QuantFunc Pro 4-bit 与多卡
 
 ### SDK 0.1.9 · Engine 0.0.28
 
-- **Fast CLIP（全 4 代卡实测 `1.87×–29.41×`）、多卡并行（`2× L40S` `1.85×`）、LTX-2.5 三路高速 VAE（SM86 `1.26×–1.43×`）、全 5 大超分/4K 放大、`LatentResizer3D`、Face Refine v2、静态更新与 Plan A 授权（`0.1.9`）：** 升级至 **94 符号 C-API（ABI `17`）**（`#1..#94`，缺失 `#86..#94` 的旧版 `< 0.0.28` 引擎安全抛 `UnsupportedError`）；新增 **`FastClipEncoder` / `load_fast_clip`**（7 套原生文本编码器架构覆盖 `Qwen3-4B/8B`、`Qwen3-VL-4B/8B/32B`、`Qwen2.5-VL-7B`、`Mistral-Small-3.1-24B`、`Llama-3-8B`、`Gemma-3-12B`、`Gemma-4-12B/31B`、`UMT5-XXL`，`Qwen3.5-9B` 暂未纳入 Phase 1；全四代卡实测 **`1.87×–29.41×`**，T4 上 `Gemma3-12B` `881.2 ms` [`0-OOM`] 跑通而原生 OOM + `quantfunc clip-convert`）、`ParallelConfig` 多卡并行（消费卡无 NVLink 最高提速 **`1.6–1.8×`**；`2× L40S` 实测 MiniMax-H3 FL2VA **`1.85×`**、PS-SR **`1.27×`** `47.00 dB`、Face Refine v2 **`1.15×`** `99.0 dB`）、**LTX-2.5 完整 3-VAE 原生高速 VAE**（SM86 A10 实测 **`1.26×–1.43×`** 且 `<= 5,632 MiB`，SM75/SM89/SM120 合并待测）、4-SM 原生 **`LatentResizer3D`**（`Ref2VA 2.0×`；Python SDK 默认值；ComfyUI 已保存示例工作流为保持向后兼容仍保留 `1.5×`）、**NVIDIA `QuantFuncOpenH3RegeneratePipeline`**（已通过 SM120/SM89/SM86 实测：SM120 原生 4K **`1.74×`**、SM89 **`1.57×` 稳态〔`1.44×` 冷启〕**〔`115.97 s → 73.93 s`，`PSNR 25.78 dB`、`SSIM 0.8962`、`LPIPS 0.054`（48 GB 2-tile VAE 解码），6 GB 压测 `4.78 GiB` 增量 / `5.75 GiB` 总峰值 `0-OOM`〕、SM86 `226.39 s` `0-OOM`；SM75 `UNVERIFIED:`〔原生 OOM；超过 40 分钟测试上限〕）、**`QuantFuncPSSRPipeline`**（SM120 **`1.90×`** `40.70 dB` / SM89 **`2.02×`** / SM86 & SM75 `0-OOM`；`2× L40S` **`1.27×`** `47.00 dB`）、**`QuantFuncSeedVR2Pipeline`**（SM120 **`2.63×`** / SM89 **`2.72×`** / SM86 **`1.09×`** 稳态 / SM75 `96.74 s` `0-OOM`，6 GB 压测 **`4.83–5.55 GiB` PASS 4/4 SM**〔`T4 4.83` / `A10G 4.92` / `L40S 5.33` / `RTX PRO 6000 5.55`〕） / **`QuantFuncRelayVSRPipeline`**（`x4` 全 4 代卡实测稳态 **`1.32×–1.57×`** / 冷启 **`1.75×–8.12×`**，`45.18–47.03 dB`） / **`QuantFuncFlashVSRPipeline`**（SM120 **`7.98×`** / SM89 **`4.66×`** / SM86 & SM75 `0-OOM`）、**`FLUX.2 Klein 9B`**（全 4 代卡实测 **`2.04×`** T4 / **`1.99×`** A10G / **`3.32×`** L40S / **`23.46×`** SM120）与 4-bit DiT 分块实测提速（**`1.41×–2.12×`** 对比 `INT8 ConvRot`）、**Face Refine v2** + `refine_step_pct`、静态 `engine_manifest.json`（`--mirror auto|global|cn`、SHA-256 与 AWS 代码签名 / Windows `WinVerifyTrust` `MYNDEER LLC`）、`--print-gpu-id`、[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) 以及 **Plan A 加权席位授权**（`quantfunc license status|activate|refresh` 面向 **`QuantFunc Pro 4-bit`** 与 **多卡并行**：`1 席 = 最多 2 张 GPU`，自动 **7 天免 Key GPU 试用**，**免费 `$0`** / **Personal `$12/月` (`$120/年`) 1 席 `<= 2` 张消费卡含 T4** / **Studio `$69/月` (`$690/年`) 6 席 `<= 4` 卡含 4-SM 专业卡与 30 天锁槽离线** / **Team `$219/月` (`$2,190/年`) 20 席 `<= 8` 卡** / **Enterprise 企业定制**，支持 `QF_LICENSE_MODE=cloud_lease`、联网鉴权路径 `machine_name` 透明披露与 `quantfunc serve` 商用服务条款；单卡官方权重、既有免费 4-bit 与 `$0` 非商 4-bit 全程永久免费、纯离线零校验、无需 API Key）。
+- **Fast CLIP（全 4 代卡实测 `1.87×–29.41×`）、多卡并行（`2× L40S` `1.85×`）、LTX-2.5 三路高速 VAE（SM86 `1.26×–1.43×`）、全 5 大超分/4K 放大、`LatentResizer3D`、Face Refine v2、静态更新与 Plan A 授权（`0.1.9`）：** 升级至 **94 符号 C-API（ABI `17`）**（`#1..#94`，缺失 `#86..#94` 的旧版 `< 0.0.28` 引擎安全抛 `UnsupportedError`）；新增 **`FastClipEncoder` / `load_fast_clip`**（7 套原生文本编码器架构覆盖 `Qwen3-4B/8B`、`Qwen3-VL-4B/8B/32B`、`Qwen2.5-VL-7B`、`Mistral-Small-3.1-24B`、`Llama-3-8B`、`Gemma-3-12B`、`Gemma-4-12B/31B`、`UMT5-XXL`，`Qwen3.5-9B` 暂未纳入 Phase 1；全四代卡实测 **`1.87×–29.41×`**，T4 上 `Gemma3-12B` `881.2 ms` [`0-OOM`] 跑通而原生 OOM + `quantfunc clip-convert`）、`ParallelConfig` 多卡并行（消费卡无 NVLink 最高提速 **`1.6–1.8×`**；`2× L40S` 实测 MiniMax-H3 FL2VA **`1.85×`**、PS-SR **`1.27×`** `47.00 dB`、Face Refine v2 **`1.15×`** `99.0 dB`）、**LTX-2.5 完整 3-VAE 原生高速 VAE**（SM86 A10 实测 **`1.26×–1.43×`** 且 `<= 5,632 MiB`，SM75/SM89/SM120 合并待测）、4-SM 原生 **`LatentResizer3D`**（`Ref2VA 2.0×`；Python SDK 默认值；ComfyUI 已保存示例工作流为保持向后兼容仍保留 `1.5×`）、**NVIDIA `QuantFuncOpenH3RegeneratePipeline`**（已通过 SM120/SM89/SM86 实测：SM120 原生 4K **`1.74×`**、SM89 **`1.57×` 稳态〔`1.44×` 冷启〕**〔`115.97 s → 73.93 s`，`PSNR 25.78 dB`、`SSIM 0.8962`、`LPIPS 0.054`（48 GB 2-tile VAE 解码），6 GB 压测 `4.78 GiB` 增量 / `5.75 GiB` 总峰值 `0-OOM`〕、SM86 `226.39 s` `0-OOM`；SM75 `UNVERIFIED:`〔原生 OOM；超过 40 分钟测试上限〕）、**`QuantFuncPSSRPipeline`**（SM120 **`1.90×`** `40.70 dB` / SM89 **`2.02×`** / SM86 & SM75 `0-OOM`；`2× L40S` **`1.27×`** `47.00 dB`）、**`QuantFuncSeedVR2Pipeline`**（SM120 **`2.63×`** / SM89 **`2.72×`** / SM86 **`1.09×`** 稳态 / SM75 `96.74 s` `0-OOM`，6 GB 压测 **`4.83–5.55 GiB` PASS 4/4 SM**〔`T4 4.83` / `A10G 4.92` / `L40S 5.33` / `RTX PRO 6000 5.55`〕） / **`QuantFuncRelayVSRPipeline`**（`x4` 全 4 代卡实测稳态 **`1.32×–1.57×`** / 冷启 **`1.75×–8.12×`**，`45.18–47.03 dB`） / **`QuantFuncFlashVSRPipeline`**（SM120 **`7.98×`** / SM89 **`4.66×`** / SM86 & SM75 `0-OOM`）、**`FLUX.2 Klein 9B`**（全 4 代卡实测 **`2.04×`** T4 / **`1.99×`** A10G / **`3.32×`** L40S / **`23.46×`** SM120）与 4-bit DiT 分块实测提速（**`1.41×–2.12×`** 对比 `INT8 ConvRot`）、**Face Refine v2** + `refine_step_pct`、静态 `engine_manifest.json`（`--mirror auto|global|cn`，现已上线固定公钥签名 R2 清单 + 双下限防降级 + 全文件 SHA-256；下个版本即将上线 Google Cloud 与 SSL.com 硬件托管联合认证的 Windows `MYNDEER LLC` Authenticode + RFC 3161 时间戳，待清单开启后经原生 Win32 `WinVerifyTrust` 自动强制校验）、`--print-gpu-id`、[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) 以及 **Plan A 加权席位授权**（`quantfunc license status|activate|refresh` 面向 **`QuantFunc Pro 4-bit`** 与 **多卡并行**：`1 席 = 最多 2 张 GPU`，自动 **7 天免 Key GPU 试用**，**免费 `$0`** / **Personal `$12/月` (`$120/年`) 1 席 `<= 2` 张消费卡含 T4** / **Studio `$69/月` (`$690/年`) 6 席 `<= 4` 卡含 4-SM 专业卡与 30 天锁槽离线** / **Team `$219/月` (`$2,190/年`) 20 席 `<= 8` 卡** / **Enterprise 企业定制**，支持 `QF_LICENSE_MODE=cloud_lease`、联网鉴权路径 `machine_name` 透明披露与 `quantfunc serve` 商用服务条款；单卡官方权重、既有免费 4-bit 与 `$0` 非商 4-bit 全程永久免费、纯离线零校验、无需 API Key）。
 
 ### SDK 0.1.8 · Engine 0.0.27
 

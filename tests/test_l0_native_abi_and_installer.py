@@ -18,6 +18,7 @@ import textwrap
 import threading
 import time
 import types
+import urllib.error
 import weakref
 from pathlib import Path
 from typing import Any
@@ -160,6 +161,17 @@ class _FakeHttpResponse:
 
     def __exit__(self, *args: Any) -> None:
         self.close()
+
+
+def _open_mock_routes(routes: dict[str, bytes]) -> Any:
+    """Mock single-arg _engine_http_open returning 404 for unknown URLs (e.g. latest_manifest.json on legacy mirrors)."""
+
+    def _open(url: str) -> _FakeHttpResponse:
+        if url not in routes:
+            raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+        return _FakeHttpResponse(url, routes[url])
+
+    return _open
 
 
 def _make_mock_release(
@@ -429,7 +441,7 @@ def test_installer_atomic_happy_path_posix_and_win(
     monkeypatch.setattr(installer, "_gpu_sm", lambda idx=0: 89)
     monkeypatch.setattr(installer.platform, "machine", lambda: "x86_64")
     monkeypatch.delenv("QF_NATIVE_SO_PATH", raising=False)
-    monkeypatch.setattr(installer, "_engine_http_open", lambda url: _FakeHttpResponse(url, routes[url]))
+    monkeypatch.setattr(installer, "_engine_http_open", _open_mock_routes(routes))
 
     # Track os.open calls to verify O_CREAT|O_EXCL, mode 0o600, and random part suffix
     open_calls: list[tuple[str, int, int]] = []
@@ -522,7 +534,7 @@ def test_installer_security_refusals(
     routes, _, _ = _make_mock_release(base_url=base_url)
     tampered = dict(routes)
     tampered[f"{base_url}/0.0.18/linux/libquantfunc.so"] = b"corrupted"
-    monkeypatch.setattr(installer, "_engine_http_open", lambda url: _FakeHttpResponse(url, tampered[url]))
+    monkeypatch.setattr(installer, "_engine_http_open", _open_mock_routes(tampered))
     d_tamper = tmp_path / "tamper"
     with pytest.raises(RuntimeError, match="SHA-256"):
         installer.install_engine(engine_dir=d_tamper, base_url=base_url)
@@ -530,7 +542,7 @@ def test_installer_security_refusals(
 
     # Host ELF importing libcudart.so.12 refused
     routes_cuda_host, _, _ = _make_mock_release(host_needed=["libc.so.6", "libcudart.so.12"], base_url=base_url)
-    monkeypatch.setattr(installer, "_engine_http_open", lambda url: _FakeHttpResponse(url, routes_cuda_host[url]))
+    monkeypatch.setattr(installer, "_engine_http_open", _open_mock_routes(routes_cuda_host))
     with pytest.raises(RuntimeError, match="zero CUDA"):
         installer.install_engine(engine_dir=tmp_path / "cuda_host", base_url=base_url)
 
@@ -540,7 +552,7 @@ def test_installer_security_refusals(
         kernel_pair_id="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         base_url=base_url,
     )
-    monkeypatch.setattr(installer, "_engine_http_open", lambda url: _FakeHttpResponse(url, routes_pair_bad[url]))
+    monkeypatch.setattr(installer, "_engine_http_open", _open_mock_routes(routes_pair_bad))
     with pytest.raises(RuntimeError, match="not from one build"):
         installer.install_engine(engine_dir=tmp_path / "pair_bad", base_url=base_url)
 
@@ -951,28 +963,28 @@ def test_claim_strips_superseded_sms_and_removes_old_dirs(
     eng_dir = tmp_path / "claim_test"
     # Install v0.0.17 claiming [86, 89] under gpu_set "legacy"
     r17, _, _ = _make_mock_release(version="0.0.17", gpu_set="legacy", sms=[86, 89], base_url=base_url)
-    monkeypatch.setattr(installer, "_engine_http_open", lambda url: _FakeHttpResponse(url, r17[url]))
+    monkeypatch.setattr(installer, "_engine_http_open", _open_mock_routes(r17))
     installer.install_engine(engine_dir=eng_dir, base_url=base_url)
     bin_dir = eng_dir / "linux"
     assert (bin_dir / ".engine-legacy-cu13.json").is_file()
 
     # Now install v0.0.18 claiming [89] under gpu_set "ada" -> legacy marker should be stripped to [86]
     r18, _, _ = _make_mock_release(version="0.0.18", gpu_set="ada", sms=[89], base_url=base_url)
-    monkeypatch.setattr(installer, "_engine_http_open", lambda url: _FakeHttpResponse(url, r18[url]))
+    monkeypatch.setattr(installer, "_engine_http_open", _open_mock_routes(r18))
     installer.install_engine(engine_dir=eng_dir, base_url=base_url)
     legacy_m = json.loads((bin_dir / ".engine-legacy-cu13.json").read_text(encoding="utf-8"))
     assert legacy_m["sms"] == [86]
 
     # Now install v0.0.19 claiming [86, 89] under "ada" -> legacy marker + dir completely removed, old 0.0.18 kept as previous until next upgrade
     r19, _, _ = _make_mock_release(version="0.0.19", gpu_set="ada", sms=[86, 89], base_url=base_url)
-    monkeypatch.setattr(installer, "_engine_http_open", lambda url: _FakeHttpResponse(url, r19[url]))
+    monkeypatch.setattr(installer, "_engine_http_open", _open_mock_routes(r19))
     installer.install_engine(engine_dir=eng_dir, base_url=base_url)
     assert not (bin_dir / ".engine-legacy-cu13.json").exists()
     assert not (bin_dir / "0.0.17-legacy-cu13").exists()
 
     # Install v0.0.20 under "ada" -> 0.0.18-ada-cu13 must now be removed (keep only 0.0.20 and previous 0.0.19)
     r20, _, _ = _make_mock_release(version="0.0.20", gpu_set="ada", sms=[86, 89], base_url=base_url)
-    monkeypatch.setattr(installer, "_engine_http_open", lambda url: _FakeHttpResponse(url, r20[url]))
+    monkeypatch.setattr(installer, "_engine_http_open", _open_mock_routes(r20))
     installer.install_engine(engine_dir=eng_dir, base_url=base_url)
     assert (bin_dir / "0.0.20-ada-cu13").is_dir()
     assert (bin_dir / "0.0.19-ada-cu13").is_dir()
@@ -997,7 +1009,7 @@ def test_same_version_sha256_drift_redownload_and_atomic_rollback(
         pair_id="11111111111111111111111111111111",
         base_url=base_url,
     )
-    monkeypatch.setattr(installer, "_engine_http_open", lambda url: _FakeHttpResponse(url, r1[url]))
+    monkeypatch.setattr(installer, "_engine_http_open", _open_mock_routes(r1))
     installer.install_engine(engine_dir=eng_dir, base_url=base_url)
     host_path = Path(installer.resolve_so_path(engine_dir=eng_dir))
     assert host_path.read_bytes() == host1
@@ -1008,7 +1020,7 @@ def test_same_version_sha256_drift_redownload_and_atomic_rollback(
         pair_id="22222222222222222222222222222222",
         base_url=base_url,
     )
-    monkeypatch.setattr(installer, "_engine_http_open", lambda url: _FakeHttpResponse(url, r2[url]))
+    monkeypatch.setattr(installer, "_engine_http_open", _open_mock_routes(r2))
     real_replace = os.replace
     replace_calls = {"n": 0}
 
@@ -1090,7 +1102,7 @@ def test_windows_locked_dll_same_version_update_renames_aside(
     # Guard 1: Windows fresh install (no existing dst) PermissionError propagates without rename-aside
     fresh_dir = tmp_path / "win_fresh_perm"
     r_fresh = _win_routes(b"MZ-FRESH-H", b"MZ-FRESH-K")
-    monkeypatch.setattr(installer, "_engine_http_open", lambda url: _FakeHttpResponse(url, r_fresh[url]))
+    monkeypatch.setattr(installer, "_engine_http_open", _open_mock_routes(r_fresh))
 
     def fresh_perm(src: Any, dst: Any) -> None:
         if os.path.basename(str(dst)) == "libquantfunc_kernels.dll":
@@ -1106,7 +1118,7 @@ def test_windows_locked_dll_same_version_update_renames_aside(
     addon_map = {"helper.stale-1.dll": b"ADDON-KEEP"}
     h1, k1 = b"MZ-WIN-HOST-1", b"MZ-WIN-KERN-1"
     r1 = _win_routes(h1, k1, addons=addon_map)
-    monkeypatch.setattr(installer, "_engine_http_open", lambda url: _FakeHttpResponse(url, r1[url]))
+    monkeypatch.setattr(installer, "_engine_http_open", _open_mock_routes(r1))
     installer.install_engine(engine_dir=eng_dir, base_url=base_url)
     host_path = Path(installer.resolve_so_path(engine_dir=eng_dir))
     pair_dir = host_path.parent
@@ -1117,7 +1129,7 @@ def test_windows_locked_dll_same_version_update_renames_aside(
     # Simulate Windows loaded-DLL PermissionError on os.replace AND locked stale in finally
     h2, k2 = b"MZ-WIN-HOST-2", b"MZ-WIN-KERN-2"
     r2 = _win_routes(h2, k2, addons=addon_map)
-    monkeypatch.setattr(installer, "_engine_http_open", lambda url: _FakeHttpResponse(url, r2[url]))
+    monkeypatch.setattr(installer, "_engine_http_open", _open_mock_routes(r2))
     perm_hits = {"n": 0}
     locked_stales: set[str] = set()
 
@@ -1167,7 +1179,7 @@ def test_windows_locked_dll_same_version_update_renames_aside(
     pre_stale.write_bytes(b"OLD")
     h2b, k2b = b"MZ-WIN-HOST-2B", b"MZ-WIN-KERN-2B"
     r2b = _win_routes(h2b, k2b, addons=addon_map)
-    monkeypatch.setattr(installer, "_engine_http_open", lambda url: _FakeHttpResponse(url, r2b[url]))
+    monkeypatch.setattr(installer, "_engine_http_open", _open_mock_routes(r2b))
     installer.install_engine(engine_dir=eng_dir, base_url=base_url)
     assert not pre_stale.exists()
     assert host_path.read_bytes() == h2b
@@ -1176,7 +1188,7 @@ def test_windows_locked_dll_same_version_update_renames_aside(
     # Negative 1: kernel renames aside, then host fails -> rollback restores h2b/k2b intact
     h3, k3 = b"MZ-WIN-HOST-3", b"MZ-WIN-KERN-3"
     r3 = _win_routes(h3, k3)
-    monkeypatch.setattr(installer, "_engine_http_open", lambda url: _FakeHttpResponse(url, r3[url]))
+    monkeypatch.setattr(installer, "_engine_http_open", _open_mock_routes(r3))
 
     def fail_host_after_stale(src: Any, dst: Any) -> None:
         if os.path.basename(str(dst)) == "libquantfunc_kernels.dll" and os.path.exists(dst):
@@ -1253,7 +1265,7 @@ def test_linux_permission_error_does_not_rename_aside(
     monkeypatch.delenv("QF_NATIVE_SO_PATH", raising=False)
 
     routes1, _, _ = _make_mock_release(base_url=base_url)
-    monkeypatch.setattr(installer, "_engine_http_open", lambda url: _FakeHttpResponse(url, routes1[url]))
+    monkeypatch.setattr(installer, "_engine_http_open", _open_mock_routes(routes1))
     eng_dir = tmp_path / "lin_perm_eng"
     installer.install_engine(engine_dir=eng_dir, base_url=base_url)
     pair_dir = Path(installer.resolve_so_path(engine_dir=eng_dir)).parent
@@ -1293,7 +1305,7 @@ def test_install_addons_and_reserved_name_rejection(
     )
     # Restore genuine host bytes in routes so host passes ELF check
     routes[f"{base_url}/0.0.18/linux/libquantfunc.so"] = host_bytes
-    monkeypatch.setattr(installer, "_engine_http_open", lambda url: _FakeHttpResponse(url, routes[url]))
+    monkeypatch.setattr(installer, "_engine_http_open", _open_mock_routes(routes))
 
     eng_dir = tmp_path / "addons_dir"
     installer.install_engine(engine_dir=eng_dir, base_url=base_url)
@@ -1325,6 +1337,8 @@ def test_zero_auto_pull_no_self_heal_and_disk_corruption(
 
     def _spy_open(url: str, **_kw: Any) -> Any:
         http_calls.append(url)
+        if url not in routes:
+            raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
         return _FakeHttpResponse(url, routes[url])
 
     monkeypatch.setattr(installer, "_engine_http_open", _spy_open)
@@ -1375,7 +1389,7 @@ def test_check_engine_update_readonly_and_drift(
 
     eng_dir = tmp_path / "update_check"
     r18, _, _ = _make_mock_release(version="0.0.18", base_url=base_url)
-    monkeypatch.setattr(installer, "_engine_http_open", lambda url, **_kw: _FakeHttpResponse(url, r18[url]))
+    monkeypatch.setattr(installer, "_engine_http_open", _open_mock_routes(r18))
 
     # Before install: read-only check reports update available and creates no files
     info0 = installer.check_engine_update(engine_dir=eng_dir, base_url=base_url)
@@ -1393,7 +1407,7 @@ def test_check_engine_update_readonly_and_drift(
 
     # Newer remote release -> update_available True
     r19, _, _ = _make_mock_release(version="0.0.19", base_url=base_url)
-    monkeypatch.setattr(installer, "_engine_http_open", lambda url, **_kw: _FakeHttpResponse(url, r19[url]))
+    monkeypatch.setattr(installer, "_engine_http_open", _open_mock_routes(r19))
     info2 = installer.check_engine_update(engine_dir=eng_dir, base_url=base_url)
     assert info2.installed_version == "0.0.18"
     assert info2.latest_version == "0.0.19"
@@ -1451,7 +1465,7 @@ def test_start_engine_install_deprecated_noop_and_preflight_zero_side_effect(
     # Deprecated start_engine_install emits DeprecationWarning, starts no network call, keeps existing pair
     eng_dir = tmp_path / "offline_test"
     r18, _, _ = _make_mock_release(version="0.0.18", base_url=base_url)
-    monkeypatch.setattr(installer, "_engine_http_open", lambda url, **_kw: _FakeHttpResponse(url, r18[url]))
+    monkeypatch.setattr(installer, "_engine_http_open", _open_mock_routes(r18))
     installer.install_engine(engine_dir=eng_dir, base_url=base_url)
 
     monkeypatch.setattr(installer, "_engine_http_open", _boom_net)
@@ -1503,7 +1517,7 @@ def test_load_lib_zero_auto_pull_and_explicit_auto_install_compat(
     eng_dir = tmp_path / "load_zero_pull"
     monkeypatch.setenv("QF_ENGINE_DIR", str(eng_dir))
     routes, _, _ = _make_mock_release(base_url=base_url)
-    monkeypatch.setattr(installer, "_engine_http_open", lambda url, **_kw: _FakeHttpResponse(url, routes[url]))
+    monkeypatch.setattr(installer, "_engine_http_open", _open_mock_routes(routes))
     installer.install_engine(engine_dir=eng_dir, base_url=base_url)
 
     monkeypatch.setattr(installer, "_engine_http_open", lambda url, **_kw: (_ for _ in ()).throw(AssertionError(url)))
@@ -1532,7 +1546,7 @@ def test_load_lib_zero_auto_pull_and_explicit_auto_install_compat(
 
     def _spy_install(**kw: Any) -> str:
         install_called.append(kw)
-        monkeypatch.setattr(installer, "_engine_http_open", lambda url, **_k: _FakeHttpResponse(url, routes[url]))
+        monkeypatch.setattr(installer, "_engine_http_open", _open_mock_routes(routes))
         return installer.install_engine(engine_dir=compat_dir, base_url=base_url) or ""
 
     monkeypatch.setattr(loader, "install_engine", _spy_install)
@@ -2283,12 +2297,12 @@ assert eng.xfm is None and destroyed == [777]
 
     eng_dir = tmp_path / "upgrade_019"
     r18, _, _ = _make_mock_release(version="0.0.18", version_entry_extra={"sdk": "0.0.08", "sdk-12": "0.0.08"}, base_url=base_url)
-    monkeypatch.setattr(installer, "_engine_http_open", lambda url: _FakeHttpResponse(url, r18[url]))
+    monkeypatch.setattr(installer, "_engine_http_open", _open_mock_routes(r18))
     res18 = installer.install_engine(engine_dir=eng_dir, base_url=base_url)
     assert res18 is not None and res18["version"] == "0.0.18"
 
     r19, host19, _ = _make_mock_release(version="0.0.19", version_entry_extra={"sdk": "0.0.08", "sdk-12": "0.0.08"}, base_url=base_url)
-    monkeypatch.setattr(installer, "_engine_http_open", lambda url: _FakeHttpResponse(url, r19[url]))
+    monkeypatch.setattr(installer, "_engine_http_open", _open_mock_routes(r19))
     res19 = installer.install_engine(engine_dir=eng_dir, base_url=base_url)
     assert res19 is not None and res19["version"] == "0.0.19"
     assert Path(installer.resolve_so_path(engine_dir=eng_dir)).read_bytes() == host19
@@ -4046,7 +4060,7 @@ def test_engine_0025_manifest_and_cublaslt_sidecar_resolution(
             monkeypatch.setattr(installer, "_torch_cuda_major", lambda c=cu_major: c)
             monkeypatch.setattr(installer, "_driver_cuda_major", lambda c=cu_major: c)
             monkeypatch.setattr(installer.platform, "machine", lambda a=arch: a)
-            monkeypatch.setattr(installer, "_engine_http_open", lambda url, r=routes: _FakeHttpResponse(url, r[url]))
+            monkeypatch.setattr(installer, "_engine_http_open", _open_mock_routes(routes))
 
             for gset, sms in sm_sets.items():
                 monkeypatch.setattr(installer, "_gpu_sm", lambda idx=0, s=sms[0]: s)
