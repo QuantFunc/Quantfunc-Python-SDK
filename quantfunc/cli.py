@@ -60,7 +60,9 @@ from quantfunc.native.handle import (
 from quantfunc.native.installer import (
     _ENGINE_VERSION_RE,
     _normalize_cuda_major,
+    _normalize_mirror,
     _normalize_sm,
+    _resolve_dry_run_sources,
     _resolve_engine_sources,
     _validate_device_idx,
     check_engine_update,
@@ -222,9 +224,44 @@ def _serialize_update_info(info: Any) -> dict[str, Any]:
             "error",
             "engine_dir",
             "pair_name",
+            "detail",
+            "release_notes_url",
+            "required_sdk_version",
+            "manifest_source",
         )
         if hasattr(info, key)
     }
+
+
+def _format_engine_check_text(payload: Mapping[str, Any]) -> str:
+    """Render read-only engine version check text without misreporting sdk_update_required as up to date."""
+    installed = payload.get("installed_version") or "none"
+    latest = payload.get("latest_version") or "unknown"
+    avail = bool(payload.get("update_available", False))
+    status_code = str(payload.get("status") or "").strip().lower()
+    req_sdk = payload.get("required_sdk_version")
+    notes_url = payload.get("release_notes_url")
+    detail = str(payload.get("detail") or "").strip()
+
+    lines: list[str] = []
+    if status_code == "sdk_update_required":
+        req_str = f" (requires quantfunc SDK >= {req_sdk})" if req_sdk else ""
+        lines.append(
+            f"Engine version check: SDK update required{req_str} (installed={installed}, latest={latest})"
+        )
+        lines.append("  Upgrade SDK first: quantfunc update --upgrade-pkg")
+    elif avail or status_code == "update_available":
+        lines.append(f"Engine version check: update available (installed={installed}, latest={latest})")
+        lines.append("  Apply engine update: quantfunc update --engine-only")
+    elif status_code == "local":
+        lines.append(f"Engine version check: local override ({detail or 'local library'})")
+    elif status_code == "unavailable":
+        lines.append(f"Engine version check: unavailable ({detail or 'check unavailable'})")
+    else:
+        lines.append(f"Engine version check: up to date (installed={installed}, latest={latest})")
+    if notes_url:
+        lines.append(f"  Release notes: {notes_url}")
+    return "\n".join(lines)
 
 
 def _probe_optional_packages() -> dict[str, str | None]:
@@ -279,14 +316,16 @@ def _preflight_update_args(args: argparse.Namespace) -> dict[str, Any]:
             raise ValueError(f"Invalid --version {version!r}: expected X.Y.Z")
         version = version.strip()
     source = str(getattr(args, "source", "auto") or "auto").strip().lower()
-    mirror = str(getattr(args, "mirror", "auto") or "auto").strip().lower()
+    raw_mirror = getattr(args, "mirror", None)
+    mirror = _normalize_mirror(raw_mirror)
     base_url = getattr(args, "base_url", None)
     allow_private_mirror = bool(getattr(args, "allow_private_mirror", False))
-    sources = _resolve_engine_sources(
+    source_resolver = _resolve_dry_run_sources if bool(getattr(args, "dry_run", False)) else _resolve_engine_sources
+    sources = source_resolver(
         source=source,
         base_url=base_url,
         allow_private_mirror=allow_private_mirror,
-        mirror=mirror,
+        mirror=raw_mirror,
     )
     pkg_spec_raw = getattr(args, "pkg_spec", None)
     upgrade_pkg = bool(getattr(args, "upgrade_pkg", False))
@@ -632,7 +671,7 @@ def _cmd_install_engine(args: argparse.Namespace) -> int:
             install_kw["version"] = pre["version"]
         if pre["source"] != "auto":
             install_kw["source"] = pre["source"]
-        if pre["mirror"] != "auto":
+        if pre["mirror"] is not None:
             install_kw["mirror"] = pre["mirror"]
         if pre["cuda_major"] is not None:
             install_kw["cuda_major"] = pre["cuda_major"]
@@ -696,7 +735,7 @@ def _cmd_update_engine(args: argparse.Namespace) -> int:
                 check_kw["version"] = pre["version"]
             if pre["source"] != "auto":
                 check_kw["source"] = pre["source"]
-            if pre["mirror"] != "auto":
+            if pre["mirror"] is not None:
                 check_kw["mirror"] = pre["mirror"]
             if pre["cuda_major"] is not None:
                 check_kw["cuda_major"] = pre["cuda_major"]
@@ -712,11 +751,7 @@ def _cmd_update_engine(args: argparse.Namespace) -> int:
         if args.json:
             print(json.dumps(payload, indent=2, sort_keys=True))
         else:
-            installed = payload.get("installed_version", "none")
-            latest = payload.get("latest_version", "unknown")
-            avail = payload.get("update_available", False)
-            status = "update available" if avail else "up to date"
-            print(f"Engine version check: {status} (installed={installed}, latest={latest})")
+            print(_format_engine_check_text(payload))
         return 0
 
     try:
@@ -730,7 +765,7 @@ def _cmd_update_engine(args: argparse.Namespace) -> int:
             install_kw["version"] = pre["version"]
         if pre["source"] != "auto":
             install_kw["source"] = pre["source"]
-        if pre["mirror"] != "auto":
+        if pre["mirror"] is not None:
             install_kw["mirror"] = pre["mirror"]
         if pre["cuda_major"] is not None:
             install_kw["cuda_major"] = pre["cuda_major"]
@@ -980,11 +1015,7 @@ def _cmd_update(args: argparse.Namespace) -> int:
                 )
             )
         else:
-            installed = engine_payload.get("installed_version", "none")
-            latest = engine_payload.get("latest_version", "unknown")
-            avail = engine_payload.get("update_available", False)
-            status = "update available" if avail else "up to date"
-            print(f"Engine version check: {status} (installed={installed}, latest={latest})")
+            print(_format_engine_check_text(engine_payload))
         return 0
 
     try:
@@ -3216,15 +3247,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_upd.add_argument("--version", default=None, help="Pin an explicit engine release version (X.Y.Z).")
     p_upd.add_argument(
         "--source",
-        choices=("auto", "github", "modelscope"),
         default="auto",
-        help="Engine release source preference (default: auto).",
+        help="Engine release source preference: auto, r2, or cn (default: auto; github/modelscope retired).",
     )
     p_upd.add_argument(
         "--mirror",
         choices=("auto", "global", "cn"),
-        default="auto",
-        help="Mirror routing preference (global=GitHub first, cn=ModelScope first).",
+        default=None,
+        help="Mirror routing preference: auto, global, or cn (defaults to QF_ENGINE_MIRROR, then global).",
     )
     p_upd.add_argument("--cuda", default=None, help="Override CUDA major version (e.g. 12 or 13).")
     p_upd.add_argument("--sm", default=None, help="Override target GPU SM architecture (e.g. 89 or sm89).")
@@ -3252,15 +3282,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_install.add_argument("--version", default=None, help="Pin an explicit engine release version (X.Y.Z).")
     p_install.add_argument(
         "--source",
-        choices=("auto", "github", "modelscope"),
         default="auto",
-        help="Engine release source preference (default: auto).",
+        help="Engine release source preference: auto, r2, or cn (default: auto; github/modelscope retired).",
     )
     p_install.add_argument(
         "--mirror",
         choices=("auto", "global", "cn"),
-        default="auto",
-        help="Mirror routing preference (global=GitHub first, cn=ModelScope first).",
+        default=None,
+        help="Mirror routing preference: auto, global, or cn (defaults to QF_ENGINE_MIRROR, then global).",
     )
     p_install.add_argument("--cuda", default=None, help="Override CUDA major version (e.g. 12 or 13).")
     p_install.add_argument("--sm", default=None, help="Override target GPU SM architecture (e.g. 89).")
@@ -3297,15 +3326,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_update.add_argument("--version", default=None, help="Pin an explicit engine release version (X.Y.Z).")
     p_update.add_argument(
         "--source",
-        choices=("auto", "github", "modelscope"),
         default="auto",
-        help="Engine release source preference (default: auto).",
+        help="Engine release source preference: auto, r2, or cn (default: auto; github/modelscope retired).",
     )
     p_update.add_argument(
         "--mirror",
         choices=("auto", "global", "cn"),
-        default="auto",
-        help="Mirror routing preference (global=GitHub first, cn=ModelScope first).",
+        default=None,
+        help="Mirror routing preference: auto, global, or cn (defaults to QF_ENGINE_MIRROR, then global).",
     )
     p_update.add_argument("--cuda", default=None, help="Override CUDA major version (e.g. 12 or 13).")
     p_update.add_argument("--sm", default=None, help="Override target GPU SM architecture (e.g. 89).")

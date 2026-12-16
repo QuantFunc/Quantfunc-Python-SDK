@@ -1256,6 +1256,43 @@ def _extract_help_str(
     return _fold_const_str(node, check_fstrings=check_fstrings, fold_binop_add=fold_binop_add)
 
 
+_REQUIRED_NETWORK_DOC_ENDPOINTS: tuple[str, ...] = (
+    "https://releases.quantfunc.com",
+    "https://service.quantfunc.com",
+)
+# Official NVIDIA wheel package/member names are strictly required inside the 3 runtime-dependency docs only.
+_RUNTIME_DEPS_PACKAGING_DOCS: frozenset[str] = frozenset(
+    {
+        "docs/RUNTIME_DEPS_INSTALL.md",
+        "skills/quantfunc_install/SKILL.md",
+        "skills/quantfunc_update/SKILL.md",
+    }
+)
+_RUNTIME_DEPS_ALLOWED_T2_IDENT_HASHES: frozenset[str] = frozenset(
+    {
+        "3d95cd82d448c58fff35c3a3cbf124ce4e385adb3de5222cf3e776fd29e21bf9",
+    }
+)
+_RUNTIME_DEPS_ALLOWED_T2_SUBSTR_HASHES: frozenset[str] = frozenset(
+    {
+        "eaa39896ef3ba6feaf79d4e1fc02475ba4cb7cab92d9f51965cb30cbd2dbe750",
+        "6c98d71b59f181dca6e99e7a56b80d95d73aa0b1be9687da225b2cd478d983d9",
+    }
+)
+
+
+def _t2_tables_for_doc(rel: str) -> tuple[frozenset[str], dict[int, frozenset[str]]]:
+    if rel not in _RUNTIME_DEPS_PACKAGING_DOCS:
+        return _T2_IDENTS, _T2_SUBSTR_BY_LEN
+    eff_idents = _T2_IDENTS - _RUNTIME_DEPS_ALLOWED_T2_IDENT_HASHES
+    eff_substr: dict[int, frozenset[str]] = {}
+    for sub_len, hset in _T2_SUBSTR_BY_LEN.items():
+        filtered = hset - _RUNTIME_DEPS_ALLOWED_T2_SUBSTR_HASHES
+        if filtered:
+            eff_substr[sub_len] = filtered
+    return eff_idents, eff_substr
+
+
 def _check_public_opsec_ip_hygiene_with_policy(
     repo_root: Path,
     policy: _HygieneScanPolicy,
@@ -1333,10 +1370,11 @@ def _check_public_opsec_ip_hygiene_with_policy(
     for path in public_files:
         text = path.read_text(encoding="utf-8", errors="replace")
         rel = path.relative_to(repo_root).as_posix()
+        eff_t2_idents, eff_t2_substr = _t2_tables_for_doc(rel)
         t2_hits = _scan_five_channels(
             text,
-            ident_hashes=_T2_IDENTS,
-            substr_by_len=_T2_SUBSTR_BY_LEN,
+            ident_hashes=eff_t2_idents,
+            substr_by_len=eff_t2_substr,
             ngram_hashes=_T2_NGRAMS,
             cjk_hashes=_T2_CJK,
             allow_underscore=policy.t2_allow,
@@ -1396,11 +1434,7 @@ def _check_public_opsec_ip_hygiene_with_policy(
             errors.append("Tier2 missing docs/NETWORK.md")
         else:
             net_text = net_path.read_text(encoding="utf-8")
-            for req in (
-                "QF_AUTO_UPDATE=0",
-                "https://www.modelscope.cn/models/QuantFunc/Plugin/resolve/master",
-                "https://service.quantfunc.com",
-            ):
+            for req in ("QF_AUTO_UPDATE=0", *_REQUIRED_NETWORK_DOC_ENDPOINTS):
                 if req not in net_text:
                     errors.append(f"Tier2 docs/NETWORK.md missing required item {req!r}")
 
@@ -1576,10 +1610,11 @@ def check_docs_and_skill_hygiene(repo_root: Path) -> list[str]:
             for md_doc in sorted(doc_root.rglob("*.md")):
                 rel_md = md_doc.relative_to(repo_root).as_posix()
                 md_text = md_doc.read_text(encoding="utf-8", errors="replace")
+                eff_md_idents, eff_md_substr = _t2_tables_for_doc(rel_md)
                 md_hits = _scan_five_channels(
                     md_text,
-                    ident_hashes=_T2_IDENTS,
-                    substr_by_len=_T2_SUBSTR_BY_LEN,
+                    ident_hashes=eff_md_idents,
+                    substr_by_len=eff_md_substr,
                     ngram_hashes=_T2_NGRAMS,
                     cjk_hashes=_T2_CJK,
                     allow_underscore=_T2_ALLOW_UNDERSCORE_TOKENS,
@@ -1594,10 +1629,7 @@ def check_docs_and_skill_hygiene(repo_root: Path) -> list[str]:
     network_doc = repo_root / "docs" / "NETWORK.md"
     if network_doc.is_file():
         net_text = network_doc.read_text(encoding="utf-8")
-        for required_url in (
-            "https://www.modelscope.cn/models/QuantFunc/Plugin/resolve/master",
-            "https://service.quantfunc.com",
-        ):
+        for required_url in _REQUIRED_NETWORK_DOC_ENDPOINTS:
             if required_url not in net_text:
                 errors.append(f"docs/NETWORK.md missing required endpoint {required_url!r}")
 
@@ -2378,6 +2410,23 @@ def test_mutation_opsec_ip_hygiene_gates(tmp_path: Path) -> None:
     notices_hy.write_text(orig_notices_hy + f"\n{_dec('6173796d5f77346138')}\n", encoding="utf-8")
     assert any("Tier2" in e and "THIRD_PARTY_NOTICES.md" in e for e in check_public_opsec_ip_hygiene(copy_root))
     notices_hy.write_text(orig_notices_hy, encoding="utf-8")
+
+    # Narrow 3-file packaging-doc scope anti-regression checks:
+    # (i) Injecting the runtime package token into docs/NETWORK.md (outside the 3-file allowlist) MUST still fail Tier2.
+    net_hy = copy_root / "docs" / "NETWORK.md"
+    orig_net_hy = net_hy.read_text(encoding="utf-8")
+    net_hy.write_text(orig_net_hy + f"\n{_dec('6375626c6173')} {_dec('6c69626375626c6173')}\n", encoding="utf-8")
+    assert any("Tier2" in e and "docs/NETWORK.md" in e for e in check_public_opsec_ip_hygiene(copy_root))
+    assert any("docs/NETWORK.md" in e for e in check_docs_and_skill_hygiene(copy_root))
+    net_hy.write_text(orig_net_hy, encoding="utf-8")
+
+    # (ii) Injecting any other Tier2 forbidden token into skills/quantfunc_install/SKILL.md MUST still fail Tier2.
+    inst_skill_hy = copy_root / "skills" / "quantfunc_install" / "SKILL.md"
+    orig_inst_skill_hy = inst_skill_hy.read_text(encoding="utf-8")
+    inst_skill_hy.write_text(orig_inst_skill_hy + f"\n{_dec('6173796d5f77346138')}\n", encoding="utf-8")
+    assert any("Tier2" in e and "skills/quantfunc_install/SKILL.md" in e for e in check_public_opsec_ip_hygiene(copy_root))
+    assert any("skills/quantfunc_install/SKILL.md" in e for e in check_docs_and_skill_hygiene(copy_root))
+    inst_skill_hy.write_text(orig_inst_skill_hy, encoding="utf-8")
 
     # ── B06: Narrow multi-suffix .safetensors mask positive & smuggling negative controls ──
     pos_st_names = (

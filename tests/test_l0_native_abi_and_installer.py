@@ -450,7 +450,7 @@ def test_installer_atomic_happy_path_posix_and_win(
     part_opens = [(p, f, m) for p, f, m in open_calls if ".part-" in os.path.basename(p)]
     assert len(part_opens) >= 2
     for p, f, m in part_opens:
-        assert (f & os.O_CREAT) and (f & os.O_EXCL) and (f & os.O_WRONLY)
+        assert (f & os.O_CREAT) and (f & os.O_EXCL) and (f & (os.O_WRONLY | os.O_RDWR))
         assert m == 0o600
         # Random hex suffix after pid
         assert len(os.path.basename(p).rsplit("-", 1)[-1]) == 16

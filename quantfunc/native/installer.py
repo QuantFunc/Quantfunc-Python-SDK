@@ -8,10 +8,12 @@ automatically downloaded on import or library load.
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import contextvars
 import ctypes
 import hashlib
+import hmac
 import http.client
 import ipaddress
 import json
@@ -50,17 +52,49 @@ _ENV_ENGINE_DIR = "QF_ENGINE_DIR"
 _ENV_SO_OVERRIDE = "QF_NATIVE_SO_PATH"
 _ENV_KERNEL_PLUGIN_DIR = "QF_KERNEL_PLUGIN_DIR"
 _ENV_ENGINE_BASE_URL = "QF_ENGINE_BASE_URL"
+_ENV_ENGINE_MIRROR = "QF_ENGINE_MIRROR"
+_ENV_OFFLINE_MANIFEST = "QF_ENGINE_OFFLINE_MANIFEST"
 _ENV_ALLOW_PRIVATE_MIRROR = "QF_ALLOW_PRIVATE_MIRROR"
 _ENV_ENGINE_COMPAT_VERSION = "QF_ENGINE_COMPAT_VERSION"
 _ENV_ALLOW_UNVERIFIED_TOOLCHAIN = "QF_NATIVE_ALLOW_UNVERIFIED_TOOLCHAIN"
 _ENV_AUTO_UPDATE = "QF_AUTO_UPDATE"
 
+_ENGINE_R2_BASE = "https://releases.quantfunc.com/engine"
 _ENGINE_SOURCES: dict[str, str] = {
-    "modelscope": "https://www.modelscope.cn/models/QuantFunc/Plugin/resolve/master",
-    "github": "https://github.com/QuantFunc/ComfyUI-QuantFunc/releases/download/engine-artifacts",
+    "r2": _ENGINE_R2_BASE,
 }
-_DEFAULT_ENGINE_BASE_URL = _ENGINE_SOURCES["modelscope"]
-_ENGINE_MIRRORS: frozenset[str] = frozenset({"auto", "global", "cn"})
+_DEFAULT_ENGINE_BASE_URL = _ENGINE_SOURCES["r2"]
+_VALID_ENGINE_SOURCES: tuple[str, ...] = ("auto", "r2", "cn")
+_RETIRED_ENGINE_SOURCES: frozenset[str] = frozenset({"github", "modelscope"})
+_VALID_ENGINE_MIRRORS: tuple[str, ...] = ("auto", "global", "cn")
+_ENGINE_MIRRORS: frozenset[str] = frozenset(_VALID_ENGINE_MIRRORS)
+_MANIFEST_SIGNING_DOMAIN = b"QF-ENGINE-MANIFEST-V2\n"
+_MANIFEST_SIGNING_DOMAIN_STR = "QF-ENGINE-MANIFEST-V2"
+_ENGINE_LATEST_MANIFEST_NAME = "latest_manifest.json"
+_ENGINE_VERSIONED_MANIFEST_NAME = "signed_manifest.json"
+_MANIFEST_VERIFY_PUBKEYS: dict[str, str] = {
+    "qf-manifest-ed25519-2026-v1": "",
+}
+_MANIFEST_KEY_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$", re.ASCII)
+_MANIFEST_SIGNED_AT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$", re.ASCII)
+_MANIFEST_SIG_HEX_RE = re.compile(r"^[0-9a-f]{128}$", re.ASCII)
+_ENVELOPE_REQUIRED_KEYS: frozenset[str] = frozenset(
+    {
+        "schema",
+        "alg",
+        "domain",
+        "key_id",
+        "signed_at_utc",
+        "manifest_sha256",
+        "sig_hex",
+        "manifest_b64",
+    }
+)
+_REMOTE_MANIFEST_MAX_BYTES = 262144
+_REMOTE_MANIFEST_ENVELOPE_MAX_BYTES = 393216
+_ENGINE_DOWNLOAD_MAX_ATTEMPTS = 4
+_CONTENT_RANGE_206_RE = re.compile(r"^bytes (\d+)-(\d+)/(\d+)$", re.ASCII)
+_CONTENT_RANGE_416_RE = re.compile(r"^bytes \*/(\d+)$", re.ASCII)
 _MANIFEST_RELEASE_TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", re.ASCII)
 _MANIFEST_ASSET_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$", re.ASCII)
 _MANIFEST_REL_PATH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,255}$", re.ASCII)
@@ -138,6 +172,10 @@ class UpdateInfo:
     gpu_set: str | None = None
     cuda_major: int | None = None
     detail: str = ""
+    status: str = ""
+    release_notes_url: str | None = None
+    required_sdk_version: str | None = None
+    manifest_source: str | None = None
 
 
 def _engine_status(state: str, detail: str = "") -> None:
@@ -196,6 +234,10 @@ def _auto_update_enabled() -> bool:
 
 def _allow_private_mirror_env() -> bool:
     return os.environ.get(_ENV_ALLOW_PRIVATE_MIRROR, "").strip().lower() in ("1", "true", "yes")
+
+
+def _offline_manifest_enabled() -> bool:
+    return os.environ.get(_ENV_OFFLINE_MANIFEST, "").strip().lower() in ("1", "true", "yes")
 
 
 @contextlib.contextmanager
@@ -472,7 +514,39 @@ class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def _engine_http_open(url: str):
+def _header_get(headers: Any, name: str) -> str | None:
+    if headers is None:
+        return None
+    val = headers.get(name)
+    if val is not None:
+        return str(val)
+    low = name.lower()
+    items = headers.items() if hasattr(headers, "items") else ()
+    for k, v in items:
+        if str(k).lower() == low:
+            return str(v)
+    return None
+
+
+def _parse_content_length(raw: Any) -> int | None:
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s or not s.isascii() or not s.isdigit():
+        return None
+    return int(s)
+
+
+def _is_strong_etag(etag: Any) -> bool:
+    if not isinstance(etag, str):
+        return False
+    cleaned = etag.strip()
+    if not cleaned:
+        return False
+    return not cleaned.lower().startswith("w/")
+
+
+def _engine_http_open(url: str, headers: Mapping[str, str] | None = None):
     allow_private = _ALLOW_PRIVATE_MIRROR_CTX.get()
     validate_https_url(url, allow_private_mirror=allow_private)
     handlers: list[Any] = []
@@ -481,7 +555,8 @@ def _engine_http_open(url: str):
     handlers.append(_SafeHTTPSHandler(allow_private_mirror=allow_private))
     handlers.append(_HttpsOnlyRedirectHandler)
     opener = urllib.request.build_opener(*handlers)
-    resp = opener.open(url, timeout=_ENGINE_HTTP_TIMEOUT_S)
+    req_target: Any = urllib.request.Request(url, headers=dict(headers)) if headers else url
+    resp = opener.open(req_target, timeout=_ENGINE_HTTP_TIMEOUT_S)
     final_url = resp.geturl()
     try:
         _validate_redirect_url(final_url, allow_private_mirror=allow_private)
@@ -489,6 +564,22 @@ def _engine_http_open(url: str):
         resp.close()
         raise
     return resp
+
+
+def _engine_http_get_limited(url: str, *, max_bytes: int) -> bytes:
+    with _engine_http_open(url) as resp:
+        cl_val = _parse_content_length(_header_get(getattr(resp, "headers", None), "Content-Length"))
+        if cl_val is not None and cl_val > max_bytes:
+            raise RuntimeError(f"Remote response Content-Length {cl_val} exceeds limit {max_bytes} bytes")
+        buf = bytearray()
+        while True:
+            chunk = resp.read(min(65536, max_bytes - len(buf) + 1))
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if len(buf) > max_bytes:
+                raise RuntimeError(f"Remote response exceeded maximum allowed size of {max_bytes} bytes")
+        return bytes(buf)
 
 
 def _engine_http_get(url: str) -> bytes:
@@ -502,6 +593,16 @@ def _engine_http_get(url: str) -> bytes:
 def _atomic_open_flags() -> int:
     return (
         os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+
+
+def _atomic_rw_open_flags() -> int:
+    return (
+        os.O_RDWR
         | os.O_CREAT
         | os.O_EXCL
         | getattr(os, "O_NOFOLLOW", 0)
@@ -531,8 +632,28 @@ def _refuse_symlink_dir(path: str, label: str) -> None:
         raise RuntimeError(f"quantfunc: refusing symlinked {label} directory: {path}")
 
 
+def _assert_contained(parent_dir: str, target_path: str) -> None:
+    if os.path.islink(target_path):
+        raise RuntimeError(f"quantfunc: refusing symlinked engine target: {target_path}")
+    real_parent = os.path.realpath(parent_dir)
+    abs_target = os.path.abspath(target_path)
+    real_target_dir = os.path.realpath(os.path.dirname(abs_target))
+    real_target = os.path.join(real_target_dir, os.path.basename(abs_target))
+    try:
+        common = os.path.commonpath([real_parent, real_target])
+    except ValueError as exc:
+        raise RuntimeError(f"quantfunc: engine target escapes directory {parent_dir}: {target_path}") from exc
+    if common != real_parent or real_target == real_parent:
+        raise RuntimeError(f"quantfunc: engine target escapes directory {parent_dir}: {target_path}")
+
+
 def _make_part_path(directory: str, name: str) -> str:
-    return os.path.join(directory, f".{name}.part-{os.getpid()}-{secrets.token_hex(8)}")
+    sname = str(name)
+    if not sname or "/" in sname or "\\" in sname or ".." in sname or "\x00" in sname:
+        raise RuntimeError(f"quantfunc: refusing unsafe engine part name: {name!r}")
+    part_path = os.path.join(directory, f".{sname}.part-{os.getpid()}-{secrets.token_hex(8)}")
+    _assert_contained(directory, part_path)
+    return part_path
 
 
 def _engine_write_file(path: str, data: bytes, *, posix_mode: int = 0o644) -> None:
@@ -556,24 +677,194 @@ def _engine_write_file(path: str, data: bytes, *, posix_mode: int = 0o644) -> No
         raise
 
 
-def _engine_fetch_to(url: str, dest: str, label: str) -> str:
-    """Stream an HTTPS artifact into a newly created exclusive temp file and return its SHA-256."""
-    h = hashlib.sha256()
-    done = 0
-    fd = os.open(dest, _atomic_open_flags(), 0o600)
+def _engine_fetch_to(
+    url: str,
+    dest: str,
+    label: str,
+    *,
+    expected_size: int | None = None,
+    _sleep: Any = time.sleep,
+) -> str:
+    """Stream an HTTPS artifact into a newly created exclusive temp file with HTTP Range resume (206 Partial Content) & backoff."""
+    if expected_size is not None and (
+        isinstance(expected_size, bool) or not isinstance(expected_size, int) or expected_size < 0
+    ):
+        raise ValueError(f"Invalid expected_size: {expected_size!r}")
+    backoff_schedule = (1.0, 2.0, 4.0)
+    retryable_http_codes = frozenset({408, 429, 500, 502, 503, 504})
+    fd = os.open(dest, _atomic_rw_open_flags(), 0o600)
     try:
-        with _engine_http_open(url) as resp, os.fdopen(fd, "wb") as fh:
+        with os.fdopen(fd, "w+b") as fh:
             fd = -1
-            total = int(resp.headers.get("Content-Length") or 0)
-            for chunk in iter(lambda: resp.read(1 << 20), b""):
-                fh.write(chunk)
-                h.update(chunk)
-                done += len(chunk)
-                _engine_status("downloading", f"{label}: {done >> 20} of {total >> 20 if total else '?'} MB")
+            completed = False
+            offset = 0
+            pinned_etag: str | None = None
+            expected_total: int | None = None
+
+            for attempt in range(1, _ENGINE_DOWNLOAD_MAX_ATTEMPTS + 1):
+                can_resume = offset > 0 and _is_strong_etag(pinned_etag)
+                if offset > 0 and not can_resume:
+                    fh.seek(0)
+                    fh.truncate(0)
+                    offset = 0
+                    pinned_etag = None
+                    expected_total = None
+                req_headers = {"Range": f"bytes={offset}-"} if can_resume else None
+
+                try:
+                    resp = _engine_http_open(url, headers=req_headers) if req_headers else _engine_http_open(url)
+                except urllib.error.HTTPError as exc:
+                    code = getattr(exc, "code", None)
+                    exc_headers = getattr(exc, "headers", None)
+                    try:
+                        exc.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    if code == 416:
+                        cr_hdr = _header_get(exc_headers, "Content-Range")
+                        m_416 = _CONTENT_RANGE_416_RE.fullmatch(cr_hdr.strip()) if cr_hdr else None
+                        if m_416 is not None:
+                            total_416 = int(m_416.group(1))
+                            if (
+                                offset > 0
+                                and total_416 == offset
+                                and (expected_total is None or total_416 == expected_total)
+                                and (expected_size is None or total_416 == expected_size)
+                            ):
+                                completed = True
+                                break
+                        fh.seek(0)
+                        fh.truncate(0)
+                        offset = 0
+                        pinned_etag = None
+                        expected_total = None
+                        if attempt < _ENGINE_DOWNLOAD_MAX_ATTEMPTS:
+                            _sleep(backoff_schedule[min(attempt - 1, len(backoff_schedule) - 1)])
+                            continue
+                        break
+                    if code in retryable_http_codes and attempt < _ENGINE_DOWNLOAD_MAX_ATTEMPTS:
+                        _sleep(backoff_schedule[min(attempt - 1, len(backoff_schedule) - 1)])
+                        continue
+                    raise
+                except (TimeoutError, http.client.HTTPException, urllib.error.URLError, OSError) as exc:
+                    if isinstance(exc, PermissionError):
+                        raise
+                    if attempt < _ENGINE_DOWNLOAD_MAX_ATTEMPTS:
+                        _sleep(backoff_schedule[min(attempt - 1, len(backoff_schedule) - 1)])
+                        continue
+                    raise
+
+                try:
+                    with resp:
+                        raw_status = getattr(resp, "status", None)
+                        if raw_status is None:
+                            raw_status = getattr(resp, "code", 200)
+                        status_code = 200 if raw_status is None else int(raw_status)
+                        resp_headers = getattr(resp, "headers", None)
+                        resp_etag_raw = _header_get(resp_headers, "ETag")
+                        resp_etag = resp_etag_raw.strip() if isinstance(resp_etag_raw, str) else None
+                        cl_val = _parse_content_length(_header_get(resp_headers, "Content-Length"))
+
+                        if status_code == 206 and can_resume:
+                            cr_hdr = _header_get(resp_headers, "Content-Range")
+                            m_206 = _CONTENT_RANGE_206_RE.fullmatch(cr_hdr.strip()) if cr_hdr else None
+                            valid_206 = False
+                            if m_206 is not None and _is_strong_etag(resp_etag) and resp_etag == pinned_etag:
+                                start_b = int(m_206.group(1))
+                                end_b = int(m_206.group(2))
+                                total_b = int(m_206.group(3))
+                                if (
+                                    start_b == offset
+                                    and end_b >= start_b
+                                    and total_b > end_b
+                                    and (expected_total is None or total_b == expected_total)
+                                    and (expected_size is None or total_b == expected_size)
+                                ):
+                                    expected_total = total_b
+                                    valid_206 = True
+                            if not valid_206:
+                                fh.seek(0)
+                                fh.truncate(0)
+                                offset = 0
+                                pinned_etag = None
+                                expected_total = None
+                                if attempt < _ENGINE_DOWNLOAD_MAX_ATTEMPTS:
+                                    _sleep(backoff_schedule[min(attempt - 1, len(backoff_schedule) - 1)])
+                                    continue
+                                break
+                            fh.seek(offset)
+                        elif status_code == 200:
+                            if expected_size is not None and cl_val is not None and cl_val > expected_size:
+                                raise RuntimeError(
+                                    f"download Content-Length {cl_val} exceeded expected size {expected_size}"
+                                )
+                            fh.seek(0)
+                            fh.truncate(0)
+                            offset = 0
+                            pinned_etag = resp_etag if _is_strong_etag(resp_etag) else None
+                            expected_total = cl_val
+                        else:
+                            fh.seek(0)
+                            fh.truncate(0)
+                            offset = 0
+                            pinned_etag = None
+                            expected_total = None
+                            if attempt < _ENGINE_DOWNLOAD_MAX_ATTEMPTS:
+                                _sleep(backoff_schedule[min(attempt - 1, len(backoff_schedule) - 1)])
+                                continue
+                            break
+
+                        hard_limit = expected_size if expected_size is not None else expected_total
+                        total_display = expected_size if expected_size is not None else (expected_total or 0)
+                        for chunk in iter(lambda r=resp: r.read(1 << 20), b""):
+                            if hard_limit is not None and offset + len(chunk) > hard_limit:
+                                raise RuntimeError(
+                                    f"download exceeded expected size ({offset + len(chunk)} > {hard_limit})"
+                                )
+                            fh.write(chunk)
+                            offset += len(chunk)
+                            _engine_status(
+                                "downloading",
+                                f"{label}: {offset >> 20} of {total_display >> 20 if total_display else '?'} MB",
+                            )
+                except (TimeoutError, http.client.HTTPException, urllib.error.URLError, OSError) as exc:
+                    if isinstance(exc, PermissionError):
+                        raise
+                    if attempt < _ENGINE_DOWNLOAD_MAX_ATTEMPTS:
+                        _sleep(backoff_schedule[min(attempt - 1, len(backoff_schedule) - 1)])
+                        continue
+                    raise
+
+                want_len = expected_size if expected_size is not None else expected_total
+                if want_len is not None and offset > want_len:
+                    raise RuntimeError(f"download exceeded expected size ({offset} > {want_len})")
+                if want_len is None or offset == want_len:
+                    completed = True
+                    break
+                if attempt < _ENGINE_DOWNLOAD_MAX_ATTEMPTS:
+                    if not _is_strong_etag(pinned_etag):
+                        fh.seek(0)
+                        fh.truncate(0)
+                        offset = 0
+                        pinned_etag = None
+                        expected_total = None
+                    _sleep(backoff_schedule[min(attempt - 1, len(backoff_schedule) - 1)])
+                    continue
+                break
+
+            if not completed:
+                want_len = expected_size if expected_size is not None else expected_total
+                raise http.client.IncompleteRead(b"", max(0, (want_len or 0) - offset))
+
             fh.flush()
             os.fsync(fh.fileno())
             if os.name == "posix" and hasattr(os, "fchmod"):
                 os.fchmod(fh.fileno(), 0o755)
+            fh.seek(0)
+            h = hashlib.sha256()
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+            return h.hexdigest()
     except BaseException:
         if fd >= 0:
             try:
@@ -585,7 +876,6 @@ def _engine_fetch_to(url: str, dest: str, label: str) -> str:
         except OSError:
             pass
         raise
-    return h.hexdigest()
 
 
 def _sha256_of(path: str) -> str:
@@ -715,6 +1005,55 @@ def _validate_explicit_version(version: str | None) -> str | None:
     return version.strip()
 
 
+def _validate_manifest_https_url(url: str, *, allow_private_mirror: bool = False) -> str:
+    cleaned = validate_https_url(url, allow_private_mirror=allow_private_mirror)
+    host = (urllib.parse.urlsplit(cleaned).hostname or "").rstrip(".").lower()
+    if host == _FORBIDDEN_GH_REST_HOST or _FORBIDDEN_GH_REST_HOST in cleaned.lower():
+        raise ValueError("Manifest URL must never reference GitHub REST API")
+    if host == "r2.dev" or host.endswith(".r2.dev"):
+        raise ValueError(f"Refusing non-canonical r2.dev host in manifest URL: {url!r}")
+    return cleaned
+
+
+def _normalize_mirror(mirror: str | None = None) -> str:
+    if mirror is not None and not isinstance(mirror, str):
+        raise ValueError(
+            f"Unsupported engine mirror {mirror!r}; expected one of {_VALID_ENGINE_MIRRORS}"
+        )
+    arg = "" if mirror is None else mirror.strip().lower()
+    if arg and arg not in _VALID_ENGINE_MIRRORS:
+        raise ValueError(
+            f"Unsupported engine mirror {mirror!r}; expected one of {_VALID_ENGINE_MIRRORS}"
+        )
+    if arg in ("global", "cn"):
+        return arg
+    env_val = os.environ.get(_ENV_ENGINE_MIRROR, "").strip().lower()
+    if not env_val or env_val == "auto":
+        return "global"
+    if env_val in ("global", "cn"):
+        return env_val
+    raise ValueError(
+        f"Unsupported {_ENV_ENGINE_MIRROR} {env_val!r}; expected one of {_VALID_ENGINE_MIRRORS}"
+    )
+
+
+def _validate_engine_source(source: str) -> str:
+    if not isinstance(source, str) or not source.strip():
+        raise ValueError(f"Invalid engine source: {source!r}")
+    src = source.strip().lower()
+    if src in _RETIRED_ENGINE_SOURCES:
+        raise ValueError(
+            f"Engine source {source!r} was retired in Engine 0.0.28; official engine binaries are now "
+            f"hosted on Cloudflare R2 ({_ENGINE_R2_BASE}). Use '--source auto' (default) or "
+            "'--source r2', or pass '--base-url <https://...>' for a custom mirror."
+        )
+    if src not in _VALID_ENGINE_SOURCES:
+        raise ValueError(
+            f"Unsupported engine source {source!r}; expected one of {_VALID_ENGINE_SOURCES}"
+        )
+    return src
+
+
 def _resolve_engine_sources(
     *,
     source: str = "auto",
@@ -723,34 +1062,359 @@ def _resolve_engine_sources(
     mirror: str | None = None,
 ) -> list[tuple[str, str, bool]]:
     """Resolve ordered ``[(source_name, base_url, eff_allow_private), ...]`` with strict validation."""
-    if mirror is not None:
-        if not isinstance(mirror, str) or mirror.strip().lower() not in _ENGINE_MIRRORS:
-            raise ValueError(f"Unsupported engine mirror {mirror!r}; expected one of ('auto', 'global', 'cn')")
-        eff_mirror = mirror.strip().lower()
-    else:
-        eff_mirror = "auto"
+    _normalize_mirror(mirror)
+    src = _validate_engine_source(source)
 
     raw_base = (base_url if base_url is not None else os.environ.get(_ENV_ENGINE_BASE_URL, "")).strip()
     if raw_base:
         eff_private = bool(allow_private_mirror or _allow_private_mirror_env())
         cleaned = validate_https_url(raw_base, allow_private_mirror=eff_private).rstrip("/")
         return [("custom", cleaned, eff_private)]
-    if not isinstance(source, str) or not source.strip():
-        raise ValueError(f"Invalid engine source: {source!r}")
-    src = source.strip().lower()
-    if src == "auto":
-        if eff_mirror == "global":
-            return [
-                ("github", _ENGINE_SOURCES["github"], False),
-                ("modelscope", _ENGINE_SOURCES["modelscope"], False),
-            ]
-        return [
-            ("modelscope", _ENGINE_SOURCES["modelscope"], False),
-            ("github", _ENGINE_SOURCES["github"], False),
-        ]
-    if src in _ENGINE_SOURCES:
-        return [(src, _ENGINE_SOURCES[src], False)]
-    raise ValueError(f"Unsupported engine source {source!r}; expected one of ('auto', 'modelscope', 'github')")
+
+    # Bootstrap source for 'auto', 'r2', and deferred 'cn' (never return a None URL).
+    # For 'cn', caller enforces cn_base != None once a valid manifest is decoded and fails closed otherwise.
+    if src in _VALID_ENGINE_SOURCES:
+        return [("r2", _DEFAULT_ENGINE_BASE_URL, False)]
+    raise ValueError(f"Unsupported engine source {source!r}; expected one of {_VALID_ENGINE_SOURCES}")
+
+
+def _resolve_dry_run_sources(
+    *,
+    source: str = "auto",
+    base_url: str | None = None,
+    allow_private_mirror: bool = False,
+    mirror: str | None = None,
+) -> list[tuple[str, str, bool]]:
+    """Resolve dry-run sources offline, failing closed when --source cn has no enabled cn_base."""
+    sources = _resolve_engine_sources(
+        source=source,
+        base_url=base_url,
+        allow_private_mirror=allow_private_mirror,
+        mirror=mirror,
+    )
+    src = _validate_engine_source(source)
+    raw_base = (base_url if base_url is not None else os.environ.get(_ENV_ENGINE_BASE_URL, "")).strip()
+    if src == "cn" and not raw_base:
+        cn_base: str | None = None
+        if os.path.isfile(_ENGINE_MANIFEST_PATH):
+            try:
+                doc = load_engine_manifest(_ENGINE_MANIFEST_PATH)
+                if str(doc.get("status") or "").strip().upper() in ("RELEASED", "ACTIVE"):
+                    raw_cn = (doc.get("sources") or {}).get("cn_base")
+                    if raw_cn is not None:
+                        cn_base = _validate_manifest_https_url(str(raw_cn)).rstrip("/")
+            except Exception:  # noqa: BLE001
+                cn_base = None
+        if cn_base is None:
+            raise ValueError(
+                "Engine source 'cn' is not currently enabled in the active engine manifest (cn_base is null); "
+                "use '--source auto' or '--source r2', or pass '--base-url <https://...>'."
+            )
+        return [("cn", cn_base, False)]
+    return sources
+
+
+# ── Pure-stdlib RFC 8032 Ed25519 verifier & signed manifest envelope gates ──
+
+
+def _ed25519_decode_point(raw: bytes) -> tuple[int, int, int, int] | None:
+    if not isinstance(raw, bytes | bytearray) or len(raw) != 32:
+        return None
+    p = (1 << 255) - 19
+    d = (-121665 * pow(121666, -1, p)) % p
+    sqrt_m1 = pow(2, (p - 1) // 4, p)
+    y_int = int.from_bytes(raw, "little")
+    sign = (y_int >> 255) & 1
+    y = y_int & ((1 << 255) - 1)
+    if y >= p:
+        return None
+    y2 = (y * y) % p
+    u = (y2 - 1) % p
+    v = (d * y2 + 1) % p
+    v3 = (v * v * v) % p
+    v7 = (v3 * v3 * v) % p
+    x = (u * v3 * pow((u * v7) % p, (p - 5) // 8, p)) % p
+    if (v * x * x) % p != u:
+        x = (x * sqrt_m1) % p
+        if (v * x * x) % p != u:
+            return None
+    if x == 0 and sign == 1:
+        return None
+    if (x & 1) != sign:
+        x = p - x
+    return (x, y, 1, (x * y) % p)
+
+
+def _ed25519_verify(pubkey: bytes, msg: bytes, sig: bytes) -> bool:
+    if (
+        not isinstance(pubkey, bytes | bytearray)
+        or not isinstance(msg, bytes | bytearray)
+        or not isinstance(sig, bytes | bytearray)
+    ):
+        return False
+    if len(pubkey) != 32 or len(sig) != 64:
+        return False
+    p = (1 << 255) - 19
+    order_l = (1 << 252) + 27742317777372353535851937790883648493
+    d = (-121665 * pow(121666, -1, p)) % p
+    s_val = int.from_bytes(sig[32:], "little")
+    if not (0 <= s_val < order_l):
+        return False
+
+    pt_a = _ed25519_decode_point(bytes(pubkey))
+    pt_r = _ed25519_decode_point(bytes(sig[:32]))
+    if pt_a is None or pt_r is None:
+        return False
+
+    identity = (0, 1, 1, 0)
+
+    def _pt_add(p1: tuple[int, int, int, int], p2: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+        x1, y1, z1, t1 = p1
+        x2, y2, z2, t2 = p2
+        aa = ((y1 - x1) * (y2 - x2)) % p
+        bb = ((y1 + x1) * (y2 + x2)) % p
+        cc = (2 * d * t1 * t2) % p
+        dd = (2 * z1 * z2) % p
+        ee = (bb - aa) % p
+        ff = (dd - cc) % p
+        gg = (dd + cc) % p
+        hh = (bb + aa) % p
+        return ((ee * ff) % p, (gg * hh) % p, (ff * gg) % p, (ee * hh) % p)
+
+    def _pt_mul(pt: tuple[int, int, int, int], scalar: int) -> tuple[int, int, int, int]:
+        res = identity
+        addend = pt
+        k = scalar
+        while k > 0:
+            if k & 1:
+                res = _pt_add(res, addend)
+            addend = _pt_add(addend, addend)
+            k >>= 1
+        return res
+
+    def _pt_eq(p1: tuple[int, int, int, int], p2: tuple[int, int, int, int]) -> bool:
+        return (p1[0] * p2[2] - p2[0] * p1[2]) % p == 0 and (p1[1] * p2[2] - p2[1] * p1[2]) % p == 0
+
+    if _pt_eq(_pt_mul(pt_a, 8), identity) or _pt_eq(_pt_mul(pt_r, 8), identity):
+        return False
+
+    by = (4 * pow(5, -1, p)) % p
+    base_pt = _ed25519_decode_point(by.to_bytes(32, "little"))
+    if base_pt is None:  # pragma: no cover
+        return False
+
+    k_hash = (
+        int.from_bytes(
+            hashlib.sha512(bytes(sig[:32]) + bytes(pubkey) + bytes(msg)).digest(),
+            "little",
+        )
+        % order_l
+    )
+    return _pt_eq(_pt_mul(base_pt, s_val), _pt_add(pt_r, _pt_mul(pt_a, k_hash)))
+
+
+def _active_manifest_verify_pubkeys(pubkeys: Mapping[str, str] | None = None) -> dict[str, bytes]:
+    raw_map = pubkeys if pubkeys is not None else _MANIFEST_VERIFY_PUBKEYS
+    out: dict[str, bytes] = {}
+    for key_id, raw_hex in raw_map.items():
+        if not isinstance(key_id, str) or not _MANIFEST_KEY_ID_RE.fullmatch(key_id):
+            continue
+        cleaned = str(raw_hex or "").strip().lower()
+        if not cleaned:
+            continue
+        if not _ENGINE_SHA256_RE.fullmatch(cleaned):
+            raise RuntimeError(f"Malformed manifest verification public key for key_id {key_id!r}")
+        out[key_id] = bytes.fromhex(cleaned)
+    return out
+
+
+def _validate_manifest_asset_entry(entry: Any, *, require_hashes: bool) -> None:
+    if not isinstance(entry, Mapping):
+        raise ValueError("Invalid asset entry in engine_manifest.json")
+    fname = str(entry.get("filename") or "")
+    asset_name = str(entry.get("asset_name") or "")
+    rel_path = str(entry.get("rel_path") or "")
+    if not fname or "/" in fname or "\\" in fname or ".." in fname:
+        raise ValueError(f"Unsafe filename in engine_manifest.json: {fname!r}")
+    if not _MANIFEST_ASSET_NAME_RE.fullmatch(asset_name) or ".." in asset_name:
+        raise ValueError(f"Unsafe asset_name in engine_manifest.json: {asset_name!r}")
+    if (
+        not _MANIFEST_REL_PATH_RE.fullmatch(rel_path)
+        or rel_path.startswith("/")
+        or "\\" in rel_path
+        or ".." in rel_path.split("/")
+    ):
+        raise ValueError(f"Unsafe rel_path in engine_manifest.json: {rel_path!r}")
+    if require_hashes:
+        sha = str(entry.get("sha256") or "")
+        size_bytes = entry.get("size_bytes")
+        if not _ENGINE_SHA256_RE.fullmatch(sha) or type(size_bytes) is not int or size_bytes <= 0:
+            raise ValueError(f"Finalized manifest asset {fname!r} missing valid sha256 or size_bytes")
+
+
+def validate_engine_manifest(doc: Any, *, require_hashes: bool = False) -> dict[str, Any]:
+    """Validate Schema v2 R2 ``engine_manifest.json`` structure, URLs, and optional digest completeness."""
+    if not isinstance(doc, dict):
+        raise ValueError("Invalid engine_manifest.json schema: root must be a JSON object")
+    if type(doc.get("schema")) is not int or doc["schema"] != 2:
+        raise ValueError(f"Unsupported engine_manifest.json schema: {doc.get('schema')!r}")
+    eng_ver = str(doc.get("engine_version") or "").strip()
+    if not _ENGINE_VERSION_RE.fullmatch(eng_ver):
+        raise ValueError(f"Invalid engine_version in engine_manifest.json: {eng_ver!r}")
+    tag = str(doc.get("release_tag") or "")
+    if not _MANIFEST_RELEASE_TAG_RE.fullmatch(tag) or ".." in tag:
+        raise ValueError(f"Unsafe release_tag in engine_manifest.json: {tag!r}")
+    status = str(doc.get("status") or "").strip().upper()
+    if status not in ("RELEASED", "ACTIVE", "PENDING_STAGE1_RELEASE"):
+        raise ValueError(f"Unsupported status in engine_manifest.json: {status!r}")
+    if require_hashes and status == "PENDING_STAGE1_RELEASE":
+        raise ValueError("Remote signed manifest must not have status PENDING_STAGE1_RELEASE")
+
+    for ver_field in ("min_sdk_version", "min_comfy_version"):
+        raw_v = doc.get(ver_field)
+        if raw_v is not None and not (isinstance(raw_v, str) and _ENGINE_VERSION_RE.fullmatch(raw_v.strip())):
+            raise ValueError(f"Invalid {ver_field} in engine_manifest.json: {raw_v!r}")
+
+    rn_url = doc.get("release_notes_url")
+    if rn_url is not None:
+        if not isinstance(rn_url, str) or not rn_url.strip():
+            raise ValueError(f"Invalid release_notes_url in engine_manifest.json: {rn_url!r}")
+        _validate_manifest_https_url(rn_url.strip())
+    elif require_hashes:
+        raise ValueError("Signed manifest missing required release_notes_url")
+
+    sources = doc.get("sources")
+    if not isinstance(sources, dict):
+        raise ValueError("Invalid sources in engine_manifest.json")
+    raw_r2 = sources.get("r2_base")
+    if not isinstance(raw_r2, str) or not raw_r2.strip():
+        raise ValueError("engine_manifest.json missing required sources.r2_base")
+    _validate_manifest_https_url(raw_r2.strip())
+    raw_cn = sources.get("cn_base")
+    if raw_cn is not None:
+        if not isinstance(raw_cn, str) or not raw_cn.strip():
+            raise ValueError(f"Invalid sources.cn_base in engine_manifest.json: {raw_cn!r}")
+        _validate_manifest_https_url(raw_cn.strip())
+    mirror_order = sources.get("mirror_order")
+    if mirror_order is not None:
+        if not isinstance(mirror_order, dict):
+            raise ValueError("Invalid sources.mirror_order in engine_manifest.json")
+        for m_key in ("global", "cn"):
+            seq = mirror_order.get(m_key)
+            if not (isinstance(seq, list) and seq and all(isinstance(s, str) and s in ("r2", "cn") for s in seq)):
+                raise ValueError(f"Invalid sources.mirror_order[{m_key!r}] in engine_manifest.json")
+
+    sets_map = doc.get("sets")
+    if not isinstance(sets_map, dict) or not sets_map:
+        raise ValueError("Invalid sets map in engine_manifest.json")
+    for gpu_set, sms in sets_map.items():
+        if not (
+            isinstance(gpu_set, str)
+            and _ENGINE_SET_RE.fullmatch(gpu_set)
+            and isinstance(sms, list)
+            and sms
+            and all(type(s) is int for s in sms)
+        ):
+            raise ValueError(f"Invalid GPU set {gpu_set!r} in engine_manifest.json")
+
+    platforms = doc.get("platforms")
+    if not isinstance(platforms, dict) or not platforms:
+        raise ValueError("Invalid platforms map in engine_manifest.json")
+    for plat_name, plat_doc in platforms.items():
+        if not isinstance(plat_doc, dict) or not isinstance(plat_doc.get("cuda_majors"), dict):
+            raise ValueError(f"Invalid platform {plat_name!r} in engine_manifest.json")
+        for maj_key, maj_doc in plat_doc["cuda_majors"].items():
+            if not isinstance(maj_doc, dict):
+                raise ValueError(f"Invalid CUDA major {maj_key!r} for {plat_name!r}")
+            _validate_manifest_asset_entry(maj_doc.get("host"), require_hashes=require_hashes)
+            kernels = maj_doc.get("kernels")
+            if not isinstance(kernels, dict) or not kernels:
+                raise ValueError(f"Invalid kernels map for {plat_name!r}/CUDA {maj_key!r}")
+            for k_entry in kernels.values():
+                _validate_manifest_asset_entry(k_entry, require_hashes=require_hashes)
+    return doc
+
+
+def verify_signed_manifest_envelope(
+    raw_envelope_bytes: bytes,
+    *,
+    pubkeys: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Fail-closed 7-gate cryptographic verifier for self-contained signed engine manifest envelopes."""
+    # Gate 1: Envelope byte-size bound
+    if not isinstance(raw_envelope_bytes, bytes | bytearray) or not (
+        0 < len(raw_envelope_bytes) <= _REMOTE_MANIFEST_ENVELOPE_MAX_BYTES
+    ):
+        raise RuntimeError(
+            f"Signed manifest envelope size invalid (max {_REMOTE_MANIFEST_ENVELOPE_MAX_BYTES} bytes)"
+        )
+
+    # Gate 2: Outer envelope field allowlist
+    try:
+        env = json.loads(bytes(raw_envelope_bytes).decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise RuntimeError(f"Malformed JSON in signed manifest envelope: {exc}") from exc
+    if not isinstance(env, dict) or set(env.keys()) != _ENVELOPE_REQUIRED_KEYS:
+        raise RuntimeError("Signed manifest envelope missing required fields or contains unexpected keys")
+    if type(env.get("schema")) is not int or env["schema"] != 1:
+        raise RuntimeError(f"Unsupported signed manifest envelope schema: {env.get('schema')!r}")
+    if env.get("alg") != "ed25519":
+        raise RuntimeError(f"Unsupported signed manifest envelope alg: {env.get('alg')!r}")
+    if env.get("domain") != _MANIFEST_SIGNING_DOMAIN_STR:
+        raise RuntimeError(f"Unexpected signed manifest envelope domain: {env.get('domain')!r}")
+    if not isinstance(env.get("signed_at_utc"), str) or not _MANIFEST_SIGNED_AT_RE.fullmatch(env["signed_at_utc"]):
+        raise RuntimeError(f"Malformed signed_at_utc in envelope: {env.get('signed_at_utc')!r}")
+    key_id = env.get("key_id")
+    if not isinstance(key_id, str) or not _MANIFEST_KEY_ID_RE.fullmatch(key_id):
+        raise RuntimeError(f"Malformed key_id in envelope: {key_id!r}")
+    manifest_sha = env.get("manifest_sha256")
+    if not isinstance(manifest_sha, str) or not _ENGINE_SHA256_RE.fullmatch(manifest_sha):
+        raise RuntimeError("Malformed manifest_sha256 in envelope")
+    sig_hex = env.get("sig_hex")
+    if not isinstance(sig_hex, str) or not _MANIFEST_SIG_HEX_RE.fullmatch(sig_hex):
+        raise RuntimeError("Malformed sig_hex in envelope")
+    manifest_b64 = env.get("manifest_b64")
+    if not isinstance(manifest_b64, str) or not manifest_b64:
+        raise RuntimeError("Empty manifest_b64 in envelope")
+
+    # Gate 3: Pinned public key lookup
+    active_keys = _active_manifest_verify_pubkeys(pubkeys)
+    if not active_keys:
+        raise RuntimeError("No active manifest verification public keys configured")
+    pubkey_bytes = active_keys.get(key_id)
+    if pubkey_bytes is None:
+        raise RuntimeError(f"Unknown manifest signing key_id: {key_id!r}")
+
+    # Gate 4: Strict ASCII Base64 decode & inner size bound
+    try:
+        raw_manifest_bytes = base64.b64decode(manifest_b64.encode("ascii"), validate=True)
+    except (UnicodeEncodeError, ValueError) as exc:
+        raise RuntimeError(f"Invalid base64 manifest payload in envelope: {exc}") from exc
+    if not (0 < len(raw_manifest_bytes) <= _REMOTE_MANIFEST_MAX_BYTES):
+        raise RuntimeError(
+            f"Decoded manifest size {len(raw_manifest_bytes)} exceeds limit {_REMOTE_MANIFEST_MAX_BYTES}"
+        )
+
+    # Gate 5: Constant-time raw manifest SHA-256 binding
+    got_sha = hashlib.sha256(raw_manifest_bytes).hexdigest()
+    if not hmac.compare_digest(got_sha, manifest_sha):
+        raise RuntimeError("Signed manifest envelope manifest_sha256 mismatch")
+
+    # Gate 6: Cryptographic signature verification over domain || raw_manifest_bytes
+    sig_bytes = bytes.fromhex(sig_hex)
+    if not _ed25519_verify(pubkey_bytes, _MANIFEST_SIGNING_DOMAIN + raw_manifest_bytes, sig_bytes):
+        raise RuntimeError("Signed manifest envelope cryptographic signature verification failed")
+
+    # Gate 7: Schema v2 strict validation (only AFTER signature verification succeeds)
+    try:
+        raw_manifest_text = raw_manifest_bytes.decode("utf-8")
+        if _FORBIDDEN_GH_REST_HOST in raw_manifest_text.lower():
+            raise ValueError("Signed manifest must never reference GitHub REST API")
+        doc = json.loads(raw_manifest_text)
+        validate_engine_manifest(doc, require_hashes=True)
+    except Exception as exc:
+        raise RuntimeError(f"Signed manifest schema validation failed: {exc}") from exc
+    return doc
 
 
 def load_engine_manifest(path: str | os.PathLike[str] | None = None) -> dict[str, Any]:
@@ -761,12 +1425,7 @@ def load_engine_manifest(path: str | os.PathLike[str] | None = None) -> dict[str
     if _FORBIDDEN_GH_REST_HOST in raw_text.lower():
         raise ValueError("engine_manifest.json must never reference GitHub REST API")
     doc = json.loads(raw_text)
-    if not isinstance(doc, dict) or not isinstance(doc.get("platforms"), dict):
-        raise ValueError("Invalid engine_manifest.json schema")
-    tag = str(doc.get("release_tag") or "")
-    if not _MANIFEST_RELEASE_TAG_RE.fullmatch(tag) or ".." in tag:
-        raise ValueError(f"Unsafe release_tag in engine_manifest.json: {tag!r}")
-    return doc
+    return validate_engine_manifest(doc, require_hashes=False)
 
 
 def build_manifest_direct_urls(
@@ -774,11 +1433,16 @@ def build_manifest_direct_urls(
     asset_entry: dict[str, Any],
     *,
     mirror: str = "global",
+    source: str = "auto",
+    custom_base_url: str | None = None,
+    allow_private_mirror: bool = False,
 ) -> list[tuple[str, str]]:
-    """Build ordered direct HTTPS download URLs from static ``engine_manifest.json`` with strict regex guards."""
-    eff_mirror = str(mirror or "").strip().lower()
-    if eff_mirror not in ("global", "cn"):
+    """Build ordered direct HTTPS download URLs from R2 Schema v2 ``engine_manifest.json``."""
+    if not isinstance(mirror, str) or mirror.strip().lower() not in ("global", "cn"):
         raise ValueError(f"Unsupported mirror {mirror!r}; expected 'global' or 'cn'")
+    eff_mirror = mirror.strip().lower()
+    eff_source = _validate_engine_source(source)
+
     tag = str(manifest.get("release_tag") or "")
     if not _MANIFEST_RELEASE_TAG_RE.fullmatch(tag) or ".." in tag:
         raise ValueError(f"Unsafe release_tag in manifest: {tag!r}")
@@ -793,17 +1457,45 @@ def build_manifest_direct_urls(
         or ".." in rel_path.split("/")
     ):
         raise ValueError(f"Unsafe rel_path in manifest: {rel_path!r}")
+
+    if custom_base_url is not None and str(custom_base_url).strip():
+        cleaned_custom = validate_https_url(
+            str(custom_base_url).strip(),
+            allow_private_mirror=allow_private_mirror,
+        ).rstrip("/")
+        return [("custom", f"{cleaned_custom}/{rel_path}")]
+
     sources = manifest.get("sources") or {}
-    gh_base = validate_https_url(str(sources["github_release_base"])).rstrip("/")
-    ms_base = validate_https_url(str(sources["modelscope_base"])).rstrip("/")
-    if _FORBIDDEN_GH_REST_HOST in gh_base.lower() or _FORBIDDEN_GH_REST_HOST in ms_base.lower():
-        raise ValueError("Manifest sources must never reference GitHub REST API")
-    by_name = {
-        "github": f"{gh_base}/{tag}/{asset_name}",
-        "modelscope": f"{ms_base}/{rel_path}",
-    }
-    order = ("github", "modelscope") if eff_mirror == "global" else ("modelscope", "github")
-    return [(name, by_name[name]) for name in order]
+    if not isinstance(sources, Mapping) or not sources.get("r2_base"):
+        raise ValueError("Manifest sources missing required r2_base")
+    r2_base = _validate_manifest_https_url(str(sources["r2_base"])).rstrip("/")
+    raw_cn = sources.get("cn_base")
+    cn_base = _validate_manifest_https_url(str(raw_cn)).rstrip("/") if raw_cn is not None else None
+
+    by_name: dict[str, str] = {"r2": f"{r2_base}/{rel_path}"}
+    if cn_base is not None:
+        by_name["cn"] = f"{cn_base}/{rel_path}"
+
+    if eff_source == "r2":
+        return [("r2", by_name["r2"])]
+    if eff_source == "cn":
+        if "cn" not in by_name:
+            raise ValueError(
+                "Engine source 'cn' is not currently enabled in the active engine manifest (cn_base is null); "
+                "use '--source auto' or '--source r2'."
+            )
+        return [("cn", by_name["cn"])]
+
+    raw_order_map = sources.get("mirror_order")
+    default_order = ("r2",) if eff_mirror == "global" else ("cn", "r2")
+    if isinstance(raw_order_map, Mapping) and isinstance(raw_order_map.get(eff_mirror), list):
+        order = tuple(str(x) for x in raw_order_map[eff_mirror])
+    else:
+        order = default_order
+    resolved = [(name, by_name[name]) for name in order if name in by_name]
+    if not resolved:
+        resolved = [("r2", by_name["r2"])]
+    return resolved
 
 
 def _resolve_manifest_gpu_set(sets_map: Mapping[str, Any], sm: int) -> tuple[str, list[int]] | None:
@@ -835,35 +1527,61 @@ def _current_sdk_version() -> str:
     return "0.1.9"
 
 
-def resolve_manifest_release(
-    manifest: Mapping[str, Any] | None = None,
+def _extract_manifest_plan(
+    doc: Mapping[str, Any],
     *,
     plat_key: str,
     major: int,
     sm: int,
-    mirror: str = "auto",
+    mirror: str | None = None,
     source: str = "auto",
     target_version: str | None = None,
+    custom_base_url: str | None = None,
+    allow_private_mirror: bool = False,
+    manifest_source: str = "bundled",
 ) -> dict[str, Any] | None:
-    """Resolve a verified release plan from static ``engine_manifest.json``, or ``None`` if pending/unmatched."""
-    doc = dict(manifest) if manifest is not None else load_engine_manifest()
-    if str(doc.get("status") or "").strip().upper() == "PENDING_STAGE1_RELEASE":
+    """Single authoritative Schema v2 manifest plan extractor shared by resolve & state machine."""
+    validated = validate_engine_manifest(dict(doc), require_hashes=False)
+    if str(validated.get("status") or "").strip().upper() == "PENDING_STAGE1_RELEASE":
         return None
-    eng_ver = str(doc.get("engine_version") or "").strip()
+    eng_ver = str(validated.get("engine_version") or "").strip()
     if not _ENGINE_VERSION_RE.fullmatch(eng_ver):
         return None
     if target_version is not None and target_version != eng_ver:
         return None
-    min_sdk = str(doc.get("min_sdk_version") or "").strip()
-    if min_sdk and _ENGINE_VERSION_RE.fullmatch(min_sdk) and _version_key(min_sdk) > _version_key(_current_sdk_version()):
-        return None
 
-    gpu_match = _resolve_manifest_gpu_set(doc.get("sets") or {}, int(sm))
+    eff_mirror = _normalize_mirror(mirror)
+    eff_source = _validate_engine_source(source)
+    has_custom_base = bool(custom_base_url is not None and str(custom_base_url).strip())
+    if not has_custom_base and eff_source == "cn":
+        raw_cn = (validated.get("sources") or {}).get("cn_base")
+        if not isinstance(raw_cn, str) or not raw_cn.strip():
+            raise ValueError(
+                "Engine source 'cn' is not currently enabled in this release manifest (sources.cn_base is null); "
+                "use '--source auto' or '--source r2'."
+            )
+
+    gpu_match = _resolve_manifest_gpu_set(validated.get("sets") or {}, int(sm))
+    gpu_set_opt = gpu_match[0] if gpu_match is not None else None
+    notes_url = validated.get("release_notes_url")
+
+    min_sdk = str(validated.get("min_sdk_version") or "").strip()
+    if min_sdk and _ENGINE_VERSION_RE.fullmatch(min_sdk) and _version_key(min_sdk) > _version_key(_current_sdk_version()):
+        return {
+            "version": eng_ver,
+            "gpu_set": gpu_set_opt,
+            "cuda_major": int(major),
+            "sdk_update_required": True,
+            "required_sdk_version": min_sdk,
+            "release_notes_url": notes_url,
+            "manifest_source": manifest_source,
+        }
+
     if gpu_match is None:
         return None
     gpu_set, sms = gpu_match
 
-    plat_doc = (doc.get("platforms") or {}).get(plat_key)
+    plat_doc = (validated.get("platforms") or {}).get(plat_key)
     major_doc = ((plat_doc or {}).get("cuda_majors") or {}).get(str(int(major)))
     if not isinstance(major_doc, Mapping):
         return None
@@ -872,7 +1590,6 @@ def resolve_manifest_release(
     if not isinstance(host_entry, Mapping) or not isinstance(kernel_entry, Mapping):
         return None
 
-    eff_mirror = "global" if str(mirror or "").strip().lower() == "global" else "cn"
     resolved_assets: dict[str, dict[str, Any]] = {}
     for role, raw_entry in (("host", host_entry), ("kernel", kernel_entry)):
         sha = str(raw_entry.get("sha256") or "")
@@ -880,9 +1597,14 @@ def resolve_manifest_release(
         fname = str(raw_entry.get("filename") or "")
         if not fname or not _ENGINE_SHA256_RE.fullmatch(sha) or type(size_bytes) is not int or size_bytes <= 0:
             return None
-        urls = build_manifest_direct_urls(doc, dict(raw_entry), mirror=eff_mirror)
-        if source in ("github", "modelscope"):
-            urls = [(s_name, u) for s_name, u in urls if s_name == source]
+        urls = build_manifest_direct_urls(
+            validated,
+            dict(raw_entry),
+            mirror=eff_mirror,
+            source=eff_source,
+            custom_base_url=custom_base_url,
+            allow_private_mirror=allow_private_mirror,
+        )
         if not urls:
             return None
         resolved_assets[role] = {
@@ -899,10 +1621,130 @@ def resolve_manifest_release(
         "cuda_major": int(major),
         "host": resolved_assets["host"],
         "kernel": resolved_assets["kernel"],
+        "sdk_update_required": False,
+        "required_sdk_version": min_sdk or None,
+        "release_notes_url": notes_url,
+        "manifest_source": manifest_source,
+        "allow_private_mirror": bool(allow_private_mirror),
     }
 
 
-def _try_resolve_active_manifest(
+def resolve_manifest_release(
+    manifest: Mapping[str, Any] | None = None,
+    *,
+    plat_key: str,
+    major: int,
+    sm: int,
+    mirror: str | None = None,
+    source: str = "auto",
+    target_version: str | None = None,
+    custom_base_url: str | None = None,
+    allow_private_mirror: bool = False,
+) -> dict[str, Any] | None:
+    """Resolve a verified release plan from static ``engine_manifest.json``, or ``None`` if pending/unmatched."""
+    doc = dict(manifest) if manifest is not None else load_engine_manifest()
+    plan = _extract_manifest_plan(
+        doc,
+        plat_key=plat_key,
+        major=major,
+        sm=sm,
+        mirror=mirror,
+        source=source,
+        target_version=target_version,
+        custom_base_url=custom_base_url,
+        allow_private_mirror=allow_private_mirror,
+        manifest_source="explicit" if manifest is not None else "bundled",
+    )
+    if plan is None or plan.get("sdk_update_required"):
+        return None
+    return plan
+
+
+def _enforce_remote_version_guards(
+    remote_doc: Mapping[str, Any],
+    *,
+    target_version: str | None,
+    bundled_ver: str | None,
+    installed_ver: str | None,
+) -> None:
+    """Enforce anti-substitution (--version exact match) and strict dual-floor anti-downgrade (--force never waives)."""
+    remote_ver = str(remote_doc.get("engine_version") or "").strip()
+    if not _ENGINE_VERSION_RE.fullmatch(remote_ver):
+        raise RuntimeError(f"Remote signed manifest has invalid engine_version: {remote_ver!r}")
+    if target_version is not None:
+        if remote_ver != target_version:
+            raise RuntimeError(
+                f"Signed manifest version substitution detected: requested --version {target_version!r}, "
+                f"but signed manifest contains engine_version {remote_ver!r}"
+            )
+        return
+    if bundled_ver and _ENGINE_VERSION_RE.fullmatch(bundled_ver):
+        if _version_key(remote_ver) < _version_key(bundled_ver):
+            raise RuntimeError(
+                f"Refusing remote engine manifest downgrade: remote {remote_ver} < bundled {bundled_ver} "
+                "(pass explicit --version X.Y.Z to pin an older signed release)"
+            )
+    if installed_ver and _ENGINE_VERSION_RE.fullmatch(installed_ver):
+        if _version_key(remote_ver) < _version_key(installed_ver):
+            raise RuntimeError(
+                f"Refusing remote engine manifest downgrade: remote {remote_ver} < installed {installed_ver} "
+                "(--force does not waive downgrade protection; pass explicit --version X.Y.Z to pin an older signed release)"
+            )
+
+
+def _assert_no_bundled_downgrade(
+    bundled_ver: str | None,
+    intact_installed_ver: str | None,
+    requested_version: str | None,
+) -> None:
+    """Fail-closed anti-downgrade guard for bundled/offline/fallback paths (never waived by --force)."""
+    if requested_version is not None:
+        return
+    if (
+        bundled_ver
+        and intact_installed_ver
+        and _ENGINE_VERSION_RE.fullmatch(bundled_ver)
+        and _ENGINE_VERSION_RE.fullmatch(intact_installed_ver)
+        and _version_key(bundled_ver) < _version_key(intact_installed_ver)
+    ):
+        raise RuntimeError(
+            f"Refusing engine downgrade: bundled manifest {bundled_ver} < installed {intact_installed_ver}; "
+            f"pass '--version {bundled_ver}' explicitly to roll back"
+        )
+
+
+def _fetch_verified_remote_manifest(
+    envelope_url: str,
+    *,
+    allow_private_mirror: bool = False,
+    pubkeys: Mapping[str, str] | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Fetch and cryptographically verify a remote signed manifest envelope.
+
+    Returns ``(doc, None)`` on success, ``(None, 'http_404')`` on 404, or ``(None, 'network_error')``
+    on transient connectivity loss. Any security/tamper/oversize/schema error raises ``RuntimeError`` fail-closed.
+    """
+    try:
+        with _private_mirror_scope(allow_private_mirror):
+            raw_bytes = _engine_http_get_limited(envelope_url, max_bytes=_REMOTE_MANIFEST_ENVELOPE_MAX_BYTES)
+    except urllib.error.HTTPError as exc:
+        code = getattr(exc, "code", None)
+        try:
+            exc.close()
+        except Exception:  # noqa: BLE001
+            pass
+        if code == 404:
+            return None, "http_404"
+        return None, "network_error"
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+        if isinstance(exc, PermissionError):
+            raise
+        return None, "network_error"
+    doc = verify_signed_manifest_envelope(raw_bytes, pubkeys=pubkeys)
+    return doc, None
+
+
+def _resolve_effective_manifest(
     *,
     plat_key: str,
     major: int,
@@ -910,25 +1752,229 @@ def _try_resolve_active_manifest(
     mirror: str | None,
     source: str,
     base_url: str | None,
+    allow_private_mirror: bool,
     target_version: str | None,
+    installed_ver: str | None,
 ) -> tuple[dict[str, Any] | None, str]:
-    """Return ``(manifest_release, manifest_status)`` when no custom base URL overrides manifest delivery."""
-    if base_url is not None or os.environ.get(_ENV_ENGINE_BASE_URL, "").strip() or source not in ("auto", "github", "modelscope"):
+    """Single authoritative 4-state resolver for bundled, remote signed R2, custom mirror, and offline air-gap modes."""
+    eff_mirror = _normalize_mirror(mirror)
+    eff_source = _validate_engine_source(source)
+    raw_custom_base = (base_url if base_url is not None else os.environ.get(_ENV_ENGINE_BASE_URL, "")).strip()
+    eff_private = bool(allow_private_mirror or _allow_private_mirror_env()) if raw_custom_base else False
+    custom_base = validate_https_url(raw_custom_base, allow_private_mirror=eff_private).rstrip("/") if raw_custom_base else None
+
+    bundled_doc: dict[str, Any] | None = None
+    bundled_status = "ABSENT"
+    bundled_ver: str | None = None
+    if os.path.isfile(_ENGINE_MANIFEST_PATH):
+        bundled_doc = load_engine_manifest(_ENGINE_MANIFEST_PATH)
+        bundled_status = str(bundled_doc.get("status") or "").strip().upper() or "UNKNOWN"
+        raw_bver = str(bundled_doc.get("engine_version") or "").strip()
+        bundled_ver = raw_bver if _ENGINE_VERSION_RE.fullmatch(raw_bver) else None
+    bundled_finalized = bundled_doc is not None and bundled_status in ("RELEASED", "ACTIVE")
+
+    # Bypass #4: Strict air-gap offline mode (QF_ENGINE_OFFLINE_MANIFEST=1) — ZERO remote HTTP (incl. version.json)!
+    if _offline_manifest_enabled():
+        if not bundled_finalized or bundled_doc is None:
+            raise RuntimeError(
+                f"Offline manifest mode ({_ENV_OFFLINE_MANIFEST}=1) requires a finalized bundled "
+                f"engine_manifest.json, but status is {bundled_status!r} (refusing network fallback)"
+            )
+        if target_version is not None and bundled_ver != target_version:
+            raise RuntimeError(
+                f"Offline manifest mode ({_ENV_OFFLINE_MANIFEST}=1): requested version {target_version!r} "
+                f"does not match bundled manifest version {bundled_ver!r} (refusing network fallback)"
+            )
+        plan = _extract_manifest_plan(
+            bundled_doc,
+            plat_key=plat_key,
+            major=major,
+            sm=sm,
+            mirror=eff_mirror,
+            source=eff_source,
+            target_version=target_version,
+            custom_base_url=custom_base,
+            allow_private_mirror=eff_private,
+            manifest_source="bundled",
+        )
+        if plan is None:
+            raise RuntimeError(
+                f"Offline manifest mode ({_ENV_OFFLINE_MANIFEST}=1): bundled engine_manifest.json has no "
+                f"complete artifact entry for {plat_key}/CUDA {major}/SM {sm} (refusing network fallback)"
+            )
+        _assert_no_bundled_downgrade(bundled_ver, installed_ver, target_version)
+        return plan, bundled_status
+
+    active_pubkeys = _active_manifest_verify_pubkeys()
+
+    # Explicit --version matching finalized bundled manifest (zero remote envelope fetch on official source)
+    if target_version is not None and bundled_finalized and bundled_doc is not None and bundled_ver == target_version and custom_base is None:
+        plan = _extract_manifest_plan(
+            bundled_doc,
+            plat_key=plat_key,
+            major=major,
+            sm=sm,
+            mirror=eff_mirror,
+            source=eff_source,
+            target_version=target_version,
+            manifest_source="bundled",
+        )
+        if plan is not None:
+            _assert_no_bundled_downgrade(bundled_ver, installed_ver, target_version)
+            return plan, bundled_status
+
+    # Enterprise custom --base-url / QF_ENGINE_BASE_URL mirror path
+    if custom_base is not None:
+        if active_pubkeys:
+            env_name = (
+                f"{target_version}/{_ENGINE_VERSIONED_MANIFEST_NAME}"
+                if target_version is not None
+                else _ENGINE_LATEST_MANIFEST_NAME
+            )
+            env_url = f"{custom_base}/{env_name}"
+            remote_doc, fetch_err = _fetch_verified_remote_manifest(
+                env_url,
+                allow_private_mirror=eff_private,
+            )
+            if remote_doc is not None:
+                _enforce_remote_version_guards(
+                    remote_doc,
+                    target_version=target_version,
+                    bundled_ver=bundled_ver,
+                    installed_ver=installed_ver,
+                )
+                plan = _extract_manifest_plan(
+                    remote_doc,
+                    plat_key=plat_key,
+                    major=major,
+                    sm=sm,
+                    mirror=eff_mirror,
+                    source=eff_source,
+                    target_version=target_version,
+                    custom_base_url=custom_base,
+                    allow_private_mirror=eff_private,
+                    manifest_source="remote:custom",
+                )
+                if plan is None:
+                    raise EngineNotInstallable(
+                        f"Signed manifest on custom mirror {custom_base} has no entry for "
+                        f"{plat_key}/CUDA {major}/SM {sm}"
+                    )
+                return plan, "REMOTE"
+            if fetch_err == "http_404":
+                return None, "CUSTOM_LEGACY_404"
+            return None, "CUSTOM_LEGACY_NET"
         return None, "BYPASSED"
+
+    # Bypass #3: Test global base URL override hook (_DEFAULT_ENGINE_BASE_URL != _ENGINE_SOURCES["r2"])
+    if _DEFAULT_ENGINE_BASE_URL != _ENGINE_SOURCES["r2"]:
+        if eff_source == "cn":
+            raise ValueError(
+                "Engine source 'cn' is not currently enabled (cn_base is null); "
+                "use '--source auto' or '--source r2'."
+            )
+        return None, "BYPASSED"
+
+    # Official R2 remote signed manifest path (State 3 / State 4a / State 4b)
+    if active_pubkeys:
+        env_name = (
+            f"{target_version}/{_ENGINE_VERSIONED_MANIFEST_NAME}"
+            if target_version is not None
+            else _ENGINE_LATEST_MANIFEST_NAME
+        )
+        env_url = f"{_ENGINE_SOURCES['r2']}/{env_name}"
+        remote_doc, fetch_err = _fetch_verified_remote_manifest(env_url, allow_private_mirror=False)
+        if remote_doc is not None:
+            _enforce_remote_version_guards(
+                remote_doc,
+                target_version=target_version,
+                bundled_ver=bundled_ver,
+                installed_ver=installed_ver,
+            )
+            raw_cn = (remote_doc.get("sources") or {}).get("cn_base")
+            has_cn = isinstance(raw_cn, str) and bool(raw_cn.strip())
+            msrc = "remote:cn" if (has_cn and (eff_source == "cn" or eff_mirror == "cn")) else "remote:r2"
+            plan = _extract_manifest_plan(
+                remote_doc,
+                plat_key=plat_key,
+                major=major,
+                sm=sm,
+                mirror=eff_mirror,
+                source=eff_source,
+                target_version=target_version,
+                manifest_source=msrc,
+            )
+            if plan is None:
+                raise EngineNotInstallable(
+                    f"Remote signed engine manifest {remote_doc.get('engine_version')} has no artifact for "
+                    f"{plat_key}/CUDA {major}/SM {sm}"
+                )
+            return plan, "REMOTE"
+        if target_version is not None and fetch_err == "http_404" and bundled_status != "PENDING_STAGE1_RELEASE":
+            raise EngineNotInstallable(
+                f"Requested engine version {target_version} was not found at {env_url} (HTTP 404)"
+            )
+
+    # State 2: Finalized bundled manifest fallback (when remote skipped, 404, or unreachable)
+    if bundled_finalized and bundled_doc is not None and (target_version is None or bundled_ver == target_version):
+        plan = _extract_manifest_plan(
+            bundled_doc,
+            plat_key=plat_key,
+            major=major,
+            sm=sm,
+            mirror=eff_mirror,
+            source=eff_source,
+            target_version=target_version,
+            manifest_source="bundled",
+        )
+        if plan is not None:
+            _assert_no_bundled_downgrade(bundled_ver, installed_ver, target_version)
+            return plan, bundled_status
+
+    # State 1 / Bypass #5: No finalized manifest with enabled cn_base available
+    if eff_source == "cn":
+        raise ValueError(
+            "Engine source 'cn' is not currently enabled (no active manifest with cn_base is available); "
+            "use '--source auto' or '--source r2', or pass '--base-url <https://...>'."
+        )
+    return None, bundled_status
+
+
+def _try_bundled_custom_fallback(
+    *,
+    plat_key: str,
+    major: int,
+    sm: int,
+    mirror: str | None,
+    source: str,
+    custom_base: str,
+    allow_private_mirror: bool,
+    target_version: str | None,
+    installed_ver: str | None = None,
+) -> dict[str, Any] | None:
+    """Fallback for custom R2 mirrors where both signed envelope and legacy version.json return 404."""
     if not os.path.isfile(_ENGINE_MANIFEST_PATH):
-        return None, "ABSENT"
-    doc = load_engine_manifest(_ENGINE_MANIFEST_PATH)
-    status = str(doc.get("status") or "").strip().upper() or "UNKNOWN"
-    rel = resolve_manifest_release(
-        doc,
+        return None
+    bundled_doc = load_engine_manifest(_ENGINE_MANIFEST_PATH)
+    if str(bundled_doc.get("status") or "").strip().upper() not in ("RELEASED", "ACTIVE"):
+        return None
+    raw_bver = str(bundled_doc.get("engine_version") or "").strip()
+    bundled_ver = raw_bver if _ENGINE_VERSION_RE.fullmatch(raw_bver) else None
+    plan = _extract_manifest_plan(
+        bundled_doc,
         plat_key=plat_key,
         major=major,
         sm=sm,
-        mirror=mirror or "auto",
+        mirror=mirror,
         source=source,
         target_version=target_version,
+        custom_base_url=custom_base,
+        allow_private_mirror=allow_private_mirror,
+        manifest_source="bundled",
     )
-    return rel, status
+    if plan is not None:
+        _assert_no_bundled_downgrade(bundled_ver, installed_ver, target_version)
+    return plan
 
 
 def engine_choice(
@@ -1589,6 +2635,8 @@ def _check_engine_update_from_source(
             update_available=False,
             cuda_major=major,
             detail=f"No published release compatible with {compat_version} (CUDA {major})",
+            status="unavailable",
+            manifest_source="legacy_fallback",
         )
     manifest = json.loads(_engine_http_get(f"{base_url}/{latest}/verify.json"))
     if not (
@@ -1608,6 +2656,8 @@ def _check_engine_update_from_source(
             update_available=False,
             cuda_major=major,
             detail=f"No kernel plugin published for SM {sm // 10}.{sm % 10}",
+            status="unavailable",
+            manifest_source="legacy_fallback",
         )
 
     if installed is None:
@@ -1618,6 +2668,8 @@ def _check_engine_update_from_source(
             gpu_set=gpu_set,
             cuda_major=major,
             detail=f"Engine {latest} available for installation ({gpu_set}, CUDA {major})",
+            status="update_available",
+            manifest_source="legacy_fallback",
         )
 
     if installed_ver != latest:
@@ -1628,6 +2680,8 @@ def _check_engine_update_from_source(
             gpu_set=gpu_set,
             cuda_major=major,
             detail=f"Update available: {installed_ver} -> {latest} ({gpu_set}, CUDA {major})",
+            status="update_available",
+            manifest_source="legacy_fallback",
         )
 
     hashes_match = all(hashes.get(_manifest_key(gpu_set, n)) == h for n, h in installed["sha256"].items())
@@ -1640,6 +2694,8 @@ def _check_engine_update_from_source(
             gpu_set=gpu_set,
             cuda_major=major,
             detail=f"SHA-256 refresh required for engine {latest} ({gpu_set}, CUDA {major})",
+            status="update_available",
+            manifest_source="legacy_fallback",
         )
 
     return UpdateInfo(
@@ -1649,6 +2705,93 @@ def _check_engine_update_from_source(
         gpu_set=gpu_set,
         cuda_major=major,
         detail=f"Engine {installed_ver} is up to date ({gpu_set}, CUDA {major})",
+        status="up_to_date",
+        manifest_source="legacy_fallback",
+    )
+
+
+def _update_info_from_manifest_plan(
+    m_plan: dict[str, Any],
+    *,
+    installed: dict[str, Any] | None,
+    installed_ver: str | None,
+    major: int,
+    engine_dir: str | os.PathLike[str] | None,
+) -> UpdateInfo:
+    m_ver = m_plan["version"]
+    m_set = m_plan.get("gpu_set")
+    notes_url = m_plan.get("release_notes_url")
+    msrc = m_plan.get("manifest_source")
+
+    if m_plan.get("sdk_update_required"):
+        req_sdk = m_plan.get("required_sdk_version")
+        return UpdateInfo(
+            installed_version=installed_ver,
+            latest_version=m_ver,
+            update_available=False,
+            gpu_set=m_set,
+            cuda_major=major,
+            detail=(
+                f"Engine {m_ver} requires QuantFunc Python SDK >= {req_sdk} "
+                f"(installed: {_current_sdk_version()}); run `quantfunc update --upgrade-pkg`"
+            ),
+            status="sdk_update_required",
+            release_notes_url=notes_url,
+            required_sdk_version=req_sdk,
+            manifest_source=msrc,
+        )
+
+    m_hashes = {
+        m_plan["host"]["filename"]: m_plan["host"]["sha256"],
+        m_plan["kernel"]["filename"]: m_plan["kernel"]["sha256"],
+    }
+    if installed is None:
+        return UpdateInfo(
+            installed_version=None,
+            latest_version=m_ver,
+            update_available=True,
+            gpu_set=m_set,
+            cuda_major=major,
+            detail=f"Engine {m_ver} available from signed manifest ({m_set}, CUDA {major})",
+            status="update_available",
+            release_notes_url=notes_url,
+            manifest_source=msrc,
+        )
+    if installed_ver != m_ver:
+        return UpdateInfo(
+            installed_version=installed_ver,
+            latest_version=m_ver,
+            update_available=True,
+            gpu_set=m_set,
+            cuda_major=major,
+            detail=f"Update available: {installed_ver} -> {m_ver} ({m_set}, CUDA {major})",
+            status="update_available",
+            release_notes_url=notes_url,
+            manifest_source=msrc,
+        )
+    hashes_match = all(m_hashes.get(n) == h for n, h in installed["sha256"].items())
+    if not hashes_match or not _pair_intact(installed, engine_dir=engine_dir):
+        return UpdateInfo(
+            installed_version=installed_ver,
+            latest_version=m_ver,
+            update_available=True,
+            gpu_set=m_set,
+            cuda_major=major,
+            detail=f"SHA-256 refresh required for engine {m_ver} ({m_set}, CUDA {major})",
+            status="update_available",
+            release_notes_url=notes_url,
+            manifest_source=msrc,
+        )
+    return UpdateInfo(
+        installed_version=installed_ver,
+        latest_version=m_ver,
+        update_available=False,
+        gpu_set=m_set,
+        cuda_major=major,
+        detail=f"Engine {installed_ver} is up to date ({m_set}, CUDA {major})",
+        status="up_to_date",
+        release_notes_url=notes_url,
+        manifest_source=msrc,
     )
 
 
@@ -1676,6 +2819,7 @@ def check_engine_update(
             latest_version=None,
             update_available=False,
             detail=why,
+            status="local",
         )
     sources = _resolve_engine_sources(
         source=source,
@@ -1701,58 +2845,28 @@ def check_engine_update(
         sm=chosen_sm,
     )
     installed_ver = installed["version"] if installed else None
+    intact_installed_ver = (
+        installed_ver if (installed is not None and _pair_intact(installed, engine_dir=engine_dir)) else None
+    )
 
-    m_rel, _m_status = _try_resolve_active_manifest(
+    m_plan, m_status = _resolve_effective_manifest(
         plat_key=plat["key"],
         major=major,
         sm=chosen_sm,
         mirror=mirror,
         source=source,
         base_url=base_url,
+        allow_private_mirror=allow_private_mirror,
         target_version=target_version,
+        installed_ver=intact_installed_ver,
     )
-    if m_rel is not None:
-        m_ver = m_rel["version"]
-        m_set = m_rel["gpu_set"]
-        m_hashes = {
-            m_rel["host"]["filename"]: m_rel["host"]["sha256"],
-            m_rel["kernel"]["filename"]: m_rel["kernel"]["sha256"],
-        }
-        if installed is None:
-            return UpdateInfo(
-                installed_version=None,
-                latest_version=m_ver,
-                update_available=True,
-                gpu_set=m_set,
-                cuda_major=major,
-                detail=f"Engine {m_ver} available from static manifest ({m_set}, CUDA {major})",
-            )
-        if installed_ver != m_ver:
-            return UpdateInfo(
-                installed_version=installed_ver,
-                latest_version=m_ver,
-                update_available=True,
-                gpu_set=m_set,
-                cuda_major=major,
-                detail=f"Update available: {installed_ver} -> {m_ver} ({m_set}, CUDA {major})",
-            )
-        hashes_match = all(m_hashes.get(n) == h for n, h in installed["sha256"].items())
-        if not hashes_match or not _pair_intact(installed, engine_dir=engine_dir):
-            return UpdateInfo(
-                installed_version=installed_ver,
-                latest_version=m_ver,
-                update_available=True,
-                gpu_set=m_set,
-                cuda_major=major,
-                detail=f"SHA-256 refresh required for engine {m_ver} ({m_set}, CUDA {major})",
-            )
-        return UpdateInfo(
-            installed_version=installed_ver,
-            latest_version=m_ver,
-            update_available=False,
-            gpu_set=m_set,
-            cuda_major=major,
-            detail=f"Engine {installed_ver} is up to date ({m_set}, CUDA {major})",
+    if m_plan is not None:
+        return _update_info_from_manifest_plan(
+            m_plan,
+            installed=installed,
+            installed_ver=installed_ver,
+            major=major,
+            engine_dir=engine_dir,
         )
 
     last_net_exc: Exception | None = None
@@ -1769,6 +2883,31 @@ def check_engine_update(
                     target_version=target_version,
                     engine_dir=engine_dir,
                 )
+        except urllib.error.HTTPError as exc:
+            if getattr(exc, "code", None) == 404 and m_status == "CUSTOM_LEGACY_404":
+                bundled_fb = _try_bundled_custom_fallback(
+                    plat_key=plat["key"],
+                    major=major,
+                    sm=chosen_sm,
+                    mirror=mirror,
+                    source=source,
+                    custom_base=src_url,
+                    allow_private_mirror=eff_priv,
+                    target_version=target_version,
+                    installed_ver=intact_installed_ver,
+                )
+                if bundled_fb is not None:
+                    return _update_info_from_manifest_plan(
+                        bundled_fb,
+                        installed=installed,
+                        installed_ver=installed_ver,
+                        major=major,
+                        engine_dir=engine_dir,
+                    )
+            last_net_exc = exc
+            if idx + 1 < len(sources):
+                continue
+            raise
         except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
             if isinstance(exc, PermissionError):
                 raise
@@ -1828,21 +2967,41 @@ def install_engine(
     os.makedirs(bin_dir, exist_ok=True)
     _harden_posix_mode(bin_dir, 0o755)
     with _install_lock(os.path.join(bin_dir, _ENGINE_INSTALL_LOCKFILE)):
-        m_rel, m_status = _try_resolve_active_manifest(
+        _, installed = _installed_pair(
+            device_id=eff_dev,
+            engine_dir=engine_dir,
+            cuda_major=major,
+            sm=chosen_sm,
+        )
+        intact_installed_ver = (
+            installed["version"] if (installed is not None and _pair_intact(installed, engine_dir=engine_dir)) else None
+        )
+        m_plan, m_status = _resolve_effective_manifest(
             plat_key=plat["key"],
             major=major,
             sm=chosen_sm,
             mirror=mirror,
             source=source,
             base_url=base_url,
+            allow_private_mirror=allow_private_mirror,
             target_version=target_version,
+            installed_ver=intact_installed_ver,
         )
-        if m_rel is not None:
+        if m_plan is not None:
+            if m_plan.get("sdk_update_required"):
+                req_sdk = m_plan.get("required_sdk_version")
+                notes = m_plan.get("release_notes_url")
+                notes_hint = f" Release notes: {notes}" if notes else ""
+                raise EngineNotInstallable(
+                    f"Engine {m_plan['version']} requires QuantFunc Python SDK >= {req_sdk} "
+                    f"(installed: {_current_sdk_version()}). Upgrade the SDK first via "
+                    f"`quantfunc update --upgrade-pkg`.{notes_hint}"
+                )
             return _install_pair_from_manifest(
                 bin_dir,
                 force=bool(force),
                 engine_dir=engine_dir,
-                manifest_release=m_rel,
+                manifest_release=m_plan,
             )
         if m_status == "PENDING_STAGE1_RELEASE":
             _engine_status(
@@ -1863,6 +3022,36 @@ def install_engine(
                         cuda_major=major,
                         sm=chosen_sm,
                     )
+            except urllib.error.HTTPError as exc:
+                if getattr(exc, "code", None) == 404 and m_status == "CUSTOM_LEGACY_404":
+                    bundled_fb = _try_bundled_custom_fallback(
+                        plat_key=plat["key"],
+                        major=major,
+                        sm=chosen_sm,
+                        mirror=mirror,
+                        source=source,
+                        custom_base=src_url,
+                        allow_private_mirror=eff_priv,
+                        target_version=target_version,
+                        installed_ver=intact_installed_ver,
+                    )
+                    if bundled_fb is not None:
+                        if bundled_fb.get("sdk_update_required"):
+                            req_sdk = bundled_fb.get("required_sdk_version")
+                            raise EngineNotInstallable(
+                                f"Engine {bundled_fb['version']} requires QuantFunc Python SDK >= {req_sdk} "
+                                f"(installed: {_current_sdk_version()}). Upgrade via `quantfunc update --upgrade-pkg`."
+                            ) from exc
+                        return _install_pair_from_manifest(
+                            bin_dir,
+                            force=bool(force),
+                            engine_dir=engine_dir,
+                            manifest_release=bundled_fb,
+                        )
+                last_net_exc = exc
+                if idx + 1 < len(sources):
+                    continue
+                raise
             except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
                 if isinstance(exc, PermissionError):
                     raise
@@ -2102,37 +3291,44 @@ def _install_pair_from_manifest(
         "kernel": kernel,
         "sha256": got,
     }
+    use_priv = bool(manifest_release.get("allow_private_mirror", False))
     try:
-        for entry in (host_entry, kernel_entry):
-            name = entry["filename"]
-            want_sha = entry["sha256"]
-            want_size = int(entry["size_bytes"])
-            part_path = _make_part_path(pair, name)
-            part_by_name[name] = part_path
-            urls = entry["urls"]
-            last_exc: Exception | None = None
-            fetched_sha: str | None = None
-            for u_idx, (_s_name, u_url) in enumerate(urls):
-                try:
-                    fetched_sha = _engine_fetch_to(u_url, part_path, f"engine {version}: {name}")
-                    break
-                except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
-                    if isinstance(exc, PermissionError):
-                        raise
-                    last_exc = exc
-                    if u_idx + 1 >= len(urls):
-                        raise
-            if fetched_sha is None:  # pragma: no cover
-                assert last_exc is not None
-                raise last_exc
-            got_size = os.path.getsize(part_path)
-            if got_size != want_size:
-                raise RuntimeError(
-                    f"{name} size {got_size} does not match manifest size_bytes {want_size} (refusing fallback)"
-                )
-            if fetched_sha != want_sha:
-                raise RuntimeError(f"{name} does not match its manifest SHA-256 (download corrupt or tampered)")
-            got[name] = fetched_sha
+        with _private_mirror_scope(use_priv):
+            for entry in (host_entry, kernel_entry):
+                name = entry["filename"]
+                want_sha = entry["sha256"]
+                want_size = int(entry["size_bytes"])
+                part_path = _make_part_path(pair, name)
+                part_by_name[name] = part_path
+                urls = entry["urls"]
+                last_exc: Exception | None = None
+                fetched_sha: str | None = None
+                for u_idx, (_s_name, u_url) in enumerate(urls):
+                    try:
+                        fetched_sha = _engine_fetch_to(
+                            u_url,
+                            part_path,
+                            f"engine {version}: {name}",
+                            expected_size=want_size,
+                        )
+                        break
+                    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+                        if isinstance(exc, PermissionError):
+                            raise
+                        last_exc = exc
+                        if u_idx + 1 >= len(urls):
+                            raise
+                if fetched_sha is None:  # pragma: no cover
+                    assert last_exc is not None
+                    raise last_exc
+                got_size = os.path.getsize(part_path)
+                if got_size != want_size:
+                    raise RuntimeError(
+                        f"{name} size {got_size} does not match manifest size_bytes {want_size} (refusing fallback)"
+                    )
+                if fetched_sha != want_sha:
+                    raise RuntimeError(f"{name} does not match its manifest SHA-256 (download corrupt or tampered)")
+                got[name] = fetched_sha
     except Exception:
         for p in part_by_name.values():
             try:
@@ -2890,6 +4086,8 @@ __all__ = [
     "elf_pair_id",
     "assert_toolchain_compatible",
     "load_engine_manifest",
+    "validate_engine_manifest",
+    "verify_signed_manifest_envelope",
     "build_manifest_direct_urls",
     "resolve_manifest_release",
     "verify_windows_authenticode",

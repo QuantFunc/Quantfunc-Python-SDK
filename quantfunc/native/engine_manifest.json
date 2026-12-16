@@ -4,13 +4,14 @@
   "min_comfy_version": "0.0.22",
   "min_sdk_version": "0.1.9",
   "release_tag": "engine-0.0.28",
+  "release_notes_url": "https://releases.quantfunc.com/engine/0.0.28/RELEASE_NOTES.md",
   "status": "PENDING_STAGE1_RELEASE",
   "sources": {
-    "github_release_base": "https://github.com/QuantFunc/ComfyUI-QuantFunc/releases/download",
-    "modelscope_base": "https://www.modelscope.cn/models/QuantFunc/Plugin/resolve/master",
+    "r2_base": "https://releases.quantfunc.com/engine",
+    "cn_base": null,
     "mirror_order": {
-      "global": ["github", "modelscope"],
-      "cn": ["modelscope", "github"]
+      "global": ["r2"],
+      "cn": ["cn", "r2"]
     }
   },
   "windows_authenticode": {

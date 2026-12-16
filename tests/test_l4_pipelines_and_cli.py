@@ -1084,7 +1084,7 @@ def test_cli_update_subcommand_full_matrix(
         "--version",
         "0.0.27",
         "--source",
-        "github",
+        "r2",
         "--allow-private-mirror",
         "--engine-dir",
         str(eng_dir),
@@ -3888,5 +3888,68 @@ def test_cli_v028_upscalers_multigpu_and_refine_flags(
     assert cli.main(["render", "--model", "relayvsr", "--model-id", "m", "--upscale-factor", "3", "--input", "x.mp4"]) == 1
     assert cli.main(["render", "--model", "krea2", "--model-id", "m", "--prompt", "hi", "--refine-step-pct", "105"]) == 1
     capsys.readouterr()
+
+
+def test_cli_format_engine_check_text_all_statuses() -> None:
+    """Verify _format_engine_check_text renders unavailable/local/sdk_update_required without falling into up-to-date."""
+    txt_unavail = cli._format_engine_check_text(
+        {
+            "status": "unavailable",
+            "detail": "remote mirror timeout",
+            "installed_version": "0.0.28",
+            "latest_version": None,
+            "update_available": False,
+        }
+    )
+    assert "Engine version check: unavailable (remote mirror timeout)" in txt_unavail
+    assert "up to date" not in txt_unavail.lower()
+
+    txt_unavail_empty = cli._format_engine_check_text({"status": "unavailable", "detail": ""})
+    assert "Engine version check: unavailable (check unavailable)" in txt_unavail_empty
+    assert "up to date" not in txt_unavail_empty.lower()
+
+    txt_local = cli._format_engine_check_text(
+        {"status": "local", "detail": "QF_NATIVE_SO_PATH override", "update_available": False}
+    )
+    assert "Engine version check: local override (QF_NATIVE_SO_PATH override)" in txt_local
+    assert "up to date" not in txt_local.lower()
+
+    txt_sdk_req = cli._format_engine_check_text(
+        {
+            "status": "sdk_update_required",
+            "installed_version": "0.0.28",
+            "latest_version": "0.0.35",
+            "required_sdk_version": "0.2.0",
+            "release_notes_url": "https://releases.quantfunc.com/engine/0.0.35/RELEASE_NOTES.md",
+            "update_available": False,
+        }
+    )
+    assert "SDK update required" in txt_sdk_req
+    assert "0.2.0" in txt_sdk_req
+    assert "quantfunc update --upgrade-pkg" in txt_sdk_req
+    assert "RELEASE_NOTES.md" in txt_sdk_req
+    assert "up to date" not in txt_sdk_req.lower()
+
+    txt_avail = cli._format_engine_check_text(
+        {
+            "status": "update_available",
+            "installed_version": "0.0.28",
+            "latest_version": "0.0.29",
+            "update_available": True,
+        }
+    )
+    assert "update available" in txt_avail
+    assert "quantfunc update --engine-only" in txt_avail
+
+    txt_ok = cli._format_engine_check_text(
+        {
+            "status": "up_to_date",
+            "installed_version": "0.0.28",
+            "latest_version": "0.0.28",
+            "update_available": False,
+        }
+    )
+    assert "up to date" in txt_ok
+
 
 
