@@ -13,6 +13,7 @@ from quantfunc.models.qwenimage21 import QuantFuncQwenImage21Transformer2DModel
 from quantfunc.pipelines._common import (
     _callable_accepts_kwarg,
     apply_loader_cond_select_options,
+    apply_loader_refine_options,
     attach_pipeline_face_refine,
     finalize_pipeline_load,
     import_diffusers_class,
@@ -21,6 +22,7 @@ from quantfunc.pipelines._common import (
     normalize_anchor_latent_4d,
     resolve_pipeline_execution_device,
     resolve_refine_prompt_context,
+    validate_loader_refine_options,
 )
 
 _PRE_NORM_PROBE_PATHS: tuple[tuple[str, ...], ...] = (
@@ -93,12 +95,20 @@ def load_qwenimage21_pipeline(
     scheduler: str | None = "res_multistep",
     refs_speedup: bool = False,
     condition_select: ConditionSelectConfig | Mapping[str, Any] | None = None,
+    refine_step_pct: float | None = None,
+    refine_algo: str | None = None,
+    refine_step_anchor: str | None = None,
     pipeline_cls: Any | None = None,
     **kwargs: Any,
 ) -> Any:
     """Load a Qwen-Image-2.1 T2I or Edit pipeline with a QuantFunc transformer."""
     if not isinstance(refs_speedup, bool):
         raise ValueError(f"refs_speedup must be bool, got {refs_speedup!r}")
+    validate_loader_refine_options(
+        refine_step_pct=refine_step_pct,
+        refine_algo=refine_algo,
+        refine_step_anchor=refine_step_anchor,
+    )
     if variant not in ("t2i", "edit"):
         raise ValueError(f"Unsupported Qwen-Image-2.1 variant {variant!r}; expected 't2i' or 'edit'.")
 
@@ -127,12 +137,21 @@ def load_qwenimage21_pipeline(
             attention_backend=attention_backend,
             refs_speedup=refs_speedup,
             condition_select=condition_select,
+            refine_step_pct=refine_step_pct,
+            refine_algo=refine_algo,
+            refine_step_anchor=refine_step_anchor,
         )
     else:
         apply_loader_cond_select_options(
             transformer,
             refs_speedup=refs_speedup,
             condition_select=condition_select,
+        )
+        apply_loader_refine_options(
+            transformer,
+            refine_step_pct=refine_step_pct,
+            refine_algo=refine_algo,
+            refine_step_anchor=refine_step_anchor,
         )
 
     pipe_kwargs: dict[str, Any] = dict(kwargs)

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import ctypes
 import importlib.util
+import inspect
 import json
 import math
 import struct
+import textwrap
 from collections.abc import Sequence
 from pathlib import Path
 from types import SimpleNamespace
@@ -1451,3 +1453,114 @@ def test_pipeline_execution_device_resolution_no_cuda_downgrade(
     finally:
         pipe_h3.transformer.close()
         pipe_moss.transformer.close()
+
+
+def test_moss_refine_default_override_and_call_restore(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S03 + M-S2: MOSS default step-0 refine on >=0.0.28, explicit 0.0 override, __call__ non-clobbering merge + finally restore."""
+    moss_ckpt = _make_moss_ckpt(tmp_path / "moss_s03.safetensors", in_channels=128)
+    lib28 = FakeQFLib(engine_version=(0, 0, 28))
+    pipe = load_moss_image_pipeline(
+        moss_ckpt,
+        lib=lib28,
+        torch_dtype=torch.float32,
+        attach_hooks=False,
+    )
+    try:
+        # 1. Default MOSS on >=0.0.28 emits 5.0 / int8convrot / first
+        pos = torch.randn((1, 8, 4096), dtype=torch.float32)
+        pipe(
+            prompt_embeds=pos,
+            width=64,
+            height=64,
+            num_inference_steps=4,
+            guidance_scale=1.0,
+            output_type="latent",
+        )
+        opts_def = lib28.sessions[-1]["options"]
+        assert opts_def["refine_step_pct"] == pytest.approx(5.0)
+        assert opts_def["refine_algo"] == "int8convrot"
+        assert opts_def["refine_step_anchor"] == "first"
+
+        # 2. Explicit 0.0 suppresses Engine 25% fallback & QF_REFINE_STEP_PCT env
+        monkeypatch.setenv("QF_REFINE_STEP_PCT", "25")
+        pipe.transformer.set_refine_options(refine_step_pct=0.0)
+        pipe(
+            prompt_embeds=pos,
+            width=64,
+            height=64,
+            num_inference_steps=4,
+            guidance_scale=1.0,
+            output_type="latent",
+        )
+        opts_zero = lib28.sessions[-1]["options"]
+        assert opts_zero["refine_step_pct"] == pytest.approx(0.0)
+
+        # 3. Pre-configure triple (20.0, '2xq4', 'last'): __call__(refine_step_pct=0.0) preserves siblings & restores in finally
+        pipe.transformer.set_refine_options(
+            refine_step_pct=20.0,
+            refine_algo="2xq4",
+            refine_step_anchor="last",
+        )
+        observed_during_call: list[tuple[float | None, str | None, str | None]] = []
+
+        def _capture_step(_pipe: Any, _idx: int, _t: Any, _cb: Any) -> None:
+            observed_during_call.append(pipe.transformer._snapshot_refine_options())
+
+        pipe(
+            prompt_embeds=pos,
+            width=64,
+            height=64,
+            num_inference_steps=2,
+            guidance_scale=1.0,
+            output_type="latent",
+            refine_step_pct=0.0,
+            callback_on_step_end=_capture_step,
+        )
+        assert observed_during_call and all(snap == (0.0, "2xq4", "last") for snap in observed_during_call)
+        assert lib28.sessions[-1]["options"]["refine_step_pct"] == pytest.approx(0.0)
+        assert pipe.transformer._snapshot_refine_options() == (20.0, "2xq4", "last")
+
+        # 4. Exception during __call__ STILL restores exact prior 3-tuple atomically
+        def _boom(_pipe: Any, _idx: int, _t: Any, _cb: Any) -> None:
+            raise RuntimeError("injected step failure")
+
+        with pytest.raises(RuntimeError, match="injected step failure"):
+            pipe(
+                prompt_embeds=pos,
+                width=64,
+                height=64,
+                num_inference_steps=2,
+                guidance_scale=1.0,
+                output_type="latent",
+                refine_step_pct=10.0,
+                callback_on_step_end=_boom,
+            )
+        assert pipe.transformer._snapshot_refine_options() == (20.0, "2xq4", "last")
+
+        # 5. Mutation M-S2: removing finally restore in QuantFuncMOSSImagePipeline.__call__ turns restore check RED!
+        call_src = textwrap.dedent(inspect.getsource(QuantFuncMOSSImagePipeline.__call__))
+        mut_src = call_src.replace("if prev_refine is not None:", "if False:", 1)
+        assert mut_src != call_src
+        import quantfunc.pipelines.moss_image as moss_pipe_mod
+
+        ns_mut: dict[str, Any] = {}
+        exec(mut_src, moss_pipe_mod.__dict__, ns_mut)
+        with monkeypatch.context() as mp:
+            mp.setattr(QuantFuncMOSSImagePipeline, "__call__", ns_mut["__call__"])
+            pipe(
+                prompt_embeds=pos,
+                width=64,
+                height=64,
+                num_inference_steps=2,
+                guidance_scale=1.0,
+                output_type="latent",
+                refine_step_pct=0.0,
+            )
+            with pytest.raises(AssertionError):
+                assert pipe.transformer._snapshot_refine_options() == (20.0, "2xq4", "last")
+        pipe.transformer.set_refine_options(refine_step_pct=20.0, refine_algo="2xq4", refine_step_anchor="last")
+    finally:
+        pipe.transformer.close()

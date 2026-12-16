@@ -2406,3 +2406,40 @@ def test_m8_phase2_pipeline_wiring_mutations(tmp_path: Path, monkeypatch: pytest
         mp.setattr(h3_pipe_mod, "_uses_imagenet_pixel_norm", lambda _v: False)
         with pytest.raises(AssertionError):
             _assert_imagenet_parity()
+
+
+def test_h3_preset_excludes_4bit_vae() -> None:
+    """S08: minimax_h3 preset excludes all 4-bit H3 Video VAE filenames while still matching locked H3 DiT checkpoints."""
+    import fnmatch
+
+    from quantfunc.core.checkpoint import PresetMetadata
+
+    meta = PresetMetadata.from_arch("minimax_h3")
+    assert "*vae*" in meta.exclude_file_hints
+
+    def _matches(fname: str) -> bool:
+        low = fname.lower()
+        if any(fnmatch.fnmatch(low, pat.lower()) for pat in meta.exclude_file_hints):
+            return False
+        return any(fnmatch.fnmatch(low, pat.lower()) for pat in meta.file_hints)
+
+    for vae_fname in (
+        "minimax_h3_video_vae_36L_quantfunc_int4.safetensors",
+        "minimax_h3_video_vae_36L_quantfunc_nvfp4.safetensors",
+        "minimax_h3_fast_vae_24L_quantfunc_int4.safetensors",
+        "minimax_h3_fast_vae_24L_quantfunc_nvfp4.safetensors",
+    ):
+        assert not _matches(vae_fname), f"H3 DiT preset must exclude VAE file {vae_fname!r}"
+
+    for dit_fname in (
+        "minimax_h3_ref2va_4step_quantfunc_int4.safetensors",
+        "minimax_h3_ref2va_4step_quantfunc_nvfp4.safetensors",
+        "minimax_h3_ref2va_4step_quantfunc_int8convRot.safetensors",
+        "minimax_h3_fl2va_6step_quantfunc_int4.safetensors",
+        "minimax_h3_fl2va_6step_quantfunc_nvfp4.safetensors",
+        "minimax_h3_fl2va_6step_quantfunc_int8convRot.safetensors",
+        "minimax_h3_ref2va_6step_quantfunc_int4.safetensors",
+        "minimax_h3_ref2va_6step_quantfunc_nvfp4.safetensors",
+        "minimax_h3_ref2va_6step_quantfunc_int8convRot.safetensors",
+    ):
+        assert _matches(dit_fname), f"H3 DiT preset failed to match {dit_fname!r}"

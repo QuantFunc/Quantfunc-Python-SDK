@@ -17,6 +17,7 @@ from quantfunc.enhance import (
 from quantfunc.models.krea2 import QuantFuncKrea2Transformer2DModel
 from quantfunc.pipelines._common import (
     align_size,
+    apply_loader_refine_options,
     apply_optional_face_refine,
     attach_pipeline_face_refine,
     finalize_pipeline_load,
@@ -26,6 +27,7 @@ from quantfunc.pipelines._common import (
     resolve_pipeline_execution_device,
     resolve_refine_prompt_context,
     validate_face_refine_args,
+    validate_loader_refine_options,
 )
 from quantfunc.sampling.bundle import LatentBundle
 from quantfunc.sampling.renoise import FlowMatchRenoise
@@ -307,10 +309,18 @@ def load_krea2_pipeline(
     offload_mode: str | None = None,
     attach_hooks: bool = True,
     scheduler: str | None = "res_multistep",
+    refine_step_pct: float | None = None,
+    refine_algo: str | None = None,
+    refine_step_anchor: str | None = None,
     pipeline_cls: Any | None = None,
     **kwargs: Any,
 ) -> Any:
     """Load a Krea-2 pipeline with a QuantFunc-accelerated transformer."""
+    validate_loader_refine_options(
+        refine_step_pct=refine_step_pct,
+        refine_algo=refine_algo,
+        refine_step_anchor=refine_step_anchor,
+    )
     cls = pipeline_cls or import_diffusers_class(
         "diffusers",
         "Krea2Pipeline",
@@ -323,6 +333,16 @@ def load_krea2_pipeline(
             transformer_path or model_id_or_path,
             torch_dtype=torch_dtype,
             attention_backend=attention_backend,
+            refine_step_pct=refine_step_pct,
+            refine_algo=refine_algo,
+            refine_step_anchor=refine_step_anchor,
+        )
+    else:
+        apply_loader_refine_options(
+            transformer,
+            refine_step_pct=refine_step_pct,
+            refine_algo=refine_algo,
+            refine_step_anchor=refine_step_anchor,
         )
 
     pipe_kwargs: dict[str, Any] = dict(kwargs)

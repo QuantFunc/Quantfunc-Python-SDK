@@ -1453,3 +1453,661 @@ def test_real_mutations_turn_red(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
         vae_m6.__del__()
     with pytest.raises(AssertionError):
         assert m6_hid not in lib.vae_destroyed
+
+
+# ── 8. S07 + M-S4a/b/c: Sealed & Unsealed 4-bit H3 Video VAE Full Lifecycle ──
+
+
+def _write_raw_safetensors_file(
+    path: Path,
+    tensor_specs: dict[str, tuple[str, list[int], bytes]],
+    metadata: dict[str, str] | None = None,
+) -> Path:
+    import struct as _st
+
+    header: dict[str, Any] = {}
+    if metadata is not None:
+        header["__metadata__"] = dict(metadata)
+    offset = 0
+    chunks: list[bytes] = []
+    for name, (dtype_str, shape, raw_bytes) in tensor_specs.items():
+        nbytes = len(raw_bytes)
+        header[name] = {"dtype": dtype_str, "shape": list(shape), "data_offsets": [offset, offset + nbytes]}
+        chunks.append(raw_bytes)
+        offset += nbytes
+    hdr_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    path.write_bytes(_st.pack("<Q", len(hdr_bytes)) + hdr_bytes + b"".join(chunks))
+    return path
+
+
+def _build_sealed_h3_video_vae_ckpt(
+    path: Path,
+    *,
+    latent_channels: int = 24,
+    extra_tensors: dict[str, tuple[str, list[int], bytes]] | None = None,
+) -> Path:
+    ch = 4
+    specs: dict[str, tuple[str, list[int], bytes]] = {
+        "encoder.conv_in.weight": ("BF16", [ch, 3, 1, 1, 1], b"\x00\x3c" * (ch * 3)),
+        "encoder.down.0.block.0.conv1.weight": ("BF16", [ch, ch, 1, 1, 1], b"\x00\x3c" * (ch * ch)),
+        "encoder.conv_out.weight": ("BF16", [2 * latent_channels, ch, 1, 1, 1], b"\x00\x3c" * (2 * latent_channels * ch)),
+        "qf_sealed_blob_0": ("U8", [16], b"\xaa" * 16),
+    }
+    if extra_tensors:
+        specs.update(extra_tensors)
+    return _write_raw_safetensors_file(
+        path,
+        specs,
+        metadata={
+            "quantfunc_metadata_kv": "1",
+            "quantfunc_model_id": "h3_video_vae_36l_sealed",
+        },
+    )
+
+
+def _build_unsealed_4bit_h3_vae_ckpt(
+    path: Path,
+    *,
+    weight_suffix: str = ".qw_i4_packed",
+    weight_dtype: str = "U8",
+    scale_suffix: str = ".weight_scale",
+    scale_dtype: str = "F16",
+    bad_packed_cols: int = 0,
+    omit_scale: bool = False,
+    quant_format: str | None = None,
+    linear_dtype: str | None = None,
+) -> Path:
+    dim = 64
+    ffn = 128
+    lat_c = 24
+    out_proj = 3 * 4 * 16 * 16
+    specs: dict[str, tuple[str, list[int], bytes]] = {
+        "decoder.x_embedder.weight": ("F16", [dim, lat_c], b"\x00\x3c" * (dim * lat_c)),
+        "decoder.norm_out.weight": ("F16", [dim], b"\x00\x3c" * dim),
+        "decoder.proj_out.weight": ("F16", [out_proj, dim], b"\x00\x3c" * (out_proj * dim)),
+        "decoder.blocks.0.norm1.weight": ("F16", [dim], b"\x00\x3c" * dim),
+        "decoder.blocks.0.norm2.weight": ("F16", [dim], b"\x00\x3c" * dim),
+        "decoder.blocks.0.scale1": ("F16", [dim], b"\x00\x3c" * dim),
+        "decoder.blocks.0.scale2": ("F16", [dim], b"\x00\x3c" * dim),
+    }
+    linears = (
+        ("attn.to_qkv", 3 * dim, dim),
+        ("attn.to_out", dim, dim),
+        ("ff.w1", 2 * ffn, dim),
+        ("ff.w2", dim, ffn),
+    )
+    scale_elem_bytes = 4 if scale_dtype == "F32" else (1 if scale_dtype in ("U8", "F8_E4M3") else 2)
+    qmeta_layers: dict[str, Any] = {}
+    for lin_name, out_f, in_f in linears:
+        base = f"decoder.blocks.0.{lin_name}"
+        cols = (in_f // 2) + (bad_packed_cols if lin_name == "attn.to_qkv" else 0)
+        specs[f"{base}{weight_suffix}"] = (weight_dtype, [out_f, cols], b"\x11" * (out_f * cols))
+        if not omit_scale:
+            specs[f"{base}{scale_suffix}"] = (scale_dtype, [out_f], b"\x01" * (out_f * scale_elem_bytes))
+        if quant_format is not None:
+            entry: dict[str, Any] = {"format": quant_format}
+            if linear_dtype is not None:
+                entry["linear_dtype"] = linear_dtype
+            qmeta_layers[base] = entry
+
+    meta: dict[str, str] | None = None
+    if qmeta_layers:
+        meta = {"_quantization_metadata": json.dumps({"layers": qmeta_layers})}
+    return _write_raw_safetensors_file(path, specs, metadata=meta)
+
+
+class _H3EncodeMockVaeLib(MockVaeEngineLib):
+    """Mock engine enforcing real qf_vae_encode flag exclusivity, 2*C moments, and optional auth echo."""
+
+    def __init__(
+        self,
+        *,
+        latent_channels: int = 24,
+        has_encoder_flag: bool = True,
+        include_vae_encode: bool = True,
+        engine_version: tuple[int, int, int] = (0, 0, 28),
+        echo_api_key_on_create_err: bool = False,
+        echo_secret_on_op_err: str | None = None,
+        **kw: Any,
+    ) -> None:
+        super().__init__(**kw)
+        self._qf_engine_version = engine_version
+        self._enc_latent_c = int(latent_channels)
+        self.has_encoder_flag = bool(has_encoder_flag)
+        self.echo_api_key_on_create_err = bool(echo_api_key_on_create_err)
+        self.echo_secret_on_op_err = echo_secret_on_op_err
+        self.h3_encode_records: list[dict[str, Any]] = []
+        if not include_vae_encode:
+            for sym_name in (
+                "qf_default_vae_encode_params",
+                "qf_vae_has_encoder",
+                "qf_vae_query_encode_output_shape",
+                "qf_vae_encode",
+            ):
+                if hasattr(self, sym_name):
+                    delattr(self, sym_name)
+        else:
+            self.qf_default_vae_encode_params = _FakeSym(self._h3_default_encode_params)
+            self.qf_vae_has_encoder = _FakeSym(self._h3_has_encoder)
+            self.qf_vae_query_encode_output_shape = _FakeSym(self._h3_query_encode_output_shape)
+            self.qf_vae_encode = _FakeSym(self._h3_encode)
+
+    def _impl_vae_create(self, params_ptr: Any, out_ptr: Any) -> int:
+        if self.echo_api_key_on_create_err:
+            params = _deref(params_ptr)
+            raw_cfg = _decode_cstr(params.config_json) if params is not None else ""
+            cfg = json.loads(raw_cfg) if raw_cfg else {}
+            leaked = cfg.get("api_key", "")
+            return self._fail(capi.QF_ERR_AUTH, f"auth failed for key={leaked}")
+        return super()._impl_vae_create(params_ptr, out_ptr)
+
+    def _h3_default_encode_params(self) -> capi.QFVaeEncodeParams:
+        # Mirror native qf_default_vae_encode_params which defaults APPLY_LATENT_NORM on!
+        p = capi.QFVaeEncodeParams(struct_size=ctypes.sizeof(capi.QFVaeEncodeParams))
+        p.flags = capi.QF_VAE_ENC_FLAG_APPLY_LATENT_NORM
+        return p
+
+    def _h3_has_encoder(self, vae: Any, out_has_ptr: Any) -> int:
+        out_has = _deref(out_has_ptr)
+        if _ptr_int(vae) == 0 or out_has is None:
+            return self._fail(capi.QF_ERR_INVALID_ARG, "qf_vae_has_encoder: invalid args")
+        out_has.value = 1 if self.has_encoder_flag else 0
+        return self._ok()
+
+    def _h3_check_flags(self, flags: int) -> int | None:
+        if (flags & capi.QF_VAE_ENC_FLAG_APPLY_LATENT_NORM) and (flags & capi.QF_VAE_ENC_FLAG_RETURN_MOMENTS):
+            return self._fail(capi.QF_ERR_INVALID_ARG, "CA_VE_FLGM: APPLY_LATENT_NORM conflicts with RETURN_MOMENTS")
+        return None
+
+    def _h3_query_encode_output_shape(
+        self, vae: Any, params_ptr: Any, out_dims: Any, out_bytes_ptr: Any
+    ) -> int:
+        params = _deref(params_ptr)
+        if _ptr_int(vae) == 0 or params is None:
+            return self._fail(capi.QF_ERR_INVALID_ARG, "invalid args")
+        bad = self._h3_check_flags(int(params.flags))
+        if bad is not None:
+            return bad
+        b, _c, t, h, w = (int(params.dims[i]) for i in range(5))
+        out_c = (2 * self._enc_latent_c) if (int(params.flags) & capi.QF_VAE_ENC_FLAG_RETURN_MOMENTS) else self._enc_latent_c
+        od = [b, out_c, max(1, (t - 1) // 4 + 1), max(1, h // 16), max(1, w // 16)]
+        for idx, val in enumerate(od):
+            out_dims[idx] = val
+        out_b = _deref(out_bytes_ptr)
+        if out_b is not None:
+            out_b.value = od[0] * od[1] * od[2] * od[3] * od[4] * 2
+        return self._ok()
+
+    def _impl_vae_query_output_shape(
+        self, handle: Any, params_ptr: Any, out_dims_ptr: Any, out_bytes_ptr: Any
+    ) -> int:
+        if self.vae_query_rc != capi.QF_OK and self.echo_secret_on_op_err:
+            return self._fail(self.vae_query_rc, f"query failed token={self.echo_secret_on_op_err}")
+        return super()._impl_vae_query_output_shape(handle, params_ptr, out_dims_ptr, out_bytes_ptr)
+
+    def _impl_vae_unload_vram(self, handle: Any, bytes_requested: int, out_freed_ptr: Any) -> int:
+        if self.vae_unload_rc != capi.QF_OK and self.echo_secret_on_op_err:
+            return self._fail(self.vae_unload_rc, f"unload failed token={self.echo_secret_on_op_err}")
+        return super()._impl_vae_unload_vram(handle, bytes_requested, out_freed_ptr)
+
+    def _impl_vae_resident_vram_bytes(self, handle: Any, out_bytes_ptr: Any) -> int:
+        if self.vae_resident_rc != capi.QF_OK and self.echo_secret_on_op_err:
+            return self._fail(self.vae_resident_rc, f"resident failed token={self.echo_secret_on_op_err}")
+        return super()._impl_vae_resident_vram_bytes(handle, out_bytes_ptr)
+
+    def _h3_encode(self, vae: Any, params_ptr: Any) -> int:
+        params = _deref(params_ptr)
+        if _ptr_int(vae) == 0 or params is None:
+            return self._fail(capi.QF_ERR_INVALID_ARG, "invalid args")
+        bad = self._h3_check_flags(int(params.flags))
+        if bad is not None:
+            return bad
+        b, _c, t, h, w = (int(params.dims[i]) for i in range(5))
+        out_c = (2 * self._enc_latent_c) if (int(params.flags) & capi.QF_VAE_ENC_FLAG_RETURN_MOMENTS) else self._enc_latent_c
+        od = (b, out_c, max(1, (t - 1) // 4 + 1), max(1, h // 16), max(1, w // 16))
+        dt = self._torch_dtype_for_qf(int(params.out_dtype))
+        fill_t = torch.full(od, 0.25, dtype=dt).contiguous()
+        nbytes = int(fill_t.numel()) * int(fill_t.element_size())
+        out_ptr = _ptr_int(params.latent_out)
+        if out_ptr != 0 and (int(params.flags) & capi.QF_VAE_ENC_FLAG_OUTPUT_IS_HOST) != 0:
+            assert int(params.latent_out_capacity) >= nbytes
+            ctypes.memmove(out_ptr, int(fill_t.data_ptr()), nbytes)
+            self._keep_tensor_refs.append(fill_t)
+        self.h3_encode_records.append(
+            {
+                "color_space": int(params.color_space),
+                "in_layout": int(params.in_layout),
+                "flags": int(params.flags),
+                "dims": [int(params.dims[i]) for i in range(5)],
+            }
+        )
+        return self._ok()
+
+
+def test_sealed_and_unsealed_4bit_h3_vae_full_lifecycle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S07 + M-S4a/b/c: Sealed & unsealed 4-bit H3 VAE routing, auth redaction, native encode protocol, fail-closed & mutations."""
+    from quantfunc.core.quant_ops import SUPPORTED_4BIT_FORMATS, parse_comfy_quant_entry
+    from quantfunc.models import vae as vae_mod
+
+    # 1. parse_comfy_quant_entry strict allow_4bit=False default & allow_4bit=True + linear_dtype validation
+    for fmt_4b in sorted(SUPPORTED_4BIT_FORMATS):
+        with pytest.raises(ValueError, match="Unsupported quantization format"):
+            parse_comfy_quant_entry({"format": fmt_4b})
+        meta_ok = parse_comfy_quant_entry({"format": fmt_4b}, allow_4bit=True)
+        assert meta_ok.is_4bit is True and meta_ok.fmt == fmt_4b
+    conv_4b_fmt = "convrot_" + "w" + "4a4"
+    for good_ld in ("", "int8", "int4"):
+        assert parse_comfy_quant_entry({"format": conv_4b_fmt, "linear_dtype": good_ld}, allow_4bit=True).is_4bit
+    for bad_ld in ("fp8", "fp16", 123):
+        with pytest.raises(ValueError, match="linear_dtype"):
+            parse_comfy_quant_entry({"format": conv_4b_fmt, "linear_dtype": bad_ld}, allow_4bit=True)
+
+    # 2. Sealed H3 Video VAE detection (24-ch & non-24-ch 16-ch placeholder) + forged header rejection
+    sealed_24 = _build_sealed_h3_video_vae_ckpt(tmp_path / "h3_sealed_24.safetensors", latent_channels=24)
+    sealed_16 = _build_sealed_h3_video_vae_ckpt(tmp_path / "h3_sealed_16.safetensors", latent_channels=16)
+    info_s24 = minimax_h3_vae.detect_minimax_h3_vae_checkpoint(sealed_24)
+    assert info_s24.is_sealed is True and info_s24.is_4bit is True and info_s24.requires_native is True
+    assert info_s24.arch == "sealed_h3" and info_s24.latent_channels == 24 and info_s24.vae_ratio == 16 and info_s24.vae_ratio_t == 4
+    fast_info = vae_mod.detect_fast_vae_checkpoint(sealed_24)
+    assert fast_info.family == "h3" and fast_info.arch == "minimax_h3_sealed"
+    assert fast_info.quant == "quantfunc_sealed" and fast_info.latent_channels == 24
+
+    info_s16 = minimax_h3_vae.detect_minimax_h3_vae_checkpoint(sealed_16)
+    lm16, ls16 = minimax_h3_vae._resolve_latents_stats(info_s16, None, None)
+    assert lm16 == (0.0,) * 16 and ls16 == (1.0,) * 16
+
+    for excl_name, excl_spec in (
+        ("forged_up.safetensors", {"decoder.up_blocks.0.weight": ("BF16", [4, 4, 1, 1], b"\x00\x3c" * 16)}),
+        ("forged_down.safetensors", {"encoder.down_blocks.0.weight": ("BF16", [4, 4, 1, 1], b"\x00\x3c" * 16)}),
+        ("forged_cin.safetensors", {"decoder.conv_in.conv.weight": ("BF16", [4, 4, 1, 1, 1], b"\x00\x3c" * 16)}),
+        ("forged_aud.safetensors", {"pre_block.attn.zero_k_bias": ("BF16", [4], b"\x00\x3c" * 4)}),
+    ):
+        forged_p = _build_sealed_h3_video_vae_ckpt(tmp_path / excl_name, extra_tensors=excl_spec)
+        with pytest.raises(ValueError):
+            minimax_h3_vae.detect_minimax_h3_vae_checkpoint(forged_p)
+
+    # 3. load_vae() forwards cache_dir/api_key/server_url/license_path, sends vae_arch="auto", omits latents_mean/std, redacts api_key
+    secret_key = "qf_" + ("1234567890abcdef" * 4)
+    fake_cache = str(tmp_path / "auth_cache")
+    fake_lic = str(tmp_path / "license.lic")
+    lib_enc = _H3EncodeMockVaeLib(latent_channels=24)
+    loader._bind(lib_enc)
+    monkeypatch.setattr(minimax_h3_vae, "load_lib", lambda **_kw: lib_enc)
+    monkeypatch.delenv("QF_VAE_BACKEND", raising=False)
+
+    vae_s = vae_mod.load_vae(
+        sealed_24,
+        device="cuda",
+        dtype="fp16",
+        lazy=True,
+        cache_dir=fake_cache,
+        api_key=secret_key,
+        server_url="https://service.quantfunc.com",
+        license_path=fake_lic,
+    )
+    try:
+        assert isinstance(vae_s, QuantFuncMiniMaxH3VideoVAE)
+        assert vae_s._native_handle is not None
+        assert "api_key" not in vae_s._native_handle.create_cfg
+        assert secret_key not in str(vae_s._native_handle.create_cfg)
+        assert secret_key not in repr(vae_s._native_handle)
+
+        # Native encode() materializes handle, sends exact C-API protocol, and never loads Python encoder
+        px = torch.zeros((1, 3, 1, 32, 32), dtype=torch.float16)
+        enc_out = vae_s.encode(px)
+        assert vae_s.encoder is None and vae_s.quant_conv is None
+        assert enc_out.latent_dist.mean.shape == (1, 24, 1, 2, 2)
+        assert len(lib_enc.vae_created) == 1
+        wire_cfg = lib_enc.vae_created[0]["config"]
+        assert wire_cfg["vae_arch"] == "auto"
+        assert "latents_mean" not in wire_cfg and "latents_std" not in wire_cfg
+        assert wire_cfg["api_key"] == secret_key
+        assert wire_cfg["server_url"] == "https://service.quantfunc.com"
+        assert wire_cfg["cache_dir"] == fake_cache
+        assert wire_cfg["license_path"] == fake_lic
+        # Real handle also redacts api_key from create_cfg & repr
+        assert "api_key" not in vae_s._native_handle._real.create_cfg
+        assert secret_key not in repr(vae_s._native_handle._real)
+
+        rec = lib_enc.h3_encode_records[-1]
+        assert rec["color_space"] == capi.QF_VAE_COLOR_RAW
+        assert rec["in_layout"] == capi.QF_VAE_LAYOUT_BCTHW
+        assert (rec["flags"] & capi.QF_VAE_ENC_FLAG_APPLY_LATENT_NORM) == 0
+        assert (rec["flags"] & capi.QF_VAE_ENC_FLAG_RETURN_MOMENTS) != 0
+
+        # Mutation M-S4a: leaving APPLY_LATENT_NORM set triggers CA_VE_FLGM -> RED!
+        enc_src = textwrap.dedent(inspect.getsource(QuantFuncMiniMaxH3VideoVAE._encode_native))
+        mut_a = enc_src.replace(
+            "(int(params.flags) & ~QF_VAE_ENC_FLAG_APPLY_LATENT_NORM) | QF_VAE_ENC_FLAG_RETURN_MOMENTS",
+            "int(params.flags) | QF_VAE_ENC_FLAG_APPLY_LATENT_NORM | QF_VAE_ENC_FLAG_RETURN_MOMENTS",
+            1,
+        )
+        assert mut_a != enc_src
+        ns_a: dict[str, Any] = {}
+        exec(mut_a, minimax_h3_vae.__dict__, ns_a)
+        with monkeypatch.context() as mp:
+            mp.setattr(QuantFuncMiniMaxH3VideoVAE, "_encode_native", ns_a["_encode_native"])
+            with pytest.raises(errors.InvalidArgError, match="CA_VE_FLGM"):
+                vae_s.encode(px)
+
+        # Mutation M-S4b: clearing RETURN_MOMENTS returns C instead of 2*C -> RED!
+        mut_b = enc_src.replace(
+            "(int(params.flags) & ~QF_VAE_ENC_FLAG_APPLY_LATENT_NORM) | QF_VAE_ENC_FLAG_RETURN_MOMENTS",
+            "int(params.flags) & ~QF_VAE_ENC_FLAG_APPLY_LATENT_NORM",
+            1,
+        )
+        assert mut_b != enc_src
+        ns_b: dict[str, Any] = {}
+        exec(mut_b, minimax_h3_vae.__dict__, ns_b)
+        with monkeypatch.context() as mp:
+            mp.setattr(QuantFuncMiniMaxH3VideoVAE, "_encode_native", ns_b["_encode_native"])
+            with pytest.raises(RuntimeError, match="posterior moment channels"):
+                vae_s.encode(px)
+    finally:
+        vae_s.close()
+
+    # Exception redaction: engine echoing api_key in qf_last_error is scrubbed
+    lib_err = _H3EncodeMockVaeLib(echo_api_key_on_create_err=True)
+    loader._bind(lib_err)
+    with monkeypatch.context() as mp:
+        mp.setattr(minimax_h3_vae, "load_lib", lambda **_kw: lib_err)
+        with pytest.raises(errors.AuthError) as exc_info:
+            QuantFuncMiniMaxH3VideoVAE.from_pretrained(
+                sealed_24, device="cuda", lazy=False, api_key=secret_key
+            )
+        assert secret_key not in str(exc_info.value)
+        assert "<redacted>" in str(exc_info.value)
+
+    # 4. Unsealed 4-bit H3 Video VAE (INT4 & NVFP4 + invalid packed cols / missing scale / bad linear_dtype)
+    unsealed_i4 = _build_unsealed_4bit_h3_vae_ckpt(tmp_path / "h3_unsealed_i4.safetensors", weight_suffix=".qw_i4_packed")
+    unsealed_fp4 = _build_unsealed_4bit_h3_vae_ckpt(
+        tmp_path / "h3_unsealed_fp4.safetensors",
+        weight_suffix=".qw_fp4_packed",
+        scale_dtype="F8_E4M3",
+        quant_format="nvfp4",
+    )
+    info_i4 = minimax_h3_vae.detect_minimax_h3_vae_checkpoint(unsealed_i4)
+    info_fp4 = minimax_h3_vae.detect_minimax_h3_vae_checkpoint(unsealed_fp4)
+    assert info_i4.is_4bit is True and info_i4.is_sealed is False and info_i4.requires_native is True
+    assert info_fp4.is_4bit is True and info_fp4.quant == "nvfp4"
+    assert vae_mod.detect_fast_vae_checkpoint(unsealed_i4).family == "h3"
+    assert vae_mod.detect_fast_vae_checkpoint(unsealed_fp4).family == "h3"
+
+    bad_cols = _build_unsealed_4bit_h3_vae_ckpt(tmp_path / "h3_bad_cols.safetensors", bad_packed_cols=1)
+    bad_noscale = _build_unsealed_4bit_h3_vae_ckpt(tmp_path / "h3_noscale.safetensors", omit_scale=True)
+    bad_ld_ckpt = _build_unsealed_4bit_h3_vae_ckpt(
+        tmp_path / "h3_bad_ld.safetensors", quant_format=conv_4b_fmt, linear_dtype="fp8"
+    )
+    for bad_ckpt in (bad_cols, bad_noscale, bad_ld_ckpt):
+        with pytest.raises(ValueError):
+            minimax_h3_vae.detect_minimax_h3_vae_checkpoint(bad_ckpt)
+
+    # 5. Fail-closed no-fallback arms (backend="python", CPU, <0.0.28, missing encode API, has_encoder=False, UnsupportedError)
+    for target_ckpt in (sealed_24, unsealed_i4):
+        with pytest.raises(errors.UnsupportedError):
+            QuantFuncMiniMaxH3VideoVAE.from_pretrained(target_ckpt, device="cuda", backend="python")
+        with pytest.raises(errors.UnsupportedError):
+            QuantFuncMiniMaxH3VideoVAE.from_pretrained(target_ckpt, device="cpu", backend="auto")
+
+    lib27 = _H3EncodeMockVaeLib(engine_version=(0, 0, 27))
+    loader._bind(lib27)
+    with monkeypatch.context() as mp:
+        mp.setattr(minimax_h3_vae, "load_lib", lambda **_kw: lib27)
+        with pytest.raises(errors.UnsupportedError, match=r"0\.0\.28"):
+            QuantFuncMiniMaxH3VideoVAE.from_pretrained(sealed_24, device="cuda")
+
+    lib_no_enc = _H3EncodeMockVaeLib(include_vae_encode=False)
+    loader._bind(lib_no_enc)
+    with monkeypatch.context() as mp:
+        mp.setattr(minimax_h3_vae, "load_lib", lambda **_kw: lib_no_enc)
+        v_no_enc = QuantFuncMiniMaxH3VideoVAE.from_pretrained(sealed_24, device="cuda", dtype="fp16")
+        try:
+            with pytest.raises(errors.UnsupportedError, match="qf_vae_encode"):
+                v_no_enc.encode(torch.zeros((1, 3, 1, 32, 32), dtype=torch.float16))
+            assert v_no_enc.encoder is None
+        finally:
+            v_no_enc.close()
+
+    lib_dec_only = _H3EncodeMockVaeLib(has_encoder_flag=False)
+    loader._bind(lib_dec_only)
+    with monkeypatch.context() as mp:
+        mp.setattr(minimax_h3_vae, "load_lib", lambda **_kw: lib_dec_only)
+        v_do = QuantFuncMiniMaxH3VideoVAE.from_pretrained(sealed_24, device="cuda", dtype="fp16")
+        try:
+            with pytest.raises(RuntimeError, match="decoder-only"):
+                v_do.encode(torch.zeros((1, 3, 1, 32, 32), dtype=torch.float16))
+            assert v_do.encoder is None
+        finally:
+            v_do.close()
+
+    lib_unsup = _H3EncodeMockVaeLib(vae_create_rc=capi.QF_ERR_UNSUPPORTED)
+    loader._bind(lib_unsup)
+    with monkeypatch.context() as mp:
+        mp.setattr(minimax_h3_vae, "load_lib", lambda **_kw: lib_unsup)
+        v_unsup = QuantFuncMiniMaxH3VideoVAE.from_pretrained(sealed_24, device="cuda", dtype="fp16", lazy=True)
+        try:
+            with pytest.raises(errors.UnsupportedError):
+                v_unsup.decode(torch.zeros((1, 24, 1, 2, 2), dtype=torch.float16))
+            with pytest.raises(errors.UnsupportedError):
+                v_unsup.decode_tiled(torch.zeros((1, 24, 1, 2, 2), dtype=torch.float16), tile_x=2, tile_y=2)
+            with pytest.raises(errors.UnsupportedError):
+                v_unsup.encode(torch.zeros((1, 3, 1, 32, 32), dtype=torch.float16))
+            assert v_unsup.decoder is None and v_unsup.encoder is None
+        finally:
+            v_unsup.close()
+
+    # Mutation M-S4c: disabling info.requires_native guard lets backend="python" bypass UnsupportedError -> RED!
+    try_src = textwrap.dedent(inspect.getsource(minimax_h3_vae._try_load_native_vae_handle))
+    mut_c = try_src.replace(
+        "if info.requires_native:\n            raise UnsupportedError(",
+        "if False:\n            raise UnsupportedError(",
+        1,
+    )
+    assert mut_c != try_src
+    ns_c: dict[str, Any] = {}
+    exec(mut_c, minimax_h3_vae.__dict__, ns_c)
+    with monkeypatch.context() as mp:
+        mp.setattr(minimax_h3_vae, "_try_load_native_vae_handle", ns_c["_try_load_native_vae_handle"])
+        assert (
+            minimax_h3_vae._try_load_native_vae_handle(
+                info_s24,
+                sealed_24,
+                torch.device("cuda", 0),
+                torch.float16,
+                dtype_arg="fp16",
+                attention_mode="auto",
+                eff_backend="python",
+                vram_budget_bytes=None,
+                latents_mean=DEFAULT_LATENTS_MEAN,
+                latents_std=DEFAULT_LATENTS_STD,
+            )
+            is None
+        )
+
+
+def test_h3_4bit_sealed_default_cuda_forward_migration_and_full_redaction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CR coverage: device=None auto-CUDA, full sealed/4-bit forward + native norm encode, non-lazy migration & op redaction."""
+    from quantfunc.models import vae as vae_mod
+    from quantfunc.pipelines import minimax_h3 as h3_pipe_mod
+
+    sealed_24 = _build_sealed_h3_video_vae_ckpt(tmp_path / "h3_sealed_24_cov.safetensors", latent_channels=24)
+    sealed_16 = _build_sealed_h3_video_vae_ckpt(tmp_path / "h3_sealed_16_cov.safetensors", latent_channels=16)
+    unsealed_i4 = _build_unsealed_4bit_h3_vae_ckpt(tmp_path / "h3_i4_cov.safetensors", weight_suffix=".qw_i4_packed")
+    unsealed_fp4 = _build_unsealed_4bit_h3_vae_ckpt(
+        tmp_path / "h3_fp4_cov.safetensors",
+        weight_suffix=".qw_fp4_packed",
+        scale_dtype="F8_E4M3",
+        quant_format="nvfp4",
+    )
+
+    lib_24 = _H3EncodeMockVaeLib(latent_channels=24)
+    loader._bind(lib_24)
+    monkeypatch.setattr(minimax_h3_vae, "load_lib", lambda **_kw: lib_24)
+    monkeypatch.delenv("QF_VAE_BACKEND", raising=False)
+
+    # 1. device=None auto-CUDA on CUDA hosts across from_pretrained(), load_vae(), and load_minimax_h3_pipeline(vae_path=...)
+    with monkeypatch.context() as mp:
+        mp.setattr(torch.cuda, "is_available", lambda: True)
+        mp.setattr(torch.cuda, "current_device", lambda: 0)
+        for ckpt_auto in (sealed_24, unsealed_i4):
+            v_auto = QuantFuncMiniMaxH3VideoVAE.from_pretrained(ckpt_auto)
+            try:
+                assert v_auto.device.type == "cuda"
+                assert v_auto._native_handle is not None
+            finally:
+                v_auto.close()
+        v_lv = vae_mod.load_vae(sealed_24)
+        try:
+            assert isinstance(v_lv, QuantFuncMiniMaxH3VideoVAE) and v_lv.device.type == "cuda"
+        finally:
+            v_lv.close()
+
+        class _FakeH3Pipe:
+            @classmethod
+            def from_pretrained(cls, _model_id: str, **kw: Any) -> Any:
+                return SimpleNamespace(**kw)
+
+        stub_xfm = SimpleNamespace(
+            set_refs_speedup=lambda *_a, **_kw: None,
+            set_condition_select=lambda *_a, **_kw: None,
+        )
+        pipe_res = h3_pipe_mod.load_minimax_h3_pipeline(
+            "MiniMaxAI/MiniMax-H3",
+            vae_path=sealed_24,
+            transformer=stub_xfm,
+            pipeline_cls=_FakeH3Pipe,
+            attach_hooks=False,
+        )
+        try:
+            assert isinstance(pipe_res.vae, QuantFuncMiniMaxH3VideoVAE)
+            assert pipe_res.vae.device.type == "cuda"
+        finally:
+            pipe_res.vae.close()
+
+    # Negative: device=None still fails closed on CPU-only hosts
+    with monkeypatch.context() as mp:
+        mp.setattr(torch.cuda, "is_available", lambda: False)
+        with pytest.raises(errors.UnsupportedError, match="CUDA device"):
+            QuantFuncMiniMaxH3VideoVAE.from_pretrained(sealed_24)
+        with pytest.raises(errors.UnsupportedError, match="CUDA device"):
+            vae_mod.load_vae(unsealed_i4)
+
+    # 2. Full positive forward on sealed_24 & sealed_16 (decode, decode_tiled, decode_normalized, encode_pixels_to_normalized)
+    v_s24 = QuantFuncMiniMaxH3VideoVAE.from_pretrained(sealed_24, device="cuda", dtype="fp16")
+    try:
+        z24 = torch.zeros((1, 24, 1, 2, 2), dtype=torch.float16)
+        px_in = torch.full((1, 3, 1, 32, 32), 0.5, dtype=torch.float16)
+        dec_out = v_s24.decode(z24).sample
+        assert tuple(dec_out.shape) == (1, 3, 1, 32, 32)
+        tiled_out = v_s24.decode_tiled(z24, tile_x=2, tile_y=2).sample
+        assert tuple(tiled_out.shape) == (1, 3, 1, 32, 32)
+        norm_dec = v_s24.decode_normalized_latents_to_pixels(z24, clamp=True)
+        assert tuple(norm_dec.shape) == (1, 3, 1, 32, 32)
+        assert (lib_24.vae_decode_records[-1]["flags"] & capi.QF_VAE_FLAG_APPLY_LATENT_DENORM) != 0
+
+        norm_enc24 = v_s24.encode_pixels_to_normalized_latents(px_in)
+        assert tuple(norm_enc24.shape) == (1, 24, 1, 2, 2)
+        assert torch.isfinite(norm_enc24).all()
+        rec_norm24 = lib_24.h3_encode_records[-1]
+        assert (rec_norm24["flags"] & capi.QF_VAE_ENC_FLAG_APPLY_LATENT_NORM) != 0
+        assert (rec_norm24["flags"] & capi.QF_VAE_ENC_FLAG_RETURN_MOMENTS) == 0
+        assert v_s24.decoder is None and v_s24.encoder is None
+    finally:
+        v_s24.close()
+
+    lib_16 = _H3EncodeMockVaeLib(latent_channels=16)
+    loader._bind(lib_16)
+    with monkeypatch.context() as mp:
+        mp.setattr(minimax_h3_vae, "load_lib", lambda **_kw: lib_16)
+        v_s16 = QuantFuncMiniMaxH3VideoVAE.from_pretrained(sealed_16, device="cuda", dtype="fp16")
+        try:
+            px_4d = torch.full((1, 3, 32, 32), 0.5, dtype=torch.float16)
+            norm_enc16 = v_s16.encode_pixels_to_normalized_latents(px_4d)
+            assert tuple(norm_enc16.shape) == (1, 16, 2, 2)
+            assert torch.allclose(norm_enc16, torch.full((1, 16, 2, 2), 0.25, dtype=torch.float16))
+            rec_norm16 = lib_16.h3_encode_records[-1]
+            assert (rec_norm16["flags"] & capi.QF_VAE_ENC_FLAG_APPLY_LATENT_NORM) != 0
+            assert (rec_norm16["flags"] & capi.QF_VAE_ENC_FLAG_RETURN_MOMENTS) == 0
+        finally:
+            v_s16.close()
+
+    # 3. Full positive forward path on unsealed_i4 & unsealed_fp4 via from_pretrained() and load_vae()
+    for unsealed_ckpt in (unsealed_i4, unsealed_fp4):
+        for loader_call in (
+            lambda p=unsealed_ckpt: QuantFuncMiniMaxH3VideoVAE.from_pretrained(p, device="cuda", dtype="fp16"),
+            lambda p=unsealed_ckpt: vae_mod.load_vae(p, device="cuda", dtype="fp16"),
+        ):
+            vu = loader_call()
+            try:
+                assert isinstance(vu, QuantFuncMiniMaxH3VideoVAE)
+                du = vu.decode(torch.zeros((1, 24, 1, 2, 2), dtype=torch.float16)).sample
+                assert tuple(du.shape) == (1, 3, 1, 32, 32)
+                eu = vu.encode(torch.zeros((1, 3, 1, 32, 32), dtype=torch.float16))
+                assert tuple(eu.latent_dist.mean.shape) == (1, 24, 1, 2, 2)
+                assert vu.decoder is None and vu.encoder is None
+            finally:
+                vu.close()
+
+    # 4. Non-lazy (lazy=False) direct _NativeVaeHandle .to("cuda:1") preserves _secret_api_key on wire while staying redacted
+    secret_key = "qf_" + ("fedcba0987654321" * 4)
+    lib_mig = _H3EncodeMockVaeLib(latent_channels=24)
+    loader._bind(lib_mig)
+    with monkeypatch.context() as mp:
+        mp.setattr(minimax_h3_vae, "load_lib", lambda **_kw: lib_mig)
+        v_mig = QuantFuncMiniMaxH3VideoVAE.from_pretrained(
+            sealed_24, device="cuda:0", dtype="fp16", lazy=False, api_key=secret_key
+        )
+        try:
+            assert isinstance(v_mig._native_handle, minimax_h3_vae._LazyNativeVaeHandle)
+            # Exercise the direct _NativeVaeHandle branch of QuantFuncMiniMaxH3VideoVAE.to() explicitly
+            direct_handle = v_mig._native_handle._real
+            assert isinstance(direct_handle, minimax_h3_vae._NativeVaeHandle)
+            v_mig._native_handle._real = None
+            v_mig._native_handle = direct_handle
+            v_mig.to("cuda:1")
+            assert len(lib_mig.vae_created) == 2
+            assert lib_mig.vae_created[-1]["device_id"] == 1
+            assert lib_mig.vae_created[-1]["config"]["api_key"] == secret_key
+            assert isinstance(v_mig._native_handle, minimax_h3_vae._NativeVaeHandle)
+            assert "api_key" not in v_mig._native_handle.create_cfg
+            assert secret_key not in repr(v_mig._native_handle)
+        finally:
+            v_mig.close()
+
+    # 5. Full-path last_err() redaction on resident_vram_bytes, unload_vram, query_output_shape with non-AUTH rc & non-qf secret
+    opaque_secret = "opaque_non_qf_secret_token_98765"
+    lib_op = _H3EncodeMockVaeLib(latent_channels=24, echo_secret_on_op_err=opaque_secret)
+    loader._bind(lib_op)
+    raw_h = minimax_h3_vae._NativeVaeHandle.create(
+        lib_op,
+        weights_path=sealed_24,
+        device_id=0,
+        config_dict={"vae_arch": "auto", "api_key": opaque_secret},
+    )
+    try:
+        lib_op.vae_resident_rc = capi.QF_ERR_BACKEND
+        with pytest.raises(errors.BackendError) as ei_res:
+            raw_h.resident_vram_bytes()
+        assert opaque_secret not in str(ei_res.value) and "<redacted>" in str(ei_res.value)
+        lib_op.vae_resident_rc = capi.QF_OK
+
+        lib_op.vae_unload_rc = capi.QF_ERR_BACKEND
+        with pytest.raises(errors.BackendError) as ei_unl:
+            raw_h.unload_vram()
+        assert opaque_secret not in str(ei_unl.value) and "<redacted>" in str(ei_unl.value)
+        lib_op.vae_unload_rc = capi.QF_OK
+
+        lib_op.vae_query_rc = capi.QF_ERR_BACKEND
+        p_dec = raw_h.new_decode_params()
+        with pytest.raises(errors.BackendError) as ei_qry:
+            raw_h.query_output_shape(p_dec)
+        assert opaque_secret not in str(ei_qry.value) and "<redacted>" in str(ei_qry.value)
+        lib_op.vae_query_rc = capi.QF_OK
+    finally:
+        raw_h.destroy()

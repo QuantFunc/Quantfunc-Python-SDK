@@ -26,6 +26,7 @@ from quantfunc.pipelines._common import (
     _callable_accepts_kwarg,
     apply_loader_accel_options,
     apply_loader_cond_select_options,
+    apply_loader_refine_options,
     apply_optional_face_refine,
     attach_pipeline_face_refine,
     close_pipeline_components,
@@ -41,6 +42,7 @@ from quantfunc.pipelines._common import (
     tensor_to_pil_list,
     validate_face_refine_args,
     validate_loader_accel_options,
+    validate_loader_refine_options,
 )
 from quantfunc.sampling.res_multistep import (
     FlowMatchResMultistepScheduler,
@@ -592,6 +594,9 @@ def load_qwen_image_pipeline(
     refs_speedup: bool = False,
     condition_select: ConditionSelectConfig | Mapping[str, Any] | None = None,
     condition_keep_plan: ConditionKeepPlan | None = None,
+    refine_step_pct: float | None = None,
+    refine_algo: str | None = None,
+    refine_step_anchor: str | None = None,
     pipeline_cls: Any | None = None,
     **kwargs: Any,
 ) -> Any:
@@ -604,6 +609,11 @@ def load_qwen_image_pipeline(
         attention_backend=attention_backend,
         extra_kwargs=kwargs,
         loader_name="load_qwen_image_pipeline()",
+    )
+    validate_loader_refine_options(
+        refine_step_pct=refine_step_pct,
+        refine_algo=refine_algo,
+        refine_step_anchor=refine_step_anchor,
     )
     if not isinstance(refs_speedup, bool):
         raise ValueError(f"refs_speedup must be bool, got {refs_speedup!r}")
@@ -647,6 +657,9 @@ def load_qwen_image_pipeline(
             sol_config=sol_config,
             refs_speedup=refs_speedup,
             condition_select=condition_select,
+            refine_step_pct=refine_step_pct,
+            refine_algo=refine_algo,
+            refine_step_anchor=refine_step_anchor,
         )
     else:
         apply_loader_accel_options(
@@ -661,6 +674,12 @@ def load_qwen_image_pipeline(
             transformer,
             refs_speedup=refs_speedup,
             condition_select=condition_select,
+        )
+        apply_loader_refine_options(
+            transformer,
+            refine_step_pct=refine_step_pct,
+            refine_algo=refine_algo,
+            refine_step_anchor=refine_step_anchor,
         )
     if condition_keep_plan is not None and callable(getattr(transformer, "set_condition_keep_plan", None)):
         transformer.set_condition_keep_plan(condition_keep_plan)

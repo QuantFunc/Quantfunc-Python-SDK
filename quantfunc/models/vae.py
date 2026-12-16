@@ -48,10 +48,12 @@ from quantfunc.core.config import (
 from quantfunc.core.quant_ops import MAX_CHECKPOINT_HEADER_BYTES, MAX_COMFY_QUANT_BYTES
 from quantfunc.models.base import _BaseConfigMixin, _BaseModelMixin, _parse_to_args
 from quantfunc.models.minimax_h3_vae import (
+    _H3_4BIT_SCALE_SUFFIXES,
     AutoencoderKLOutput,
     DecoderOutput,
     DiagonalGaussianDistribution,
     QuantFuncMiniMaxH3VideoVAE,
+    _is_sealed_h3_video_vae_header,
 )
 from quantfunc.native import loader as _native_loader
 from quantfunc.native.capi import (
@@ -183,11 +185,20 @@ _TORCH_TO_QF_DTYPE: Mapping[torch.dtype, int] = {
     torch.uint8: QF_DTYPE_UINT8,
 }
 
-_H3_ANCHOR_KEYS: tuple[str, ...] = (
-    "decoder.blocks.0.attn.to_qkv.weight",
-    "blocks.0.attn.to_qkv.weight",
-    "decoder.transformer_blocks.0.attn.to_qkv.weight",
-    "transformer_blocks.0.attn.to_qkv.weight",
+_H3_ANCHOR_PREFIXES: tuple[str, ...] = (
+    "decoder.blocks.0.attn.to_qkv",
+    "blocks.0.attn.to_qkv",
+    "decoder.transformer_blocks.0.attn.to_qkv",
+    "transformer_blocks.0.attn.to_qkv",
+)
+_H3_ANCHOR_SUFFIXES: tuple[str, ...] = (
+    ".weight",
+    ".qw_i4_packed",
+    ".qw_fp4_packed",
+    ".qweight",
+)
+_H3_ANCHOR_KEYS: tuple[str, ...] = tuple(
+    f"{pfx}{sfx}" for pfx in _H3_ANCHOR_PREFIXES for sfx in _H3_ANCHOR_SUFFIXES
 )
 
 _DIFFUSERS_UP_BLOCK_RE = re.compile(r"^decoder\.up_blocks\.(\d+)\.")
@@ -591,7 +602,13 @@ def detect_fast_vae_checkpoint(path: str | os.PathLike[str]) -> FastVAECheckpoin
         if "pre_block.attn.zero_k_bias" in tensors or (has_ltx_aud_dec != has_ltx_voc):
             raise UnsupportedError("QuantFuncVAE [VF_REJ_AUD]: Audio VAE checkpoints are not supported")
 
-        if any(info["dtype"] in _FP8_ST_DTYPES for info in tensors.values()):
+        is_h3_ckpt = _is_sealed_h3_video_vae_header(metadata, tensors) or any(
+            k in tensors for k in _H3_ANCHOR_KEYS
+        )
+        if any(
+            info["dtype"] in _FP8_ST_DTYPES and not (is_h3_ckpt and name.endswith(_H3_4BIT_SCALE_SUFFIXES))
+            for name, info in tensors.items()
+        ):
             raise UnsupportedError("QuantFuncVAE [VF_REJ_FP8]: FP8 VAE checkpoints are not supported")
 
         if has_ltx_aud_dec and has_ltx_voc:
@@ -705,6 +722,33 @@ def detect_fast_vae_checkpoint(path: str | os.PathLike[str]) -> FastVAECheckpoin
             raise UnsupportedError("QuantFuncVAE [VF_REJ_TAE]: TAESD/TAEHV checkpoints are not supported")
 
         # 2. MiniMax-H3 video/image VAE detection (for load_vae delegation).
+        if _is_sealed_h3_video_vae_header(metadata, tensors):
+            enc_conv_out_c = int(tensors["encoder.conv_out.weight"]["shape"][0])
+            enc_in_c = int(tensors["encoder.conv_in.weight"]["shape"][1])
+            return FastVAECheckpointInfo(
+                path=ckpt_path,
+                family="h3",
+                arch="minimax_h3_sealed",
+                key_style="h3",
+                latent_channels=enc_conv_out_c // 2,
+                in_channels=enc_in_c,
+                out_channels=enc_in_c,
+                spatial_compression_ratio=1,
+                temporal_compression_ratio=1,
+                latent_dim=3,
+                is_video=True,
+                truncates_unaligned_video_frames=False,
+                pad_channel_value=None,
+                has_encoder=True,
+                has_bn=False,
+                has_quant_conv=False,
+                has_post_quant_conv=False,
+                patch_size=1,
+                temporal_kernel=1,
+                quant="quantfunc_sealed",
+                checkpoint_dtype=dom_dtype,
+            )
+
         if any(k in tensors for k in _H3_ANCHOR_KEYS):
             return FastVAECheckpointInfo(
                 path=ckpt_path,
@@ -2517,6 +2561,9 @@ def load_vae(
     subfolder: str | None = None,
     cache_dir: str | os.PathLike[str] | None = None,
     token: str | None = None,
+    api_key: str | None = None,
+    server_url: str | None = None,
+    license_path: str | os.PathLike[str] | None = None,
     parallel: ParallelConfig | Mapping[str, Any] | None = None,
     devices: Sequence[int] | None = None,
     **kwargs: Any,
@@ -2553,6 +2600,10 @@ def load_vae(
             offload_mode=offload_mode,
             pinned_memory=pinned_memory,
             lazy=lazy,
+            cache_dir=cache_dir,
+            api_key=api_key,
+            server_url=server_url,
+            license_path=license_path,
             parallel=parallel,
             devices=devices,
             **kwargs,

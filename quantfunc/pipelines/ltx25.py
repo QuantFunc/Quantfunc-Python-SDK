@@ -25,6 +25,7 @@ from quantfunc.pipelines._common import (
     _callable_accepts_named_kwarg,
     align_canvas_up,
     align_frame_count,
+    apply_loader_refine_options,
     apply_optional_face_refine,
     attach_pipeline_face_refine,
     finalize_pipeline_load,
@@ -34,6 +35,7 @@ from quantfunc.pipelines._common import (
     resolve_refine_prompt_context,
     run_dense_euler_crop_loop,
     validate_face_refine_args,
+    validate_loader_refine_options,
 )
 from quantfunc.sampling.bundle import LatentBundle
 from quantfunc.sampling.lcm import FlowMatchLCMScheduler
@@ -618,6 +620,11 @@ def load_ltx25_pipeline(
     **kwargs: Any,
 ) -> Any:
     """Load an LTX-2.5 AV pipeline with a QuantFunc-accelerated transformer and optional FastVAE(s)."""
+    validate_loader_refine_options(
+        refine_step_pct=refine_step_pct,
+        refine_algo=refine_algo,
+        refine_step_anchor=refine_step_anchor,
+    )
     if kwargs.get("vae") is not None and vae_path is not None:
         raise ValueError("Cannot pass both 'vae' and 'vae_path' to load_ltx25_pipeline().")
     if kwargs.get("audio_vae") is not None and audio_vae_path is not None:
@@ -645,6 +652,13 @@ def load_ltx25_pipeline(
         transformer = QuantFuncLTX25Transformer3DModel.from_pretrained(
             transformer_path or model_id_or_path,
             **xfm_kwargs,
+        )
+    else:
+        apply_loader_refine_options(
+            transformer,
+            refine_step_pct=refine_step_pct,
+            refine_algo=refine_algo,
+            refine_step_anchor=refine_step_anchor,
         )
 
     pipe_kwargs: dict[str, Any] = dict(kwargs)

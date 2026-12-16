@@ -1,4 +1,4 @@
-"""MOSS-Image text-to-image example using the QuantFunc pure-dense native pipeline."""
+"""MOSS-Image text-to-image example using the QuantFunc native pipeline (4-step INT4/NVFP4 or dense)."""
 
 from __future__ import annotations
 
@@ -13,7 +13,15 @@ from quantfunc import load_moss_image_pipeline
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="MOSS-Image text-to-image generation example.")
-    parser.add_argument("--transformer", required=True, help="Path to MOSS-Image .safetensors checkpoint.")
+    parser.add_argument(
+        "--transformer",
+        required=True,
+        help=(
+            "Path to MOSS-Image .safetensors checkpoint "
+            "(e.g. moss_t2i_4steps_quantfunc_int4.safetensors on SM75/SM86/SM89 "
+            "or moss_t2i_4steps_quantfunc_nvfp4.safetensors on SM120)."
+        ),
+    )
     parser.add_argument(
         "--model-id",
         default=None,
@@ -23,8 +31,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--prompt", default="a sunlit botanical conservatory rendered in fine editorial detail")
     parser.add_argument("--width", type=int, default=1024)
     parser.add_argument("--height", type=int, default=1024)
-    parser.add_argument("--steps", type=int, default=20)
-    parser.add_argument("--guidance-scale", type=float, default=3.0)
+    parser.add_argument("--steps", type=int, default=4)
+    parser.add_argument("--guidance-scale", type=float, default=1.0)
+    parser.add_argument("--refine-step-pct", type=float, default=5.0)
+    parser.add_argument("--refine-algo", default="int8convrot")
+    parser.add_argument("--refine-step-anchor", default="first")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--output", default="moss_image_t2i.png")
     return parser.parse_args(list(argv) if argv is not None else None)
@@ -37,6 +48,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         transformer_path=args.transformer,
         vae_path=args.vae,
         torch_dtype=torch.bfloat16,
+        refine_step_pct=args.refine_step_pct,
+        refine_algo=args.refine_algo,
+        refine_step_anchor=args.refine_step_anchor,
     )
     generator = torch.Generator(device="cpu").manual_seed(args.seed)
     result = pipe(

@@ -31,6 +31,7 @@ from quantfunc.pipelines._common import (
     _callable_accepts_kwarg,
     apply_loader_accel_options,
     apply_loader_cond_select_options,
+    apply_loader_refine_options,
     apply_optional_face_refine,
     attach_pipeline_face_refine,
     close_pipeline_components,
@@ -50,6 +51,7 @@ from quantfunc.pipelines._common import (
     vae_bn_stats,
     validate_face_refine_args,
     validate_loader_accel_options,
+    validate_loader_refine_options,
 )
 from quantfunc.sampling.res_multistep import (
     FlowMatchResMultistepScheduler,
@@ -1140,6 +1142,9 @@ def load_fibo2_pipeline(
     default_rope_options: Mapping[str, float] | None = None,
     refs_speedup: bool = False,
     condition_select: ConditionSelectConfig | Mapping[str, Any] | None = None,
+    refine_step_pct: float | None = None,
+    refine_algo: str | None = None,
+    refine_step_anchor: str | None = None,
     transformer: QuantFuncFibo2Transformer | None = None,
     vae: Any | None = None,
     text_encoder: Any | None = None,
@@ -1156,6 +1161,11 @@ def load_fibo2_pipeline(
         attention_backend=attention_backend,
         extra_kwargs=kwargs,
         loader_name="load_fibo2_pipeline()",
+    )
+    validate_loader_refine_options(
+        refine_step_pct=refine_step_pct,
+        refine_algo=refine_algo,
+        refine_step_anchor=refine_step_anchor,
     )
     if variant not in FIBO2_VARIANTS:
         raise ValueError(
@@ -1186,6 +1196,9 @@ def load_fibo2_pipeline(
             default_rope_options=default_rope_options,
             refs_speedup=refs_speedup,
             condition_select=condition_select,
+            refine_step_pct=refine_step_pct,
+            refine_algo=refine_algo,
+            refine_step_anchor=refine_step_anchor,
             **xfm_kwargs,
         )
     else:
@@ -1203,6 +1216,12 @@ def load_fibo2_pipeline(
             transformer,
             refs_speedup=refs_speedup,
             condition_select=condition_select,
+        )
+        apply_loader_refine_options(
+            transformer,
+            refine_step_pct=refine_step_pct,
+            refine_algo=refine_algo,
+            refine_step_anchor=refine_step_anchor,
         )
 
     if pipeline_cls is not None:

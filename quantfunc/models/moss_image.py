@@ -358,6 +358,8 @@ class QuantFuncMOSSImageTransformer2DModel(QuantFuncBaseTransformer):
 
     model_arch: str = "moss_image"
     _supports_condition_select: bool = True
+    _ENGINE_HAS_DEFAULT_REFINE: bool = True
+    _DEFAULT_REFINE_OPTIONS: tuple[float, str, str] | None = (5.0, "int8convrot", "first")
 
     def __init__(
         self,

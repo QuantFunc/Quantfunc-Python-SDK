@@ -31,6 +31,7 @@ from quantfunc.pipelines._common import (
     _callable_accepts_kwarg,
     apply_loader_accel_options,
     apply_loader_cond_select_options,
+    apply_loader_refine_options,
     apply_optional_face_refine,
     attach_pipeline_face_refine,
     finalize_pipeline_load,
@@ -43,6 +44,7 @@ from quantfunc.pipelines._common import (
     resolve_refine_prompt_context,
     validate_face_refine_args,
     validate_loader_accel_options,
+    validate_loader_refine_options,
 )
 from quantfunc.sampling.res_multistep import (
     FlowMatchResMultistepScheduler,
@@ -591,8 +593,16 @@ class QuantFuncMOSSImagePipeline:
         face_refine: FaceRefineConfig | RegionRefineConfig | None = None,
         region_track: RegionTrackBundle | Mapping[str, Any] | None = None,
         ref_images: Any = None,
+        refine_step_pct: float | None = None,
+        refine_algo: str | None = None,
+        refine_step_anchor: str | None = None,
     ) -> Any:
         # Eager validation before allocating or running native sessions.
+        validated_call_refine = validate_loader_refine_options(
+            refine_step_pct=refine_step_pct,
+            refine_algo=refine_algo,
+            refine_step_anchor=refine_step_anchor,
+        )
         if not isinstance(output_type, str) or output_type not in _VALID_OUTPUT_TYPES:
             raise ValueError(
                 f"Unsupported MOSS-Image output_type {output_type!r}; expected one of {_VALID_OUTPUT_TYPES}"
@@ -655,6 +665,28 @@ class QuantFuncMOSSImagePipeline:
 
         if prompt is None and prompt_embeds is None:
             raise ValueError("MOSS-Image pipeline requires `prompt` or `prompt_embeds`")
+
+        prev_refine: tuple[float | None, str | None, str | None] | None = None
+        if validated_call_refine:
+            snap_fn = getattr(self.transformer, "_snapshot_refine_options", None)
+            if callable(snap_fn):
+                prev_refine = snap_fn()
+            else:
+                prev_refine = (
+                    getattr(self.transformer, "refine_step_pct", getattr(self.transformer, "_refine_step_pct", None)),
+                    getattr(self.transformer, "refine_algo", getattr(self.transformer, "_refine_algo", None)),
+                    getattr(
+                        self.transformer,
+                        "refine_step_anchor",
+                        getattr(self.transformer, "_refine_step_anchor", None),
+                    ),
+                )
+            apply_loader_refine_options(
+                self.transformer,
+                refine_step_pct=refine_step_pct,
+                refine_algo=refine_algo,
+                refine_step_anchor=refine_step_anchor,
+            )
 
         try:
             t_dtype = getattr(self.transformer, "dtype", torch.float32)
@@ -870,7 +902,15 @@ class QuantFuncMOSSImagePipeline:
                 return SimpleNamespace(images=output_images)
             return (output_images,)
         finally:
-            self.transformer.reset_request_state()
+            try:
+                self.transformer.reset_request_state()
+            finally:
+                if prev_refine is not None:
+                    self.transformer.set_refine_options(
+                        refine_step_pct=prev_refine[0],
+                        refine_algo=prev_refine[1],
+                        refine_step_anchor=prev_refine[2],
+                    )
 
     def _build_refine_backend(
         self,
@@ -1104,6 +1144,9 @@ def load_moss_image_pipeline(
     default_rope_options: Mapping[str, float] | None = None,
     refs_speedup: bool = False,
     condition_select: ConditionSelectConfig | Mapping[str, Any] | None = None,
+    refine_step_pct: float | None = None,
+    refine_algo: str | None = None,
+    refine_step_anchor: str | None = None,
     transformer: QuantFuncMOSSImageTransformer2DModel | None = None,
     vae: Any | None = None,
     text_encoder: Any | None = None,
@@ -1120,6 +1163,11 @@ def load_moss_image_pipeline(
         attention_backend=attention_backend,
         extra_kwargs=kwargs,
         loader_name="load_moss_image_pipeline()",
+    )
+    validate_loader_refine_options(
+        refine_step_pct=refine_step_pct,
+        refine_algo=refine_algo,
+        refine_step_anchor=refine_step_anchor,
     )
     if not isinstance(refs_speedup, bool):
         raise ValueError(f"refs_speedup must be bool, got {refs_speedup!r}")
@@ -1146,6 +1194,9 @@ def load_moss_image_pipeline(
             default_rope_options=default_rope_options,
             refs_speedup=refs_speedup,
             condition_select=condition_select,
+            refine_step_pct=refine_step_pct,
+            refine_algo=refine_algo,
+            refine_step_anchor=refine_step_anchor,
             **xfm_kwargs,
         )
     else:
@@ -1165,6 +1216,12 @@ def load_moss_image_pipeline(
             transformer,
             refs_speedup=refs_speedup,
             condition_select=condition_select,
+        )
+        apply_loader_refine_options(
+            transformer,
+            refine_step_pct=refine_step_pct,
+            refine_algo=refine_algo,
+            refine_step_anchor=refine_step_anchor,
         )
 
     if pipeline_cls is not None:

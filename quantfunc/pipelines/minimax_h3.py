@@ -41,6 +41,7 @@ from quantfunc.pipelines._common import (
     align_canvas_up,
     align_size,
     apply_loader_cond_select_options,
+    apply_loader_refine_options,
     apply_optional_face_refine,
     attach_pipeline_face_refine,
     finalize_pipeline_load,
@@ -50,6 +51,7 @@ from quantfunc.pipelines._common import (
     resolve_refine_prompt_context,
     run_dense_euler_crop_loop,
     validate_face_refine_args,
+    validate_loader_refine_options,
 )
 from quantfunc.pipelines.h3_upscaler import SHARPNESS_DEFAULT, MiniMaxH3NeuralLatentUpscaler
 from quantfunc.sampling.bundle import LatentBundle
@@ -1547,6 +1549,11 @@ def load_minimax_h3_pipeline(
     """
     if not isinstance(refs_speedup, bool):
         raise ValueError(f"refs_speedup must be bool, got {refs_speedup!r}")
+    validate_loader_refine_options(
+        refine_step_pct=refine_step_pct,
+        refine_algo=refine_algo,
+        refine_step_anchor=refine_step_anchor,
+    )
     _validate_h3_vae_args(kwargs.get("vae"), vae_path)
 
     cls = pipeline_cls or import_diffusers_class(
@@ -1574,6 +1581,7 @@ def load_minimax_h3_pipeline(
                 offload_mode=vae_offload_mode,
                 vram_budget_mb=vae_vram_budget_mb,
                 lazy=vae_lazy,
+                license_path=license_path,
                 parallel=parallel,
                 devices=devices,
             )
@@ -1599,6 +1607,12 @@ def load_minimax_h3_pipeline(
                 transformer,
                 refs_speedup=refs_speedup,
                 condition_select=condition_select,
+            )
+            apply_loader_refine_options(
+                transformer,
+                refine_step_pct=refine_step_pct,
+                refine_algo=refine_algo,
+                refine_step_anchor=refine_step_anchor,
             )
 
         if torch_dtype is not None:

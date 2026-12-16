@@ -27,6 +27,7 @@ from quantfunc.pipelines._common import (
     _callable_accepts_kwarg,
     align_size,
     apply_loader_cond_select_options,
+    apply_loader_refine_options,
     apply_optional_face_refine,
     attach_pipeline_face_refine,
     finalize_pipeline_load,
@@ -36,6 +37,7 @@ from quantfunc.pipelines._common import (
     resolve_pipeline_execution_device,
     resolve_refine_prompt_context,
     validate_face_refine_args,
+    validate_loader_refine_options,
 )
 from quantfunc.pipelines.minimax_h3 import (
     _decode_h3_latent_to_01,
@@ -911,12 +913,20 @@ def load_minimax_h3_image_pipeline(
     scheduler: str | None = "euler",
     refs_speedup: bool = False,
     condition_select: ConditionSelectConfig | Mapping[str, Any] | None = None,
+    refine_step_pct: float | None = None,
+    refine_algo: str | None = None,
+    refine_step_anchor: str | None = None,
     pipeline_cls: Any | None = None,
     **kwargs: Any,
 ) -> QuantFuncMiniMaxH3ImagePipeline | Any:
     """Load a MiniMax-H3-Image pipeline with a QuantFunc transformer and optional QuantFunc VAE."""
     if not isinstance(refs_speedup, bool):
         raise ValueError(f"refs_speedup must be bool, got {refs_speedup!r}")
+    validate_loader_refine_options(
+        refine_step_pct=refine_step_pct,
+        refine_algo=refine_algo,
+        refine_step_anchor=refine_step_anchor,
+    )
     eff_scheduler = "keep" if scheduler is None else scheduler
     if not isinstance(eff_scheduler, str) or eff_scheduler not in _VALID_H3_IMAGE_SCHEDULERS:
         raise ValueError(
@@ -947,6 +957,9 @@ def load_minimax_h3_image_pipeline(
                 attention_backend=attention_backend,
                 refs_speedup=refs_speedup,
                 condition_select=condition_select,
+                refine_step_pct=refine_step_pct,
+                refine_algo=refine_algo,
+                refine_step_anchor=refine_step_anchor,
                 **xfm_extra,
             )
             created_transformer = transformer
@@ -955,6 +968,12 @@ def load_minimax_h3_image_pipeline(
                 transformer,
                 refs_speedup=refs_speedup,
                 condition_select=condition_select,
+            )
+            apply_loader_refine_options(
+                transformer,
+                refine_step_pct=refine_step_pct,
+                refine_algo=refine_algo,
+                refine_step_anchor=refine_step_anchor,
             )
 
         if vae_path is not None:

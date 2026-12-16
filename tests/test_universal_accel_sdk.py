@@ -10,6 +10,7 @@ Covers:
 
 from __future__ import annotations
 
+import ctypes
 import inspect
 import json
 import struct
@@ -30,17 +31,28 @@ from quantfunc.models.fibo2 import QuantFuncFibo2Transformer
 from quantfunc.models.flux2 import QuantFuncFlux2Transformer2DModel
 from quantfunc.models.flux3 import QuantFuncFlux3Transformer2DModel
 from quantfunc.models.ideogram46 import QuantFuncIdeogram46Transformer2DModel
+from quantfunc.models.krea2 import QuantFuncKrea2Transformer2DModel
+from quantfunc.models.ltx25 import QuantFuncLTX25Transformer3DModel
+from quantfunc.models.minimax_h3 import QuantFuncMiniMaxH3Transformer3DModel
+from quantfunc.models.minimax_h3_image import QuantFuncMiniMaxH3ImageTransformer2DModel
 from quantfunc.models.moss_image import QuantFuncMOSSImageTransformer2DModel
 from quantfunc.models.qwen_image import QuantFuncQwenImageTransformer2DModel
+from quantfunc.models.qwenimage21 import QuantFuncQwenImage21Transformer2DModel
 from quantfunc.models.wan import QuantFuncWanTransformer3DModel, Wan22DualExpertRouter
 from quantfunc.models.zimage import QuantFuncZImageTransformer2DModel
+from quantfunc.native.errors import UnsupportedError
 from quantfunc.pipelines import _common as pipe_common
 from quantfunc.pipelines import fibo2 as fibo2_pipe
 from quantfunc.pipelines import flux2 as flux2_pipe
 from quantfunc.pipelines import flux3 as flux3_pipe
 from quantfunc.pipelines import ideogram46 as ideo_pipe
+from quantfunc.pipelines import krea2 as krea2_pipe
+from quantfunc.pipelines import ltx25 as ltx25_pipe
+from quantfunc.pipelines import minimax_h3 as h3_pipe
+from quantfunc.pipelines import minimax_h3_image as h3_img_pipe
 from quantfunc.pipelines import moss_image as moss_pipe
 from quantfunc.pipelines import qwen_image as qimg_pipe
+from quantfunc.pipelines import qwenimage21 as qi21_pipe
 from quantfunc.pipelines import wan as wan_pipe
 from quantfunc.pipelines import zimage as zimg_pipe
 
@@ -739,3 +751,377 @@ def test_s04_all_8_models_quality_ratio_guards_ideogram46_d256_and_m10a(
             assert lib_m10a.sessions[-1]["options"][WIRE_QUALITY_RATIO_KEY] == pytest.approx(1.0)
     finally:
         m_mut.close()
+
+
+# ── S01/S02/S04/S05: All 13 DiT Loaders Step-Level Refine Options, Pre-Supplied Merge & Version Gates ──
+
+
+def _all_13_dit_loaders() -> list[tuple[str, Callable[..., Any], type[Any], dict[str, Any]]]:
+    return [
+        ("minimax_h3", h3_pipe.load_minimax_h3_pipeline, QuantFuncMiniMaxH3Transformer3DModel, {}),
+        ("ltx25", ltx25_pipe.load_ltx25_pipeline, QuantFuncLTX25Transformer3DModel, {}),
+        ("wan", wan_pipe.load_wan_pipeline, QuantFuncWanTransformer3DModel, {}),
+        ("moss_image", moss_pipe.load_moss_image_pipeline, QuantFuncMOSSImageTransformer2DModel, {}),
+        ("minimax_h3_image", h3_img_pipe.load_minimax_h3_image_pipeline, QuantFuncMiniMaxH3ImageTransformer2DModel, {}),
+        ("qwen_image", qimg_pipe.load_qwen_image_pipeline, QuantFuncQwenImageTransformer2DModel, {}),
+        ("qwenimage21", qi21_pipe.load_qwenimage21_pipeline, QuantFuncQwenImage21Transformer2DModel, {}),
+        ("krea2", krea2_pipe.load_krea2_pipeline, QuantFuncKrea2Transformer2DModel, {}),
+        ("flux2", flux2_pipe.load_flux2_pipeline, QuantFuncFlux2Transformer2DModel, {}),
+        ("flux3", flux3_pipe.load_flux3_pipeline, QuantFuncFlux3Transformer2DModel, {}),
+        ("zimage", zimg_pipe.load_zimage_pipeline, QuantFuncZImageTransformer2DModel, {}),
+        ("fibo2", fibo2_pipe.load_fibo2_pipeline, QuantFuncFibo2Transformer, {}),
+        ("ideogram46", ideo_pipe.load_ideogram46_pipeline, QuantFuncIdeogram46Transformer2DModel, {}),
+    ]
+
+
+class _SpyRefineTransformer:
+    """Minimal QuantFunc-like transformer stub supporting snapshot + full-triple set_refine_options."""
+
+    _is_quantfunc_transformer = True
+
+    def __init__(
+        self,
+        pct: float | None = 20.0,
+        algo: str | None = "2xq4",
+        anchor: str | None = "last",
+    ) -> None:
+        self._refine_step_pct = pct
+        self._refine_algo = algo
+        self._refine_step_anchor = anchor
+        self.calls: list[dict[str, Any]] = []
+
+    def _snapshot_refine_options(self) -> tuple[float | None, str | None, str | None]:
+        return (self._refine_step_pct, self._refine_algo, self._refine_step_anchor)
+
+    def set_refine_options(
+        self,
+        *,
+        refine_step_pct: float | None = None,
+        refine_algo: str | None = None,
+        refine_step_anchor: str | None = None,
+    ) -> None:
+        self._refine_step_pct = refine_step_pct
+        self._refine_algo = refine_algo
+        self._refine_step_anchor = refine_step_anchor
+        self.calls.append(
+            {
+                "refine_step_pct": refine_step_pct,
+                "refine_algo": refine_algo,
+                "refine_step_anchor": refine_step_anchor,
+            }
+        )
+
+
+def test_all_13_pipelines_forward_refine_options_new_transformer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S01: COMMON_TRANSFORMER_ACCEL_KWARGS intact, COMMON_REFINE_KWARGS added, all 13 loaders forward, non-MOSS 0.0 env override."""
+    assert pipe_common.COMMON_TRANSFORMER_ACCEL_KWARGS == frozenset(
+        {"step_cache", "block_cache", "sol_config", "quality_enhance"}
+    )
+    assert pipe_common.COMMON_REFINE_KWARGS == frozenset(
+        {"refine_step_pct", "refine_algo", "refine_step_anchor"}
+    )
+
+    class _FakePipe:
+        @classmethod
+        def from_pretrained(cls, model_id: str, **kw: Any) -> Any:
+            return SimpleNamespace(
+                model_id=model_id,
+                transformer=kw.get("transformer"),
+                transformer_2=kw.get("transformer_2"),
+            )
+
+    dummy_path = str(tmp_path / "dummy.safetensors")
+    for arch, loader_fn, model_cls, extra_kw in _all_13_dit_loaders():
+        sig = inspect.signature(loader_fn)
+        for key in pipe_common.COMMON_REFINE_KWARGS:
+            assert key in sig.parameters, f"{arch} loader missing {key!r}"
+
+        captured: list[dict[str, Any]] = []
+
+        def _cap_fp(
+            cls: Any,
+            path: Any,
+            *,
+            _sink: list[dict[str, Any]] = captured,
+            **kw: Any,
+        ) -> Any:
+            _sink.append({"path": str(path), **kw})
+            return _SpyRefineTransformer(
+                pct=kw.get("refine_step_pct"),
+                algo=kw.get("refine_algo"),
+                anchor=kw.get("refine_step_anchor"),
+            )
+
+        with monkeypatch.context() as mp:
+            mp.setattr(model_cls, "from_pretrained", classmethod(_cap_fp))
+            call_kw: dict[str, Any] = dict(extra_kw)
+            if arch == "wan":
+                call_kw["transformer_2_path"] = dummy_path
+            # For minimax_h3_image test default pipeline_cls=None too so unsupported-kwargs guard is exercised!
+            if arch != "minimax_h3_image":
+                call_kw["pipeline_cls"] = _FakePipe
+            pipe = loader_fn(
+                dummy_path,
+                refine_step_pct=15.0,
+                refine_algo="2xq4",
+                refine_step_anchor="last",
+                attach_hooks=False,
+                scheduler=None,
+                **call_kw,
+            )
+            assert pipe.transformer is not None
+            expected_calls = 2 if arch == "wan" else 1
+            assert len(captured) == expected_calls, arch
+            for rec in captured:
+                assert rec["refine_step_pct"] == pytest.approx(15.0), arch
+                assert rec["refine_algo"] == "2xq4", arch
+                assert rec["refine_step_anchor"] == "last", arch
+
+    # Non-MOSS explicit 0.0 + QF_REFINE_STEP_PCT env matrix on >=0.0.28 vs <0.0.28
+    ckpts = _make_model_checkpoints(tmp_path)
+    lib28 = FakeQFLib(engine_version=(0, 0, 28))
+    m28 = QuantFuncFlux2Transformer2DModel.from_pretrained(
+        ckpts["flux2"],
+        lib=lib28,
+        api_key=_DUMMY_KEY,
+        torch_dtype=torch.bfloat16,
+        refine_step_pct=0.0,
+    )
+    try:
+        monkeypatch.delenv("QF_REFINE_STEP_PCT", raising=False)
+        opts_no_env = m28._build_base_session_options()
+        assert "refine_step_pct" not in opts_no_env
+        assert "refine_algo" not in opts_no_env
+        assert "refine_step_anchor" not in opts_no_env
+
+        monkeypatch.setenv("QF_REFINE_STEP_PCT", "25")
+        opts_with_env = m28._build_base_session_options()
+        assert opts_with_env["refine_step_pct"] == pytest.approx(0.0)
+        assert "refine_algo" not in opts_with_env
+    finally:
+        m28.close()
+
+
+def test_all_13_pipelines_presupplied_transformer_refine_options(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S02 + M-S1: Pre-supplied transformer single-field merge, third-party all-None no-op, explicit non-None fail-closed."""
+
+    class _FakePipe:
+        @classmethod
+        def from_pretrained(cls, model_id: str, **kw: Any) -> Any:
+            return SimpleNamespace(
+                model_id=model_id,
+                transformer=kw.get("transformer"),
+                transformer_2=kw.get("transformer_2"),
+            )
+
+    class _ThirdPartyTransformer:
+        _is_quantfunc_transformer = False
+
+    dummy_path = str(tmp_path / "dummy_pre.safetensors")
+    for arch, loader_fn, _model_cls, extra_kw in _all_13_dit_loaders():
+        pre_xfm = _SpyRefineTransformer(pct=20.0, algo="2xq4", anchor="last")
+        call_kw: dict[str, Any] = dict(extra_kw)
+        call_kw["transformer"] = pre_xfm
+        if arch != "minimax_h3_image":
+            call_kw["pipeline_cls"] = _FakePipe
+        pre_xfm2: _SpyRefineTransformer | None = None
+        if arch == "wan":
+            pre_xfm2 = _SpyRefineTransformer(pct=25.0, algo="2xq4", anchor="first")
+            call_kw["transformer_2"] = pre_xfm2
+
+        loader_fn(
+            dummy_path,
+            refine_step_pct=15.0,
+            attach_hooks=False,
+            scheduler=None,
+            **call_kw,
+        )
+        assert pre_xfm._snapshot_refine_options() == (15.0, "2xq4", "last"), arch
+        if pre_xfm2 is not None:
+            assert pre_xfm2._snapshot_refine_options() == (15.0, "2xq4", "first")
+
+        # All-None on third-party transformer lacking set_refine_options -> strict no-op
+        third_party = _ThirdPartyTransformer()
+        tp_kw: dict[str, Any] = dict(extra_kw)
+        tp_kw["transformer"] = third_party
+        if arch != "minimax_h3_image":
+            tp_kw["pipeline_cls"] = _FakePipe
+        pipe_tp = loader_fn(dummy_path, attach_hooks=False, scheduler=None, **tp_kw)
+        assert pipe_tp.transformer is third_party
+
+        # Explicit non-None on third-party transformer lacking set_refine_options -> Fail-Closed TypeError
+        with pytest.raises(TypeError, match="set_refine_options"):
+            loader_fn(
+                dummy_path,
+                refine_step_pct=10.0,
+                attach_hooks=False,
+                scheduler=None,
+                **tp_kw,
+            )
+
+    # Mutation arm M-S1: bypassing apply_loader_refine_options turns pre-supplied check RED!
+    pre_m = _SpyRefineTransformer(pct=20.0, algo="2xq4", anchor="last")
+    with monkeypatch.context() as mp:
+        mp.setattr(flux2_pipe, "apply_loader_refine_options", lambda *_a, **_kw: None)
+        flux2_pipe.load_flux2_pipeline(
+            dummy_path,
+            transformer=pre_m,
+            refine_step_pct=15.0,
+            attach_hooks=False,
+            scheduler=None,
+            pipeline_cls=_FakePipe,
+        )
+    with pytest.raises(AssertionError):
+        assert pre_m._snapshot_refine_options() == (15.0, "2xq4", "last")
+
+
+def test_refine_v028_version_gate_compat(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S04: <0.0.28 omits implicit/0.0 refine keys (even with env); explicit pct>0 fails closed on old/legacy/garbage/real CDLL; stub allowed."""
+    ckpts = _make_model_checkpoints(tmp_path)
+    lib27 = FakeQFLib(engine_version=(0, 0, 27))
+    m_flux_27 = QuantFuncFlux2Transformer2DModel.from_pretrained(
+        ckpts["flux2"], lib=lib27, api_key=_DUMMY_KEY, torch_dtype=torch.bfloat16, refine_step_pct=0.0
+    )
+    m_moss_27 = QuantFuncMOSSImageTransformer2DModel.from_pretrained(
+        ckpts["moss_image"], lib=lib27, api_key=_DUMMY_KEY, torch_dtype=torch.float32
+    )
+    try:
+        # Non-MOSS 0.0 + QF_REFINE_STEP_PCT=25 on 0.0.27 -> omits refine_* keys (no CA_OPT_KEY)
+        monkeypatch.setenv("QF_REFINE_STEP_PCT", "25")
+        opts_f27 = m_flux_27._build_base_session_options()
+        assert not (set(opts_f27) & pipe_common.COMMON_REFINE_KWARGS)
+
+        # MOSS implicit default on 0.0.27 -> omits refine_* keys
+        opts_m27_def = m_moss_27._build_base_session_options()
+        assert not (set(opts_m27_def) & pipe_common.COMMON_REFINE_KWARGS)
+
+        # MOSS explicit 0.0 on 0.0.27 -> omits refine_* keys
+        m_moss_27.set_refine_options(refine_step_pct=0.0)
+        opts_m27_zero = m_moss_27._build_base_session_options()
+        assert not (set(opts_m27_zero) & pipe_common.COMMON_REFINE_KWARGS)
+
+        # Explicit pct > 0.0 on 0.0.27 -> UnsupportedError mentioning 0.0.28 and quantfunc update
+        m_moss_27.set_refine_options(refine_step_pct=5.0)
+        with pytest.raises(UnsupportedError, match=r"0\.0\.28.*quantfunc update"):
+            m_moss_27._build_base_session_options()
+        m_flux_27.set_refine_options(refine_step_pct=5.0)
+        with pytest.raises(UnsupportedError, match=r"0\.0\.28.*quantfunc update"):
+            m_flux_27._build_base_session_options()
+
+        # raw_pct=None with explicit refine_algo / refine_step_anchor on 0.0.27 -> UnsupportedError on both MOSS & non-MOSS
+        for m_old in (m_moss_27, m_flux_27):
+            m_old.set_refine_options(refine_step_pct=None, refine_algo="2xq4", refine_step_anchor=None)
+            with pytest.raises(UnsupportedError, match=r"refine_algo.*0\.0\.28"):
+                m_old._build_base_session_options()
+            m_old.set_refine_options(refine_step_pct=None, refine_algo=None, refine_step_anchor="last")
+            with pytest.raises(UnsupportedError, match=r"refine_step_anchor.*0\.0\.28"):
+                m_old._build_base_session_options()
+    finally:
+        m_flux_27.close()
+        m_moss_27.close()
+
+    # Positive 0.0.28: raw_pct=None + explicit refine_algo/refine_step_anchor on MOSS & non-MOSS, plus 100.0 upper bound
+    lib28 = FakeQFLib(engine_version=(0, 0, 28))
+    m_flux_28 = QuantFuncFlux2Transformer2DModel.from_pretrained(
+        ckpts["flux2"], lib=lib28, api_key=_DUMMY_KEY, torch_dtype=torch.bfloat16
+    )
+    m_moss_28 = QuantFuncMOSSImageTransformer2DModel.from_pretrained(
+        ckpts["moss_image"], lib=lib28, api_key=_DUMMY_KEY, torch_dtype=torch.float32
+    )
+    try:
+        m_flux_28.set_refine_options(refine_step_pct=None, refine_algo="2xq4", refine_step_anchor="last")
+        opts_f28_aa = m_flux_28._build_base_session_options()
+        assert "refine_step_pct" not in opts_f28_aa
+        assert opts_f28_aa["refine_algo"] == "2xq4"
+        assert opts_f28_aa["refine_step_anchor"] == "last"
+
+        m_moss_28.set_refine_options(refine_step_pct=None, refine_algo="2xq4", refine_step_anchor="last")
+        opts_m28_aa = m_moss_28._build_base_session_options()
+        assert opts_m28_aa["refine_step_pct"] == pytest.approx(5.0)
+        assert opts_m28_aa["refine_algo"] == "2xq4"
+        assert opts_m28_aa["refine_step_anchor"] == "last"
+
+        for m_ub in (m_flux_28, m_moss_28):
+            m_ub.set_refine_options(refine_step_pct=100.0)
+            opts_ub = m_ub._build_base_session_options()
+            assert opts_ub["refine_step_pct"] == pytest.approx(100.0)
+    finally:
+        m_flux_28.close()
+        m_moss_28.close()
+
+    # Legacy (0,0,0), garbage qf_version, real ctypes.CDLL without qf_version -> all fail closed; minimal non-CDLL stub -> passes!
+    class _FakeRealCDLL(ctypes.CDLL):
+        def __init__(self) -> None:
+            self._name = "<fake>"
+            self._handle = 0
+
+    lib_ok = FakeQFLib(engine_version=(0, 0, 28))
+    m_gate = QuantFuncFlux2Transformer2DModel.from_pretrained(
+        ckpts["flux2"], lib=lib_ok, api_key=_DUMMY_KEY, torch_dtype=torch.bfloat16, refine_step_pct=5.0
+    )
+    try:
+        for bad_lib in (
+            SimpleNamespace(qf_version=lambda: b"1.0.0-pc"),
+            SimpleNamespace(qf_version=lambda: b"garbage-ver"),
+            _FakeRealCDLL(),
+        ):
+            m_gate._lib = bad_lib
+            with pytest.raises(UnsupportedError, match=r"0\.0\.28"):
+                m_gate._build_base_session_options()
+
+        # Minimal pure-Python non-CDLL stub (no qf_version / version markers) -> allowed
+        m_gate._lib = SimpleNamespace()
+        stub_opts = m_gate._build_base_session_options()
+        assert stub_opts["refine_step_pct"] == pytest.approx(5.0)
+    finally:
+        m_gate._lib = lib_ok
+        m_gate.close()
+
+
+def test_invalid_refine_options_fail_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S05: Invalid refine_* args rejected upfront with ValueError across all 13 loaders and MOSSPipeline.__call__."""
+    dummy_path = str(tmp_path / "never_opened.safetensors")
+    bad_cases: tuple[dict[str, Any], ...] = (
+        {"refine_step_pct": True},
+        {"refine_step_pct": float("nan")},
+        {"refine_step_pct": float("inf")},
+        {"refine_step_pct": -1.0},
+        {"refine_step_pct": 101.0},
+        {"refine_algo": "bad_algo"},
+        {"refine_step_anchor": "middle"},
+    )
+    for arch, loader_fn, model_cls, extra_kw in _all_13_dit_loaders():
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                model_cls,
+                "from_pretrained",
+                classmethod(
+                    lambda *_a, _arch=arch, **_kw: (_ for _ in ()).throw(AssertionError(f"{_arch} should fail before load"))
+                ),
+            )
+            for bad_kw in bad_cases:
+                with pytest.raises(ValueError):
+                    loader_fn(dummy_path, **extra_kw, **bad_kw)
+
+    # MOSSPipeline.__call__ also fails closed before calling transformer
+    pipe_stub = moss_pipe.QuantFuncMOSSImagePipeline(
+        transformer=SimpleNamespace(
+            _spatial_scale=lambda: 16,
+            reset_request_state=lambda: None,
+        )  # type: ignore[arg-type]
+    )
+    for bad_kw in bad_cases:
+        with pytest.raises(ValueError):
+            pipe_stub(prompt="a cat", **bad_kw)

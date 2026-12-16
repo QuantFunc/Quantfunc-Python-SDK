@@ -24,6 +24,17 @@ import torch.nn.functional as F
 MAX_CHECKPOINT_HEADER_BYTES: int = 64 * 1024 * 1024
 MAX_COMFY_QUANT_BYTES: int = 64 * 1024
 SUPPORTED_INT8_FORMATS: frozenset[str] = frozenset({"int8_tensorwise", "int8"})
+SUPPORTED_4BIT_FORMATS: frozenset[str] = frozenset(
+    {
+        "w4a4_bfly2_sym7",
+        "nvfp4",
+        "w4a4_nvfp4_h256",
+        "asym_w4a8_int8",
+        "convrot_w4a4",
+    }
+)
+_CONVROT_4BIT_FORMAT: str = "convrot_w4a4"
+_VALID_CONVROT_4BIT_LINEAR_DTYPES: frozenset[str] = frozenset({"", "int8", "int4"})
 DEFAULT_MIN_SQ_FOR_INT8_ATTN: int = 64
 DEFAULT_MAX_TILE_BATCH: int = 64
 DEFAULT_MIN_FFN_CHUNK_ROWS: int = 1024
@@ -183,11 +194,15 @@ def is_power_of_four(value: Any) -> bool:
 
 @dataclass(frozen=True)
 class QuantLinearMeta:
-    """Validated per-layer INT8 quantization descriptor."""
+    """Validated per-layer quantized linear descriptor."""
 
     fmt: str = "int8_tensorwise"
     convrot: bool = False
     convrot_groupsize: int = 256
+
+    @property
+    def is_4bit(self) -> bool:
+        return self.fmt in SUPPORTED_4BIT_FORMATS
 
 
 def parse_comfy_quant_entry(
@@ -195,6 +210,7 @@ def parse_comfy_quant_entry(
     *,
     in_features: int | None = None,
     max_bytes: int = MAX_COMFY_QUANT_BYTES,
+    allow_4bit: bool = False,
 ) -> QuantLinearMeta:
     """Parse and strictly validate a ``.comfy_quant`` tensor/bytes or metadata dict entry."""
     data: dict[str, Any]
@@ -232,11 +248,22 @@ def parse_comfy_quant_entry(
             raise ValueError("Invalid .comfy_quant payload: expected JSON object")
         data = parsed
 
+    allowed_formats = (SUPPORTED_INT8_FORMATS | SUPPORTED_4BIT_FORMATS) if allow_4bit else SUPPORTED_INT8_FORMATS
     fmt = data.get("format")
-    if not isinstance(fmt, str) or fmt not in SUPPORTED_INT8_FORMATS:
+    if not isinstance(fmt, str) or fmt not in allowed_formats:
         raise ValueError(
-            f"Unsupported quantization format {fmt!r}; expected one of {sorted(SUPPORTED_INT8_FORMATS)}"
+            f"Unsupported quantization format {fmt!r}; expected one of {sorted(allowed_formats)}"
         )
+
+    if fmt == _CONVROT_4BIT_FORMAT:
+        raw_ldtype = data.get("linear_dtype", "")
+        if raw_ldtype is None:
+            raw_ldtype = ""
+        if not isinstance(raw_ldtype, str) or raw_ldtype.strip().lower() not in _VALID_CONVROT_4BIT_LINEAR_DTYPES:
+            raise ValueError(
+                f"Unsupported linear_dtype {raw_ldtype!r} for quantization format {fmt!r}; "
+                f"expected one of {sorted(_VALID_CONVROT_4BIT_LINEAR_DTYPES)}"
+            )
 
     convrot = data.get("convrot", False)
     if type(convrot) is not bool:
@@ -249,7 +276,7 @@ def parse_comfy_quant_entry(
             raise ValueError(
                 f"Invalid convrot_groupsize {gs!r}; expected int power of 4 >= 4"
             )
-        if convrot and in_features is not None and (in_features % gs) != 0:
+        if (convrot or fmt == _CONVROT_4BIT_FORMAT) and in_features is not None and (in_features % gs) != 0:
             raise ValueError(
                 f"convrot_groupsize {gs} does not divide in_features {in_features}"
             )
@@ -261,6 +288,8 @@ def parse_comfy_quant_entry(
 
 def parse_quantization_metadata_map(
     metadata: Mapping[str, Any] | None,
+    *,
+    allow_4bit: bool = False,
 ) -> dict[str, QuantLinearMeta]:
     """Parse optional ``__metadata__['_quantization_metadata']`` (Comfy v2 format)."""
     if not metadata or "_quantization_metadata" not in metadata:
@@ -290,7 +319,7 @@ def parse_quantization_metadata_map(
     for layer_name, entry in layers.items():
         if not isinstance(layer_name, str) or not isinstance(entry, Mapping):
             raise ValueError(f"Invalid quantization metadata entry for layer {layer_name!r}")
-        out[layer_name] = parse_comfy_quant_entry(entry)
+        out[layer_name] = parse_comfy_quant_entry(entry, allow_4bit=allow_4bit)
     return out
 
 
@@ -1382,6 +1411,7 @@ __all__ = [
     "MAX_CHECKPOINT_HEADER_BYTES",
     "MAX_COMFY_QUANT_BYTES",
     "QuantLinearMeta",
+    "SUPPORTED_4BIT_FORMATS",
     "SUPPORTED_INT8_FORMATS",
     "ShiftedWindow3DPlan",
     "WindowAttnBucket",

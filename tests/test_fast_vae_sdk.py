@@ -1101,3 +1101,116 @@ def test_ltx25_three_vae_single_sided_norm_audio_vae_and_rank_pin(
     finally:
         vae_na.close()
 
+
+def test_detect_and_load_vae_h3_sealed_and_4bit_forwarding(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Sealed & unsealed 4-bit H3 Video VAE detection, false-positive guard, and load_vae() auth forwarding."""
+    from quantfunc.models import minimax_h3_vae as h3_vae_mod
+
+    p_sealed = _write_safetensors(
+        tmp_path / "h3_sealed_vae.safetensors",
+        tensors={
+            "encoder.conv_in.weight": ("BF16", [4, 3, 3, 3, 3]),
+            "encoder.conv_out.weight": ("BF16", [48, 4, 3, 3, 3]),
+            "encoder.down.0.block.0.conv1.weight": ("BF16", [4, 4, 3, 3, 3]),
+            "qf_sealed_blob_0": ("U8", [16]),
+        },
+        metadata={
+            "format": "pt",
+            "quantfunc_metadata_kv": "1",
+            "quantfunc_model_id": "h3_video_vae_36l_sealed",
+        },
+    )
+    info_sealed = detect_fast_vae_checkpoint(p_sealed)
+    assert info_sealed.arch == "minimax_h3_sealed"
+    assert info_sealed.quant == "quantfunc_sealed"
+    assert info_sealed.latent_channels == 24
+    assert info_sealed.is_video is True
+
+    # Negative: sealed non-H3 video VAE with decoder.up_blocks must NOT misclassify as minimax_h3_sealed
+    p_non_h3_sealed = _write_safetensors(
+        tmp_path / "other_sealed_vae.safetensors",
+        tensors={
+            "encoder.conv_in.weight": ("BF16", [4, 3, 3, 3, 3]),
+            "encoder.conv_out.weight": ("BF16", [32, 4, 3, 3, 3]),
+            "decoder.up_blocks.0.resnets.0.conv1.weight": ("BF16", [4, 4, 3, 3, 3]),
+            "qf_sealed_blob_0": ("U8", [16]),
+        },
+        metadata={
+            "format": "pt",
+            "quantfunc_metadata_kv": "1",
+            "quantfunc_model_id": "other_video_vae_sealed",
+        },
+    )
+    with pytest.raises(UnsupportedError):
+        detect_fast_vae_checkpoint(p_non_h3_sealed)
+
+    # Unsealed 4-bit H3 VAE with packed anchors + FP8 auxiliary scale suffixes routes as minimax_h3
+    p_unsealed_i4 = _write_safetensors(
+        tmp_path / "h3_unsealed_i4.safetensors",
+        tensors={
+            "decoder.blocks.0.attn.to_qkv.qw_i4_packed": ("U8", [24, 4]),
+            "decoder.blocks.0.attn.to_qkv.weight_s_rel": ("F8_E4M3", [24]),
+            "decoder.blocks.0.attn.to_out.w_scale": ("F8_E4M3", [8]),
+            "decoder.conv_in.weight": ("BF16", [8, 24, 3, 3, 3]),
+            "encoder.conv_out.weight": ("BF16", [48, 8, 3, 3, 3]),
+        },
+        metadata={"format": "pt"},
+    )
+    info_i4 = detect_fast_vae_checkpoint(p_unsealed_i4)
+    assert info_i4.arch == "minimax_h3"
+
+    # Negative: H3 checkpoint with an actual F8_E4M3 .weight tensor OR non-H3 checkpoint with FP8 scale -> VF_REJ_FP8
+    p_h3_fp8_weight = _write_safetensors(
+        tmp_path / "h3_fp8_weight.safetensors",
+        tensors={
+            "decoder.blocks.0.attn.to_qkv.weight": ("F8_E4M3", [24, 8]),
+            "decoder.conv_in.weight": ("BF16", [8, 24, 3, 3, 3]),
+        },
+        metadata={"format": "pt"},
+    )
+    with pytest.raises(UnsupportedError, match="VF_REJ_FP8"):
+        detect_fast_vae_checkpoint(p_h3_fp8_weight)
+
+    p_non_h3_fp8_srel = _write_safetensors(
+        tmp_path / "non_h3_fp8_srel.safetensors",
+        tensors={
+            "decoder.conv1.weight": ("BF16", [8, 16, 3, 3, 3]),
+            "decoder.conv1.weight_s_rel": ("F8_E4M3", [8]),
+        },
+        metadata={"format": "pt"},
+    )
+    with pytest.raises(UnsupportedError, match="VF_REJ_FP8"):
+        detect_fast_vae_checkpoint(p_non_h3_fp8_srel)
+
+    # load_vae() must forward cache_dir, api_key, server_url, and license_path to QuantFuncMiniMaxH3VideoVAE
+    captured_kwargs: dict[str, Any] = {}
+    sentinel = object()
+
+    def _fake_h3_from_pretrained(cls: Any, ckpt: Any, **kw: Any) -> Any:
+        captured_kwargs["ckpt"] = ckpt
+        captured_kwargs.update(kw)
+        return sentinel
+
+    monkeypatch.setattr(
+        h3_vae_mod.QuantFuncMiniMaxH3VideoVAE,
+        "from_pretrained",
+        classmethod(_fake_h3_from_pretrained),
+    )
+    lic_path = tmp_path / "license.lic"
+    dummy_api_key = "qf_" + ("a1b2c3d4e5f60789" * 4)
+    got = load_vae(
+        p_sealed,
+        device="cuda:0",
+        cache_dir=tmp_path / "cache",
+        api_key=dummy_api_key,
+        server_url="https://auth.example.test",
+        license_path=lic_path,
+    )
+    assert got is sentinel
+    assert Path(captured_kwargs["ckpt"]) == p_sealed
+    assert captured_kwargs["cache_dir"] == tmp_path / "cache"
+    assert captured_kwargs["api_key"] == dummy_api_key
+    assert captured_kwargs["server_url"] == "https://auth.example.test"
+    assert captured_kwargs["license_path"] == lic_path
+
+

@@ -27,6 +27,7 @@ from quantfunc.pipelines._common import (
     align_canvas_up,
     align_frame_count,
     apply_loader_accel_options,
+    apply_loader_refine_options,
     apply_optional_face_refine,
     attach_pipeline_face_refine,
     close_pipeline_components,
@@ -40,6 +41,7 @@ from quantfunc.pipelines._common import (
     run_dense_euler_crop_loop,
     validate_face_refine_args,
     validate_loader_accel_options,
+    validate_loader_refine_options,
 )
 from quantfunc.sampling.res_multistep import (
     FlowMatchResMultistepScheduler,
@@ -651,6 +653,11 @@ def load_wan_pipeline(
         extra_kwargs=kwargs,
         loader_name="load_wan_pipeline()",
     )
+    validate_loader_refine_options(
+        refine_step_pct=refine_step_pct,
+        refine_algo=refine_algo,
+        refine_step_anchor=refine_step_anchor,
+    )
     if variant not in ("t2v", "i2v", "ti2v"):
         raise ValueError(f"Unsupported Wan 2.2 variant {variant!r}; expected 't2v', 'i2v', or 'ti2v'.")
     if kwargs.get("vae") is not None and vae_path is not None:
@@ -698,6 +705,12 @@ def load_wan_pipeline(
             quality_enhance=quality_enhance,
             attention_backend=attention_backend,
         )
+        apply_loader_refine_options(
+            transformer,
+            refine_step_pct=refine_step_pct,
+            refine_algo=refine_algo,
+            refine_step_anchor=refine_step_anchor,
+        )
     transformer_2 = kwargs.pop("transformer_2", None)
     if transformer_2 is None and transformer_2_path is not None:
         transformer_2 = QuantFuncWanTransformer3DModel.from_pretrained(
@@ -723,6 +736,12 @@ def load_wan_pipeline(
             sol_config=sol_config,
             quality_enhance=quality_enhance,
             attention_backend=attention_backend,
+        )
+        apply_loader_refine_options(
+            transformer_2,
+            refine_step_pct=refine_step_pct,
+            refine_algo=refine_algo,
+            refine_step_anchor=refine_step_anchor,
         )
 
     pipe_kwargs: dict[str, Any] = dict(kwargs)

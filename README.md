@@ -47,7 +47,7 @@ Drop-in `L0 -> L4` native C++/CUDA runtime for `torch` & `diffusers` (`py3-none-
 | **End-to-End vs Diffusers & ComfyUI** | **`1.50×–2.86×`** vs Diffusers · **`1.09×–23.46×`** vs ComfyUI · **`4.5×`** less VRAM | 33B MiniMax-H3 in **`13.8–14.6 GiB`**; **`6 GB+`** GPU zero-OOM (`11/11` verified) |
 | **FastCLIP & FastVAE (`0.0.28`)** | **`1.87×–29.41×`** `FastClipEncoder` (`7` archs, 4-SM) · **`13/13`** FastVAE (`LTX-2.5` 3-VAE `1.26×–1.43×` SM86) | `Gemma3-12B` **`881 ms`** zero-OOM on T4; `6 GB` streaming (`1.11–1.39 GiB`) |
 | **5 VSR / 4K & Multi-GPU (`0.0.28`)** | **`1.32×–7.98×`** VSR/4K (`Open-H3 4K` / `PS-SR` / `SeedVR2` / `RelayVSR` / `FlashVSR`) · **`1.85×`** (`2× L40S`) | `6 GB+` streaming zero-OOM + Face Refine v2 + 4-SM `LatentResizer3D` |
-| **Serving, Offline-First & Signed R2** | **`0`** startup calls · **`$0`** forever-free offline single-GPU official formats · **`1.8 ms`** LoRA hot-swap | Signed `releases.quantfunc.com` manifest + SHA-256 (*Google Cloud & SSL.com Windows Authenticode: Coming soon*); **7-day keyless trial** for Pro 4-bit & Multi-GPU |
+| **Serving, Offline-First & Signed R2** | **`0`** startup calls · **`100%`** offline single-GPU official formats · **`1.8 ms`** LoRA hot-swap | Signed `releases.quantfunc.com` manifest + SHA-256 (*Google Cloud & SSL.com Windows Authenticode: Coming soon*) |
 
 ### `QuantFunc INT4 v3`
 
@@ -62,19 +62,31 @@ Drop-in `L0 -> L4` native C++/CUDA runtime for `torch` & `diffusers` (`py3-none-
 
 | # | Model Family | Key Variants & Tasks | `QuantFunc INT4` | Fast VAE & Fast CLIP (`0.0.28`) |
 |---|---|---|:---:|---|
-| 1 | **FLUX.2** | **`Klein 4B`** / **`Klein 9B`** *(4-SM verified up to **`23.46×`**)* / **`Dev` (32B)** — T2I + Multi-Ref Edit + `refs_speedup` | *Klein 9B & Dev: Free v3 (`$0` Non-Commercial)* | `QuantFuncVAE` (`flux2-vae`) · `FastClipEncoder` (`Qwen3-4B/8B`, `Mistral-Small-3.1-24B`) |
-| 2 | **FLUX.3 Image** | **`5.6B Base`** / **`Distilled`** — T2I + Multi-Ref Edit + `refs_speedup` | *v3 Coming Soon* | `QuantFuncVAE` (`flux2-vae`) · `FastClipEncoder` (`Qwen3-VL-4B`) |
-| 3 | **MiniMax-H3** *(33B AV)* | **`Ref2VA`** / **`FL2VA`** (4-step & 6-step Flex, progressive AV, Multi-GPU) | **✅ Published (v2)** | `QuantFuncMiniMaxH3VideoVAE` · `FastClipEncoder` (`Qwen3-VL-32B`) |
-| 4 | **MiniMax-H3-Image** | T2I / Multi-Ref Image Edit (`refs_speedup`) | *v3 Coming Soon* | `QuantFuncMiniMaxH3VideoVAE` · `FastClipEncoder` (`Qwen3-VL-4B`) |
-| 5 | **MOSS-Image** | **`T2I`** / **`Edit`** (4-step & 20-step, `refs_speedup`) | *v3 Coming Soon* | `QuantFuncVAE` (`flux2-vae`) · `FastClipEncoder` (`Qwen3.5-9B`, not yet in Phase 1 native Fast CLIP) |
-| 6 | **LTX-2.5** *(22B AV)* | 22B AV DiT + 96-layer Connectors, Multi-GPU | **✅ Published (v2 · `$0` Legacy Free)** | `QuantFuncVAE` + `QuantFuncAudioVAE` (**Full 3-VAE**: Video NA/Conv + 48 kHz Audio & HiFi-GAN BWE) · `FastClipEncoder` (`Gemma-3-12B`) |
-| 7 | **Qwen-Image / Qwen-Image-Edit 2511 (60L)** | `2512` T2I / `Edit 2509` & **`2511`** / Layered (`refs_speedup`) | *v3 Coming Soon* | `QuantFuncVAE` (`load_vae`) · `FastClipEncoder` (`Qwen2.5-VL-7B`) |
-| 8 | **Qwen-Image-2.1** | T2I / Edit / Transparent RGBA (`refs_speedup`) | **✅ Published (v2 · `$0` Non-Commercial)** | `QuantFuncVAE` (`load_vae` · RGBA) · `FastClipEncoder` (`Qwen3-VL-8B`) |
-| 9 | **Krea-2** | **`Turbo`** / **`Base`** (Single-stage & 8+3 Two-Stage) | **✅ Published (v2 · `$0` Legacy Free)** | `QuantFuncVAE` (`load_vae`) · `FastClipEncoder` (`Qwen3-VL-4B`) |
-| 10 | **Wan 2.2** *(14B Dual-Expert)* | **`A14B` Dual High+Low Experts** (T2V/I2V, Multi-GPU) & **`TI2V-5B`** *(Wan 2.2 only)* | *v3 Coming Soon* | `QuantFuncVAE` (Wan 2.1 & 2.2) · `FastClipEncoder` (`UMT5-XXL`) |
-| 11 | **Z-Image** | **`Turbo`** / **`Base`** / **`Omni`** Multi-Ref Edit (`refs_speedup`) | *v3 Coming Soon* | `QuantFuncVAE` (`load_vae`) · `FastClipEncoder` (`Qwen3-4B`) |
-| 12 | **Ideogram 4.6 dev** | 12-step CFG-free T2I + Multi-Ref Edit *(4.6 dev only, `refs_speedup`)* | *Free v3 (`$0` Non-Commercial)* | `QuantFuncVAE` (`load_vae`) · `FastClipEncoder` (`Qwen3-VL-8B`) |
-| 13 | **FIBO 2.0** | **`dev`** & **`edit-turbo`** (4-step, `refs_speedup`) | *Free v3 (`$0` Non-Commercial)* | `QuantFuncVAE` (`load_vae`) · `FastClipEncoder` (`Qwen3-VL-4B`) |
+| 1 | **FLUX.2** | **`Klein 4B`** / **`Klein 9B`** *(4-SM verified up to **`23.46×`**)* / **`Dev` (32B)** — T2I + Multi-Ref Edit + `refs_speedup` | *Official `INT8` / `BF16` (`INT4 v3` planned)* | `QuantFuncVAE` (`flux2-vae`) · `FastClipEncoder` (`Qwen3-4B/8B`, `Mistral-Small-3.1-24B`) |
+| 2 | **FLUX.3 Image** | **`5.6B Base`** / **`Distilled`** — T2I + Multi-Ref Edit + `refs_speedup` | *Official `INT8` / `BF16` (`INT4 v3` planned)* | `QuantFuncVAE` (`flux2-vae`) · `FastClipEncoder` (`Qwen3-VL-4B`) |
+| 3 | **MiniMax-H3** *(33B AV)* | **`Ref2VA`** (4-step & 6-step) / **`FL2VA`** (6-step Flex, progressive AV, Multi-GPU) | **✅ Published (`v3` `INT4` / `NVFP4`)** | `QuantFuncMiniMaxH3VideoVAE` (Standard & Fast 4-bit) · `FastClipEncoder` (`Qwen3-VL-32B`) |
+| 4 | **MiniMax-H3-Image** | T2I / Multi-Ref Image Edit (`refs_speedup`) | *Official `INT8` / `BF16` (`INT4 v3` planned)* | `QuantFuncMiniMaxH3VideoVAE` · `FastClipEncoder` (`Qwen3-VL-4B`) |
+| 5 | **MOSS-Image** | **`T2I`** / **`Edit`** (4-step distilled + step-0 refinement, `refs_speedup`) | **✅ Published (`v3` `INT4` / `NVFP4`)** | `QuantFuncVAE` (`flux2-vae`) · `FastClipEncoder` (`Qwen3.5-9B`, not yet in Phase 1 native Fast CLIP) |
+| 6 | **LTX-2.5** *(22B AV)* | 22B AV DiT + 96-layer Connectors, Multi-GPU | *Legacy `v2` (deprecated) / Official `INT8`* | `QuantFuncVAE` + `QuantFuncAudioVAE` (**Full 3-VAE**: Video NA/Conv + 48 kHz Audio & HiFi-GAN BWE) · `FastClipEncoder` (`Gemma-3-12B`) |
+| 7 | **Qwen-Image / Qwen-Image-Edit 2511 (60L)** | `2512` T2I / `Edit 2509` & **`2511`** / Layered (`refs_speedup`) | *Official `INT8` / `BF16` (`INT4 v3` planned)* | `QuantFuncVAE` (`load_vae`) · `FastClipEncoder` (`Qwen2.5-VL-7B`) |
+| 8 | **Qwen-Image-2.1** | T2I / Edit / Transparent RGBA (`refs_speedup`) | *Legacy `v2` (deprecated) / Official `INT8`* | `QuantFuncVAE` (`load_vae` · RGBA) · `FastClipEncoder` (`Qwen3-VL-8B`) |
+| 9 | **Krea-2** | **`Turbo`** / **`Base`** (Single-stage & 8+3 Two-Stage) | *Legacy `v2` (deprecated) / Official `INT8`* | `QuantFuncVAE` (`load_vae`) · `FastClipEncoder` (`Qwen3-VL-4B`) |
+| 10 | **Wan 2.2** *(14B Dual-Expert)* | **`A14B` Dual High+Low Experts** (T2V/I2V, Multi-GPU) & **`TI2V-5B`** *(Wan 2.2 only)* | *Official `INT8` / `BF16` (`INT4 v3` planned)* | `QuantFuncVAE` (Wan 2.1 & 2.2) · `FastClipEncoder` (`UMT5-XXL`) |
+| 11 | **Z-Image** | **`Turbo`** / **`Base`** / **`Omni`** Multi-Ref Edit (`refs_speedup`) | *Official `INT8` / `BF16` (`INT4 v3` planned)* | `QuantFuncVAE` (`load_vae`) · `FastClipEncoder` (`Qwen3-4B`) |
+| 12 | **Ideogram 4.6 dev** | 12-step CFG-free T2I + Multi-Ref Edit *(4.6 dev only, `refs_speedup`)* | *Official BYO (Non-Commercial)* | `QuantFuncVAE` (`load_vae`) · `FastClipEncoder` (`Qwen3-VL-8B`) |
+| 13 | **FIBO 2.0** | **`dev`** & **`edit-turbo`** (4-step, `refs_speedup`) | *Official `INT8` / `BF16` (Non-Commercial)* | `QuantFuncVAE` (`load_vae`) · `FastClipEncoder` (`Qwen3-VL-4B`) |
+
+#### Published `QuantFunc INT4 v3` Checkpoints & GPU Format Selection
+
+> **Choose the right format for your GPU:**
+> - **RTX 20 / 30 / 40 (`SM75` / `SM86` / `SM89`)** → download **`*_quantfunc_int4.safetensors`**
+> - **RTX 50 / Blackwell (`SM120`)** → download **`*_quantfunc_nvfp4.safetensors`**
+
+| Hugging Face Repo | Role | Public Checkpoint Filenames |
+|---|---|---|
+| [`QuantFunc/Minimax-H3-Quantfunc-4bit`](https://huggingface.co/QuantFunc/Minimax-H3-Quantfunc-4bit) | **MiniMax-H3 DiT** | `minimax_h3_fl2va_6step_quantfunc_int4.safetensors` · `minimax_h3_fl2va_6step_quantfunc_nvfp4.safetensors` · `minimax_h3_fl2va_6step_quantfunc_int8convRot.safetensors`<br>`minimax_h3_ref2va_6step_quantfunc_int4.safetensors` · `minimax_h3_ref2va_6step_quantfunc_nvfp4.safetensors` · `minimax_h3_ref2va_6step_quantfunc_int8convRot.safetensors`<br>`minimax_h3_ref2va_4step_quantfunc_int4.safetensors` · `minimax_h3_ref2va_4step_quantfunc_nvfp4.safetensors` · `minimax_h3_ref2va_4step_quantfunc_int8convRot.safetensors` |
+| [`QuantFunc/Minimax-H3-Quantfunc-4bit`](https://huggingface.co/QuantFunc/Minimax-H3-Quantfunc-4bit) | **MiniMax-H3 Video VAE** | `minimax_h3_video_vae_36L_quantfunc_int4.safetensors` · `minimax_h3_video_vae_36L_quantfunc_nvfp4.safetensors`<br>`minimax_h3_fast_vae_24L_quantfunc_int4.safetensors` · `minimax_h3_fast_vae_24L_quantfunc_nvfp4.safetensors` |
+| [`QuantFunc/Moss-Quantfunc-4bit`](https://huggingface.co/QuantFunc/Moss-Quantfunc-4bit) | **MOSS-Image 4-Step DiT** | `moss_t2i_4steps_quantfunc_int4.safetensors` · `moss_t2i_4steps_quantfunc_nvfp4.safetensors`<br>`moss_edit_4steps_quantfunc_int4.safetensors` · `moss_edit_4steps_quantfunc_nvfp4.safetensors` |
 
 ### 2. All 5 Native Video Super-Resolution & 4K Upscaling Pipelines (New in SDK 0.1.9 / Engine 0.0.28)
 
@@ -97,9 +109,9 @@ All 5 architectures support **SM75 / SM86 / SM89 / SM120**, modular Multi-GPU (`
 ### 1. All 13 Model Families × 4-SM End-to-End (DiT + Fast VAE) vs Stock ComfyUI
 
 > **Takeaway — Up to `23.46×` Faster End-to-End Across All 4 GPU Generations (SM75 / SM86 / SM89 / SM120):**
-> Paired with **`QuantFuncFastVAE`**, the **4 published `QuantFunc INT4` models** (`MiniMax-H3`, plus forever-free legacy `LTX-2.5` / `Krea-2` / `Qwen-Image-2.1`) deliver **`1.26×–5.20×`** faster end-to-end latency than Stock ComfyUI `INT8` across all 4 GPUs while cutting peak VRAM by up to **`13.5 GiB`**. On official checkpoints across the **newly supported models** (where strict non-commercial upstream models remain `$0` forever free for single-GPU 4-bit; Official BYO for Ideogram 4.6 dev), QuantFunc delivers **`1.10×–23.46×`** on SM120/SM89/SM86 (`FLUX.2 Klein 9B` **`23.46×`** on SM120, **`3.32×`** on SM89) and up to **`11.30×`** (`FIBO 2.0`) / **`7.94×`** (`Qwen-Image / Qwen-Image-Edit 2511 (60L)`) / **`2.58×`** (`FLUX.2 Klein 4B`) / **`2.04×`** (`FLUX.2 Klein 9B`) on SM75 Tesla T4.
+> Paired with **`QuantFuncFastVAE`**, `QuantFunc INT4` checkpoints deliver **`1.26×–5.20×`** faster end-to-end latency than Stock ComfyUI `INT8` across all 4 GPUs while cutting peak VRAM by up to **`13.5 GiB`**. On official checkpoints across the remaining supported models (strictly subject to upstream model licenses; Official BYO for Ideogram 4.6 dev), QuantFunc delivers **`1.10×–23.46×`** on SM120/SM89/SM86 (`FLUX.2 Klein 9B` **`23.46×`** on SM120, **`3.32×`** on SM89) and up to **`11.30×`** (`FIBO 2.0`) / **`7.94×`** (`Qwen-Image / Qwen-Image-Edit 2511 (60L)`) / **`2.58×`** (`FLUX.2 Klein 4B`) / **`2.04×`** (`FLUX.2 Klein 9B`) on SM75 Tesla T4.
 
-> **Version Note:** The 4 currently published 4-bit rows below reflect the earlier **QuantFunc INT4 v2** series; next-generation **QuantFunc INT4 v3** supersedes v2 — see the **QuantFunc INT4 v3 vs v2 / INT8 Comparison** table below.
+> **Version Note:** The first 4 rows below retain historical **QuantFunc INT4 v2** end-to-end baselines; **MiniMax-H3** and **MOSS-Image** now ship in **`QuantFunc INT4 v3`** (`INT4` for SM75/SM86/SM89, `NVFP4` for SM120) — see the **QuantFunc INT4 v3 vs v2 / INT8 Comparison** table below.
 
 Warm end-to-end latency (**DiT + VAE decode/encode**, Engine `0.0.28` + `QuantFuncFastVAE` vs Stock ComfyUI) & peak VRAM across **SM120 (RTX PRO 6000 96 GB)**, **SM89 (L40S 48 GB)**, **SM86 (A10G 24 GB)**, and **SM75 (Tesla T4 16 GB)**:
 
@@ -116,11 +128,11 @@ Warm end-to-end latency (**DiT + VAE decode/encode**, Engine `0.0.28` + `QuantFu
   </thead>
   <tbody>
     <tr>
-      <td colspan="6" align="left"><strong>Published <code>QuantFunc INT4 v2</code> Models (4 Families · Legacy <code>v2</code> + Fast VAE vs Stock ComfyUI <code>INT8</code>)</strong></td>
+      <td colspan="6" align="left"><strong>Historical <code>QuantFunc INT4 v2</code> End-to-End Baselines (4 Families + Fast VAE vs Stock ComfyUI <code>INT8</code>)</strong></td>
     </tr>
     <tr>
-      <td align="left"><b>MiniMax-H3 FL2VA</b><br><i>(640²×73f · 4-step · FastVAE)</i></td>
-      <td align="center"><b>✅ Published (v2)</b></td>
+      <td align="left"><b>MiniMax-H3 FL2VA</b><br><i>(640²×73f · FastVAE · legacy v2 baseline)</i></td>
+      <td align="center"><b>✅ <code>v3</code> Published</b></td>
       <td align="right">$\color{#D92D20}{\mathbf{3.32\textsf{ s} \cdot 1.48\times}}$<br><i>(vs 4.92 s · 21.8 vs 25.2 G)</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{5.75\textsf{ s} \cdot 1.56\times}}$<br><i>(vs 8.97 s · 21.1 vs 24.9 G)</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{16.52\textsf{ s} \cdot 1.81\times}}$<br><i>(vs 29.91 s · 14.8 vs 21.6 G)</i></td>
@@ -128,7 +140,7 @@ Warm end-to-end latency (**DiT + VAE decode/encode**, Engine `0.0.28` + `QuantFu
     </tr>
     <tr>
       <td align="left"><b>LTX-2.5 (22B AV)</b>*<br><i>(768×512×49f · 4-step · Stock VAE)</i></td>
-      <td align="center"><b>✅ Published (v2)</b></td>
+      <td align="center"><i>Legacy <code>v2</code> (deprecated)</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{0.83\textsf{ s} \cdot 1.43\times}}$<br><i>(16.6 vs 30.1 G · <b>−13.5 G</b>)</i></td>
       <td align="right"><b>1.44 s · 1.78×</b>*<br><i>(vs 2.56 s · INT8)</i></td>
       <td align="right"><b>4.71 s</b>*<br><i>(3.49–3.61 G low-VRAM)</i></td>
@@ -136,7 +148,7 @@ Warm end-to-end latency (**DiT + VAE decode/encode**, Engine `0.0.28` + `QuantFu
     </tr>
     <tr>
       <td align="left"><b>Qwen-Image-2.1</b><br><i>(1024² · 6-step · FastVAE)</i></td>
-      <td align="center"><b>✅ Published (v2)</b></td>
+      <td align="center"><i>Legacy <code>v2</code> (deprecated)</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{0.69\textsf{ s} \cdot 1.26\times}}$<br><i>(vs 0.88 s · 10.0 vs 10.7 G)</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{1.10\textsf{ s} \cdot 1.29\times}}$<br><i>(vs 1.42 s · 9.6 vs 10.8 G)</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{3.37\textsf{ s} \cdot 1.32\times}}$<br><i>(vs 4.44 s · 9.2 vs 10.0 G)</i></td>
@@ -144,7 +156,7 @@ Warm end-to-end latency (**DiT + VAE decode/encode**, Engine `0.0.28` + `QuantFu
     </tr>
     <tr>
       <td align="left"><b>Krea-2 Turbo</b><br><i>(1024² · 8-step · FastVAE)</i></td>
-      <td align="center"><b>✅ Published (v2)</b></td>
+      <td align="center"><i>Legacy <code>v2</code> (deprecated)</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{1.19\textsf{ s} \cdot 1.75\times}}$<br><i>(vs 2.07 s · 12.5 vs 16.3 G)</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{1.97\textsf{ s} \cdot 1.80\times}}$<br><i>(vs 3.54 s · 11.8 vs 16.1 G)</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{6.22\textsf{ s} \cdot 1.62\times}}$<br><i>(vs 10.10 s · 11.4 vs 15.7 G)</i></td>
@@ -155,15 +167,15 @@ Warm end-to-end latency (**DiT + VAE decode/encode**, Engine `0.0.28` + `QuantFu
     </tr>
     <tr>
       <td align="left"><b>MiniMax-H3-Image</b><br><i>(1024² · 6-step · FastVAE)</i></td>
-      <td align="center"><i>v3 Coming Soon</i></td>
+      <td align="center"><i>Official <code>INT8</code> / <code>BF16</code></i></td>
       <td align="right"><b>0.48 s · 1.49×</b><br><i>(vs 0.71 s · 22.6 G)</i></td>
       <td align="right"><b>0.72 s · 1.36×</b><br><i>(vs 0.98 s · 22.4 G)</i></td>
       <td align="right">4.89 s · 0.80×<br><i>(vs 3.93 s · 20.7 vs 21.7 G)</i></td>
       <td align="right">19.47 s · 0.99×<br><i>(vs 19.33 s · 14.5 G)</i></td>
     </tr>
     <tr>
-      <td align="left"><b>MOSS-Image</b><br><i>(1024² · 20-step · FastVAE)</i></td>
-      <td align="center"><i>v3 Coming Soon</i></td>
+      <td align="left"><b>MOSS-Image</b><br><i>(1024² · 20-step dense baseline · FastVAE)</i></td>
+      <td align="center"><b>✅ <code>v3</code> Published (4-step)</b></td>
       <td align="right"><b>3.40 s · 1.10×</b><br><i>(vs 3.75 s · 8.5 G)</i></td>
       <td align="right"><b>4.97 s · 1.18×</b><br><i>(vs 5.86 s · 8.3 G)</i></td>
       <td align="right"><b>16.94 s · 1.19×</b><br><i>(vs 20.11 s · 7.9 G)</i></td>
@@ -171,7 +183,7 @@ Warm end-to-end latency (**DiT + VAE decode/encode**, Engine `0.0.28` + `QuantFu
     </tr>
     <tr>
       <td align="left"><b>FLUX.2 (Klein 4B)</b><br><i>(4-step · refs_on · FastVAE)</i></td>
-      <td align="center"><i>v3 Coming Soon</i></td>
+      <td align="center"><i>Official <code>INT8</code> / <code>BF16</code></i></td>
       <td align="right">$\color{#D92D20}{\mathbf{0.49\textsf{ s} \cdot 1.96\times}}$<br><i>(vs 0.96 s · 9.8 G)</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{0.76\textsf{ s} \cdot 1.94\times}}$<br><i>(vs 1.47 s · 9.6 G)</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{2.43\textsf{ s} \cdot 1.88\times}}$<br><i>(vs 4.56 s · 9.3 G)</i></td>
@@ -179,7 +191,7 @@ Warm end-to-end latency (**DiT + VAE decode/encode**, Engine `0.0.28` + `QuantFu
     </tr>
     <tr>
       <td align="left"><b>FLUX.2 (Klein 9B)</b><br><i>(4-step · refs_on · FastVAE)</i></td>
-      <td align="center"><i>Free v3 (<code>$0</code>)</i></td>
+      <td align="center"><i>Official <code>INT8</code> (Non-Commercial)</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{0.50\textsf{ s} \cdot 23.46\times}}$<br><i>(vs 11.71 s Stock fallback path · 16.51 GiB peak / 10.04 GiB delta vs 10.83 GiB peak)</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{0.77\textsf{ s} \cdot 3.32\times}}$<br><i>(vs 2.56 s · 16.24 GiB peak / 10.02 GiB delta vs 10.57 GiB peak)</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{2.59\textsf{ s} \cdot 1.99\times}}$<br><i>(vs 5.16 s · 15.92 GiB peak / 10.04 GiB delta vs 10.20 GiB peak)</i></td>
@@ -187,7 +199,7 @@ Warm end-to-end latency (**DiT + VAE decode/encode**, Engine `0.0.28` + `QuantFu
     </tr>
     <tr>
       <td align="left"><b>FLUX.3 (Image 5.6B)</b><br><i>(4-step · refs_on · FastVAE)</i></td>
-      <td align="center"><i>v3 Coming Soon</i></td>
+      <td align="center"><i>Official <code>INT8</code> / <code>BF16</code></i></td>
       <td align="right">$\color{#D92D20}{\mathbf{0.56\textsf{ s} \cdot 1.51\times}}$<br><i>(vs 0.85 s · 10.4 G)</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{0.86\textsf{ s} \cdot 1.54\times}}$<br><i>(vs 1.32 s · 10.1 G)</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{2.80\textsf{ s} \cdot 1.55\times}}$<br><i>(vs 4.33 s · 9.9 G)</i></td>
@@ -195,7 +207,7 @@ Warm end-to-end latency (**DiT + VAE decode/encode**, Engine `0.0.28` + `QuantFu
     </tr>
     <tr>
       <td align="left"><b>Qwen-Image / Qwen-Image-Edit 2511 (60L)</b>‡<br><i>(20-step · refs_on · FastVAE)</i></td>
-      <td align="center"><i>v3 Coming Soon</i></td>
+      <td align="center"><i>Official <code>INT8</code> / <code>BF16</code></i></td>
       <td align="right">$\color{#D92D20}{\mathbf{6.78\textsf{ s} \cdot 2.33\times}}$<br><i>(vs 15.76 s · 22.5 vs 23.4 G)</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{11.37\textsf{ s} \cdot 2.34\times}}$<br><i>(vs 26.64 s · 22.3 vs 23.2 G)</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{34.65\textsf{ s} \cdot 2.27\times}}$<br><i>(vs 78.67 s · 21.3 G)</i></td>
@@ -203,7 +215,7 @@ Warm end-to-end latency (**DiT + VAE decode/encode**, Engine `0.0.28` + `QuantFu
     </tr>
     <tr>
       <td align="left"><b>Wan 2.2 (A14B Dual)</b><br><i>(20-step · dual-xfm · FastVAE)</i></td>
-      <td align="center"><i>v3 Coming Soon</i></td>
+      <td align="center"><i>Official <code>INT8</code> / <code>BF16</code></i></td>
       <td align="right">$\color{#D92D20}{\mathbf{15.24\textsf{ s} \cdot 1.58\times}}$<br><i>(vs 24.03 s · 23.0 vs 26.3 G)</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{27.22\textsf{ s} \cdot 1.58\times}}$<br><i>(vs 43.06 s · 22.8 vs 26.4 G)</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{84.28\textsf{ s} \cdot 1.41\times}}$<br><i>(vs 118.91 s · 21.2 G)</i></td>
@@ -211,7 +223,7 @@ Warm end-to-end latency (**DiT + VAE decode/encode**, Engine `0.0.28` + `QuantFu
     </tr>
     <tr>
       <td align="left"><b>Z-Image (Turbo/Omni)</b><br><i>(8-step · refs_on · FastVAE)</i></td>
-      <td align="center"><i>v3 Coming Soon</i></td>
+      <td align="center"><i>Official <code>INT8</code> / <code>BF16</code></i></td>
       <td align="right">$\color{#D92D20}{\mathbf{0.98\textsf{ s} \cdot 1.85\times}}$<br><i>(vs 1.81 s · 10.1 vs 10.7 G)</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{1.54\textsf{ s} \cdot 1.83\times}}$<br><i>(vs 2.83 s · 9.9 vs 10.4 G)</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{5.10\textsf{ s} \cdot 1.74\times}}$<br><i>(vs 8.85 s · 9.7 vs 10.2 G)</i></td>
@@ -219,7 +231,7 @@ Warm end-to-end latency (**DiT + VAE decode/encode**, Engine `0.0.28` + `QuantFu
     </tr>
     <tr>
       <td align="left"><b>FIBO 2.0 (edit-turbo)</b><br><i>(4-step · refs_on · FastVAE)</i></td>
-      <td align="center"><i>Free v3 (<code>$0</code>)</i></td>
+      <td align="center"><i>Official <code>INT8</code> (Non-Commercial)</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{0.99\textsf{ s} \cdot 1.83\times}}$<br><i>(vs 1.81 s · 10.5 G)</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{1.66\textsf{ s} \cdot 1.88\times}}$<br><i>(vs 3.12 s · 10.3 G)</i></td>
       <td align="right">$\color{#D92D20}{\mathbf{5.23\textsf{ s} \cdot 1.80\times}}$<br><i>(vs 9.44 s · 10.1 G)</i></td>
@@ -237,7 +249,7 @@ Warm end-to-end latency (**DiT + VAE decode/encode**, Engine `0.0.28` + `QuantFu
 </table>
 
 *\*Historical `v0.0.26`/`v0.0.27` benchmark cells above retain warm DiT baselines measured with Stock VAE at that time (SM120 `QF INT4` `0.83 s` / `1.43×` & `NVFP4` `0.57 s` / `4.26×`, SM89 Official `INT8` `1.44 s` vs `2.56 s` / `1.78×`, SM86 A10G & SM75 T4 low-VRAM `pinned_memory` `INT8` in `3.49–3.61 GiB`). `Engine 0.0.28` / `SDK 0.1.9` now ships native LTX-2.5 3-VAE FastVAE (`ltx25_video_na`, `ltx25_video_conv`, `ltx25_audio` + HiFi-GAN BWE); updated 4-SM E2E measurements: Pending final benchmark.*  
-*†Ideogram 4.6 dev is governed by the Ideogram 4.6 Non-Commercial License (`$0` non-commercial / Official BYO only, excluded from paid commercial `INT4` tiers); users bring their own official weights under upstream terms, and full 4-SM measurements will be added in a follow-up update.*  
+*†Ideogram 4.6 dev is governed by the Ideogram 4.6 Non-Commercial License (Official BYO weights only); users bring their own official weights under upstream terms, and full 4-SM measurements will be added in a follow-up update.*  
 *‡Benchmark measured on official `Qwen-Image-Edit 2511` (`qwen_image_edit_2511_int8_convrot.safetensors`) with `refs_speedup` enabled; natively compatible with both Qwen-Image (60L) and Qwen-Image-Edit architectures.*  
 *On SM75 (T4 16 GB), Stock ComfyUI falls back to heavy CPU offload / FP32 on large models (`MiniMax-H3` `286.30 s`, `Qwen-Image / Qwen-Image-Edit 2511 (60L)` `768.59 s`, `FIBO 2.0` `165.86 s`), whereas QuantFunc executes native SM75 FP16 + INT4/INT8 Tensor Cores directly (`5.20×` / `7.94×` / `11.30×`).*
 
@@ -490,7 +502,7 @@ Same-weight and matched-schedule measurements across **SM120 (RTX PRO 6000)**, *
 | **`FlashVSR`** *(21f × 2048²)* | **`7.98×`** (`10.03` vs `80.06 s`) | **`4.66×`** (`13.73` vs `63.96 s`) | **`31.60 s` `0-OOM`** *(Stock OOM)* | **`55.17 s` `0-OOM`** *(Stock OOM)* | `4.47–5.08 GiB` PASS (SM86 / SM89 / SM120) |
 | **`Open-H3-Regenerate 4K`** *(56f × 1440×2560)* | **`1.74×`** (`36.81` vs `63.99 s`, `27.97 dB` / `0.9402`, 6 GB `5.43 GiB`) | **`1.57×`** warm / **`1.44×`** cold (`73.93` vs `115.97 s`, `25.78 dB` / `0.8962` / `LPIPS 0.054` 2-tile) | **`226.39 s` `0-OOM`** *(6 GB `5.32 GiB`, Stock OOM)* | `UNVERIFIED:` *(Stock OOM; exceeds 40m test cap)* | SM89 6 GB `4.78 GiB` delta / `5.75 GiB` total `0-OOM` |
 
-- **`QuantFunc INT4 v3` / `QuantFunc Pro 4-bit` DiT Block Speedup vs `INT8 ConvRot` (4-SM Verified):** SM75 **`1.53×–2.12×`**, SM86 **`1.41×–1.93×`**, SM89 **`1.47×–1.80×`**, SM120 `NVFP4` **`1.49×–1.84×`** *(full end-to-end 4-bit updates for `MOSS-Image` & `MiniMax-H3`: Pending final benchmark)*.
+- **`QuantFunc INT4 v3` DiT Block Speedup vs `INT8 ConvRot` (4-SM Verified):** SM75 **`1.53×–2.12×`**, SM86 **`1.41×–1.93×`**, SM89 **`1.47×–1.80×`**, SM120 `NVFP4` **`1.49×–1.84×`** *(full end-to-end 4-bit updates for `MOSS-Image` & `MiniMax-H3`: Pending final benchmark)*.
 - **LTX-2.5 Full 3-VAE FastVAE:** **`1.26×–1.43×`** verified on **SM86 (A10 24 GB)** within `<= 5,632 MiB` peak VRAM *(SM75 / SM89 / SM120 combined 3-VAE timings: Pending final benchmark)*.
 - **Multi-GPU Parallel Inference (`2× L40S`, no NVLink):** Consumer GPUs achieve up to **`1.6–1.8×`** speedup; verified on `2× L40S` for **`MiniMax-H3 FL2VA`** **`1.85×`** (`4.87 s` vs `9.01 s`), **`PS-SR`** **`1.27×`** (`4.42 s` vs `5.62 s`), and **`Face Refine v2`** **`1.15×`** (`763.4 ms` vs `877.8 ms`, `99.0 dB` PSNR) *(`Open-H3 4K` 2-GPU scaling: Pending final benchmark)*.
 
@@ -565,9 +577,6 @@ pip install "quantfunc[all] @ git+https://github.com/QuantFunc/Quantfunc-Python-
 # Targeted optional extras: [diffusers], [transformers], [hf], [modelscope], [video], [serve], [vae-fast]
 quantfunc update [--mirror auto|global|cn]  # explicitly install cryptographically verified Engine 0.0.28 from https://releases.quantfunc.com/engine
 quantfunc doctor --print-gpu-id           # inspect environment & machine hardware identifier
-quantfunc license activate [--trial]      # activate 7-day trial or bind subscription (QuantFunc Pro 4-bit & Multi-GPU)
-# Stateless/ephemeral containers (AutoDL / RunPod / Modal):
-# QF_LICENSE_MODE=cloud_lease QUANTFUNC_API_KEY=... quantfunc render ...
 ```
 
 **Manual Engine Installer, R2 Signed Manifests & Cache Path (Zero Auto-Pull):** `import quantfunc`, `load_lib()`, and `from_pretrained()` never download binaries in the background (`auto_install=False` by default). Explicitly run `quantfunc update` (or `quantfunc install-engine` / `quantfunc update-engine`; add `--upgrade-pkg` to upgrade the SDK first, or `--check` / `--dry-run`) to fetch Engine `0.0.28` from Cloudflare R2 (`https://releases.quantfunc.com/engine`, zero GitHub REST API calls, `--mirror auto|global|cn` honoring `QF_ENGINE_MIRROR`). **Live now (`v0.0.28`):** signed single-file manifest verified offline against pinned release public keys, dual-floor anti-downgrade, strong-`ETag` HTTP Range resume (`206 Partial Content`), and whole-file SHA-256 verification before installing exclusively into a user-writable cache (never `site-packages`). **Coming soon (next release):** hardware-backed Windows Authenticode code signing co-verified by **Google Cloud & SSL.com** (`MYNDEER LLC` + RFC 3161 timestamp), automatically enforced via native Win32 `WinVerifyTrust` (zero external shell subprocesses) once flipped on in the signed release manifest — zero client update required:
@@ -585,11 +594,11 @@ quantfunc license activate [--trial]      # activate 7-day trial or bind subscri
 - **One-Switch Reference Speedup (`refs_speedup`, `Engine >= 0.0.26` / `0.0.27`):** Pass `refs_speedup=True` (or CLI `--refs-speedup`, or advanced `ConditionSelectConfig`) across all **10** reference-conditioning models (**MiniMax-H3** with automatic adaptive single-stage and two-stage `--split-step` scheduling, **MiniMax-H3-Image**, **Qwen-Image-2.1**, **MOSS-Image**, **Qwen-Image 60L**, **FLUX.2**, **FLUX.3**, **Ideogram 4.6 dev**, **Z-Image Omni**, and **FIBO 2.0**), plus per-request `ServingPipeline` / `POST /v1/generate` overrides.
 - **Hot-swap LoRAs (`1.8 ms`) & Preflight:** `transformer.preflight_lora("style.safetensors")` validates family and `ref2v_` trunk compatibility before running; `transformer.set_loras([("style.safetensors", 0.7)])` · `transformer.unload_loras()` (auto-converts Kohya / PEFT / BFL, supports scoped LoRAs and `rank > 512`) work smoothly on 6 GB+ GPUs with zero quality loss (verified zero-OOM at `5.5 GiB` free VRAM & `11/11` workflows on RTX 5060 Ti 8 GB).
 - **MOSS-Image & MiniMax-H3-Image (`Engine >= 0.0.25`):** Use `load_moss_image_pipeline(..., vae_path=...)` and `load_minimax_h3_image_pipeline(..., vae_path=...)` for text-to-image and multi-reference image editing with accelerated VAE decoding.
-- **MiniMax-H3 HD Two-Stage AV & Fast VAE (`QuantFuncMiniMaxH3VideoVAE` + `export_av_mp4`):** Pass `vae_path="/path/to/minimax_h3_video_vae_int8_convrot.safetensors"` to `load_minimax_h3_pipeline(...)` (or load via `QuantFuncMiniMaxH3VideoVAE.from_pretrained(...)`) for 100% offline accelerated MiniMax-H3 video (**`1.31×–6.24×`** faster lightweight / **`1.07×–1.33×`** faster & **`1.95×–2.15×`** less VRAM standard) and image (**`14.4%–19.0%`** less VRAM) decoding with full VRAM release on unload; pairs cleanly with `MiniMaxH3NeuralLatentUpscaler`, 6–10 step schedules (`build_h3_flex_sigmas`), `resolve_video_resolution`, and native `H.264 + AAC` MP4 export via `export_av_mp4`.
+- **MiniMax-H3 HD Two-Stage AV & Fast VAE (`QuantFuncMiniMaxH3VideoVAE` + `export_av_mp4`):** Pass `vae_path="/path/to/minimax_h3_video_vae_36L_quantfunc_int4.safetensors"` (or `minimax_h3_fast_vae_24L_quantfunc_int4.safetensors`; use `*_nvfp4.safetensors` on SM120) to `load_minimax_h3_pipeline(...)` (or load via `load_vae(...)` / `QuantFuncMiniMaxH3VideoVAE.from_pretrained(...)`) for native accelerated MiniMax-H3 video (**`1.31×–6.24×`** faster lightweight / **`1.07×–1.33×`** faster & **`1.95×–2.15×`** less VRAM standard) and image (**`14.4%–19.0%`** less VRAM) decoding with full VRAM release on unload; pairs cleanly with `MiniMaxH3NeuralLatentUpscaler`, 6–10 step schedules (`build_h3_flex_sigmas`), `resolve_video_resolution`, and native `H.264 + AAC` MP4 export via `export_av_mp4`.
 - **Fast Cancellation (`CancelledError`) & Load Progress (`set_load_progress_callback`):** Register a stop predicate via `quantfunc.native.set_cancel_callback(lib, fn)` to abort active generation cleanly (**`~0.27 s`** at `768p`), raising `quantfunc.CancelledError`, or monitor model loading via `quantfunc.set_load_progress_callback(lib, fn)`, both staying backward compatible with older engines.
 - **Face Refine v2 & InsightFace Weights Notice (`quantfunc.enhance`):** Use `FaceDetectConfig` / `RegionRefineConfig` / `FaceRefineConfig` (`detect_face_tracks` / `refine_regions`) with user-supplied local `.onnx` files (`2.5g_bnkps.onnx` SCRFD-2.5G detector & `w600k_mbf.onnx` ArcFace identity encoder, zero automatic downloads). Note: while InsightFace source code is MIT-licensed, InsightFace's pretrained ONNX weights are **Non-Commercial Research Only** (see [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)).
 - **LTX-2.5, Krea-2 & Qwen-Image-2.1 Tips:** Improved LTX-2.5 audio fidelity under default `auto` mode (`−65.6%` SM89 / `−30.1%` SM120 / `−28.7%` SM75 speech error), deterministic scheduler support, `off`/`balanced`/`quality`/`fast` speed-quality presets, Krea-2 8+3 two-stage (`denoise=0.3`), and Qwen-Image-2.1 step guidance (**6 steps** with 4-step Lightning LoRA for `t2i`/`edit`; **25 steps without LoRA** for clean `transparent` RGBA alpha).
-- **HTTP Serving, Commercial Terms & Agent Skill:** `quantfunc serve` / `quantfunc render` / `quantfunc auth clear-key`, shared `quantfunc.pipelines.http_server` (`GET /health`, `GET /v1/status`, `POST /v1/generate`, automatic stdlib fallback; [`examples/12_http_fastapi_server.py`](examples/12_http_fastapi_server.py)), and Agent developer guide at [`skills/quantfunc/SKILL.md`](skills/quantfunc/SKILL.md). `quantfunc serve` is intended for self-hosted and internal or authorized commercial deployments (Studio / Team / Enterprise, subject to upstream model licenses); sharing a single account key to resell access to third parties or circumvent weighted GPU seat limits is strictly prohibited.
+- **HTTP Serving & Agent Skill:** `quantfunc serve` / `quantfunc render` / `quantfunc auth clear-key`, shared `quantfunc.pipelines.http_server` (`GET /health`, `GET /v1/status`, `POST /v1/generate`, automatic stdlib fallback; [`examples/12_http_fastapi_server.py`](examples/12_http_fastapi_server.py)), and Agent developer guide at [`skills/quantfunc/SKILL.md`](skills/quantfunc/SKILL.md). `quantfunc serve` is intended for self-hosted and internal deployments in accordance with upstream model licenses and [QuantFunc Terms](https://www.quantfunc.com/terms).
 - <details><summary><strong>Architecture (`L0 -> L4`), CLI Commands &amp; Runnable Examples</strong></summary>
 
   <table width="100%">
@@ -639,32 +648,27 @@ quantfunc license activate [--trial]      # activate 7-day trial or bind subscri
 
 ## Network, Offline Policy & Terms
 
-> **Takeaway — Single-GPU Official Formats & Community / Non-Commercial 4-bit Are Permanently Free & 100% Offline (Zero Checks, No Hostname Collection, No API Key); `QuantFunc Pro 4-bit` & Multi-GPU Include a 7-Day Keyless GPU Trial + Plan A Weighted Seats:**
-> Zero telemetry, zero startup network calls, zero prompt/media uploads.
+> **Takeaway — Zero Telemetry, Zero Startup Network Calls, Zero Prompt/Media Uploads:**
+> Single-GPU official model formats (`INT8 ConvRot`, `A8W4`, `NVFP4`, dense `BF16`/`FP16`) run 100% offline with zero network requests and zero API key required.
 
 <table width="100%">
   <thead>
     <tr>
-      <th align="left" width="270">Scenario / Tier</th>
+      <th align="left" width="270">Scenario</th>
       <th align="left" width="200">Network Access</th>
       <th align="left" width="530">Details</th>
     </tr>
   </thead>
   <tbody>
     <tr>
-      <td align="left"><b>Free / Community (<code>$0</code> · Single-GPU Official &amp; Community / Non-Commercial 4-bit)</b></td>
+      <td align="left"><b>Single-GPU Official Formats &amp; Local Inference</b></td>
       <td align="left"><b>100% Offline (0 checks)</b></td>
-      <td align="left"><b>Permanently free ($0), zero network requests, zero hostname collection, zero subscription, no API key required</b> — covers single-GPU official weights (<code>INT8 ConvRot</code> / <code>A8W4</code> / <code>NVFP4</code> / dense <code>BF16</code>/<code>FP16</code>), legacy free 4-bit releases (<code>LTX-2.5</code>, <code>Krea-2</code>), and 4-bit builds of the 4 strictly non-commercial upstream families (<code>Ideogram 4.6 dev</code>, <code>Bria FIBO 2.0</code>, <code>Qwen-Image-2.1</code>, <code>FLUX.2 [dev]</code> &amp; <code>[klein] 9B</code>; subject to upstream terms). New CUDA machines also include an automatic <b>7-day API-key-free GPU-bound trial</b> for <code>QuantFunc Pro 4-bit</code> and Multi-GPU inference.</td>
+      <td align="left"><b>Zero network requests, zero hostname collection, no API key required</b> — covers single-GPU official weights (<code>INT8 ConvRot</code> / <code>A8W4</code> / <code>NVFP4</code> / dense <code>BF16</code>/<code>FP16</code>) as well as local community / non-commercial weights (subject to each upstream model's license).</td>
     </tr>
     <tr>
-      <td align="left"><b><code>QuantFunc Pro 4-bit</code> &amp; Multi-GPU (<code>ParallelConfig</code> / <code>world_size &gt; 1</code>) · Plan A Weighted GPU Seats</b></td>
-      <td align="left"><b>7-day keyless trial + periodic online renewal (offline-capable)</b></td>
-      <td align="left">Weighted seats (<code>1 seat = up to 2 GPUs</code>, <code>max(1, ceil(gpu_count / 2))</code>):<br>• <b>Personal:</b> <b>$12/mo</b> ($120/yr) · <b>1 seat</b> · <code>&lt;= 2</code> consumer GPUs (GeForce RTX 20/30/40/50 incl. 4090D/5090D + entry Tesla T4; pro cards excluded).<br>• <b>Studio:</b> <b>$69/mo</b> ($690/yr) · <b>6 seats</b> · <code>&lt;= 4</code> GPUs · supports 4-SM workstation/pro cards (RTX PRO 6000–2000, L40S/L40/L20/L4/L2, RTX Ada, A40/A10/A10G/A16/A2, RTX A / Quadro RTX) + 30-day offline slot lock.<br>• <b>Team:</b> <b>$219/mo</b> ($2,190/yr) · <b>20 seats</b> · <code>&lt;= 8</code> GPUs (8-GPU node = 4 seats) + all Studio pro capabilities.<br>• <b>Enterprise (Custom):</b> Custom datacenter GPU &amp; large-cluster licensing (<code>quantfunc@myndeer.net</code>).<br>Self-service unbinding via <a href="https://www.quantfunc.com/account">Account Portal</a>; zero background inference heartbeats.</td>
-    </tr>
-    <tr>
-      <td align="left"><b>Cloud Lease, <code>machine_name</code> Privacy &amp; <code>quantfunc serve</code> Terms</b></td>
+      <td align="left"><b>Optional Authenticated Workflows &amp; Privacy</b></td>
       <td align="left"><b>Authenticated flows only</b></td>
-      <td align="left"><b>Cloud Lease (<code>QF_LICENSE_MODE=cloud_lease</code>):</b> Set alongside <code>QUANTFUNC_API_KEY</code> on stateless containers (AutoDL / RunPod / Modal) so temporary seats auto-release on expiry without consuming permanent unbind quota.<br><b>Hostname (<code>machine_name</code>):</b> Only during network-authenticated activation/trial/binding/renewal, an optional sanitized OS hostname (<code>&lt;= 128</code> UTF-8 bytes) may be sent strictly for Account Portal identification and self-service unbinding (never sent on single-GPU free models).<br><b>HTTP Serving (<code>quantfunc serve</code>):</b> Supports self-hosted and internal/authorized commercial serving (Studio / Team / Enterprise); single-key third-party reselling and seat bypass are prohibited.</td>
+      <td align="left"><b>Ephemeral containers (<code>QF_LICENSE_MODE=cloud_lease</code>):</b> Supported alongside <code>QUANTFUNC_API_KEY</code> on stateless containers (AutoDL / RunPod / Modal).<br><b>Hostname (<code>machine_name</code>):</b> Only during explicit authenticated activation/refresh requests, an optional sanitized OS hostname (<code>&lt;= 128</code> UTF-8 bytes) may be sent strictly for device identification in <a href="https://www.quantfunc.com/account">Account Portal</a> (never sent during offline inference). Zero background inference heartbeats.</td>
     </tr>
     <tr>
       <td align="left"><b>Manual engine install / update</b></td>
@@ -676,14 +680,14 @@ quantfunc license activate [--trial]      # activate 7-day trial or bind subscri
 
 Full network policy: [`docs/NETWORK.md`](docs/NETWORK.md) · Install & runtime deps: [`docs/RUNTIME_DEPS_INSTALL.md`](docs/RUNTIME_DEPS_INSTALL.md) · Third-party notices: [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) · SDK source: **Apache-2.0** ([`LICENSE`](LICENSE)) · Native engine: [QuantFunc Terms](https://www.quantfunc.com/terms) · [Privacy](https://www.quantfunc.com/privacy) · [Account Portal](https://www.quantfunc.com/account) · Security: [`SECURITY.md`](SECURITY.md) · Agent skills: [`quantfunc`](skills/quantfunc/SKILL.md) · [`quantfunc_install`](skills/quantfunc_install/SKILL.md) · [`quantfunc_update`](skills/quantfunc_update/SKILL.md)
 
-### Third-Party Model Licenses, Free Non-Commercial Scope & Non-Affiliation Notice
+### Third-Party Model Licenses & Non-Affiliation Notice
 
 - **Inference Code Only — No Restricted Weights Distributed:** This SDK provides local inference and CUDA acceleration interface code only; it does **not** include, host, or distribute restricted third-party model weights or face-analysis `.onnx` weights.
-- **Full Transparent Upstream Model License & Free Non-Commercial 4-bit Disclosure:** Users must obtain and comply with each upstream model's official license:
-  - **Strict Non-Commercial Upstream Models (Both Official & `QuantFunc INT4` FREE `$0`, 0 subscription, 100% offline, never paid; commercial use must comply with upstream licenses):** **Ideogram 4.6 dev** (`Ideogram 4.6 Non-Commercial License`; commercial use requires authorization from Ideogram AI, Inc.), **Bria FIBO 2.0 / 1.5** (`FIBO 2.0` `dev`/`edit-turbo`, non-commercial / CC BY-NC 4.0 unless commercially licensed from Bria AI), **Qwen-Image-2.1** (`Qwen Research License`), and **FLUX.2 `[dev]`** / **FLUX.2 `[klein] 9B`** (plus legacy **FLUX.1 `[dev]`** / **Kontext-dev**, FLUX Non-Commercial License).
-  - **Revenue-Threshold Community-Licensed Models (commercial-eligible under upstream threshold terms):** **FLUX.3 Image** (`FLUX Kommunity License`, `<$5M` annual revenue threshold), **Krea-2** (`<$1M`/yr revenue, `<50` seats — legacy `QuantFunc INT4` free `$0`), **LTX-2.5** (`<$10M`/yr revenue — legacy `QuantFunc INT4` free `$0`), and **MiniMax-H3** / **MiniMax-H3-Image** (`MiniMax-H3 Community License` `<$20M` + applicable geo/compliance terms).
+- **Upstream Model Licenses:** Users must obtain and comply with each upstream model's official license:
+  - **Non-Commercial Upstream Licenses:** **Ideogram 4.6 dev** (`Ideogram 4.6 Non-Commercial License`), **Bria FIBO 2.0 / 1.5** (`FIBO 2.0` `dev`/`edit-turbo`, non-commercial / CC BY-NC 4.0 unless authorized by Bria AI), **Qwen-Image-2.1** (`Qwen Research License`), and **FLUX.2 `[dev]`** / **FLUX.2 `[klein] 9B`** (plus legacy **FLUX.1 `[dev]`** / **Kontext-dev**, FLUX Non-Commercial License).
+  - **Community Licenses with Upstream Thresholds:** **FLUX.3 Image** (`FLUX Kommunity License`), **Krea-2**, **LTX-2.5**, and **MiniMax-H3** / **MiniMax-H3-Image** (`MiniMax-H3 Community License`).
   - **Permissive Apache-2.0 Models:** **MOSS-Image**, **FLUX.2 `[klein] 4B`**, **Qwen-Image** / **Qwen-Image-2512** / **Qwen-Image-Edit-2511**, **Wan 2.2**, **Z-Image**, **PS-SR**, **SeedVR2**, **RelayVSR**, and **FlashVSR** (`TCDecoder` under MIT).
-- **InsightFace Non-Commercial Pretrained Weights Notice (`quantfunc.enhance` / Face Refine v2):** InsightFace upstream source code is **MIT**, whereas default pretrained ONNX weights (`2.5g_bnkps.onnx` SCRFD-2.5G & `w600k_mbf.onnx` ArcFace / `buffalo_m.zip`) are strictly **Non-Commercial Research Only** under InsightFace terms and are never bundled or auto-downloaded by this SDK; commercial usage requires separate upstream authorization or commercial weights.
+- **InsightFace Non-Commercial Pretrained Weights Notice (`quantfunc.enhance` / Face Refine v2):** InsightFace upstream source code is **MIT**, whereas default pretrained ONNX weights (`2.5g_bnkps.onnx` SCRFD-2.5G & `w600k_mbf.onnx` ArcFace / `buffalo_m.zip`) are strictly **Non-Commercial Research Only** under InsightFace terms and are never bundled or auto-downloaded by this SDK.
 - **Non-Affiliation:** This SDK and QuantFunc are independent projects and are **not** affiliated with, endorsed by, or sponsored by any of the above third-party model providers (including **NVIDIA**, **Ideogram AI, Inc.**, and **InsightFace / DeepInsight**). All third-party product names, model names, and trademarks belong to their respective owners.
 
 ---
@@ -694,7 +698,7 @@ Full bilingual release history: [`CHANGELOG.md`](CHANGELOG.md).
 
 ### SDK 0.1.9 · Engine 0.0.28
 
-- **Fast CLIP (4-SM Verified `1.87×–29.41×`), Multi-GPU (`1.85×` on `2× L40S`), LTX-2.5 3-VAE (`1.26×–1.43×` SM86), 5 Native VSR / 4K Upscalers, `LatentResizer3D`, Face Refine v2, Static Updater & Plan A Licensing (`0.1.9`):** Upgraded to the **94-symbol C-API (ABI `17`)** (`#1..#94`, safe `UnsupportedError` on legacy `< 0.0.28` engines); added **`FastClipEncoder` / `load_fast_clip`** (7 native text-encoder architectures covering `Qwen3-4B/8B`, `Qwen3-VL-4B/8B/32B`, `Qwen2.5-VL-7B`, `Mistral-Small-3.1-24B`, `Llama-3-8B`, `Gemma-3-12B`, `Gemma-4-12B/31B`, `UMT5-XXL`; `Qwen3.5-9B` not yet in Phase 1; verified **`1.87×–29.41×`** across SM75 / SM86 / SM89 / SM120 with `881.2 ms` `0-OOM` Gemma3-12B on T4 vs Stock OOM + `quantfunc clip-convert`), `ParallelConfig` multi-GPU execution (up to **`1.6–1.8×`** on consumer GPUs without NVLink; verified **`1.85×`** MiniMax-H3 FL2VA, **`1.27×`** PS-SR `47.00 dB`, and **`1.15×`** Face Refine v2 `99.0 dB` on `2× L40S`), **LTX-2.5 full 3-VAE Native FastVAE** (**`1.26×–1.43×`** on SM86 A10 `<= 5,632 MiB`; SM75/SM89/SM120 3-VAE pending), 4-SM native **`LatentResizer3D`** (`Ref2VA 2.0×`; Python SDK default; ComfyUI saved example workflows retain `1.5×` for backward compatibility), **NVIDIA `QuantFuncOpenH3RegeneratePipeline`** (verified SM120/SM89/SM86: **`1.74×`** Native 4K on SM120 / **`1.57×` warm [`1.44×` cold]** on SM89 [`115.97 s → 73.93 s`, `PSNR 25.78 dB`, `SSIM 0.8962`, `LPIPS 0.054` on 48 GB 2-tile VAE decode; 6 GB stress `4.78 GiB` delta / `5.75 GiB` total `0-OOM`] / `226.39 s` `0-OOM` on SM86; SM75 `UNVERIFIED:` [Stock OOM; exceeds 40m test cap]), **`QuantFuncPSSRPipeline`** (**`1.90×`** SM120 `40.70 dB` / **`2.02×`** SM89 / `0-OOM` SM86 & SM75; **`1.27×`** `47.00 dB` on `2× L40S`), **`QuantFuncSeedVR2Pipeline`** (**`2.63×`** SM120 / **`2.72×`** SM89 / **`1.09×` warm** SM86 / `96.74 s` `0-OOM` SM75; 6 GB stress **`4.83–5.55 GiB` PASS 4/4 SM** [`T4 4.83` / `A10G 4.92` / `L40S 5.33` / `RTX PRO 6000 5.55`]) / **`QuantFuncRelayVSRPipeline`** (4/4 SM verified on `x4`: **`1.32×–1.57×` warm / `1.75×–8.12×` cold**, `45.18–47.03 dB`) / **`QuantFuncFlashVSRPipeline`** (**`7.98×`** SM120 / **`4.66×`** SM89 / `0-OOM` SM86 & SM75), **`FLUX.2 Klein 9B`** (4-SM verified **`2.04×`** T4 / **`1.99×`** A10G / **`3.32×`** L40S / **`23.46×`** SM120) plus 4-bit DiT block speedups (**`1.41×–2.12×`** vs `INT8 ConvRot`), **Face Refine v2** + `refine_step_pct`, static `engine_manifest.json` (`--mirror auto|global|cn`, pinned-key signed R2 manifest + dual-floor anti-downgrade + SHA-256 live now; hardware-backed Google Cloud & SSL.com Windows `MYNDEER LLC` Authenticode + RFC 3161 timestamp coming soon in the next release and auto-enforced via native Win32 `WinVerifyTrust` once enabled in the signed manifest), `--print-gpu-id`, [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md), and `quantfunc license status|activate|refresh` under **Plan A weighted GPU seats** for **`QuantFunc Pro 4-bit`** and **Multi-GPU** (`1 seat = up to 2 GPUs`; automatic **7-day keyless GPU trial**; **Free `$0`** / **Personal `$12/mo` (`$120/yr`) 1 seat `<= 2` consumer GPUs incl. T4** / **Studio `$69/mo` (`$690/yr`) 6 seats `<= 4` GPUs + 4-SM pro cards + 30-day offline slot lock** / **Team `$219/mo` (`$2,190/yr`) 20 seats `<= 8` GPUs** / **Enterprise Custom**; `QF_LICENSE_MODE=cloud_lease`; transparent `machine_name` disclosure; `quantfunc serve` commercial terms — while single-GPU official formats, legacy free 4-bit, and `$0` non-commercial 4-bit stay permanently free & 100% offline with zero API key).
+- **Fast CLIP (4-SM Verified `1.87×–29.41×`), Multi-GPU (`1.85×` on `2× L40S`), LTX-2.5 3-VAE (`1.26×–1.43×` SM86), 5 Native VSR / 4K Upscalers, `LatentResizer3D`, Face Refine v2, Step-Level Refinement, Sealed/4-bit H3 Video VAE & Signed R2 Updates (`0.1.9`):** Upgraded to the **94-symbol C-API (ABI `17`)** (`#1..#94`, safe `UnsupportedError` on legacy `< 0.0.28` engines); added **`FastClipEncoder` / `load_fast_clip`** (7 native text-encoder architectures covering `Qwen3-4B/8B`, `Qwen3-VL-4B/8B/32B`, `Qwen2.5-VL-7B`, `Mistral-Small-3.1-24B`, `Llama-3-8B`, `Gemma-3-12B`, `Gemma-4-12B/31B`, `UMT5-XXL`; `Qwen3.5-9B` not yet in Phase 1; verified **`1.87×–29.41×`** across SM75 / SM86 / SM89 / SM120 with `881.2 ms` `0-OOM` Gemma3-12B on T4 vs Stock OOM + `quantfunc clip-convert`), `ParallelConfig` multi-GPU execution (up to **`1.6–1.8×`** on consumer GPUs without NVLink; verified **`1.85×`** MiniMax-H3 FL2VA, **`1.27×`** PS-SR `47.00 dB`, and **`1.15×`** Face Refine v2 `99.0 dB` on `2× L40S`), **LTX-2.5 full 3-VAE Native FastVAE** (**`1.26×–1.43×`** on SM86 A10 `<= 5,632 MiB`; SM75/SM89/SM120 3-VAE pending), 4-SM native **`LatentResizer3D`** (`Ref2VA 2.0×`; Python SDK default; ComfyUI saved example workflows retain `1.5×` for backward compatibility), **NVIDIA `QuantFuncOpenH3RegeneratePipeline`** (verified SM120/SM89/SM86: **`1.74×`** Native 4K on SM120 / **`1.57×` warm [`1.44×` cold]** on SM89 [`115.97 s → 73.93 s`, `PSNR 25.78 dB`, `SSIM 0.8962`, `LPIPS 0.054` on 48 GB 2-tile VAE decode; 6 GB stress `4.78 GiB` delta / `5.75 GiB` total `0-OOM`] / `226.39 s` `0-OOM` on SM86; SM75 `UNVERIFIED:` [Stock OOM; exceeds 40m test cap]), **`QuantFuncPSSRPipeline`** (**`1.90×`** SM120 `40.70 dB` / **`2.02×`** SM89 / `0-OOM` SM86 & SM75; **`1.27×`** `47.00 dB` on `2× L40S`), **`QuantFuncSeedVR2Pipeline`** (**`2.63×`** SM120 / **`2.72×`** SM89 / **`1.09×` warm** SM86 / `96.74 s` `0-OOM` SM75; 6 GB stress **`4.83–5.55 GiB` PASS 4/4 SM** [`T4 4.83` / `A10G 4.92` / `L40S 5.33` / `RTX PRO 6000 5.55`]) / **`QuantFuncRelayVSRPipeline`** (4/4 SM verified on `x4`: **`1.32×–1.57×` warm / `1.75×–8.12×` cold**, `45.18–47.03 dB`) / **`QuantFuncFlashVSRPipeline`** (**`7.98×`** SM120 / **`4.66×`** SM89 / `0-OOM` SM86 & SM75), **`FLUX.2 Klein 9B`** (4-SM verified **`2.04×`** T4 / **`1.99×`** A10G / **`3.32×`** L40S / **`23.46×`** SM120) plus 4-bit DiT block speedups (**`1.41×–2.12×`** vs `INT8 ConvRot`), **Face Refine v2** + explicit `refine_step_pct` / `refine_algo` / `refine_step_anchor` across all 13 DiT loaders (with MOSS-Image default step-0 refinement), native **Sealed & 4-bit MiniMax-H3 Video VAE** encode/decode support via `load_vae()` & `QuantFuncMiniMaxH3VideoVAE`, static `engine_manifest.json` (`--mirror auto|global|cn`, pinned-key signed R2 manifest + dual-floor anti-downgrade + SHA-256 live now; hardware-backed Google Cloud & SSL.com Windows `MYNDEER LLC` Authenticode + RFC 3161 timestamp coming soon in the next release and auto-enforced via native Win32 `WinVerifyTrust` once enabled in the signed manifest), `--print-gpu-id`, and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
 ### SDK 0.1.8 · Engine 0.0.27
 

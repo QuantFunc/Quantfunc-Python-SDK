@@ -1007,7 +1007,10 @@ def parse_engine_version_string(raw: Any) -> tuple[int, int, int] | None:
 
 def _read_runtime_version_string(lib: Any) -> str | None:
     """Best-effort decode of ``lib.qf_version()`` into a stripped string, or ``None``."""
-    fn = getattr(lib, "qf_version", None)
+    try:
+        fn = getattr(lib, "qf_version", None)
+    except (AttributeError, TypeError):
+        return None
     if not callable(fn):
         return None
     try:
@@ -1023,7 +1026,13 @@ def _read_runtime_version_string(lib: Any) -> str | None:
 
 def _parse_marker_version(lib: Any) -> tuple[int, int, int] | None:
     """Read a valid 3-int ``lib._qf_engine_version`` tuple if attached, else ``None``."""
-    raw = getattr(lib, "_qf_engine_version", None)
+    if isinstance(lib, ctypes.CDLL):
+        raw = lib.__dict__.get("_qf_engine_version")
+    else:
+        try:
+            raw = getattr(lib, "_qf_engine_version", None)
+        except (AttributeError, TypeError):
+            return None
     if not isinstance(raw, tuple | list) or len(raw) != 3:
         return None
     parts: list[int] = []

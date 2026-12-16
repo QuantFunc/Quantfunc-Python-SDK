@@ -10,7 +10,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import torch
 import torch.nn as nn
@@ -76,6 +76,7 @@ from quantfunc.native.errors import UnsupportedError
 from quantfunc.native.handle import (
     MIN_ENGINE_VERSION_FOR_COND_SELECT,
     MIN_ENGINE_VERSION_FOR_MULTIGPU,
+    MIN_ENGINE_VERSION_FOR_V028_FEATURES,
     VALID_PEER_POLICIES,
     QFEngineHandle,
     estimate_vram,
@@ -92,6 +93,7 @@ logger = logging.getLogger(__name__)
 
 _CUDA_STREAM_LEGACY: int = 1  # cudaStreamLegacy sentinel (0x1) for GPU-side default-stream sync
 _MAX_SESSION_CTX_KEEPALIVE: int = 16
+_UNSET: Any = object()
 _NONCANONICAL_ACCEL_KWARGS: dict[str, str] = {
     "step_cache_thresh": "step_cache",
     "block_cache_thresh": "block_cache",
@@ -590,6 +592,8 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
     _supports_gradient_checkpointing: bool = False
     _supports_condition_select: bool = False
     _refs_speedup_adaptive_schedule: bool = False
+    _ENGINE_HAS_DEFAULT_REFINE: bool = False
+    _DEFAULT_REFINE_OPTIONS: tuple[float, str, str] | None = None
     _no_split_modules: list[str] = []
 
     def __init__(
@@ -1350,6 +1354,30 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
     def active_loras(self) -> list[LoRAEntry]:
         return list(self._lora_manager.active_loras)
 
+    @property
+    def refine_step_pct(self) -> float | None:
+        return getattr(self, "_refine_step_pct", None)
+
+    @refine_step_pct.setter
+    def refine_step_pct(self, value: float | None) -> None:
+        self._merge_refine_options(refine_step_pct=value)
+
+    @property
+    def refine_algo(self) -> str | None:
+        return getattr(self, "_refine_algo", None)
+
+    @refine_algo.setter
+    def refine_algo(self, value: str | None) -> None:
+        self._merge_refine_options(refine_algo=value)
+
+    @property
+    def refine_step_anchor(self) -> str | None:
+        return getattr(self, "_refine_step_anchor", None)
+
+    @refine_step_anchor.setter
+    def refine_step_anchor(self, value: str | None) -> None:
+        self._merge_refine_options(refine_step_anchor=value)
+
     @staticmethod
     def _coerce_condition_select_arg(
         config: ConditionSelectConfig | Mapping[str, Any],
@@ -1869,6 +1897,33 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
             return int(self._default_steps)
         return None
 
+    def _snapshot_refine_options(self) -> tuple[float | None, str | None, str | None]:
+        """Return the raw configured ``(refine_step_pct, refine_algo, refine_step_anchor)`` triple."""
+        return (
+            getattr(self, "_refine_step_pct", None),
+            getattr(self, "_refine_algo", None),
+            getattr(self, "_refine_step_anchor", None),
+        )
+
+    def _merge_refine_options(
+        self,
+        *,
+        refine_step_pct: Any = _UNSET,
+        refine_algo: Any = _UNSET,
+        refine_step_anchor: Any = _UNSET,
+    ) -> tuple[float | None, str | None, str | None]:
+        """Merge non-unset overrides onto current refine options without clobbering siblings."""
+        prev = self._snapshot_refine_options()
+        new_pct = prev[0] if refine_step_pct is _UNSET else refine_step_pct
+        new_algo = prev[1] if refine_algo is _UNSET else refine_algo
+        new_anchor = prev[2] if refine_step_anchor is _UNSET else refine_step_anchor
+        self.set_refine_options(
+            refine_step_pct=new_pct,
+            refine_algo=new_algo,
+            refine_step_anchor=new_anchor,
+        )
+        return prev
+
     def set_refine_options(
         self,
         *,
@@ -1885,6 +1940,86 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         self._refine_step_pct = validated.get("refine_step_pct")
         self._refine_algo = validated.get("refine_algo")
         self._refine_step_anchor = validated.get("refine_step_anchor")
+
+    def _resolve_refine_session_options(self) -> dict[str, Any]:
+        """Resolve effective step-level refinement session options with v0.0.28 version gating."""
+        raw_pct, raw_algo, raw_anchor = self._snapshot_refine_options()
+        default_triple = self._DEFAULT_REFINE_OPTIONS
+        has_engine_default = bool(self._ENGINE_HAS_DEFAULT_REFINE)
+        has_env_pct = bool(os.environ.get("QF_REFINE_STEP_PCT", "").strip())
+
+        _self_lib = getattr(self, "_lib", None)
+        _self_handle = getattr(self, "_handle", None)
+        lib = _self_lib if _self_lib is not None else getattr(_self_handle, "lib", None)
+        is_real_or_versioned_lib = lib is not None and (
+            isinstance(lib, ctypes.CDLL)
+            or callable(getattr(lib, "qf_version", None))
+            or getattr(lib, "_qf_engine_version", None) is not None
+            or getattr(lib, "_qf_marker_version", None) is not None
+        )
+        if not is_real_or_versioned_lib:
+            eff_ver: tuple[int, int, int] | None = None
+            supports_v028 = True
+        else:
+            eff_ver = resolve_effective_engine_version(lib)
+            supports_v028 = eff_ver is not None and eff_ver >= MIN_ENGINE_VERSION_FOR_V028_FEATURES
+
+        def _fail_v028(keys: Sequence[str]) -> NoReturn:
+            ver_desc = describe_engine_version(lib, eff_ver)
+            min_str = ".".join(str(x) for x in MIN_ENGINE_VERSION_FOR_V028_FEATURES)
+            raise UnsupportedError(
+                f"QuantFunc native engine {ver_desc} does not support v0.0.28 session option(s) "
+                f"{', '.join(keys)} (requires >= {min_str}); run `quantfunc update` (or `quantfunc update-engine`)."
+            )
+
+        out: dict[str, Any] = {}
+        if raw_pct is not None:
+            pct_f = float(raw_pct)
+            if pct_f > 0.0:
+                if not supports_v028:
+                    _fail_v028(("refine_step_pct",))
+                out["refine_step_pct"] = pct_f
+                eff_algo = raw_algo if raw_algo is not None else (default_triple[1] if default_triple else None)
+                eff_anchor = raw_anchor if raw_anchor is not None else (default_triple[2] if default_triple else None)
+                if eff_algo is not None:
+                    out["refine_algo"] = str(eff_algo)
+                if eff_anchor is not None:
+                    out["refine_step_anchor"] = str(eff_anchor)
+                return out
+            # Explicit 0.0 disables refinement: emit on >= 0.0.28 when needed to suppress engine default or env.
+            if (has_engine_default or has_env_pct) and supports_v028:
+                out["refine_step_pct"] = 0.0
+            return out
+
+        if default_triple is not None:
+            if not supports_v028:
+                if raw_algo is not None or raw_anchor is not None:
+                    explicit_keys = [
+                        k
+                        for k, v in (("refine_algo", raw_algo), ("refine_step_anchor", raw_anchor))
+                        if v is not None
+                    ]
+                    _fail_v028(explicit_keys)
+                return out
+            def_pct, def_algo, def_anchor = default_triple
+            out["refine_step_pct"] = float(def_pct)
+            out["refine_algo"] = str(raw_algo if raw_algo is not None else def_algo)
+            out["refine_step_anchor"] = str(raw_anchor if raw_anchor is not None else def_anchor)
+            return out
+
+        if raw_algo is not None or raw_anchor is not None:
+            explicit_keys = [
+                k
+                for k, v in (("refine_algo", raw_algo), ("refine_step_anchor", raw_anchor))
+                if v is not None
+            ]
+            if not supports_v028:
+                _fail_v028(explicit_keys)
+            if raw_algo is not None:
+                out["refine_algo"] = str(raw_algo)
+            if raw_anchor is not None:
+                out["refine_step_anchor"] = str(raw_anchor)
+        return out
 
     def set_parallel_rank_pin(self, rank: int | None) -> int | None:
         """Pin sessions to a single multi-GPU rank (>= 0), or clear with ``None`` / ``-1``."""
@@ -1941,12 +2076,9 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         rank_pin = getattr(self, "_parallel_rank_pin", None)
         if rank_pin is not None:
             opts["parallel_rank_pin"] = int(rank_pin)
-        if getattr(self, "_refine_step_pct", None) is not None:
-            opts["refine_step_pct"] = float(self._refine_step_pct)
-        if getattr(self, "_refine_algo", None) is not None:
-            opts["refine_algo"] = str(self._refine_algo)
-        if getattr(self, "_refine_step_anchor", None) is not None:
-            opts["refine_step_anchor"] = str(self._refine_step_anchor)
+        refine_opts = self._resolve_refine_session_options()
+        if refine_opts:
+            opts.update(refine_opts)
         return opts
 
     # ── Session & VRAM lifecycle ────────────────────────────────────────────
