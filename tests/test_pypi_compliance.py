@@ -51,6 +51,8 @@ def audit_publish_pypi_workflow(text: str) -> list[str]:
         errors.append("missing CPU torch>=2.4 install in build-and-audit")
     if not any("safetensors>=0.4.0" in ln for ln in active_lines):
         errors.append("missing safetensors>=0.4.0 install in build-and-audit")
+    if not any("numpy" in ln and "pip install" in ln for ln in active_lines):
+        errors.append("missing numpy install for safetensors.torch in build-and-audit")
     if not any(
         ln.startswith("if:") and "startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_PYPI_PUBLISH == 'true'" in ln
         for ln in active_lines
@@ -73,7 +75,11 @@ def test_publish_pypi_workflow_oidc_and_zero_static_secrets() -> None:
     mut_no_st = text.replace('"safetensors>=0.4.0"', "")
     assert any("safetensors>=0.4.0" in e for e in audit_publish_pypi_workflow(mut_no_st))
 
-    # Mutation 3: commenting out CPU torch>=2.4 must fail
+    # Mutation 3: dropping numpy must fail
+    mut_no_np = text.replace(" numpy ", " ")
+    assert any("numpy" in e for e in audit_publish_pypi_workflow(mut_no_np))
+
+    # Mutation 4: commenting out CPU torch>=2.4 must fail
     mut_no_torch = text.replace(
         'python3 -m pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.4"',
         '# python3 -m pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.4"',

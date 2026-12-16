@@ -23,7 +23,7 @@ jobs:
 
       - name: Install Build & Test Tooling
         run: |
-          python3 -m pip install --upgrade pip build pytest "safetensors>=0.4.0"
+          python3 -m pip install --upgrade pip build pytest numpy "safetensors>=0.4.0"
           python3 -m pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.4"
 
       - name: Build Pure-Python Wheel & Source Distribution
