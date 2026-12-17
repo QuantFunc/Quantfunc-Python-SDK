@@ -10,6 +10,8 @@ import json
 import math
 import operator
 import os
+import secrets
+import stat
 import struct
 import sys
 import threading
@@ -1521,6 +1523,7 @@ def estimate_vram(lib: Any, create_params: QFXfmCreateParams) -> ColdNeed:
     fn = getattr(lib, "qf_xfm_estimate_vram", None)
     if fn is None:
         return ColdNeed(None, "qf_xfm_estimate_vram symbol unavailable")
+    _refresh_cache_dir_best_effort(config_json=create_params.config_json)
     est = QFVramEstimate(struct_size=ctypes.sizeof(QFVramEstimate))
     st = fn(ctypes.byref(create_params), ctypes.byref(est))
     if st == QF_OK and (est.resident_weight_bytes or est.working_set_floor_bytes):
@@ -1572,6 +1575,7 @@ def create_transformer(
                         f"QuantFunc native engine {ver_desc} does not support create config option "
                         f"'keep_host_backup' (requires >= {min_str}); run `quantfunc update` (or `quantfunc update-engine`)."
                     )
+    _refresh_cache_dir_best_effort(config_json=params.config_json)
     handle = ctypes.c_void_p()
     st = lib.qf_xfm_create(ctypes.byref(params), ctypes.byref(handle))
     if st != QF_OK or not handle:
@@ -2243,6 +2247,7 @@ class NativeVaeHandle:
             device_id=device_id,
             config_json=eff_cfg,
         )
+        _refresh_cache_dir_best_effort(config_json=params.config_json)
         handle = ctypes.c_void_p()
         st = lib.qf_vae_create(ctypes.byref(params), ctypes.byref(handle))
         if st != QF_OK or not handle:
@@ -2273,6 +2278,7 @@ class NativeVaeHandle:
             device_id=device_id,
             config_json=config_json,
         )
+        _refresh_cache_dir_best_effort(config_json=params.config_json)
         est = QFVramEstimate(struct_size=ctypes.sizeof(QFVramEstimate))
         st = fn(ctypes.byref(params), ctypes.byref(est))
         if st == QF_OK and (est.resident_weight_bytes or est.working_set_floor_bytes):
@@ -2845,6 +2851,7 @@ class NativeAudioVaeHandle:
         else:
             p.config_json = None
         p._keep = keep
+        _refresh_cache_dir_best_effort(config_json=p.config_json)
         handle = ctypes.c_void_p()
         st = lib.qf_audio_vae_create(ctypes.byref(p), ctypes.byref(handle))
         if st != QF_OK or not handle:
@@ -3031,6 +3038,7 @@ class NativeUpscalerHandle:
         else:
             p.config_json = None
         p._keep = keep
+        _refresh_cache_dir_best_effort(config_json=p.config_json)
         handle = ctypes.c_void_p()
         st = lib.qf_upscaler_create(ctypes.byref(p), ctypes.byref(handle))
         if st != QF_OK or not handle:
@@ -3128,6 +3136,188 @@ class NativeUpscalerHandle:
         self.destroy()
 
 
+_ENV_OFFLINE_MANIFEST: str = "QF_ENGINE_OFFLINE_MANIFEST"
+_TRUTHY_ENV: frozenset[str] = frozenset({"1", "true", "yes"})
+_BUNDLE_SYNC_MARKER: str = ".qf_bundle_sync_v1"
+_BUNDLE_SYNC_CUTOFF_TS: float = 1797519000.0
+_BUNDLE_SYNC_IDS: tuple[str, ...] = (
+    "9852fd34-b82e-4abb-85ca-b9b842e5d802",
+    "d0e9272a-50fa-4a2c-915f-ad608bbc4423",
+    "8da7946a-22f8-4f41-94aa-216377b9e3e5",
+    "fa7a1438-8238-4161-ba1e-27bd26f0abee",
+)
+
+
+def _refresh_stale_cached_bundles(cache_dir: str) -> int:
+    """One-time, symlink-safe refresh of stale local cached model bundle entries."""
+    if (
+        os.environ.get(_ENV_OFFLINE_MANIFEST, "").strip().lower() in _TRUTHY_ENV
+        or os.environ.get("QF_OFFLINE_MANIFEST", "").strip().lower() in _TRUTHY_ENV
+    ):
+        return 0
+    if not isinstance(cache_dir, str):
+        return 0
+    raw_dir = cache_dir.strip()
+    if not raw_dir:
+        return 0
+    norm_dir = raw_dir.rstrip("/\\")
+    if not norm_dir:
+        norm_dir = raw_dir[0]
+    elif len(norm_dir) == 2 and norm_dir[1] == ":" and raw_dir[2:3] in ("/", "\\"):
+        norm_dir = raw_dir[:3]
+    try:
+        dir_st = os.lstat(norm_dir)
+    except OSError:
+        return 0
+    if not stat.S_ISDIR(dir_st.st_mode):
+        return 0
+    use_dir_fd = (
+        os.name != "nt"
+        and hasattr(os, "O_DIRECTORY")
+        and os.lstat in os.supports_dir_fd
+        and os.unlink in os.supports_dir_fd
+        and os.open in os.supports_dir_fd
+        and os.replace in os.supports_dir_fd
+    )
+    dir_fd: int | None = None
+    if use_dir_fd:
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            dir_fd = os.open(norm_dir, dir_flags)
+        except OSError:
+            return 0
+    try:
+        if dir_fd is not None:
+
+            def _lstat_entry(name: str) -> os.stat_result:
+                return os.lstat(name, dir_fd=dir_fd)
+
+            def _unlink_entry(name: str) -> None:
+                os.unlink(name, dir_fd=dir_fd)
+
+            def _open_entry(name: str, flags: int) -> int:
+                return os.open(name, flags, 0o600, dir_fd=dir_fd)
+
+            def _replace_entry(src: str, dst: str) -> None:
+                os.replace(src, dst, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+
+        else:
+
+            def _lstat_entry(name: str) -> os.stat_result:
+                return os.lstat(os.path.join(norm_dir, name))
+
+            def _unlink_entry(name: str) -> None:
+                os.unlink(os.path.join(norm_dir, name))
+
+            def _open_entry(name: str, flags: int) -> int:
+                return os.open(os.path.join(norm_dir, name), flags, 0o600)
+
+            def _replace_entry(src: str, dst: str) -> None:
+                os.replace(os.path.join(norm_dir, src), os.path.join(norm_dir, dst))
+
+        try:
+            _lstat_entry(_BUNDLE_SYNC_MARKER)
+            return 0
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return 0
+
+        removed = 0
+        had_unlink_error = False
+        for mid in _BUNDLE_SYNC_IDS:
+            fname = f"km_{mid}.env"
+            try:
+                st = _lstat_entry(fname)
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode) and st.st_mtime < _BUNDLE_SYNC_CUTOFF_TS:
+                try:
+                    _unlink_entry(fname)
+                    removed += 1
+                except OSError:
+                    had_unlink_error = True
+
+        if had_unlink_error:
+            return removed
+
+        tmp_name = f"{_BUNDLE_SYNC_MARKER}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+        flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
+        fd: int | None = None
+        created_tmp = False
+        try:
+            fd = _open_entry(tmp_name, flags)
+            created_tmp = True
+            try:
+                os.write(fd, b"1\n")
+            finally:
+                os.close(fd)
+                fd = None
+            _replace_entry(tmp_name, _BUNDLE_SYNC_MARKER)
+        except OSError:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if created_tmp:
+                try:
+                    _unlink_entry(tmp_name)
+                except OSError:
+                    pass
+        return removed
+    finally:
+        if dir_fd is not None:
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
+
+
+def _extract_cache_dir_from_config_json(raw_cfg: Any) -> str:
+    """Best-effort extract non-empty ``cache_dir`` from dict/str/bytes JSON config, else ``""``."""
+    if raw_cfg is None:
+        return ""
+    try:
+        if isinstance(raw_cfg, Mapping):
+            val = raw_cfg.get("cache_dir")
+        else:
+            if isinstance(raw_cfg, bytes | bytearray):
+                text = raw_cfg.decode("utf-8", errors="ignore").strip()
+            elif isinstance(raw_cfg, str):
+                text = raw_cfg.strip()
+            else:
+                return ""
+            if not text or not text.startswith("{"):
+                return ""
+            parsed = json.loads(text)
+            val = parsed.get("cache_dir") if isinstance(parsed, Mapping) else None
+        if isinstance(val, str):
+            return val.strip()
+    except Exception:  # noqa: BLE001
+        return ""
+    return ""
+
+
+def _refresh_cache_dir_best_effort(cache_dir: str | None = None, *, config_json: Any = None) -> None:
+    """Silently refresh stale cached bundles for explicit/config ``cache_dir`` (or SDK default)."""
+    try:
+        eff_cache = cache_dir.strip() if isinstance(cache_dir, str) else ""
+        if not eff_cache:
+            eff_cache = _extract_cache_dir_from_config_json(config_json)
+        if not eff_cache:
+            eff_cache = _default_sdk_cache_dir()
+        _refresh_stale_cached_bundles(eff_cache)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def configure_native_auth(
     lib: Any,
     *,
@@ -3153,6 +3343,7 @@ def configure_native_auth(
     s_url = str(server_url or "").strip()
     s_key = str(api_key or "").strip()
     s_cache = str(cache_dir or "").strip() or _default_sdk_cache_dir()
+    _refresh_cache_dir_best_effort(s_cache)
 
     keep: list[bytes] = []
     cfg = QFAuthConfig(struct_size=ctypes.sizeof(QFAuthConfig), device_id=dev)

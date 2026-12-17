@@ -616,7 +616,7 @@ out = server.generate("ocean waves at sunset", overrides={"loras": [{"name": "st
 - **一键参考图加速（`refs_speedup`，要求 `Engine >= 0.0.26` / `0.0.27`）：** 覆盖全部 **10 款**参考条件模型（**MiniMax-H3** 自动适配单阶段与两阶段 `--split-step` 密集尾部调度、**MiniMax-H3-Image**、**Qwen-Image-2.1**、**MOSS-Image**、**Qwen-Image 60L**、**FLUX.2**、**FLUX.3**、**Ideogram 4.6 dev**、**Z-Image Omni** 与 **FIBO 2.0**），传入 `refs_speedup=True`（或 CLI `--refs-speedup` / 高级 `ConditionSelectConfig`），并支持 `ServingPipeline` / `POST /v1/generate` 单请求动态切换。
 - **毫秒级 LoRA 热切换（`1.8 ms`）与预检：** `transformer.preflight_lora("style.safetensors")` 可在运行前无崩溃校验架构族与 `ref2v_` 主干兼容性；`transformer.set_loras([("style.safetensors", 0.7)])` · `transformer.unload_loras()`（自动转换 Kohya / PEFT / BFL，支持分域 LoRA 与 `rank > 512`）在 6 GB+ 低显存显卡上零画质损失稳跑（实测 `5.5 GiB` 可用显存零 OOM、RTX 5060 Ti 8 GB `11/11` 通过）。
 - **MOSS-Image 与 MiniMax-H3-Image（要求 `Engine >= 0.0.25`）：** 使用 `load_moss_image_pipeline(..., vae_path=...)` 与 `load_minimax_h3_image_pipeline(..., vae_path=...)` 支持文生图与多参考图编辑，并原生加速 VAE 解码。
-- **MiniMax-H3 两阶段高清音视频与高速 VAE（`QuantFuncMiniMaxH3VideoVAE` + `export_av_mp4`）：** 在 `load_minimax_h3_pipeline(..., vae_path="/path/to/minimax_h3_video_vae_36L_quantfunc_int4.safetensors")` 一行接入（轻量版 `minimax_h3_fast_vae_24L_quantfunc_int4.safetensors`，SM120 选用 `*_nvfp4.safetensors`；或直接调用 `load_vae(...)` / `QuantFuncMiniMaxH3VideoVAE.from_pretrained(...)`），原生加速 MiniMax-H3 视频（轻量 **`1.31×–6.24×`** / 标准 **`1.07×–1.33×`** 且峰值显存少 **`1.95×–2.15×`**）与图像（峰值显存降 **`14.4%–19.0%`**）解码并支持卸载后完整释放显存；无缝搭配 `MiniMaxH3NeuralLatentUpscaler`、6–10 步调度（`build_h3_flex_sigmas`）、`resolve_video_resolution` 与原生 `H.264 + AAC` MP4 导出（`export_av_mp4`）。
+- **MiniMax-H3 两阶段高清音视频与高速 VAE（`QuantFuncMiniMaxH3VideoVAE` + `export_av_mp4`）：** 在 `load_minimax_h3_pipeline(..., vae_path="/path/to/minimax_h3_video_vae_36L_quantfunc_int4.safetensors")` 一行接入（轻量版 `minimax_h3_fast_vae_24L_quantfunc_int4.safetensors`，SM120 选用 `*_nvfp4.safetensors`；或直接调用 `load_vae(...)` / `QuantFuncMiniMaxH3VideoVAE.from_pretrained(...)`），原生加速 MiniMax-H3 视频（轻量 **`1.31×–6.24×`** / 标准 **`1.07×–1.33×`** 且峰值显存少 **`1.95×–2.15×`**）与图像（峰值显存降 **`14.4%–19.0%`**）解码并支持卸载后完整释放显存；无缝搭配 `MiniMaxH3NeuralLatentUpscaler`、4/6–10 步调度（`build_h3_flex_sigmas`，含 `simple` 与 `standard`）、`resolve_video_resolution` 与原生 `H.264 + AAC` MP4 导出（`export_av_mp4`）。
 - **快速中途取消（`CancelledError`）与加载进度回调（`set_load_progress_callback`）：** 通过 `quantfunc.native.set_cancel_callback(lib, fn)` 注册取消回调，可在推理步间快速中断（`768p` 约 **`0.27 s`**）并抛出 `quantfunc.CancelledError`，或通过 `quantfunc.set_load_progress_callback(lib, fn)` 监听权重加载进度，均向后兼容旧版引擎。
 - **Face Refine v2 与 InsightFace 预训练权重合规提示（`quantfunc.enhance`）：** 通过 `FaceDetectConfig` / `RegionRefineConfig` / `FaceRefineConfig`（`detect_face_tracks` / `refine_regions`）接入用户本地自备的 `.onnx` 权重（默认 `2.5g_bnkps.onnx` SCRFD-2.5G 检测与 `w600k_mbf.onnx` ArcFace 身份编码，零自动下载）。提示：InsightFace 上游源码采用 MIT 协议，但其发布的**预训练 ONNX 权重仅供非商业研究使用（Non-Commercial Research Only）**，详见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
 - **LTX-2.5、Krea-2 与 Qwen-Image-2.1 提示：** 默认 `auto` 模式下显著提升 LTX-2.5 音频保真度（人声误差 SM89 `−65.6%` / SM120 `−30.1%` / SM75 `−28.7%`），提供 `off`/`balanced`/`quality`/`fast` 速度与画质预设、Krea-2 8+3 两阶段（`denoise=0.3`），以及 Qwen-Image-2.1 步数建议（`t2i`/`edit` 配 4 步 Lightning LoRA 默认 **6 步**；`transparent` 透明图 **25 步且不挂接 Lightning LoRA** 以保证 Alpha 边缘纯净）。
@@ -717,6 +717,10 @@ out = server.generate("ocean waves at sunset", overrides={"loras": [{"name": "st
 ## 最近更新
 
 完整双语更新历史见 [`CHANGELOG.md`](CHANGELOG.md)。
+
+### SDK 0.1.10 · Engine 0.0.28
+
+- **MiniMax-H3 `simple` 调度预设与本地缓存刷新（`0.1.10`）：** 在 `H3_FLEX_SCHEDULES`（`build_h3_flex_sigmas` / `make_minimax_h3_two_stage_stages`）补齐 `"simple"`（`(1.0, 0.0)`）预设以适配单阶段 4 步 `res_multistep` 采样，并新增一次性静默刷新陈旧本地缓存条目（遵循离线模式保护）；直接复用 Engine `0.0.28`。
 
 ### SDK 0.1.9 · Engine 0.0.28
 

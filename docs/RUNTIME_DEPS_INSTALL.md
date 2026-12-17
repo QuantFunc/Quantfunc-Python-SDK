@@ -1,6 +1,6 @@
-# QuantFunc Python SDK — Installation, Runtime Dependencies & Update Guide (`v0.1.9` · `Engine 0.0.28`)
+# QuantFunc Python SDK — Installation, Runtime Dependencies & Update Guide (`v0.1.10` · `Engine 0.0.28`)
 
-This guide covers installing and updating the **QuantFunc Python SDK** (`v0.1.9`) and **Engine `0.0.28`** from **Cloudflare R2 (`https://releases.quantfunc.com/engine`)**, configuring official NVIDIA `cu12`/`cu13` runtime dependencies cleanly without dual-cuBLAS conflicts, and verifying native loading end to end.
+This guide covers installing and updating the **QuantFunc Python SDK** (`v0.1.10`) and **Engine `0.0.28`** from **Cloudflare R2 (`https://releases.quantfunc.com/engine`)**, configuring official NVIDIA `cu12`/`cu13` runtime dependencies cleanly without dual-cuBLAS conflicts, and verifying native loading end to end.
 
 > **AI Agent One-Step Skills:**
 > - **Install Skill:** [`skills/quantfunc_install/SKILL.md`](../skills/quantfunc_install/SKILL.md)

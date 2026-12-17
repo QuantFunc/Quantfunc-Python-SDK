@@ -1447,7 +1447,7 @@ def _check_public_opsec_ip_hygiene_with_policy(
         else:
             skill_text = skill_path.read_text(encoding="utf-8")
             for req in (
-                "0.1.9",
+                "0.1.10",
                 "QuantFunc INT4",
                 "convert-checkpoint",
                 "QF_AUTO_UPDATE=0",
@@ -1703,7 +1703,7 @@ import quantfunc
 import quantfunc.native.installer
 import quantfunc.native.loader
 
-assert quantfunc.__version__ == "0.1.9"
+assert quantfunc.__version__ == "0.1.10"
 assert quantfunc.SPARSE_PROFILES == ("off", "balanced", "quality", "fast")
 for mod in BLOCKED:
     assert sys.modules.get(mod) is None, f"Optional dependency eagerly imported: {mod}"
@@ -2048,7 +2048,7 @@ def test_mutation_m6_static_gates(tmp_path: Path) -> None:
 def test_version_and_packaging_metadata_parity() -> None:
     import quantfunc
 
-    assert quantfunc.__version__ == "0.1.9"
+    assert quantfunc.__version__ == "0.1.10"
 
     pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
     if sys.version_info >= (3, 11):
@@ -2056,7 +2056,7 @@ def test_version_and_packaging_metadata_parity() -> None:
 
         meta = tomllib.loads(pyproject_text)
         project = meta["project"]
-        assert project["version"] == "0.1.9"
+        assert project["version"] == "0.1.10"
         assert "Programming Language :: Python :: 3.13" in project["classifiers"]
         opt = project["optional-dependencies"]
         for extra in ("serve", "video", "all"):
@@ -2064,23 +2064,23 @@ def test_version_and_packaging_metadata_parity() -> None:
         assert set(opt["serve"]).issubset(set(opt["all"]))
         assert set(opt["video"]).issubset(set(opt["all"]))
     else:
-        assert 'version = "0.1.9"' in pyproject_text
+        assert 'version = "0.1.10"' in pyproject_text
         assert "Programming Language :: Python :: 3.13" in pyproject_text
         for extra in ("serve =", "video =", "all ="):
             assert extra in pyproject_text
 
     req_text = (REPO_ROOT / "requirements.txt").read_text(encoding="utf-8")
-    assert "0.1.9" in req_text
+    assert "0.1.10" in req_text
     assert "0.1.2" not in req_text
     assert "0.1.03" not in req_text
 
     for doc_name in ("README.md", "README_zh.md"):
         doc_text = (REPO_ROOT / doc_name).read_text(encoding="utf-8")
-        assert "0.1.9" in doc_text
+        assert "0.1.10" in doc_text
         assert "0.1.03" not in doc_text
 
     skill_text = (REPO_ROOT / "skills" / "quantfunc" / "SKILL.md").read_text(encoding="utf-8")
-    assert "0.1.9" in skill_text
+    assert "0.1.10" in skill_text
 
     http_src = (REPO_ROOT / "quantfunc" / "pipelines" / "http_server.py").read_text(encoding="utf-8")
     assert '"0.1.2"' not in http_src
@@ -2206,10 +2206,10 @@ def test_public_opsec_ip_hygiene() -> None:
     errors = check_public_opsec_ip_hygiene(REPO_ROOT)
     assert errors == [], "\n".join(errors)
 
-    # B02: SKILL.md (0.1.9) positive contract preserved
+    # B02: SKILL.md (0.1.10) positive contract preserved
     skill_text = (REPO_ROOT / "skills" / "quantfunc" / "SKILL.md").read_text(encoding="utf-8")
     for tok in (
-        "0.1.9",
+        "0.1.10",
         "QuantFunc INT4",
         "convert-checkpoint",
         "QF_AUTO_UPDATE=0",

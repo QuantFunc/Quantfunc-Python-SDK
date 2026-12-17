@@ -1,9 +1,9 @@
 ---
 name: quantfunc_install
-description: "Install QuantFunc Python SDK (v0.1.9) and cryptographically verified Engine 0.0.28 from Cloudflare R2 (https://releases.quantfunc.com/engine), configure official NVIDIA cu12/cu13 runtime dependencies without dual-cuBLAS conflicts, and run end-to-end startup verification with clean shutdown."
+description: "Install QuantFunc Python SDK (v0.1.10) and cryptographically verified Engine 0.0.28 from Cloudflare R2 (https://releases.quantfunc.com/engine), configure official NVIDIA cu12/cu13 runtime dependencies without dual-cuBLAS conflicts, and run end-to-end startup verification with clean shutdown."
 ---
 
-# QuantFunc Python SDK — Install Skill (`v0.1.9` · `Engine 0.0.28`)
+# QuantFunc Python SDK — Install Skill (`v0.1.10` · `Engine 0.0.28`)
 
 Use this skill to install the **QuantFunc Python SDK** (`pip` / `uv` / `conda`) and its **Engine `0.0.28`** native libraries on Linux or Windows (`x86_64` / `AMD64`, consumer & workstation GPUs **SM75 / SM86 / SM89 / SM120**, CUDA `12` or `13`).
 
@@ -142,7 +142,7 @@ Never declare installation complete until **all** checks below pass:
 quantfunc doctor --json
 ```
 
-Confirm `sdk_version` is `0.1.9`, `engine_dir` points to the expected user cache, and `engine_status` has no error.
+Confirm `sdk_version` is `0.1.10`, `engine_dir` points to the expected user cache, and `engine_status` has no error.
 
 ### 5.2 Isolated Dual-Library Native Probe (Host + Kernel Plugin)
 

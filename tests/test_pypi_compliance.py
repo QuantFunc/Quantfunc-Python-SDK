@@ -138,21 +138,21 @@ def test_sdk_ast_no_eval_exec_powershell_or_runtime_pip() -> None:
 def test_wheel_manifest_compliance_and_mutation(tmp_path: Path) -> None:
     assert MANIFEST_PATH.is_file()
     pyproj_txt = PYPROJECT_PATH.read_text(encoding="utf-8")
-    # Once Phase 2 bumps pyproject.toml to 0.1.9, package-data must ship native/engine_manifest.json
-    if 'version = "0.1.9"' in pyproj_txt:
+    # package-data must ship native/engine_manifest.json
+    if 'version = "0.1.10"' in pyproj_txt:
         assert "native/engine_manifest.json" in pyproj_txt
 
     # Positive synthetic wheel
-    good_whl = tmp_path / "quantfunc-0.1.9-py3-none-any.whl"
+    good_whl = tmp_path / "quantfunc-0.1.10-py3-none-any.whl"
     with zipfile.ZipFile(good_whl, "w") as zf:
-        zf.writestr("quantfunc/__init__.py", "__version__ = '0.1.9'\n")
+        zf.writestr("quantfunc/__init__.py", "__version__ = '0.1.10'\n")
         zf.write(MANIFEST_PATH, "quantfunc/native/engine_manifest.json")
     assert audit_wheel_archive(good_whl) == []
 
     # Negative mutation 1: missing engine_manifest.json -> RED
     missing_whl = tmp_path / "quantfunc-missing-py3-none-any.whl"
     with zipfile.ZipFile(missing_whl, "w") as zf:
-        zf.writestr("quantfunc/__init__.py", "__version__ = '0.1.9'\n")
+        zf.writestr("quantfunc/__init__.py", "__version__ = '0.1.10'\n")
     errs_missing = audit_wheel_archive(missing_whl)
     assert any("missing quantfunc/native/engine_manifest.json" in e for e in errs_missing), errs_missing
 

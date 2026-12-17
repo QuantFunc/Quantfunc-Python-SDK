@@ -522,6 +522,7 @@ def test_h3_neural_upscaler_trust_boundary_and_rejects(tmp_path: Path) -> None:
 
 def test_build_h3_flex_sigmas_golden_parity() -> None:
     golden_tables = {
+        ("simple", 4): [1.0, 36.0 / 37.0, 12.0 / 13.0, 0.8, 0.0],
         ("standard", 6): [1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.0],
         ("standard", 8): [1.0, 0.981132, 0.952381, 0.903226, 0.8, 0.656716, 0.474576, 0.270677, 0.0],
         ("two_stage_sharp", 6): [1.0, 0.979592, 0.947368, 0.896797, 0.679245, 0.270677, 0.0],
@@ -558,6 +559,53 @@ def test_build_h3_flex_sigmas_rejects_invalid() -> None:
     for bad_shift in (0.0, -1.0, float("nan"), float("inf")):
         with pytest.raises(ValueError, match="shift"):
             build_h3_flex_sigmas(6, shift=bad_shift)
+
+
+def test_h3_flex_simple_schedule_positive_negative_and_mutation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify H3 Flex 'simple' preset parity with build_linear_sigmas, two-stage split, rejects, and mutation."""
+    from quantfunc.sampling.sigmas import build_linear_sigmas
+
+    assert "simple" in H3_FLEX_SCHEDULES
+    assert H3_FLEX_SCHEDULES["simple"] == (1.0, 0.0)
+
+    expected_4 = [1.0, 36.0 / 37.0, 12.0 / 13.0, 0.8, 0.0]
+    s4_int = build_h3_flex_sigmas(4, schedule="simple", shift=12.0)
+    s4_str = build_h3_flex_sigmas("4", schedule="simple", shift=12.0)
+    assert s4_int == s4_str
+    assert s4_int == pytest.approx(expected_4, abs=1e-12)
+
+    for steps in H3_FLEX_STEP_CHOICES:
+        assert build_h3_flex_sigmas(steps, schedule="simple", shift=12.0) == pytest.approx(
+            build_linear_sigmas(steps, shift=12.0),
+            abs=1e-12,
+        )
+
+    # Positive: make_minimax_h3_two_stage_stages accepts schedule="simple"
+    stages = make_minimax_h3_two_stage_stages(
+        total_steps=4,
+        split_step=2,
+        schedule="simple",
+        shift=12.0,
+    )
+    assert stages[0].num_inference_steps == 2 and stages[1].num_inference_steps == 2
+    assert list(stages[0].sigmas or ()) == pytest.approx(expected_4[:3], abs=1e-12)
+    assert list(stages[1].sigmas or ()) == pytest.approx(expected_4[2:], abs=1e-12)
+
+    # Negative: case/whitespace/unknown schedules and invalid step count rejected
+    for bad_sched in ("SIMPLE", "simple ", "not_a_schedule"):
+        with pytest.raises(ValueError, match="schedule"):
+            build_h3_flex_sigmas(4, schedule=bad_sched)
+        with pytest.raises(ValueError, match="Unsupported schedule"):
+            make_minimax_h3_two_stage_stages(total_steps=4, split_step=2, schedule=bad_sched)
+    with pytest.raises(ValueError, match="steps"):
+        build_h3_flex_sigmas(5, schedule="simple")
+
+    # Mutation: redirecting 'simple' anchors to 'standard' anchors MUST fail the uniform-q golden check
+    with monkeypatch.context() as mp:
+        mp.setitem(H3_FLEX_SCHEDULES, "simple", H3_FLEX_SCHEDULES["standard"])
+        mut_s4 = build_h3_flex_sigmas(4, schedule="simple", shift=12.0)
+        with pytest.raises(AssertionError):
+            assert mut_s4 == pytest.approx(expected_4, abs=1e-6)
 
 
 # ── Row 10 (L4a): finalize_pipeline_load(scheduler="lcm") ───────────────────

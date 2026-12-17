@@ -103,6 +103,7 @@ from quantfunc.native.handle import (
     _enter_destroy_scope,
     _exit_destroy_scope,
     _queue_or_flush_discards,
+    _refresh_cache_dir_best_effort,
     discard_live_handle,
     register_live_handle,
 )
@@ -2480,6 +2481,7 @@ class _NativeVaeHandle:
             config_dict=wire_cfg,
         )
         sync_native_auth_config(lib, device_id=int(params.device_id))
+        _refresh_cache_dir_best_effort(config_json=params.config_json)
         handle = ctypes.c_void_p()
         st = lib.qf_vae_create(ctypes.byref(params), ctypes.byref(handle))
         if st != QF_OK or not handle:
@@ -2506,6 +2508,7 @@ class _NativeVaeHandle:
         if not callable(fn):
             return ColdNeed(None, "qf_vae_estimate_vram unavailable")
         sync_native_auth_config(lib, device_id=int(params.device_id))
+        _refresh_cache_dir_best_effort(config_json=params.config_json)
         est = QFVramEstimate(struct_size=ctypes.sizeof(QFVramEstimate))
         st = fn(ctypes.byref(params), ctypes.byref(est))
         if st == QF_OK and (est.resident_weight_bytes or est.working_set_floor_bytes):

@@ -5,6 +5,26 @@ All notable changes to **QuantFunc Python SDK** are documented in this file.
 
 ---
 
+## [0.1.10] - 2026-12-17 (Engine 0.0.28)
+
+> Release tag: `v0.1.10-engine-0.0.28` · Package version: `0.1.10` · Engine: `0.0.28` · C-API ABI: `17` (`94` symbols)
+
+### English
+
+- **MiniMax-H3 `simple` Flex Schedule Preset:**
+  - Added the `"simple": (1.0, 0.0)` preset to `H3_FLEX_SCHEDULES` so `build_h3_flex_sigmas(4, schedule="simple")` and `make_minimax_h3_two_stage_stages(..., schedule="simple")` match single-stage 4-step `res_multistep` sampling seamlessly.
+- **One-Time Local Cache Refresh:**
+  - Added a silent, symlink-safe one-time refresh of stale local cached model bundle entries before native auth initialization, guarded by offline mode (`QF_ENGINE_OFFLINE_MANIFEST` / `QF_OFFLINE_MANIFEST`) and atomic completion markers so normal and air-gapped workflows are never interrupted. Reuses Engine `0.0.28`.
+
+### 简体中文
+
+- **MiniMax-H3 `simple` 调度预设：**
+  - 在 `H3_FLEX_SCHEDULES` 中补齐 `"simple": (1.0, 0.0)` 预设，使 `build_h3_flex_sigmas(4, schedule="simple")` 与 `make_minimax_h3_two_stage_stages(..., schedule="simple")` 无缝适配单阶段 4 步 `res_multistep` 采样。
+- **一次性静默本地缓存刷新：**
+  - 在原生配置初始化前新增一次性、防符号链接的陈旧本地缓存条目刷新逻辑，并支持离线模式（`QF_ENGINE_OFFLINE_MANIFEST` / `QF_OFFLINE_MANIFEST`）与原子完成标记，不阻断在线与离线使用流程；直接复用 Engine `0.0.28`。
+
+---
+
 ## [0.1.9] - 2026-12-14 (Engine 0.0.28)
 
 > Release tag: `v0.1.9-engine-0.0.28` · Package version: `0.1.9` · Engine: `0.0.28` · C-API ABI: `17` (`94` symbols)

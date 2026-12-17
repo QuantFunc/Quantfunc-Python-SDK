@@ -1,9 +1,9 @@
 ---
 name: quantfunc
-description: "Use QuantFunc Python SDK (v0.1.9 · Engine 0.0.28) for accelerated CUDA inference, FastClipEncoder (#86..#94) + clip-convert, multi-GPU ParallelConfig, PSSR & Open-H3-Regenerate 4K, SeedVR2 / RelayVSR / FlashVSR upscalers, LTX-2.5 3-VAE Native FastVAE, Face Refine v2 + refine_step_pct, flexible offline/online licensing, manual static-manifest update (--mirror), and HTTP serving on SM75/SM86/SM89/SM120 GPUs."
+description: "Use QuantFunc Python SDK (v0.1.10 · Engine 0.0.28) for accelerated CUDA inference, FastClipEncoder (#86..#94) + clip-convert, multi-GPU ParallelConfig, PSSR & Open-H3-Regenerate 4K, SeedVR2 / RelayVSR / FlashVSR upscalers, LTX-2.5 3-VAE Native FastVAE, Face Refine v2 + refine_step_pct, flexible offline/online licensing, manual static-manifest update (--mirror), and HTTP serving on SM75/SM86/SM89/SM120 GPUs."
 ---
 
-# QuantFunc Python SDK (`v0.1.9` · `Engine 0.0.28`)
+# QuantFunc Python SDK (`v0.1.10` · `Engine 0.0.28`)
 
 Layered (`L0 -> L4`) drop-in acceleration runtime for PyTorch and Diffusers across consumer & prosumer NVIDIA GPUs (**SM75, SM86, SM89, SM120**, 6 GB+ VRAM, single & multi-GPU, Linux & Windows, CUDA 12/13).
 
@@ -58,7 +58,7 @@ quantfunc doctor --print-gpu-id --json       # inspect SDK version, GPU hardware
   - Supports lightweight video VAE (`1.31×–6.24×` speedup, `52.47–54.83 dB` PSNR vs untiled same-architecture Python baseline, `124f 768×768`), standard video VAE (`1.07×–1.33×` speedup, `52.72–55.75 dB` PSNR, `1.95×–2.15×` lower peak VRAM vs untiled same-architecture Python baseline), and FP16/BF16 with automatic PyTorch fallback and exact `unload_vram() -> 0 -> reload` (`max_abs=0.0`).
 - **Keyframes, Reference Images & Audio Conditioning:** Always encode images via `encode_h3_image_latent(pipe, image_or_path, width, height)` (handles 24ch `latents_mean/std` and fails closed if VAE is missing). Never pass raw 3-channel RGB tensors to `set_av_conditions`. Supports `audio_ref_step_gating` and `--audio-cond-noise-aug` (`set_audio_cond_noise_aug`, `[0, 1]`).
 - **Flex Scheduler & LCM Sampler:**
-  - `build_h3_flex_sigmas(steps, schedule="standard"|"two_stage_sharp", shift=12.0)` supports `6..10` steps (`6` steps with `--flex-6step`, `8` steps `3+5` with default two-stage).
+  - `build_h3_flex_sigmas(steps, schedule="standard"|"two_stage_sharp"|"curved_4step"|"simple", shift=12.0)` supports `4` and `6..10` steps (`4`-step single-stage `res_multistep`+`simple`, `4`-step two-stage `res_multistep`+`standard`, `6`-step `lcm`, `8`-step `3+5` default two-stage).
   - Use `scheduler="lcm"` (`FlowMatchLCMScheduler`) when running Flex 6-step or `two_stage_sharp`.
 - **Two-Stage FP32 2D/3D Neural Upscaler, 4-Step Progressive Handoff & Post-Decode Sharpening:**
   - `make_minimax_h3_two_stage_stages(variant="fl2va"|"ref2va", upscaler="neural"|"interp", upscaler_model_path=..., upscaler_sharpness=1, cas_strength=None, num_frames=124)` auto-detects 3D/2D `MiniMaxH3NeuralLatentUpscaler` checkpoints (defaulting to 3D `minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors`, `SHARPNESS_DEFAULT=1`, FP32-default compute; fallback `nearest-exact` / `bislerp`, `canvas_multiple=32`), supports optional `face_refine`, and runs built-in post-decode sharpening via `apply_image_cas` for non-neural paths (disabled automatically after neural upscaling; overridable via `QUANTFUNC_H3_CAS_STRENGTH`) while preserving `result.audio`.

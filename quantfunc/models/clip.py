@@ -11,7 +11,7 @@ from os import PathLike
 from typing import Any
 
 from quantfunc.core.config import sync_native_auth_config
-from quantfunc.native import capi, errors, loader
+from quantfunc.native import capi, errors, handle, loader
 
 CLIP_ATTN_BACKENDS: dict[str, int] = {
     "auto": capi.QF_CLIP_ATTN_AUTO,
@@ -345,6 +345,7 @@ class FastClipEncoder:
         )
         _keepalive = cfg_bytes
         sync_native_auth_config(self._lib, device_id=self._device_id)
+        handle._refresh_cache_dir_best_effort(config_json=cfg.config_json_utf8)
         out_handle = ctypes.c_void_p()
         w_bytes = self._weights_path.encode("utf-8")
         st = self._lib.qf_clip_create(w_bytes, ctypes.byref(cfg), ctypes.byref(out_handle))
@@ -388,6 +389,7 @@ class FastClipEncoder:
         )
         _keepalive = cfg_bytes
         sync_native_auth_config(target, device_id=int(device_id))
+        handle._refresh_cache_dir_best_effort(config_json=cfg.config_json_utf8)
         c_info = capi.QFClipInfo(struct_size=ctypes.sizeof(capi.QFClipInfo))
         w_bytes = norm_path.encode("utf-8")
         st = target.qf_clip_probe(w_bytes, ctypes.byref(cfg), ctypes.byref(c_info))

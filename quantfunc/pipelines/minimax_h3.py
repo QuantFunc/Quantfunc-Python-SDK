@@ -73,6 +73,7 @@ H3_FLEX_SCHEDULES: dict[str, tuple[float, ...]] = {
     "standard": (1.0, 0.75, 0.5, 0.25, 0.1, 0.04, 0.0),
     "two_stage_sharp": (1.0, 0.80, 0.60, 0.42, 0.15, 0.03, 0.0),
     "curved_4step": (1.0, 0.72, 0.38, 0.12, 0.0),
+    "simple": (1.0, 0.0),
 }
 H3_DEFAULT_VIDEO_SHIFT: float = 12.0
 H3_DEFAULT_AUDIO_SHIFT: float = 3.0
@@ -103,11 +104,12 @@ def build_h3_flex_sigmas(
     schedule: str = "standard",
     shift: float = 12.0,
 ) -> list[float]:
-    """Build MiniMax-H3 Flex sigmas (6–10 steps) matching ``qf_h3_flex_scheduler``.
+    """Build MiniMax-H3 Flex sigmas (4, 6–10 steps) matching ``qf_h3_flex_scheduler``.
 
-    Accepts integer or string ``steps`` in ``{6, 7, 8, 9, 10}`` and ``schedule``
-    in ``("standard", "two_stage_sharp")``. Returns ``steps + 1`` strictly
-    decreasing float64 sigmas starting at ``1.0`` and ending at ``0.0``.
+    Accepts integer or string ``steps`` in ``{4, 6, 7, 8, 9, 10}`` and ``schedule``
+    in ``("standard", "two_stage_sharp", "curved_4step", "simple")``. Returns
+    ``steps + 1`` strictly decreasing float64 sigmas starting at ``1.0`` and ending
+    at ``0.0``.
     """
     if isinstance(steps, bool):
         raise ValueError(f"steps must be one of {H3_FLEX_STEP_CHOICES}, got {steps!r}.")

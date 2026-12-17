@@ -3,7 +3,7 @@ name: quantfunc_update
 description: "Safely update QuantFunc Python SDK packages (GitHub/PyPI) and cryptographically verified Cloudflare R2 (https://releases.quantfunc.com/engine) native engine binaries via 3-branch routing, verify cu12/cu13 dependency consistency, run dual-library startup verification with clean shutdown, and provide signed rollback instructions."
 ---
 
-# QuantFunc Python SDK — Update Skill (`v0.1.9` · `Engine 0.0.28`)
+# QuantFunc Python SDK — Update Skill (`v0.1.10` · `Engine 0.0.28`)
 
 Use this skill to safely check for and apply **QuantFunc Python SDK** and **native engine** updates from **Cloudflare R2 (`https://releases.quantfunc.com/engine`)** on Linux or Windows, verify runtime health, and leave zero lingering processes. (**Live now (`v0.0.28`)**: signed single-file manifest verified offline against pinned release public keys + dual-floor anti-downgrade + strong-`ETag` HTTP Range resume (`206 Partial Content`) + whole-file SHA-256; **coming soon (next release)**: hardware-backed **Google Cloud & SSL.com** Windows `MYNDEER LLC` Authenticode + RFC 3161 timestamp, automatically enforced via native Win32 `WinVerifyTrust` once flipped on in the signed release manifest with zero client update required.)
 
