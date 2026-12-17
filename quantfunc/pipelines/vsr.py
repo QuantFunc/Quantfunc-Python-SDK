@@ -24,6 +24,7 @@ from typing import Any
 
 from quantfunc.core import config as _cfg
 from quantfunc.core.checkpoint import is_reparse_point as _is_reparse_point
+from quantfunc.core.checkpoint import sniff_safetensors_header as _sniff_safetensors_header
 from quantfunc.models import vsr as _mvsr
 from quantfunc.native import loader as _loader
 from quantfunc.pipelines import media as _media
@@ -185,20 +186,25 @@ def ensure_safetensors_artifact(
     if ".." in raw_src.replace("\\", "/").split("/"):
         raise ValueError(f"Path traversal '..' is forbidden in artifact path: {raw_src!r}")
 
+    ext = os.path.splitext(raw_src)[1].lower()
+    if ext not in (".safetensors", ".ckpt", ".pth"):
+        raise ValueError(f"Unsupported artifact extension {ext!r}; only .safetensors/.ckpt/.pth allowed")
+
+    src_abs = os.path.abspath(raw_src)
+    src_logical = os.path.join(os.path.realpath(os.path.dirname(src_abs)), os.path.basename(src_abs))
     src_real = os.path.realpath(raw_src)
     if allowed_roots is not None:
         roots = [os.fspath(r) for r in allowed_roots]
-        if not roots or not _is_contained_in_roots(src_real, roots):
+        if not roots or not _is_contained_in_roots(src_real, roots) or not _is_contained_in_roots(src_logical, roots):
             raise ValueError(f"Artifact path escapes allowed directories: {raw_src!r}")
 
-    ext = os.path.splitext(src_real)[1].lower()
-    if ext not in (".safetensors", ".ckpt", ".pth"):
-        raise ValueError(f"Unsupported artifact extension {ext!r}; only .safetensors/.ckpt/.pth allowed")
     if ext == ".safetensors":
         st_st = os.stat(src_real)
         if not stat.S_ISREG(st_st.st_mode) or st_st.st_size <= 0:
             raise ValueError(f"Safetensors artifact is not a regular non-empty file: {raw_src!r}")
-        return src_real
+        _sniff_safetensors_header(src_real, validate_offsets=True)
+        real_ext = os.path.splitext(src_real)[1].lower()
+        return src_real if real_ext == ".safetensors" else src_logical
 
     lst = os.lstat(raw_src)
     if stat.S_ISLNK(lst.st_mode) or _is_reparse_point(lst):

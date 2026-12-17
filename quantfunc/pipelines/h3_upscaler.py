@@ -36,10 +36,10 @@ from quantfunc.sampling.bundle import LatentBundle
 _log = logging.getLogger(__name__)
 
 DEFAULT_H3_UPSCALER_REPO: str = "LBH-123-AI/Minimax_h3_latent_Upscaler"
-DEFAULT_H3_UPSCALER_SUBFOLDER: str = "minimax_h3_latent_upscaler_2d_conv_v1"
-DEFAULT_H3_UPSCALER_FILENAME: str = "minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors"
 DEFAULT_H3_3D_UPSCALER_SUBFOLDER: str = "minimax_h3_latent_upscaler_3d_conv_v1"
 DEFAULT_H3_3D_UPSCALER_FILENAME: str = "minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors"
+DEFAULT_H3_UPSCALER_SUBFOLDER: str = DEFAULT_H3_3D_UPSCALER_SUBFOLDER
+DEFAULT_H3_UPSCALER_FILENAME: str = DEFAULT_H3_3D_UPSCALER_FILENAME
 VALID_UPSCALER_BACKENDS: tuple[str, ...] = ("auto", "python", "native")
 _CUDA_STREAM_LEGACY: int = 1
 
@@ -262,7 +262,7 @@ def resolve_h3_upscaler_path(
     cache_dir: str | os.PathLike[str] | None = None,
     local_files_only: bool = False,
 ) -> Path:
-    """Resolve a local ``.safetensors`` file/directory or download LBH 2D v1 weights from HF Hub."""
+    """Resolve a local ``.safetensors`` file/directory or download default 3D v1 weights from HF Hub."""
     eff_repo_id = _validate_hf_path_part(repo_id, "repo_id")
     eff_subfolder = _validate_hf_path_part(subfolder, "subfolder", allow_empty=True)
     eff_filename = _validate_hf_path_part(filename, "filename", require_safetensors=True)
@@ -773,7 +773,7 @@ def _detect_arch_from_header(
         if missing_core:
             raise ValueError(
                 f"MiniMax-H3 neural upscaler: incompatible checkpoint (missing required keys: "
-                f"{missing_core[:5]}); expected 2D ({DEFAULT_H3_UPSCALER_FILENAME}) or 3D LatentResizer3D."
+                f"{missing_core[:5]}); expected 3D ({DEFAULT_H3_3D_UPSCALER_FILENAME}) or 2D VideoLatentResizer."
             )
 
         cin_shape = shapes["resizer.conv_in.weight"]

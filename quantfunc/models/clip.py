@@ -634,14 +634,17 @@ class FastClipEncoder:
                 for idx, item in enumerate(ds_seq):
                     if not isinstance(item, torch_mod.Tensor):
                         raise TypeError(f"deepstack_embeds[{idx}] must be a torch.Tensor")
-                    t_ds = item.detach().contiguous()
+                    if not item.is_floating_point():
+                        raise ValueError(
+                            f"deepstack_embeds[{idx}] must have a floating-point dtype, got {item.dtype}"
+                        )
+                    t_ds = item.detach()
                     if t_ds.ndim != 2 or int(t_ds.shape[0]) != num_vis_tokens or int(t_ds.shape[1]) != hidden_size:
                         raise ValueError(
                             f"deepstack_embeds[{idx}] must have shape ({num_vis_tokens}, {hidden_size}), "
                             f"got {tuple(t_ds.shape)}"
                         )
                     ds_tensors.append(t_ds)
-                ds_ptr_arr = (ctypes.c_void_p * len(ds_tensors))(*[int(t.data_ptr()) for t in ds_tensors])
 
         tap_t, num_taps, single_pre_norm, num_stages, output_all_stack, squeeze_stage = self._prepare_taps(
             torch_mod, tap_layers
@@ -649,12 +652,18 @@ class FastClipEncoder:
         s_eff = _compute_effective_seq_len(attn_mask_t, batch_size, seq_len, bool(truncate_right_pad))
 
         out_device = self._resolve_output_device(torch_mod)
+        act_dt = _act_torch_dtype(torch_mod, self._info.act_dtype_id)
         if inputs_embeds_t is not None and inputs_embeds_t.device != out_device:
             inputs_embeds_t = inputs_embeds_t.to(device=out_device).contiguous()
-        if ds_tensors and any(t.device != out_device for t in ds_tensors):
-            ds_tensors = [t.to(device=out_device).contiguous() if t.device != out_device else t for t in ds_tensors]
+        if ds_tensors:
+            ds_tensors = [
+                t.to(device=out_device, dtype=act_dt).contiguous()
+                if (t.device != out_device or t.dtype != act_dt or not t.is_contiguous())
+                else t
+                for t in ds_tensors
+            ]
             ds_ptr_arr = (ctypes.c_void_p * len(ds_tensors))(*[int(t.data_ptr()) for t in ds_tensors])
-        out_dt = torch_mod.float32 if output_fp32 else _act_torch_dtype(torch_mod, self._info.act_dtype_id)
+        out_dt = torch_mod.float32 if output_fp32 else act_dt
         out_hidden = torch_mod.empty(
             (batch_size, num_stages, s_eff, hidden_size),
             dtype=out_dt,

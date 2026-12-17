@@ -310,7 +310,6 @@ def load_krea2_pipeline(
     attach_hooks: bool = True,
     scheduler: str | None = "res_multistep",
     refine_step_pct: float | None = None,
-    refine_algo: str | None = None,
     refine_step_anchor: str | None = None,
     pipeline_cls: Any | None = None,
     **kwargs: Any,
@@ -318,8 +317,9 @@ def load_krea2_pipeline(
     """Load a Krea-2 pipeline with a QuantFunc-accelerated transformer."""
     validate_loader_refine_options(
         refine_step_pct=refine_step_pct,
-        refine_algo=refine_algo,
         refine_step_anchor=refine_step_anchor,
+        extra_kwargs=kwargs,
+        loader_name="load_krea2_pipeline()",
     )
     cls = pipeline_cls or import_diffusers_class(
         "diffusers",
@@ -334,14 +334,12 @@ def load_krea2_pipeline(
             torch_dtype=torch_dtype,
             attention_backend=attention_backend,
             refine_step_pct=refine_step_pct,
-            refine_algo=refine_algo,
             refine_step_anchor=refine_step_anchor,
         )
     else:
         apply_loader_refine_options(
             transformer,
             refine_step_pct=refine_step_pct,
-            refine_algo=refine_algo,
             refine_step_anchor=refine_step_anchor,
         )
 

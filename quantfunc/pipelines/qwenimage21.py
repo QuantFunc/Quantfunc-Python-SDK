@@ -96,7 +96,6 @@ def load_qwenimage21_pipeline(
     refs_speedup: bool = False,
     condition_select: ConditionSelectConfig | Mapping[str, Any] | None = None,
     refine_step_pct: float | None = None,
-    refine_algo: str | None = None,
     refine_step_anchor: str | None = None,
     pipeline_cls: Any | None = None,
     **kwargs: Any,
@@ -106,8 +105,9 @@ def load_qwenimage21_pipeline(
         raise ValueError(f"refs_speedup must be bool, got {refs_speedup!r}")
     validate_loader_refine_options(
         refine_step_pct=refine_step_pct,
-        refine_algo=refine_algo,
         refine_step_anchor=refine_step_anchor,
+        extra_kwargs=kwargs,
+        loader_name="load_qwenimage21_pipeline()",
     )
     if variant not in ("t2i", "edit"):
         raise ValueError(f"Unsupported Qwen-Image-2.1 variant {variant!r}; expected 't2i' or 'edit'.")
@@ -138,7 +138,6 @@ def load_qwenimage21_pipeline(
             refs_speedup=refs_speedup,
             condition_select=condition_select,
             refine_step_pct=refine_step_pct,
-            refine_algo=refine_algo,
             refine_step_anchor=refine_step_anchor,
         )
     else:
@@ -150,7 +149,6 @@ def load_qwenimage21_pipeline(
         apply_loader_refine_options(
             transformer,
             refine_step_pct=refine_step_pct,
-            refine_algo=refine_algo,
             refine_step_anchor=refine_step_anchor,
         )
 

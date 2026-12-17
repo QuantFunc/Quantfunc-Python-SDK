@@ -822,6 +822,7 @@ def test_sdk_all_non_xfm_auth_sync_vsr_pssr_order_and_multigpu(
             self.call_order: list[str] = []
             self.fail_auth_symbol: str | None = None
             self.vae_create_cfgs: list[dict[str, Any]] = []
+            self.audio_vae_create_cfgs: list[dict[str, Any]] = []
             self.tile_plan_records: list[dict[str, Any]] = []
             self.auth_detail_bytes = (
                 b"[QF_GUIDANCE:SUBSCRIPTION_REQUIRED] Active plan required. "
@@ -997,8 +998,11 @@ def test_sdk_all_non_xfm_auth_sync_vsr_pssr_order_and_multigpu(
             inf.latent_downsample_factor = 4
             return capi.QF_OK
 
-        def _mock_audio_vae_create(self, _p: Any, out_ptr: Any) -> int:
+        def _mock_audio_vae_create(self, p_ptr: Any, out_ptr: Any) -> int:
             self.call_order.append("qf_audio_vae_create")
+            p = _deref(p_ptr)
+            if p.config_json:
+                self.audio_vae_create_cfgs.append(json.loads(p.config_json.decode("utf-8")))
             self._next_aud_id += 1
             _deref(out_ptr).value = self._next_aud_id
             return capi.QF_OK
@@ -1218,6 +1222,93 @@ def test_sdk_all_non_xfm_auth_sync_vsr_pssr_order_and_multigpu(
         assert spy_lib.auth_configs[-1]["api_key"] == cfg_key
         v_lazy.close()
 
+        # CR #2 DEFECT-5: load_vae() forwards explicit api_key, server_url, license_path to QuantFuncVAE (lazy & eager),
+        # including estimate_vram() and .to("cuda:1") migration across both LazyNativeVaeHandle and direct NativeVaeHandle.
+        exp_key = "qf_" + ("9876543210fedcba" * 4)
+        exp_url = "https://custom.quantfunc.test"
+        exp_lic = str(tmp_path / "custom_vae.lic")
+        for is_lazy in (False, True):
+            spy_lib.call_order.clear()
+            spy_lib.auth_configs.clear()
+            spy_lib.vae_create_cfgs.clear()
+            v_fwd = mvae.load_vae(
+                flux1_ckpt,
+                device="cuda:0",
+                lazy=is_lazy,
+                api_key=exp_key,
+                server_url=exp_url,
+                license_path=exp_lic,
+            )
+            try:
+                if is_lazy:
+                    assert spy_lib.call_order == []
+                    v_fwd.ensure()
+                assert spy_lib.call_order[:2] == ["qf_auth_configure", "qf_vae_create"]
+                assert spy_lib.auth_configs[-1]["api_key"] == exp_key
+                assert spy_lib.auth_configs[-1]["server_url"] == exp_url
+                assert spy_lib.vae_create_cfgs[-1]["license_path"] == exp_lic
+
+                # estimate_vram() forwards explicit _auth_config before qf_vae_estimate_vram
+                spy_lib.call_order.clear()
+                spy_lib.auth_configs.clear()
+                _ = v_fwd.estimate_vram()
+                assert spy_lib.call_order[:2] == ["qf_auth_configure", "qf_vae_estimate_vram"]
+                assert spy_lib.auth_configs[-1]["api_key"] == exp_key
+                assert spy_lib.auth_configs[-1]["server_url"] == exp_url
+
+                # .to("cuda:1") on materialized LazyNativeFastVaeHandle forwards explicit _auth_config
+                spy_lib.call_order.clear()
+                spy_lib.auth_configs.clear()
+                spy_lib.vae_create_cfgs.clear()
+                v_fwd.to("cuda:1")
+                assert spy_lib.call_order[:2] == ["qf_auth_configure", "qf_vae_create"]
+                assert spy_lib.auth_configs[-1]["api_key"] == exp_key
+                assert spy_lib.auth_configs[-1]["server_url"] == exp_url
+                assert spy_lib.vae_create_cfgs[-1]["license_path"] == exp_lic
+            finally:
+                v_fwd.close()
+
+        # Direct (non-lazy) NativeFastVaeHandle path in QuantFuncVAE.estimate_vram() and .to("cuda:1")
+        direct_auth = AuthConfig(api_key=exp_key, server_url=exp_url)
+        direct_nh = mvae.NativeFastVaeHandle.create(
+            spy_lib,
+            weights_path=flux1_ckpt,
+            device_id=0,
+            config_dict={"license_path": exp_lic},
+        )
+        v_direct = mvae.QuantFuncVAE(
+            v_lazy.info,
+            native_handle=direct_nh,
+            compute_dtype=torch.bfloat16,
+            device=torch.device("cuda", 0),
+            auth_config=direct_auth,
+        )
+        try:
+            spy_lib.call_order.clear()
+            spy_lib.auth_configs.clear()
+            _ = v_direct.estimate_vram()
+            assert spy_lib.call_order[:2] == ["qf_auth_configure", "qf_vae_estimate_vram"]
+            assert spy_lib.auth_configs[-1]["api_key"] == exp_key
+            assert spy_lib.auth_configs[-1]["server_url"] == exp_url
+
+            spy_lib.call_order.clear()
+            spy_lib.auth_configs.clear()
+            spy_lib.vae_create_cfgs.clear()
+            v_direct.to("cuda:1")
+            assert spy_lib.call_order[:2] == ["qf_auth_configure", "qf_vae_create"]
+            assert spy_lib.auth_configs[-1]["api_key"] == exp_key
+            assert spy_lib.auth_configs[-1]["server_url"] == exp_url
+            assert spy_lib.vae_create_cfgs[-1]["license_path"] == exp_lic
+        finally:
+            v_direct.close()
+
+        # Negative: invalid license_path (blank, NUL, bytes, non-pathlike) rejected fail-closed on QuantFuncVAE
+        for bad_lic in ("", "   ", "bad\x00.lic", b"bytes.lic"):
+            with pytest.raises(ValueError, match="license_path"):
+                mvae.load_vae(flux1_ckpt, device="cuda:0", license_path=bad_lic)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            mvae.load_vae(flux1_ckpt, device="cuda:0", license_path=123)  # type: ignore[arg-type]
+
     ltx_aud_ckpt = _write_st(
         tmp_path / "ltx_aud.safetensors",
         {
@@ -1232,6 +1323,36 @@ def test_sdk_all_non_xfm_auth_sync_vsr_pssr_order_and_multigpu(
     assert spy_lib.call_order[:2] == ["qf_auth_configure", "qf_audio_vae_create"]
     assert spy_lib.auth_configs[-1]["api_key"] == cfg_key
     v_aud.close()
+
+    # CR #2 DEFECT-5: load_vae() forwards explicit api_key, server_url, license_path to QuantFuncAudioVAE
+    exp_aud_key = "qf_" + ("abcdef0123456789" * 4)
+    exp_aud_url = "https://audio-auth.quantfunc.test"
+    exp_aud_lic = str(tmp_path / "custom_audio.lic")
+    spy_lib.call_order.clear()
+    spy_lib.auth_configs.clear()
+    spy_lib.audio_vae_create_cfgs.clear()
+    v_aud_fwd = mvae.load_vae(
+        ltx_aud_ckpt,
+        device="cuda:0",
+        api_key=exp_aud_key,
+        server_url=exp_aud_url,
+        license_path=exp_aud_lic,
+        lib=spy_lib,
+    )
+    try:
+        assert spy_lib.call_order[:2] == ["qf_auth_configure", "qf_audio_vae_create"]
+        assert spy_lib.auth_configs[-1]["api_key"] == exp_aud_key
+        assert spy_lib.auth_configs[-1]["server_url"] == exp_aud_url
+        assert spy_lib.audio_vae_create_cfgs[-1]["license_path"] == exp_aud_lic
+    finally:
+        v_aud_fwd.close()
+
+    # Negative: invalid license_path (blank, NUL, bytes, non-pathlike) rejected fail-closed on QuantFuncAudioVAE
+    for bad_lic in ("", "   ", "bad\x00.lic", b"bytes.lic"):
+        with pytest.raises(ValueError, match="license_path"):
+            mvae.load_vae(ltx_aud_ckpt, device="cuda:0", license_path=bad_lic, lib=spy_lib)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        mvae.load_vae(ltx_aud_ckpt, device="cuda:0", license_path=123, lib=spy_lib)  # type: ignore[arg-type]
 
     h3_vae_ckpt, _ = _build_synthetic_vae_checkpoint(tmp_path / "h3_vae.safetensors", num_layers=1, quant="dense", seed=42)
     with monkeypatch.context() as mp:
@@ -1646,4 +1767,53 @@ def test_device_id_default_visibility_loader_and_privacy_mutations(
         mp.setattr(cli, "_probe_machine_gpu_uuid", lambda device_id=0: {"machine_gpu_uuid": "WORKSTATION-ALICE.local", "source": "mock"})
         assert cli.main(["doctor", "--json"]) == 0
         assert json.loads(capsys.readouterr().out)["device_id"] == "workstation-alice.local"
+
+
+def test_default_cache_dir_windows_localappdata_and_posix_xdg_parity(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    """CR #1 DEFECT-1: default_cache_dir() and L0 _default_sdk_cache_dir() match C++ & installer Windows LOCALAPPDATA / POSIX XDG precedence."""
+    from quantfunc.core import config as qf_cfg
+    from quantfunc.native import handle as qf_handle
+
+    fake_home = str(tmp_path / "home")
+    fake_localappdata = str(tmp_path / "AppData" / "Local")
+    fake_xdg = str(tmp_path / "xdg_cache")
+    fake_override = str(tmp_path / "custom_qf_cache")
+
+    for fn in (qf_cfg.default_cache_dir, qf_handle._default_sdk_cache_dir):
+        # 1. QF_CACHE_DIR overrides all platform defaults
+        with monkeypatch.context() as mp:
+            mp.setenv("QF_CACHE_DIR", fake_override)
+            mp.setenv("LOCALAPPDATA", fake_localappdata)
+            mp.setenv("XDG_CACHE_HOME", fake_xdg)
+            mp.setattr(os, "name", "nt")
+            assert fn() == os.path.abspath(fake_override)
+            mp.setattr(os, "name", "posix")
+            assert fn() == os.path.abspath(fake_override)
+
+        # 2. Windows (os.name == "nt"): LOCALAPPDATA/quantfunc when set, else ~/.cache/quantfunc
+        with monkeypatch.context() as mp:
+            mp.delenv("QF_CACHE_DIR", raising=False)
+            mp.setenv("LOCALAPPDATA", fake_localappdata)
+            mp.setenv("XDG_CACHE_HOME", fake_xdg)
+            mp.setattr(os, "name", "nt")
+            assert fn() == os.path.abspath(os.path.join(fake_localappdata, "quantfunc"))
+
+            mp.delenv("LOCALAPPDATA", raising=False)
+            mp.setattr(os.path, "expanduser", lambda p: fake_home if p == "~" else p)
+            assert fn() == os.path.abspath(os.path.join(fake_home, ".cache", "quantfunc"))
+
+        # 3. POSIX (os.name == "posix"): XDG_CACHE_HOME/quantfunc when set, else ~/.cache/quantfunc
+        with monkeypatch.context() as mp:
+            mp.delenv("QF_CACHE_DIR", raising=False)
+            mp.setenv("LOCALAPPDATA", fake_localappdata)
+            mp.setenv("XDG_CACHE_HOME", fake_xdg)
+            mp.setattr(os, "name", "posix")
+            assert fn() == os.path.abspath(os.path.join(fake_xdg, "quantfunc"))
+
+            mp.delenv("XDG_CACHE_HOME", raising=False)
+            mp.setattr(os.path, "expanduser", lambda p: fake_home if p == "~" else p)
+            assert fn() == os.path.abspath(os.path.join(fake_home, ".cache", "quantfunc"))
 

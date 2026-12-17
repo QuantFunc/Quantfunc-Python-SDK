@@ -3705,8 +3705,6 @@ def test_cli_v028_upscalers_multigpu_and_refine_flags(
                 "ulysses_sp",
                 "--refine-step-pct",
                 "25.0",
-                "--refine-algo",
-                "int8convrot",
                 "--refine-step-anchor",
                 "first",
                 "--license-path",
@@ -3715,6 +3713,25 @@ def test_cli_v028_upscalers_multigpu_and_refine_flags(
         )
         assert cli._normalize_cli_model(ns.model) == canon
         assert cli._parse_cli_devices(ns.devices) == [0, 1]
+        assert ns.refine_step_pct == pytest.approx(25.0)
+        assert ns.refine_step_anchor == "first"
+        assert not hasattr(ns, "refine_algo")
+
+    # --refine-algo is NOT exposed on CLI render or serve (fail-closed SystemExit)
+    for subcmd in ("render", "serve"):
+        for bad_algo in ("int8convrot", "2xq4"):
+            with pytest.raises(SystemExit):
+                parser.parse_args(
+                    [
+                        subcmd,
+                        "--model",
+                        "moss_image",
+                        "--model-id",
+                        "dummy/model",
+                        "--refine-algo",
+                        bad_algo,
+                    ]
+                )
 
     # Forwarding check via _load_cli_pipeline for PSSR
     pssr_calls: list[dict[str, Any]] = []

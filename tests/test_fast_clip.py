@@ -169,8 +169,13 @@ class _MockClipLib:
             pos_vals = [int(p.position_ids_host[i]) for i in range(cnt)]
 
         ds_ptrs: list[int] = []
+        ds_bytes: list[bytes] = []
         if int(p.num_deepstack) > 0 and p.deepstack_embeds_dev:
             ds_ptrs = [int(p.deepstack_embeds_dev[i]) for i in range(int(p.num_deepstack))]
+            if self._qf_mock_cpu:
+                ds_eb = 4 if self.info_act_dtype == capi.QF_DTYPE_FP32 else 2
+                ds_nbytes = int(p.num_visual_tokens) * int(self.info_hidden) * ds_eb
+                ds_bytes = [ctypes.string_at(ptr, ds_nbytes) for ptr in ds_ptrs]
 
         if not self._qf_mock_cpu:
             self.encode_calls.append(
@@ -218,6 +223,7 @@ class _MockClipLib:
                 "single_int_pre_norm": int(p.single_int_pre_norm),
                 "pos_vals": pos_vals,
                 "ds_ptrs": ds_ptrs,
+                "ds_bytes": ds_bytes,
                 "num_visual_tokens": int(p.num_visual_tokens),
                 "stream_native": int(p.stream_native or 0),
             }
@@ -922,4 +928,60 @@ def test_mistral3_pruned_final_norm_config_json_passthrough() -> None:
     assert lib.probe_cfgs[-1]["config_json"] is None
     with clip.load_fast_clip("mistral3_30l.safetensors", arch="mistral", lib=lib):
         assert lib.create_cfgs[-1]["config_json"] is None
+
+
+def test_fast_clip_deepstack_embeds_dtype_cast_and_validation() -> None:
+    """CR #2 DEFECT-1: deepstack_embeds must cast floating tensors to engine act_dt and reject non-floating/bad-ndim."""
+    torch = pytest.importorskip("torch")
+    from quantfunc.models.clip import FastClipEncoder
+    from quantfunc.native import capi
+
+    vis_mask = torch.tensor([[1, 0, 1, 0]], dtype=torch.uint8)
+    ids = torch.tensor([[10, 20, 30, 40]], dtype=torch.int32)
+
+    # 1. BF16 encoder: float32 deepstack_embeds -> cast cleanly to bfloat16 before C-API pointer extraction
+    lib_bf16 = _MockClipLib()
+    lib_bf16.info_act_dtype = capi.QF_DTYPE_BF16
+    with FastClipEncoder("w.safetensors", lib=lib_bf16) as enc_bf16:
+        ds_fp32 = torch.linspace(-2.0, 2.0, 2 * 128, dtype=torch.float32).reshape(2, 128)
+        expected_bf16 = ds_fp32.to(dtype=torch.bfloat16).contiguous()
+        expected_bf16_bytes = ctypes.string_at(int(expected_bf16.data_ptr()), expected_bf16.numel() * 2)
+
+        _ = enc_bf16.encode(ids, visual_pos_mask=vis_mask, deepstack_embeds=[ds_fp32])
+        rec = lib_bf16.encode_calls[-1]
+        assert len(rec["ds_ptrs"]) == 1
+        assert rec["ds_ptrs"][0] != int(ds_fp32.data_ptr())
+        assert rec["ds_bytes"][0] == expected_bf16_bytes
+
+        # Reject non-floating dtypes (uint8 / int8 / int32 / bool) fail-closed
+        for bad_dt in (torch.uint8, torch.int8, torch.int32, torch.bool):
+            with pytest.raises(ValueError, match="floating-point"):
+                enc_bf16.encode(
+                    ids,
+                    visual_pos_mask=vis_mask,
+                    deepstack_embeds=[torch.zeros((2, 128), dtype=bad_dt)],
+                )
+
+        # Reject wrong ndim / wrong shape fail-closed
+        for bad_shape in ((256,), (1, 2, 128), (3, 128), (2, 64)):
+            with pytest.raises(ValueError, match="shape"):
+                enc_bf16.encode(
+                    ids,
+                    visual_pos_mask=vis_mask,
+                    deepstack_embeds=[torch.zeros(bad_shape, dtype=torch.float32)],
+                )
+
+    # 2. SM75 FP16 encoder: bfloat16 deepstack_embeds -> cast cleanly to float16
+    lib_fp16 = _MockClipLib(sm_arch=75)
+    lib_fp16.info_act_dtype = capi.QF_DTYPE_FP16
+    with FastClipEncoder("w.safetensors", lib=lib_fp16) as enc_fp16:
+        ds_bf16 = torch.linspace(-1.5, 1.5, 2 * 128, dtype=torch.bfloat16).reshape(2, 128)
+        expected_fp16 = ds_bf16.to(dtype=torch.float16).contiguous()
+        expected_fp16_bytes = ctypes.string_at(int(expected_fp16.data_ptr()), expected_fp16.numel() * 2)
+
+        _ = enc_fp16.encode(ids, visual_pos_mask=vis_mask, deepstack_embeds=[ds_bf16])
+        rec16 = lib_fp16.encode_calls[-1]
+        assert len(rec16["ds_ptrs"]) == 1
+        assert rec16["ds_ptrs"][0] != int(ds_bf16.data_ptr())
+        assert rec16["ds_bytes"][0] == expected_fp16_bytes
 

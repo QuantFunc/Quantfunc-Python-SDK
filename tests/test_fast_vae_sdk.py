@@ -1023,7 +1023,15 @@ def test_ltx25_three_vae_single_sided_norm_audio_vae_and_rank_pin(
         p = _deref(p_ptr)
         sr_in = int(p.input_sample_rate)
         n_raw = int(p.num_samples)
-        n_16k = n_raw if sr_in == 16000 else max(1, int(math.floor(float(n_raw) * 16000.0 / float(sr_in) + 0.5)))
+        if sr_in == 16000 or sr_in <= 0:
+            n_16k = n_raw
+        else:
+            g = math.gcd(sr_in, 16000)
+            f_len = struct.unpack(
+                "<f",
+                struct.pack("<f", float((16000 // g) * n_raw) / float(sr_in // g)),
+            )[0]
+            n_16k = max(1, int(math.ceil(f_len)))
         mel_frames = (n_16k // 160) + 1
         req_t = max(1, (mel_frames + 3) // 4)
         elem_sz = 4 if int(p.out_dtype) == capi.QF_DTYPE_FP32 else 2
@@ -1077,7 +1085,12 @@ def test_ltx25_three_vae_single_sided_norm_audio_vae_and_rank_pin(
             assert tuple(enc_b[0].shape) == (1, 8, expected_t, 16)
         enc_48k = aud_vae.encode(torch.zeros((1, 2, 153600), dtype=torch.float32), sample_rate=48000)
         assert tuple(enc_48k[0].shape) == (1, 8, 81, 16)
-        assert aud_calls["decode_ex"] == 1 and aud_calls["encode_ex"] == 6
+        # CR #2 DEFECT-2: exact C++ gcd + FP32 ceil parity on 48kHz (1918 -> 640 -> t_lat=2) & 44.1kHz (1762 -> 640 -> t_lat=2)
+        enc_48k_ceil = aud_vae.encode(torch.zeros((1, 2, 1918), dtype=torch.float32), sample_rate=48000)
+        assert tuple(enc_48k_ceil[0].shape) == (1, 8, 2, 16)
+        enc_44k_ceil = aud_vae.encode(torch.zeros((1, 2, 1762), dtype=torch.float32), sample_rate=44100)
+        assert tuple(enc_44k_ceil[0].shape) == (1, 8, 2, 16)
+        assert aud_calls["decode_ex"] == 1 and aud_calls["encode_ex"] == 8
     finally:
         aud_vae.close()
     assert aud_calls["destroy"] == 1

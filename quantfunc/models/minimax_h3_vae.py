@@ -238,7 +238,7 @@ _BLOCK_REQUIRED_WEIGHTS: tuple[str, ...] = (
 )
 _H3_PACKED_4BIT_SUFFIXES: tuple[str, ...] = (".qw_i4_packed", ".qw_fp4_packed", ".qweight")
 _H3_LINEAR_WEIGHT_SUFFIXES: tuple[str, ...] = (".weight", *_H3_PACKED_4BIT_SUFFIXES)
-_H3_4BIT_SCALE_DTYPES: frozenset[str] = frozenset({"F8_E4M3", "U8", "F16", "BF16", "F32"})
+_H3_4BIT_SCALE_DTYPES: frozenset[str] = frozenset({"F8_E4M3", "U8", "I8", "F16", "BF16", "F32"})
 _H3_4BIT_SCALE_SUFFIXES: tuple[str, ...] = (
     ".weight_scale",
     ".scales",
@@ -1111,7 +1111,19 @@ def detect_minimax_h3_vae_checkpoint(path: str | os.PathLike[str]) -> H3VAECheck
                 if not found_scale:
                     raise ValueError(f"4-bit layer {base_k!r} is missing required weight scale tensor in {p!r}")
                 if qmeta is None:
-                    inferred_fmt = "nvfp4" if w_sfx == ".qw_fp4_packed" else _DEFAULT_INFERRED_INT4_FMT
+                    ws_ent = tensors.get(f"{base_k}.weight_scale")
+                    ws2_ent = tensors.get(f"{base_k}.weight_scale_2")
+                    is_nvfp4_scales = (
+                        ws_ent is not None
+                        and ws2_ent is not None
+                        and ws_ent["dtype"] in ("U8", "F8_E4M3")
+                        and ws2_ent["dtype"] == "F32"
+                    )
+                    inferred_fmt = (
+                        "nvfp4"
+                        if (w_sfx == ".qw_fp4_packed" or is_nvfp4_scales)
+                        else _DEFAULT_INFERRED_INT4_FMT
+                    )
                     qmeta = QuantLinearMeta(fmt=inferred_fmt, convrot=False, convrot_groupsize=256)
                 elif qmeta.convrot and (in_f % qmeta.convrot_groupsize) != 0:
                     raise ValueError(
@@ -3096,7 +3108,8 @@ def _try_load_native_vae_handle(
         create_cfg["latents_std"] = [float(v) for v in latents_std]
 
     has_explicit_auth = any(v is not None for v in (api_key, server_url, cache_dir, license_path))
-    if info.is_sealed or has_explicit_auth:
+    needs_auth = bool(info.is_sealed or info.is_4bit)
+    if needs_auth or has_explicit_auth:
         auth_cfg = resolve_auth(
             api_key=api_key,
             server_url=server_url,
@@ -3106,22 +3119,22 @@ def _try_load_native_vae_handle(
         eff_api_key = (
             api_key.strip()
             if isinstance(api_key, str) and api_key.strip()
-            else (auth_cfg.api_key if info.is_sealed and auth_cfg.api_key else None)
+            else (auth_cfg.api_key if needs_auth and auth_cfg.api_key else None)
         )
         eff_server_url = (
             server_url.strip()
             if isinstance(server_url, str) and server_url.strip()
-            else (auth_cfg.server_url if info.is_sealed and auth_cfg.server_url else None)
+            else (auth_cfg.server_url if needs_auth and auth_cfg.server_url else None)
         )
         eff_cache_dir = (
             os.fspath(cache_dir).strip()
             if cache_dir is not None and os.fspath(cache_dir).strip()
-            else (auth_cfg.cache_dir if info.is_sealed and auth_cfg.cache_dir else None)
+            else (auth_cfg.cache_dir if needs_auth and auth_cfg.cache_dir else None)
         )
         eff_license_path = (
             os.fspath(license_path).strip()
             if license_path is not None and os.fspath(license_path).strip()
-            else (os.environ.get("QF_LICENSE_PATH", "").strip() if info.is_sealed else "")
+            else (os.environ.get("QF_LICENSE_PATH", "").strip() if needs_auth else "")
         )
         if eff_api_key:
             create_cfg["api_key"] = eff_api_key

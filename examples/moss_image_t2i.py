@@ -34,7 +34,6 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--steps", type=int, default=4)
     parser.add_argument("--guidance-scale", type=float, default=1.0)
     parser.add_argument("--refine-step-pct", type=float, default=5.0)
-    parser.add_argument("--refine-algo", default="int8convrot")
     parser.add_argument("--refine-step-anchor", default="first")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--output", default="moss_image_t2i.png")
@@ -49,7 +48,6 @@ def main(argv: Sequence[str] | None = None) -> None:
         vae_path=args.vae,
         torch_dtype=torch.bfloat16,
         refine_step_pct=args.refine_step_pct,
-        refine_algo=args.refine_algo,
         refine_step_anchor=args.refine_step_anchor,
     )
     generator = torch.Generator(device="cpu").manual_seed(args.seed)

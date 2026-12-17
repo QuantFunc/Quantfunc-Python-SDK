@@ -36,6 +36,7 @@ from quantfunc.core.cond_select_providers import compute_condition_masks_paralle
 from quantfunc.core.config import (
     DEFAULT_MAX_CONTEXT_SEQ,
     DEFAULT_QUALITY_RATIO,
+    DEFAULT_REFINE_ALGO,
     DEFAULT_TIMESTEP_SCALE,
     WIRE_QUALITY_RATIO_KEY,
     AuthConfig,
@@ -593,7 +594,7 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
     _supports_condition_select: bool = False
     _refs_speedup_adaptive_schedule: bool = False
     _ENGINE_HAS_DEFAULT_REFINE: bool = False
-    _DEFAULT_REFINE_OPTIONS: tuple[float, str, str] | None = None
+    _DEFAULT_REFINE_OPTIONS: tuple[float, str] | None = None
     _no_split_modules: list[str] = []
 
     def __init__(
@@ -674,7 +675,6 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         self._peer_policy: str | None = None
         self._parallel_rank_pin: int | None = None
         self._refine_step_pct: float | None = None
-        self._refine_algo: str | None = None
         self._refine_step_anchor: str | None = None
         self._scratch: dict[str, torch.Tensor] = {}
         self._closed: bool = False
@@ -767,11 +767,14 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         devices: Sequence[int] | None = None,
         license_path: str | os.PathLike[str] | None = None,
         refine_step_pct: float | None = None,
-        refine_algo: str | None = None,
         refine_step_anchor: str | None = None,
         **kwargs: Any,
     ) -> QuantFuncBaseTransformer:
         """Load a QuantFunc transformer from a local file/dir, HuggingFace Hub, or ModelScope."""
+        if "refine_algo" in kwargs:
+            raise TypeError(
+                f"{cls.__name__}.from_pretrained() got an unexpected keyword argument 'refine_algo'"
+            )
         for bad_key, canonical_key in _NONCANONICAL_ACCEL_KWARGS.items():
             if bad_key in kwargs:
                 raise ValueError(
@@ -810,7 +813,6 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         )
         validated_refine = validate_refine_options(
             refine_step_pct=refine_step_pct,
-            refine_algo=refine_algo,
             refine_step_anchor=refine_step_anchor,
         )
         arch = cls.model_arch or str(kwargs.pop("model_arch", "") or "")
@@ -968,7 +970,6 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         if validated_refine:
             model.set_refine_options(
                 refine_step_pct=validated_refine.get("refine_step_pct"),
-                refine_algo=validated_refine.get("refine_algo"),
                 refine_step_anchor=validated_refine.get("refine_step_anchor"),
             )
         if eff_block_cache > 0.0 or eff_step_cache > 0.0:
@@ -1361,14 +1362,6 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
     @refine_step_pct.setter
     def refine_step_pct(self, value: float | None) -> None:
         self._merge_refine_options(refine_step_pct=value)
-
-    @property
-    def refine_algo(self) -> str | None:
-        return getattr(self, "_refine_algo", None)
-
-    @refine_algo.setter
-    def refine_algo(self, value: str | None) -> None:
-        self._merge_refine_options(refine_algo=value)
 
     @property
     def refine_step_anchor(self) -> str | None:
@@ -1897,11 +1890,10 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
             return int(self._default_steps)
         return None
 
-    def _snapshot_refine_options(self) -> tuple[float | None, str | None, str | None]:
-        """Return the raw configured ``(refine_step_pct, refine_algo, refine_step_anchor)`` triple."""
+    def _snapshot_refine_options(self) -> tuple[float | None, str | None]:
+        """Return the raw configured ``(refine_step_pct, refine_step_anchor)`` pair."""
         return (
             getattr(self, "_refine_step_pct", None),
-            getattr(self, "_refine_algo", None),
             getattr(self, "_refine_step_anchor", None),
         )
 
@@ -1909,17 +1901,14 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         self,
         *,
         refine_step_pct: Any = _UNSET,
-        refine_algo: Any = _UNSET,
         refine_step_anchor: Any = _UNSET,
-    ) -> tuple[float | None, str | None, str | None]:
+    ) -> tuple[float | None, str | None]:
         """Merge non-unset overrides onto current refine options without clobbering siblings."""
         prev = self._snapshot_refine_options()
         new_pct = prev[0] if refine_step_pct is _UNSET else refine_step_pct
-        new_algo = prev[1] if refine_algo is _UNSET else refine_algo
-        new_anchor = prev[2] if refine_step_anchor is _UNSET else refine_step_anchor
+        new_anchor = prev[1] if refine_step_anchor is _UNSET else refine_step_anchor
         self.set_refine_options(
             refine_step_pct=new_pct,
-            refine_algo=new_algo,
             refine_step_anchor=new_anchor,
         )
         return prev
@@ -1928,23 +1917,20 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         self,
         *,
         refine_step_pct: float | None = None,
-        refine_algo: str | None = None,
         refine_step_anchor: str | None = None,
     ) -> None:
         """Configure step-level activation refinement parameters for subsequent sessions."""
         validated = validate_refine_options(
             refine_step_pct=refine_step_pct,
-            refine_algo=refine_algo,
             refine_step_anchor=refine_step_anchor,
         )
         self._refine_step_pct = validated.get("refine_step_pct")
-        self._refine_algo = validated.get("refine_algo")
         self._refine_step_anchor = validated.get("refine_step_anchor")
 
     def _resolve_refine_session_options(self) -> dict[str, Any]:
         """Resolve effective step-level refinement session options with v0.0.28 version gating."""
-        raw_pct, raw_algo, raw_anchor = self._snapshot_refine_options()
-        default_triple = self._DEFAULT_REFINE_OPTIONS
+        raw_pct, raw_anchor = self._snapshot_refine_options()
+        default_pair = self._DEFAULT_REFINE_OPTIONS
         has_engine_default = bool(self._ENGINE_HAS_DEFAULT_REFINE)
         has_env_pct = bool(os.environ.get("QF_REFINE_STEP_PCT", "").strip())
 
@@ -1979,10 +1965,8 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
                 if not supports_v028:
                     _fail_v028(("refine_step_pct",))
                 out["refine_step_pct"] = pct_f
-                eff_algo = raw_algo if raw_algo is not None else (default_triple[1] if default_triple else None)
-                eff_anchor = raw_anchor if raw_anchor is not None else (default_triple[2] if default_triple else None)
-                if eff_algo is not None:
-                    out["refine_algo"] = str(eff_algo)
+                out["refine_algo"] = DEFAULT_REFINE_ALGO
+                eff_anchor = raw_anchor if raw_anchor is not None else (default_pair[1] if default_pair else None)
                 if eff_anchor is not None:
                     out["refine_step_anchor"] = str(eff_anchor)
                 return out
@@ -1991,34 +1975,22 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
                 out["refine_step_pct"] = 0.0
             return out
 
-        if default_triple is not None:
+        if default_pair is not None:
             if not supports_v028:
-                if raw_algo is not None or raw_anchor is not None:
-                    explicit_keys = [
-                        k
-                        for k, v in (("refine_algo", raw_algo), ("refine_step_anchor", raw_anchor))
-                        if v is not None
-                    ]
-                    _fail_v028(explicit_keys)
+                if raw_anchor is not None:
+                    _fail_v028(("refine_step_anchor",))
                 return out
-            def_pct, def_algo, def_anchor = default_triple
+            def_pct, def_anchor = default_pair
             out["refine_step_pct"] = float(def_pct)
-            out["refine_algo"] = str(raw_algo if raw_algo is not None else def_algo)
+            out["refine_algo"] = DEFAULT_REFINE_ALGO
             out["refine_step_anchor"] = str(raw_anchor if raw_anchor is not None else def_anchor)
             return out
 
-        if raw_algo is not None or raw_anchor is not None:
-            explicit_keys = [
-                k
-                for k, v in (("refine_algo", raw_algo), ("refine_step_anchor", raw_anchor))
-                if v is not None
-            ]
+        if raw_anchor is not None:
             if not supports_v028:
-                _fail_v028(explicit_keys)
-            if raw_algo is not None:
-                out["refine_algo"] = str(raw_algo)
-            if raw_anchor is not None:
-                out["refine_step_anchor"] = str(raw_anchor)
+                _fail_v028(("refine_step_anchor",))
+            out["refine_algo"] = DEFAULT_REFINE_ALGO
+            out["refine_step_anchor"] = str(raw_anchor)
         return out
 
     def set_parallel_rank_pin(self, rank: int | None) -> int | None:

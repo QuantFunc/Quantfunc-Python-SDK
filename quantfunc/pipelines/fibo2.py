@@ -1143,7 +1143,6 @@ def load_fibo2_pipeline(
     refs_speedup: bool = False,
     condition_select: ConditionSelectConfig | Mapping[str, Any] | None = None,
     refine_step_pct: float | None = None,
-    refine_algo: str | None = None,
     refine_step_anchor: str | None = None,
     transformer: QuantFuncFibo2Transformer | None = None,
     vae: Any | None = None,
@@ -1164,8 +1163,9 @@ def load_fibo2_pipeline(
     )
     validate_loader_refine_options(
         refine_step_pct=refine_step_pct,
-        refine_algo=refine_algo,
         refine_step_anchor=refine_step_anchor,
+        extra_kwargs=kwargs,
+        loader_name="load_fibo2_pipeline()",
     )
     if variant not in FIBO2_VARIANTS:
         raise ValueError(
@@ -1197,7 +1197,6 @@ def load_fibo2_pipeline(
             refs_speedup=refs_speedup,
             condition_select=condition_select,
             refine_step_pct=refine_step_pct,
-            refine_algo=refine_algo,
             refine_step_anchor=refine_step_anchor,
             **xfm_kwargs,
         )
@@ -1220,7 +1219,6 @@ def load_fibo2_pipeline(
         apply_loader_refine_options(
             transformer,
             refine_step_pct=refine_step_pct,
-            refine_algo=refine_algo,
             refine_step_anchor=refine_step_anchor,
         )
 

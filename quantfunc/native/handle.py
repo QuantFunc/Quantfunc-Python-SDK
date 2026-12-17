@@ -225,7 +225,8 @@ V028_SESSION_KEYS: frozenset[str] = frozenset(
 )
 MIN_ENGINE_VERSION_FOR_V028_FEATURES: tuple[int, int, int] = (0, 0, 28)
 MIN_ENGINE_VERSION_FOR_MULTIGPU: tuple[int, int, int] = (0, 0, 28)
-VALID_REFINE_ALGOS: frozenset[str] = frozenset({"int8convrot", "2xq4"})
+DEFAULT_REFINE_ALGO: str = "int8convrot"
+VALID_REFINE_ALGOS: frozenset[str] = frozenset({DEFAULT_REFINE_ALGO})
 VALID_REFINE_STEP_ANCHORS: frozenset[str] = frozenset({"auto", "first", "last"})
 VALID_HYPERFLOW_ENDPOINT_MODES: frozenset[str] = frozenset({"auto", "on", "off"})
 VSR_LCSA_SUBKEY_ALLOWLIST: frozenset[str] = frozenset(
@@ -586,6 +587,11 @@ def _default_sdk_cache_dir() -> str:
     env = os.environ.get("QF_CACHE_DIR", "").strip()
     if env:
         return os.path.abspath(os.path.expanduser(env))
+    if os.name == "nt":
+        local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app_data:
+            return os.path.abspath(os.path.join(local_app_data, "quantfunc"))
+        return os.path.abspath(os.path.join(os.path.expanduser("~"), ".cache", "quantfunc"))
     xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
     base = xdg if xdg else os.path.join(os.path.expanduser("~"), ".cache")
     return os.path.abspath(os.path.join(base, "quantfunc"))
@@ -3252,6 +3258,7 @@ __all__ = [
     "SESSION_OPTIONS_ALLOWLIST",
     "V028_SESSION_KEYS",
     "VSR_LCSA_SUBKEY_ALLOWLIST",
+    "DEFAULT_REFINE_ALGO",
     "VALID_REFINE_ALGOS",
     "VALID_REFINE_STEP_ANCHORS",
     "VALID_HYPERFLOW_ENDPOINT_MODES",

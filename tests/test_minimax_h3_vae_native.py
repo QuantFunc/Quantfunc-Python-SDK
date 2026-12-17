@@ -1512,6 +1512,10 @@ def _build_unsealed_4bit_h3_vae_ckpt(
     weight_dtype: str = "U8",
     scale_suffix: str = ".weight_scale",
     scale_dtype: str = "F16",
+    weight_scale_2_dtype: str | None = None,
+    input_scale_dtype: str | None = None,
+    block_prefix: str = "decoder.blocks.",
+    extra_metadata: dict[str, str] | None = None,
     bad_packed_cols: int = 0,
     omit_scale: bool = False,
     quant_format: str | None = None,
@@ -1525,35 +1529,59 @@ def _build_unsealed_4bit_h3_vae_ckpt(
         "decoder.x_embedder.weight": ("F16", [dim, lat_c], b"\x00\x3c" * (dim * lat_c)),
         "decoder.norm_out.weight": ("F16", [dim], b"\x00\x3c" * dim),
         "decoder.proj_out.weight": ("F16", [out_proj, dim], b"\x00\x3c" * (out_proj * dim)),
-        "decoder.blocks.0.norm1.weight": ("F16", [dim], b"\x00\x3c" * dim),
-        "decoder.blocks.0.norm2.weight": ("F16", [dim], b"\x00\x3c" * dim),
-        "decoder.blocks.0.scale1": ("F16", [dim], b"\x00\x3c" * dim),
-        "decoder.blocks.0.scale2": ("F16", [dim], b"\x00\x3c" * dim),
+        f"{block_prefix}0.norm1.weight": ("F16", [dim], b"\x00\x3c" * dim),
+        f"{block_prefix}0.norm2.weight": ("F16", [dim], b"\x00\x3c" * dim),
+        f"{block_prefix}0.scale1": ("F16", [dim], b"\x00\x3c" * dim),
+        f"{block_prefix}0.scale2": ("F16", [dim], b"\x00\x3c" * dim),
     }
+    if "transformer_blocks." in block_prefix:
+        specs["post_quant_conv.weight"] = (
+            "F16",
+            [lat_c, lat_c, 1, 1, 1],
+            b"\x00\x3c" * (lat_c * lat_c),
+        )
     linears = (
         ("attn.to_qkv", 3 * dim, dim),
         ("attn.to_out", dim, dim),
         ("ff.w1", 2 * ffn, dim),
         ("ff.w2", dim, ffn),
     )
-    scale_elem_bytes = 4 if scale_dtype == "F32" else (1 if scale_dtype in ("U8", "F8_E4M3") else 2)
+
+    def _elem_bytes(dt: str) -> int:
+        return 4 if dt in ("F32", "I32") else (1 if dt in ("U8", "I8", "F8_E4M3") else 2)
+
+    scale_elem_bytes = _elem_bytes(scale_dtype)
     qmeta_layers: dict[str, Any] = {}
     for lin_name, out_f, in_f in linears:
-        base = f"decoder.blocks.0.{lin_name}"
+        base = f"{block_prefix}0.{lin_name}"
         cols = (in_f // 2) + (bad_packed_cols if lin_name == "attn.to_qkv" else 0)
         specs[f"{base}{weight_suffix}"] = (weight_dtype, [out_f, cols], b"\x11" * (out_f * cols))
         if not omit_scale:
             specs[f"{base}{scale_suffix}"] = (scale_dtype, [out_f], b"\x01" * (out_f * scale_elem_bytes))
+        if weight_scale_2_dtype is not None:
+            specs[f"{base}.weight_scale_2"] = (
+                weight_scale_2_dtype,
+                [out_f],
+                b"\x01" * (out_f * _elem_bytes(weight_scale_2_dtype)),
+            )
+        if input_scale_dtype is not None:
+            specs[f"{base}.input_scale"] = (
+                input_scale_dtype,
+                [1],
+                b"\x01" * _elem_bytes(input_scale_dtype),
+            )
         if quant_format is not None:
             entry: dict[str, Any] = {"format": quant_format}
             if linear_dtype is not None:
                 entry["linear_dtype"] = linear_dtype
             qmeta_layers[base] = entry
 
-    meta: dict[str, str] | None = None
+    meta: dict[str, str] = {}
     if qmeta_layers:
-        meta = {"_quantization_metadata": json.dumps({"layers": qmeta_layers})}
-    return _write_raw_safetensors_file(path, specs, metadata=meta)
+        meta["_quantization_metadata"] = json.dumps({"layers": qmeta_layers})
+    if extra_metadata:
+        meta.update(extra_metadata)
+    return _write_raw_safetensors_file(path, specs, metadata=meta or None)
 
 
 class _H3EncodeMockVaeLib(MockVaeEngineLib):
@@ -2111,3 +2139,133 @@ def test_h3_4bit_sealed_default_cuda_forward_migration_and_full_redaction(
         lib_op.vae_query_rc = capi.QF_OK
     finally:
         raw_h.destroy()
+
+
+def test_unsealed_4bit_v3_int4_i8_scale2_nvfp4_inference_and_auto_auth(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P0 regression tests: INT4 v3 I8 weight_scale_2, NVFP4 U8/F32 scale inference, shared auth on is_4bit, negative I32 reject, and mutation arm."""
+    # 1. Positive: Released INT4 v3 4-bit VAEs (weight: U8, weight_scale: F32, weight_scale_2: I8, input_scale: F32)
+    for idx, b_prefix in enumerate(("decoder.transformer_blocks.", "decoder.blocks.")):
+        ckpt_i4_v3 = _build_unsealed_4bit_h3_vae_ckpt(
+            tmp_path / f"h3_int4_v3_{idx}.safetensors",
+            weight_suffix=".weight",
+            weight_dtype="U8",
+            scale_suffix=".weight_scale",
+            scale_dtype="F32",
+            weight_scale_2_dtype="I8",
+            input_scale_dtype="F32",
+            block_prefix=b_prefix,
+            extra_metadata={
+                "quantfunc_metadata_kv": "1",
+                "quantfunc_model_id": f"h3_video_vae_int4_v3_{idx}",
+            },
+        )
+        info_i4_v3 = minimax_h3_vae.detect_minimax_h3_vae_checkpoint(ckpt_i4_v3)
+        assert info_i4_v3.is_sealed is False
+        assert info_i4_v3.is_4bit is True
+        assert info_i4_v3.requires_native is True
+        assert info_i4_v3.quant == "int4"
+
+    # 2. Positive: Released NVFP4 4-bit VAEs (weight: U8, weight_scale: U8/F8_E4M3, weight_scale_2: F32, no .qw_fp4_packed / no _quantization_metadata)
+    for ws_dt in ("U8", "F8_E4M3"):
+        ckpt_nvfp4 = _build_unsealed_4bit_h3_vae_ckpt(
+            tmp_path / f"h3_nvfp4_{ws_dt}.safetensors",
+            weight_suffix=".weight",
+            weight_dtype="U8",
+            scale_suffix=".weight_scale",
+            scale_dtype=ws_dt,
+            weight_scale_2_dtype="F32",
+            extra_metadata={
+                "quantfunc_metadata_kv": "1",
+                "quantfunc_model_id": f"h3_video_vae_nvfp4_{ws_dt}",
+            },
+        )
+        info_nv = minimax_h3_vae.detect_minimax_h3_vae_checkpoint(ckpt_nvfp4)
+        assert info_nv.is_sealed is False
+        assert info_nv.is_4bit is True
+        assert info_nv.requires_native is True
+        assert info_nv.quant == "nvfp4"
+
+    # 3. Positive: Shared auth auto-resolution (QUANTFUNC_API_KEY, QF_SERVER_URL, QF_LICENSE_PATH, cache_dir) into create_cfg for unsealed 4-bit VAE
+    ckpt_auth = tmp_path / "h3_int4_v3_0.safetensors"
+    secret_key = "qf_" + ("0123456789abcdef" * 4)
+    lic_path = str(tmp_path / "shared_test.lic")
+    cfg_cache_dir = str(tmp_path / "qf_cache")
+    lib_auth = _H3EncodeMockVaeLib(latent_channels=24)
+    loader._bind(lib_auth)
+    with monkeypatch.context() as mp:
+        mp.delenv("QF_VAE_BACKEND", raising=False)
+        mp.setenv("QUANTFUNC_API_KEY", secret_key)
+        mp.setenv("QF_SERVER_URL", "https://service.quantfunc.com")
+        mp.setenv("QF_LICENSE_PATH", lic_path)
+        mp.setattr(
+            minimax_h3_vae,
+            "resolve_auth",
+            lambda **_kw: SimpleNamespace(
+                api_key=secret_key,
+                server_url="https://service.quantfunc.com",
+                cache_dir=cfg_cache_dir,
+            ),
+        )
+        mp.setattr(minimax_h3_vae, "load_lib", lambda **_kw: lib_auth)
+        v_i4 = QuantFuncMiniMaxH3VideoVAE.from_pretrained(ckpt_auth, device="cuda", dtype="fp16", lazy=False)
+        try:
+            assert len(lib_auth.vae_created) == 1
+            wire_cfg = lib_auth.vae_created[-1]["config"]
+            assert wire_cfg["api_key"] == secret_key
+            assert wire_cfg["server_url"] == "https://service.quantfunc.com"
+            assert wire_cfg["cache_dir"] == cfg_cache_dir
+            assert wire_cfg["license_path"] == lic_path
+            # Non-sealed 4-bit VAE must STILL emit latents_mean/latents_std and redact api_key in memory
+            assert "latents_mean" in wire_cfg and "latents_std" in wire_cfg
+            assert "api_key" not in v_i4._native_handle.create_cfg
+            assert secret_key not in repr(v_i4._native_handle)
+        finally:
+            v_i4.close()
+
+    # 4. Negative: unsupported 4-bit scale dtype (I32) on weight_scale or weight_scale_2 still raises ValueError
+    bad_ws = _build_unsealed_4bit_h3_vae_ckpt(
+        tmp_path / "h3_bad_ws_i32.safetensors",
+        weight_suffix=".weight",
+        weight_dtype="U8",
+        scale_suffix=".weight_scale",
+        scale_dtype="I32",
+    )
+    bad_ws2 = _build_unsealed_4bit_h3_vae_ckpt(
+        tmp_path / "h3_bad_ws2_i32.safetensors",
+        weight_suffix=".weight",
+        weight_dtype="U8",
+        scale_suffix=".weight_scale",
+        scale_dtype="F32",
+        weight_scale_2_dtype="I32",
+    )
+    for bad_p in (bad_ws, bad_ws2):
+        with pytest.raises(ValueError, match="Invalid 4-bit scale dtype 'I32'"):
+            minimax_h3_vae.detect_minimax_h3_vae_checkpoint(bad_p)
+
+    # 5. Mutation arm: reverting needs_auth = bool(info.is_sealed or info.is_4bit) -> bool(info.is_sealed) drops auth on unsealed 4-bit VAE -> RED!
+    try_src = textwrap.dedent(inspect.getsource(minimax_h3_vae._try_load_native_vae_handle))
+    mut_src = try_src.replace(
+        "needs_auth = bool(info.is_sealed or info.is_4bit)",
+        "needs_auth = bool(info.is_sealed)",
+        1,
+    )
+    assert mut_src != try_src
+    ns_mut: dict[str, Any] = {}
+    exec(mut_src, minimax_h3_vae.__dict__, ns_mut)
+    lib_mut = _H3EncodeMockVaeLib(latent_channels=24)
+    loader._bind(lib_mut)
+    with monkeypatch.context() as mp:
+        mp.delenv("QF_VAE_BACKEND", raising=False)
+        mp.setenv("QUANTFUNC_API_KEY", secret_key)
+        mp.setenv("QF_LICENSE_PATH", lic_path)
+        mp.setattr(minimax_h3_vae, "load_lib", lambda **_kw: lib_mut)
+        mp.setattr(minimax_h3_vae, "_try_load_native_vae_handle", ns_mut["_try_load_native_vae_handle"])
+        v_mut = QuantFuncMiniMaxH3VideoVAE.from_pretrained(ckpt_auth, device="cuda", dtype="fp16", lazy=False)
+        try:
+            with pytest.raises(AssertionError):
+                assert lib_mut.vae_created[-1]["config"].get("api_key") == secret_key
+        finally:
+            v_mut.close()

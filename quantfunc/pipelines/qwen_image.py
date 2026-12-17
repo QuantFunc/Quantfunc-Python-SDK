@@ -595,7 +595,6 @@ def load_qwen_image_pipeline(
     condition_select: ConditionSelectConfig | Mapping[str, Any] | None = None,
     condition_keep_plan: ConditionKeepPlan | None = None,
     refine_step_pct: float | None = None,
-    refine_algo: str | None = None,
     refine_step_anchor: str | None = None,
     pipeline_cls: Any | None = None,
     **kwargs: Any,
@@ -612,8 +611,9 @@ def load_qwen_image_pipeline(
     )
     validate_loader_refine_options(
         refine_step_pct=refine_step_pct,
-        refine_algo=refine_algo,
         refine_step_anchor=refine_step_anchor,
+        extra_kwargs=kwargs,
+        loader_name="load_qwen_image_pipeline()",
     )
     if not isinstance(refs_speedup, bool):
         raise ValueError(f"refs_speedup must be bool, got {refs_speedup!r}")
@@ -658,7 +658,6 @@ def load_qwen_image_pipeline(
             refs_speedup=refs_speedup,
             condition_select=condition_select,
             refine_step_pct=refine_step_pct,
-            refine_algo=refine_algo,
             refine_step_anchor=refine_step_anchor,
         )
     else:
@@ -678,7 +677,6 @@ def load_qwen_image_pipeline(
         apply_loader_refine_options(
             transformer,
             refine_step_pct=refine_step_pct,
-            refine_algo=refine_algo,
             refine_step_anchor=refine_step_anchor,
         )
     if condition_keep_plan is not None and callable(getattr(transformer, "set_condition_keep_plan", None)):

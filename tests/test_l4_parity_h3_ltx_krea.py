@@ -364,12 +364,18 @@ def test_h3_upscaler_resolve_path_hf_local_and_offline(
     monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hf)
     monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
 
+    # Default H3 latent upscaler points to 3D conv v1 bf16 weight (preserving 2D+3D auto-detect)
+    assert DEFAULT_H3_UPSCALER_SUBFOLDER == "minimax_h3_latent_upscaler_3d_conv_v1"
+    assert DEFAULT_H3_UPSCALER_FILENAME == "minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors"
+    assert DEFAULT_H3_UPSCALER_SUBFOLDER == h3_up_mod.DEFAULT_H3_3D_UPSCALER_SUBFOLDER
+    assert DEFAULT_H3_UPSCALER_FILENAME == h3_up_mod.DEFAULT_H3_3D_UPSCALER_FILENAME
+
     resolved = resolve_h3_upscaler_path(None)
     assert resolved == cached_hf_file
     assert hf_calls[-1] == {
         "repo_id": DEFAULT_H3_UPSCALER_REPO,
-        "subfolder": DEFAULT_H3_UPSCALER_SUBFOLDER,
-        "filename": DEFAULT_H3_UPSCALER_FILENAME,
+        "subfolder": "minimax_h3_latent_upscaler_3d_conv_v1",
+        "filename": "minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors",
         "cache_dir": str(Path(default_cache_dir()) / "upscalers"),
         "local_files_only": False,
     }
@@ -1439,4 +1445,7 @@ def test_h3_upscaler_v028_3d_native_handle_routing(tmp_path: Path, monkeypatch: 
     out_b = up_auto(LatentBundle(video_or_image=torch.randn(1, 24, 1, 4, 4)), target_height=128, target_width=128)
     assert tuple(out_b.video_or_image.shape) == (1, 24, 1, 8, 8)
     assert h3_up_mod.DEFAULT_H3_3D_UPSCALER_SUBFOLDER == "minimax_h3_latent_upscaler_3d_conv_v1"
+    assert h3_up_mod.DEFAULT_H3_3D_UPSCALER_FILENAME == "minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors"
+    assert h3_up_mod.DEFAULT_H3_UPSCALER_SUBFOLDER == h3_up_mod.DEFAULT_H3_3D_UPSCALER_SUBFOLDER
+    assert h3_up_mod.DEFAULT_H3_UPSCALER_FILENAME == h3_up_mod.DEFAULT_H3_3D_UPSCALER_FILENAME
 

@@ -23,11 +23,11 @@
 
 <p align="center">
   <a href="#核心亮点">核心亮点</a> &nbsp;·&nbsp;
-  <a href="#支持的模型与核心能力">支持模型 (13 + 5 超分)</a> &nbsp;·&nbsp;
+  <a href="#安装与更新">安装与更新</a> &nbsp;·&nbsp;
+  <a href="#支持的模型与核心能力">支持模型 (18 系列 / 40 款)</a> &nbsp;·&nbsp;
   <a href="#性能基准对比-diffusers--comfyui">性能基准</a> &nbsp;·&nbsp;
   <a href="#画质与音视频实测">画质实测</a> &nbsp;·&nbsp;
   <a href="#快速上手">快速上手</a> &nbsp;·&nbsp;
-  <a href="#安装指南">安装指南</a> &nbsp;·&nbsp;
   <a href="#进阶用法与线上服务">进阶用法</a> &nbsp;·&nbsp;
   <a href="#网络离线策略与用户条款">离线与条款</a> &nbsp;·&nbsp;
   <a href="CHANGELOG.md">更新日志</a>
@@ -53,6 +53,47 @@
 
 - **新一代算法与 4-SM 融合原生内核：** 覆盖 SM75 / SM86 / SM89 / SM120 的跨架构统一 4-bit 权重，消除旧版辅助分支开销 —— 实测 **`1.41×–2.12×`** DiT 分块提速（对比 `INT8 ConvRot`）、**`1,007.5 TFLOPS`** GEMM（`17/17`）与 **`1,065 TFLOPS`** 注意力（`48/48`，较 SDPA `5.33×`）。
 - **旧版 `QuantFunc INT4 v2` 淘汰说明：** 早期第一代 **`QuantFunc INT4 v2`** 系列权重已进入淘汰阶段，**后续版本将不再提供支持** —— 所有新发布及后续 4-bit 权重均统一采用 **`QuantFunc INT4 v3`**。
+
+---
+
+<a id="安装指南"></a>
+
+## 安装与更新
+
+> **零后台自动拉取：** `import quantfunc`、`load_lib()` 与 `from_pretrained()` 默认 100% 离线、绝不静默下载或启动后台线程（`auto_install=False`）。Engine `0.0.28` 仅在你显式运行更新命令时从 **Cloudflare R2（`https://releases.quantfunc.com/engine`）** 拉取并验签。
+
+### 首次安装
+
+```bash
+pip install "quantfunc[all] @ git+https://github.com/QuantFunc/Quantfunc-Python-SDK.git"
+# 按需安装可选分组：[diffusers]、[transformers]、[hf]、[modelscope]、[video]、[serve]、[vae-fast]
+
+# 显式安装经签名与 SHA-256 校验的 Engine 0.0.28（国内可加 --mirror cn）
+quantfunc update
+
+# 检查环境、引擎状态与匿名 Device ID（与 https://www.quantfunc.com/account 逐字符对应）
+quantfunc doctor
+```
+
+### 一键更新与版本回退
+
+```bash
+# 同时升级 SDK 包与原生引擎
+quantfunc update --upgrade-pkg
+
+# 仅更新原生引擎 / 只读检查 / 预演 / 国内镜像 / 签名版本回退
+quantfunc update --engine-only
+quantfunc update --check
+quantfunc update --dry-run
+quantfunc update --engine-only --mirror cn
+quantfunc update --engine-only --version 0.0.28
+```
+
+**R2 签名清单、缓存路径与离线部署：** **现已上线（`v0.0.28`）：** 自包含签名清单离线公钥验签 + 双下限防降级 + HTTP 字节区间断点续传（支持强 `ETag` 与 `206 Partial Content`）+ 全文件 SHA-256 校验，仅写入用户可写缓存目录（绝不写入 `site-packages`）。**即将上线（下个版本）：** 由 **Google Cloud 与 SSL.com** 硬件托管联合认证的 Windows Authenticode 代码签名（`MYNDEER LLC` + RFC 3161 时间戳），待签名清单开启后通过原生 Win32 `WinVerifyTrust`（零外部 Shell 子进程）自动强制校验，无需更新客户端：
+- **Linux：** `~/.cache/quantfunc/engine/`（或 `$XDG_CACHE_HOME/quantfunc/engine/`）· **Windows：** `%LOCALAPPDATA%\quantfunc\engine\`
+- **镜像源、回退与离线隔离：** 支持 `--source auto|r2|cn`（旧 `github`/`modelscope` 引擎源已退役并显式报错；可选 `[modelscope]` 分组仍保留用于按需下载模型权重）、`--version X.Y.Z`（R2 签名回退）、`--base-url <https://...>`（企业内网 HTTPS 镜像加 `--allow-private-mirror` / `QF_ALLOW_PRIVATE_MIRROR=1`）、`QF_ENGINE_OFFLINE_MANIFEST=1`（严格零外网离线模式）、`QF_ENGINE_DIR` 或 `QF_NATIVE_SO_PATH`。（`QF_AUTO_UPDATE=0` 保留为已废弃的兼容 no-op。）
+- **完整安装 / 运行依赖 / 更新指南与 AI Agent Skills：** 人工手册 [`docs/RUNTIME_DEPS_INSTALL.md`](docs/RUNTIME_DEPS_INSTALL.md) · 安装 Skill [`skills/quantfunc_install/SKILL.md`](skills/quantfunc_install/SKILL.md) · 更新 Skill [`skills/quantfunc_update/SKILL.md`](skills/quantfunc_update/SKILL.md)
+- **环境要求：** CUDA 12/13、`torch>=2.4`、**6 GB 以上显存** NVIDIA SM75 / SM86 / SM89 / SM120（Linux 或 Windows）。
 
 ---
 
@@ -94,13 +135,13 @@
 
 | 视频超分 / 4K 放大模型 | 变体与模式 | SDK 管线与模型类 |
 |---|---|---|
-| **NVIDIA `Open-H3-Regenerate`** | **`2K`** / **`2K-IC`** / **原生 `4K`** + 4-SM **`LatentResizer3D`**（`Ref2VA 2.0×`；Python SDK 默认值；ComfyUI 已保存示例工作流为保持向后兼容仍保留 `1.5×`） | `QuantFuncOpenH3RegeneratePipeline` · `MiniMaxH3NeuralLatentUpscaler` |
+| **NVIDIA `Open-H3-Regenerate`** | **`2K`** / **`2K-IC`** / **原生 `4K`** + 4-SM **`LatentResizer3D`**（`minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors`，Python SDK 与 ComfyUI 统一默认 `2.0×`） | `QuantFuncOpenH3RegeneratePipeline` · `MiniMaxH3NeuralLatentUpscaler` |
 | **`PS-SR`** | **`fast`**（1 步极速）/ **`quality`**（4 步 Base+Draft 精修） | `QuantFuncPSSRPipeline` · `QuantFuncPSSRTransformer3DModel` |
 | **`SeedVR2`** | **`3B`** / **`7B`** / **`7B-sharp`** | `QuantFuncSeedVR2Pipeline` · `QuantFuncSeedVR2Transformer` |
 | **`RelayVSR`** | **`x2`** / **`x4`** 稀疏关键帧高清超分 | `QuantFuncRelayVSRPipeline` · `QuantFuncRelayVSRTransformer` |
 | **`FlashVSR` / `FlashVSR+`** | **`tiny_long`** / **`full`** + 原生 **`TCDecoder`** | `QuantFuncFlashVSRPipeline` · `QuantFuncFlashVSRTransformer` |
 
-> **通用核心加速模块（`Engine 0.0.28` / `SDK 0.1.9`）：** **`FastClipEncoder`**（`7` 套原生文本编码器架构，全 4 代卡 `1.87×–29.41×`；`Qwen3.5-9B` 暂未纳入 Phase 1）、**13/13 `QuantFuncFastVAE`**（含 LTX-2.5 3-VAE）、**Face Refine v2**（`FaceRefineConfig`）、**`ParallelConfig`** 多卡并行、4-SM **`LatentResizer3D`**（`Ref2VA 2.0×` SDK 默认；ComfyUI 旧工作流保留 `1.5×`）与全部 10 款参考模型一键 **`refs_speedup`**。
+> **通用核心加速模块（`Engine 0.0.28` / `SDK 0.1.9`）：** **`FastClipEncoder`**（`7` 套原生文本编码器架构，全 4 代卡 `1.87×–29.41×`；`Qwen3.5-9B` 暂未纳入 Phase 1）、**13/13 `QuantFuncFastVAE`**（含 LTX-2.5 3-VAE）、**Face Refine v2**（`FaceRefineConfig`）、**`ParallelConfig`** 多卡并行、4-SM **`LatentResizer3D`**（`minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors`，Python SDK 与 ComfyUI 统一默认 `2.0×`）与全部 10 款参考模型一键 **`refs_speedup`**。
 
 ---
 
@@ -500,7 +541,7 @@ Engine `0.0.28` + `QuantFuncFastVAE` 对比 Stock ComfyUI 稳态端到端总耗�
 | **`RelayVSR x4`** *（21f × 2048²）* | **`1.57×`** 稳态 / **`2.67×`** 冷启（`0.58` vs `0.91 s`） | **`1.36×`** 稳态 / **`8.12×`** 冷启（`0.90` vs `1.22 s`） | **`1.32×`** 稳态 / **`2.33×`** 冷启（`2.74` vs `3.61 s`） | **`1.57×`** 稳态 / **`1.75×`** 冷启（`7.68` vs `12.04 s`） | `5.35–5.55 GiB` 通过 4/4 SM · **`45.18–47.03 dB`**（`0.9911–0.9928` SSIM） |
 | **`SeedVR2 3B`** *（17f × 1088²）* | **`2.63×`**（`4.58` vs `12.06 s`，`32.13 dB`） | **`2.72×`**（`7.09` vs `19.29 s`，`32.07 dB`） | **`1.09×`** 稳态 / **`1.38×`** 冷启（`29.93` vs `32.71 s`） | **`96.74 s` `0-OOM`** *（原生 OOM）* | **`4.83–5.55 GiB`** 通过 4/4 SM（`T4 4.83` / `A10G 4.92` / `L40S 5.33` / `SM120 5.55`） |
 | **`FlashVSR`** *（21f × 2048²）* | **`7.98×`**（`10.03` vs `80.06 s`） | **`4.66×`**（`13.73` vs `63.96 s`） | **`31.60 s` `0-OOM`** *（原生 OOM）* | **`55.17 s` `0-OOM`** *（原生 OOM）* | `4.47–5.08 GiB` 通过（SM86 / SM89 / SM120） |
-| **`Open-H3-Regenerate 4K`** *（56f × 1440×2560）* | **`1.74×`**（`36.81` vs `63.99 s`，`27.97 dB` / `0.9402`，6 GB `5.43 GiB`） | **`1.57×`** 稳态 / **`1.44×`** 冷启（`73.93` vs `115.97 s`，`25.78 dB` / `0.8962` / `LPIPS 0.054` 2-tile） | **`226.39 s` `0-OOM`** *（6 GB `5.32 GiB`，原生 OOM）* | `UNVERIFIED:` *（原生 OOM；超过 40 分钟测试上限）* | SM89 6 GB `4.78 GiB` 增量 / `5.75 GiB` 总峰值 `0-OOM` |
+| **`Open-H3-Regenerate 4K`** *（56f × 1440×2560）* | **`1.74×`**（`36.81` vs `63.99 s`，`27.97 dB` / `0.9402`，6 GB `5.43 GiB`） | **`1.57×`** 稳态 / **`1.44×`** 冷启（`73.93` vs `115.97 s`，`25.78 dB` / `0.8962` / `LPIPS 0.054` 2-tile） | **`226.39 s` `0-OOM`** *（6 GB `5.32 GiB`，原生 OOM）* | `待实测` *（原生 OOM；超过 40 分钟评测上限）* | SM89 6 GB `4.78 GiB` 增量 / `5.75 GiB` 总峰值 `0-OOM` |
 
 - **`QuantFunc INT4 v3` DiT 分块实测提速（对比 `INT8 ConvRot`，全 4 代卡实测）：** SM75 **`1.53×–2.12×`**、SM86 **`1.41×–1.93×`**、SM89 **`1.47×–1.80×`**、SM120 `NVFP4` **`1.49×–1.84×`** *（`MOSS-Image` 与 `MiniMax-H3` 新版 4-bit 全流程端到端实测待最终补齐）*。
 - **LTX-2.5 全 3-VAE FastVAE：** **SM86 (A10 24 GB)** 实测 **`1.26×–1.43×`** 提速且峰值显存 **`<= 5,632 MiB`** *（SM75 / SM89 / SM120 合并实测待最终补齐）*。
@@ -570,25 +611,6 @@ out = server.generate("ocean waves at sunset", overrides={"loras": [{"name": "st
 
 ---
 
-## 安装指南
-
-```bash
-pip install "quantfunc[all] @ git+https://github.com/QuantFunc/Quantfunc-Python-SDK.git"
-# 按需安装可选分组：[diffusers]、[transformers]、[hf]、[modelscope]、[video]、[serve]、[vae-fast]
-quantfunc update [--mirror auto|global|cn]  # 从 https://releases.quantfunc.com/engine 显式拉取并验签 Engine 0.0.28
-quantfunc doctor --print-gpu-id           # 检查环境并输出设备硬件标识
-```
-
-**手动引擎更新、R2 签名清单与缓存路径（零后台自动拉取）：** `import quantfunc`、`load_lib()` 与 `from_pretrained()` 默认 100% 离线、绝不静默下载或启动后台线程（`auto_install=False`）。按需执行 `quantfunc update`（或 `quantfunc install-engine` / `quantfunc update-engine`；支持 `--upgrade-pkg` 先升级 SDK、`--check`、`--dry-run`），从 Cloudflare R2 专属域名（`https://releases.quantfunc.com/engine`，零 GitHub REST API 调用，支持 `--mirror auto|global|cn` / `QF_ENGINE_MIRROR`）拉取自动匹配 CUDA 12/13 的 Engine `0.0.28`。**现已上线（`v0.0.28`）：** 自包含签名清单离线公钥验签 + 双下限防降级 + HTTP 字节区间断点续传（支持强 `ETag` 与 `206 Partial Content`）+ 全文件 SHA-256 校验，仅写入用户可写缓存目录（绝不写入 `site-packages`）。**即将上线（下个版本）：** 由 **Google Cloud 与 SSL.com** 硬件托管联合认证的 Windows Authenticode 代码签名（`MYNDEER LLC` + RFC 3161 时间戳），待签名清单开启后通过原生 Win32 `WinVerifyTrust`（零外部 Shell 子进程）自动强制校验，无需更新客户端：
-- **Linux：** `~/.cache/quantfunc/engine/`（若设置 `XDG_CACHE_HOME` 则为 `$XDG_CACHE_HOME/quantfunc/engine/`）
-- **Windows：** `%LOCALAPPDATA%\quantfunc\engine\`
-- **镜像源、回退与离线隔离：** 支持 `--source auto|r2|cn`（旧 `github`/`modelscope` 引擎源已退役并显式报错；可选 `[modelscope]` 分组仍保留用于按需下载模型权重）、`--version X.Y.Z`（R2 签名回退）、`--base-url <https://...>`（企业内网 HTTPS 镜像加 `--allow-private-mirror` / `QF_ALLOW_PRIVATE_MIRROR=1`）、`QF_ENGINE_OFFLINE_MANIFEST=1`（严格零外网离线模式）、`QF_ENGINE_DIR` 或 `QF_NATIVE_SO_PATH`。（`QF_AUTO_UPDATE=0` 保留为已废弃的兼容 no-op。）
-- **完整安装 / 运行依赖 / 更新指南与 AI Agent Skills：** 人工手册 [`docs/RUNTIME_DEPS_INSTALL.md`](docs/RUNTIME_DEPS_INSTALL.md) · 安装 Skill [`skills/quantfunc_install/SKILL.md`](skills/quantfunc_install/SKILL.md) · 更新 Skill [`skills/quantfunc_update/SKILL.md`](skills/quantfunc_update/SKILL.md)
-
-**环境要求：** CUDA 12/13、`torch>=2.4`、**6 GB 以上显存** NVIDIA SM75 / SM86 / SM89 / SM120（Linux 或 Windows）。
-
----
-
 ## 进阶用法与线上服务
 
 - **一键参考图加速（`refs_speedup`，要求 `Engine >= 0.0.26` / `0.0.27`）：** 覆盖全部 **10 款**参考条件模型（**MiniMax-H3** 自动适配单阶段与两阶段 `--split-step` 密集尾部调度、**MiniMax-H3-Image**、**Qwen-Image-2.1**、**MOSS-Image**、**Qwen-Image 60L**、**FLUX.2**、**FLUX.3**、**Ideogram 4.6 dev**、**Z-Image Omni** 与 **FIBO 2.0**），传入 `refs_speedup=True`（或 CLI `--refs-speedup` / 高级 `ConditionSelectConfig`），并支持 `ServingPipeline` / `POST /v1/generate` 单请求动态切换。
@@ -633,7 +655,7 @@ quantfunc doctor --print-gpu-id           # 检查环境并输出设备硬件标
       <tr>
         <td align="left"><b>L4</b></td>
         <td align="left"><code>quantfunc.pipelines</code>, <code>quantfunc.cli</code></td>
-        <td align="left">全部生成管线 + <code>QuantFuncPSSRPipeline</code> / <code>QuantFuncOpenH3RegeneratePipeline</code> / <code>QuantFuncSeedVR2Pipeline</code> / <code>QuantFuncRelayVSRPipeline</code> / <code>QuantFuncFlashVSRPipeline</code>、统一 3D <code>MiniMaxH3NeuralLatentUpscaler</code>（<code>Ref2VA 2.0×</code>；Python SDK 默认值；ComfyUI 已保存示例工作流为保持向后兼容仍保留 <code>1.5×</code>）、多卡透传、<code>export_av_mp4</code>、<code>ServingPipeline</code>、<code>quantfunc</code> 命令行</td>
+        <td align="left">全部生成管线 + <code>QuantFuncPSSRPipeline</code> / <code>QuantFuncOpenH3RegeneratePipeline</code> / <code>QuantFuncSeedVR2Pipeline</code> / <code>QuantFuncRelayVSRPipeline</code> / <code>QuantFuncFlashVSRPipeline</code>、统一 3D <code>MiniMaxH3NeuralLatentUpscaler</code>（<code>minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors</code>，Python SDK 与 ComfyUI 统一默认 <code>2.0×</code>）、多卡透传、<code>export_av_mp4</code>、<code>ServingPipeline</code>、<code>quantfunc</code> 命令行</td>
       </tr>
     </tbody>
   </table>
@@ -668,7 +690,7 @@ quantfunc doctor --print-gpu-id           # 检查环境并输出设备硬件标
     <tr>
       <td align="left"><b>可选联网鉴权路径与隐私说明</b></td>
       <td align="left"><b>仅限显式联网鉴权路径</b></td>
-      <td align="left"><b>无状态容器模式（<code>QF_LICENSE_MODE=cloud_lease</code>）：</b>支持在 AutoDL / RunPod / Modal 等无状态容器配合 <code>QUANTFUNC_API_KEY</code> 使用。<br><b>主机名隐私（<code>machine_name</code>）：</b>仅在显式联网鉴权/刷新请求中，随请求可选上报经清洗并截断至 <code>&lt;= 128</code> 字节的本机 OS 主机名，<b>仅用于在 <a href="https://www.quantfunc.com/account">官网账户门户</a> 中识别设备</b>（离线推理绝不联网亦绝不采集）；推理期零遥测、零后台心跳。</td>
+      <td align="left"><b>无状态容器模式（<code>QF_LICENSE_MODE=cloud_lease</code>）：</b>支持在 AutoDL / RunPod / Modal 等无状态容器配合 <code>QUANTFUNC_API_KEY</code> 使用。<br><b>零 OS 主机名采集：</b>无论离线还是联网鉴权路径，均<b>绝不</b>采集或上报任何 OS 主机名；仅使用匿名 GPU 硬件派生 Device ID（可通过 <code>quantfunc doctor --print-gpu-id</code> / <code>[QuantFunc] Device ID</code> 查看）在 <a href="https://www.quantfunc.com/account">官网账户门户</a> 绑定与自助解绑设备；推理期零遥测、零后台心跳。</td>
     </tr>
     <tr>
       <td align="left"><b>引擎手动安装 / 更新</b></td>
@@ -698,7 +720,7 @@ quantfunc doctor --print-gpu-id           # 检查环境并输出设备硬件标
 
 ### SDK 0.1.9 · Engine 0.0.28
 
-- **Fast CLIP（全 4 代卡实测 `1.87×–29.41×`）、多卡并行（`2× L40S` `1.85×`）、LTX-2.5 三路高速 VAE（SM86 `1.26×–1.43×`）、全 5 大超分/4K 放大、`LatentResizer3D`、Face Refine v2、步级精修参数化、Sealed/4-bit H3 Video VAE 与 R2 签名更新（`0.1.9`）：** 升级至 **94 符号 C-API（ABI `17`）**（`#1..#94`，缺失 `#86..#94` 的旧版 `< 0.0.28` 引擎安全抛 `UnsupportedError`）；新增 **`FastClipEncoder` / `load_fast_clip`**（7 套原生文本编码器架构覆盖 `Qwen3-4B/8B`、`Qwen3-VL-4B/8B/32B`、`Qwen2.5-VL-7B`、`Mistral-Small-3.1-24B`、`Llama-3-8B`、`Gemma-3-12B`、`Gemma-4-12B/31B`、`UMT5-XXL`，`Qwen3.5-9B` 暂未纳入 Phase 1；全四代卡实测 **`1.87×–29.41×`**，T4 上 `Gemma3-12B` `881.2 ms` [`0-OOM`] 跑通而原生 OOM + `quantfunc clip-convert`）、`ParallelConfig` 多卡并行（消费卡无 NVLink 最高提速 **`1.6–1.8×`**；`2× L40S` 实测 MiniMax-H3 FL2VA **`1.85×`**、PS-SR **`1.27×`** `47.00 dB`、Face Refine v2 **`1.15×`** `99.0 dB`）、**LTX-2.5 完整 3-VAE 原生高速 VAE**（SM86 A10 实测 **`1.26×–1.43×`** 且 `<= 5,632 MiB`，SM75/SM89/SM120 合并待测）、4-SM 原生 **`LatentResizer3D`**（`Ref2VA 2.0×`；Python SDK 默认值；ComfyUI 已保存示例工作流为保持向后兼容仍保留 `1.5×`）、**NVIDIA `QuantFuncOpenH3RegeneratePipeline`**（已通过 SM120/SM89/SM86 实测：SM120 原生 4K **`1.74×`**、SM89 **`1.57×` 稳态〔`1.44×` 冷启〕**〔`115.97 s → 73.93 s`，`PSNR 25.78 dB`、`SSIM 0.8962`、`LPIPS 0.054`（48 GB 2-tile VAE 解码），6 GB 压测 `4.78 GiB` 增量 / `5.75 GiB` 总峰值 `0-OOM`〕、SM86 `226.39 s` `0-OOM`；SM75 `UNVERIFIED:`〔原生 OOM；超过 40 分钟测试上限〕）、**`QuantFuncPSSRPipeline`**（SM120 **`1.90×`** `40.70 dB` / SM89 **`2.02×`** / SM86 & SM75 `0-OOM`；`2× L40S` **`1.27×`** `47.00 dB`）、**`QuantFuncSeedVR2Pipeline`**（SM120 **`2.63×`** / SM89 **`2.72×`** / SM86 **`1.09×`** 稳态 / SM75 `96.74 s` `0-OOM`，6 GB 压测 **`4.83–5.55 GiB` PASS 4/4 SM**〔`T4 4.83` / `A10G 4.92` / `L40S 5.33` / `RTX PRO 6000 5.55`〕） / **`QuantFuncRelayVSRPipeline`**（`x4` 全 4 代卡实测稳态 **`1.32×–1.57×`** / 冷启 **`1.75×–8.12×`**，`45.18–47.03 dB`） / **`QuantFuncFlashVSRPipeline`**（SM120 **`7.98×`** / SM89 **`4.66×`** / SM86 & SM75 `0-OOM`）、**`FLUX.2 Klein 9B`**（全 4 代卡实测 **`2.04×`** T4 / **`1.99×`** A10G / **`3.32×`** L40S / **`23.46×`** SM120）与 4-bit DiT 分块实测提速（**`1.41×–2.12×`** 对比 `INT8 ConvRot`）、**Face Refine v2** + 全 13 个 DiT Loader 显式 `refine_step_pct` / `refine_algo` / `refine_step_anchor`（MOSS-Image 默认步 0 精修）、**Sealed 与 4-bit MiniMax-H3 Video VAE** 原生编解码支持（`load_vae()` 与 `QuantFuncMiniMaxH3VideoVAE`）、静态 `engine_manifest.json`（`--mirror auto|global|cn`，现已上线固定公钥签名 R2 清单 + 双下限防降级 + 全文件 SHA-256；下个版本即将上线 Google Cloud 与 SSL.com 硬件托管联合认证的 Windows `MYNDEER LLC` Authenticode + RFC 3161 时间戳，待清单开启后经原生 Win32 `WinVerifyTrust` 自动强制校验）、`--print-gpu-id` 与 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
+- **Fast CLIP（全 4 代卡实测 `1.87×–29.41×`）、多卡并行（`2× L40S` `1.85×`）、LTX-2.5 三路高速 VAE（SM86 `1.26×–1.43×`）、全 5 大超分/4K 放大、`LatentResizer3D`、Face Refine v2、步级精修参数化、Sealed/4-bit H3 Video VAE 与 R2 签名更新（`0.1.9`）：** 升级至 **94 符号 C-API（ABI `17`）**（`#1..#94`，缺失 `#86..#94` 的旧版 `< 0.0.28` 引擎安全抛 `UnsupportedError`）；新增 **`FastClipEncoder` / `load_fast_clip`**（7 套原生文本编码器架构覆盖 `Qwen3-4B/8B`、`Qwen3-VL-4B/8B/32B`、`Qwen2.5-VL-7B`、`Mistral-Small-3.1-24B`、`Llama-3-8B`、`Gemma-3-12B`、`Gemma-4-12B/31B`、`UMT5-XXL`，`Qwen3.5-9B` 暂未纳入 Phase 1；全四代卡实测 **`1.87×–29.41×`**，T4 上 `Gemma3-12B` `881.2 ms` [`0-OOM`] 跑通而原生 OOM + `quantfunc clip-convert`）、`ParallelConfig` 多卡并行（消费卡无 NVLink 最高提速 **`1.6–1.8×`**；`2× L40S` 实测 MiniMax-H3 FL2VA **`1.85×`**、PS-SR **`1.27×`** `47.00 dB`、Face Refine v2 **`1.15×`** `99.0 dB`）、**LTX-2.5 完整 3-VAE 原生高速 VAE**（SM86 A10 实测 **`1.26×–1.43×`** 且 `<= 5,632 MiB`，SM75/SM89/SM120 合并待测）、4-SM 原生 **`LatentResizer3D`**（`minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors`，Python SDK 与 ComfyUI 统一默认 `2.0×`）、**NVIDIA `QuantFuncOpenH3RegeneratePipeline`**（已通过 SM120/SM89/SM86 实测：SM120 原生 4K **`1.74×`**、SM89 **`1.57×` 稳态〔`1.44×` 冷启〕**〔`115.97 s → 73.93 s`，`PSNR 25.78 dB`、`SSIM 0.8962`、`LPIPS 0.054`（48 GB 2-tile VAE 解码），6 GB 压测 `4.78 GiB` 增量 / `5.75 GiB` 总峰值 `0-OOM`〕、SM86 `226.39 s` `0-OOM`；SM75 待实测〔原生 OOM；超过 40 分钟评测上限〕）、**`QuantFuncPSSRPipeline`**（SM120 **`1.90×`** `40.70 dB` / SM89 **`2.02×`** / SM86 & SM75 `0-OOM`；`2× L40S` **`1.27×`** `47.00 dB`）、**`QuantFuncSeedVR2Pipeline`**（SM120 **`2.63×`** / SM89 **`2.72×`** / SM86 **`1.09×`** 稳态 / SM75 `96.74 s` `0-OOM`，6 GB 压测 **`4.83–5.55 GiB` PASS 4/4 SM**〔`T4 4.83` / `A10G 4.92` / `L40S 5.33` / `RTX PRO 6000 5.55`〕） / **`QuantFuncRelayVSRPipeline`**（`x4` 全 4 代卡实测稳态 **`1.32×–1.57×`** / 冷启 **`1.75×–8.12×`**，`45.18–47.03 dB`） / **`QuantFuncFlashVSRPipeline`**（SM120 **`7.98×`** / SM89 **`4.66×`** / SM86 & SM75 `0-OOM`）、**`FLUX.2 Klein 9B`**（全 4 代卡实测 **`2.04×`** T4 / **`1.99×`** A10G / **`3.32×`** L40S / **`23.46×`** SM120）与 4-bit DiT 分块实测提速（**`1.41×–2.12×`** 对比 `INT8 ConvRot`）、**Face Refine v2** + 全 13 个 DiT Loader 显式 `refine_step_pct` / `refine_step_anchor`（MOSS-Image 默认步 0 精修）、**Sealed 与 4-bit MiniMax-H3 Video VAE** 原生编解码支持（`load_vae()` 与 `QuantFuncMiniMaxH3VideoVAE`）、静态 `engine_manifest.json`（`--mirror auto|global|cn`，现已上线固定公钥签名 R2 清单 + 双下限防降级 + 全文件 SHA-256；下个版本即将上线 Google Cloud 与 SSL.com 硬件托管联合认证的 Windows `MYNDEER LLC` Authenticode + RFC 3161 时间戳，待清单开启后经原生 Win32 `WinVerifyTrust` 自动强制校验）、`--print-gpu-id` 与 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
 
 ### SDK 0.1.8 · Engine 0.0.27
 

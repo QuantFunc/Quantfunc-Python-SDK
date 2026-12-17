@@ -14,6 +14,7 @@ from typing import Any
 
 from quantfunc.native.handle import (
     CREATE_CONFIG_ALLOWLIST,
+    DEFAULT_REFINE_ALGO,
     VALID_KEEP_HOST_BACKUP_POLICIES,
     VALID_REFINE_ALGOS,
     VALID_REFINE_STEP_ANCHORS,
@@ -43,7 +44,6 @@ OFFLOAD_MODES: tuple[str, ...] = ("auto", "resident", "block_offload")
 PRODUCER_STREAM_MODES: tuple[str, ...] = ("sync", "torch_current")
 MAX_VRAM_BUDGET_MB: int = (1 << 44) - 1  # floor(UINT64_MAX / 1 MiB)
 MAX_CACHE_THRESH: float = 100.0
-REFINE_ALGOS: tuple[str, ...] = tuple(sorted(VALID_REFINE_ALGOS))
 REFINE_STEP_ANCHORS: tuple[str, ...] = ("auto", "first", "last")
 
 PARALLEL_MAX_WORLD: int = 8
@@ -77,10 +77,15 @@ def default_config_path() -> str:
 
 
 def default_cache_dir() -> str:
-    """Return user cache root directory (``QF_CACHE_DIR`` > ``~/.cache/quantfunc``)."""
+    """Return user cache root directory (``QF_CACHE_DIR`` > Windows ``%LOCALAPPDATA%\\quantfunc`` / POSIX ``XDG_CACHE_HOME`` > ``~/.cache/quantfunc``)."""
     env_val = os.environ.get(_ENV_CACHE_DIR, "").strip()
     if env_val:
         return os.path.abspath(os.path.expanduser(env_val))
+    if os.name == "nt":
+        local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app_data:
+            return os.path.abspath(os.path.join(local_app_data, "quantfunc"))
+        return os.path.abspath(os.path.join(os.path.expanduser("~"), ".cache", "quantfunc"))
     xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
     base = xdg if xdg else os.path.join(os.path.expanduser("~"), ".cache")
     return os.path.abspath(os.path.join(base, "quantfunc"))
@@ -178,19 +183,12 @@ class QualityConfig:
 def validate_refine_options(
     *,
     refine_step_pct: Any = None,
-    refine_algo: Any = None,
     refine_step_anchor: Any = None,
 ) -> dict[str, Any]:
     """Fail-closed validation for step-level activation refinement session parameters."""
     opts: dict[str, Any] = {}
     if refine_step_pct is not None:
         opts["refine_step_pct"] = _validate_finite_range(refine_step_pct, "refine_step_pct", 0.0, 100.0)
-    if refine_algo is not None:
-        if not isinstance(refine_algo, str) or refine_algo not in VALID_REFINE_ALGOS:
-            raise ValueError(
-                f"refine_algo must be one of {tuple(sorted(VALID_REFINE_ALGOS))}, got {refine_algo!r}"
-            )
-        opts["refine_algo"] = refine_algo
     if refine_step_anchor is not None:
         if not isinstance(refine_step_anchor, str) or refine_step_anchor not in VALID_REFINE_STEP_ANCHORS:
             raise ValueError(
@@ -770,7 +768,8 @@ __all__ = [
     "OFFLOAD_MODES",
     "PRODUCER_STREAM_MODES",
     "MAX_VRAM_BUDGET_MB",
-    "REFINE_ALGOS",
+    "DEFAULT_REFINE_ALGO",
+    "VALID_REFINE_ALGOS",
     "REFINE_STEP_ANCHORS",
     "PARALLEL_MAX_WORLD",
     "PARALLEL_MIN_TIMEOUT_MS",

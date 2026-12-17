@@ -594,13 +594,11 @@ class QuantFuncMOSSImagePipeline:
         region_track: RegionTrackBundle | Mapping[str, Any] | None = None,
         ref_images: Any = None,
         refine_step_pct: float | None = None,
-        refine_algo: str | None = None,
         refine_step_anchor: str | None = None,
     ) -> Any:
         # Eager validation before allocating or running native sessions.
         validated_call_refine = validate_loader_refine_options(
             refine_step_pct=refine_step_pct,
-            refine_algo=refine_algo,
             refine_step_anchor=refine_step_anchor,
         )
         if not isinstance(output_type, str) or output_type not in _VALID_OUTPUT_TYPES:
@@ -666,7 +664,7 @@ class QuantFuncMOSSImagePipeline:
         if prompt is None and prompt_embeds is None:
             raise ValueError("MOSS-Image pipeline requires `prompt` or `prompt_embeds`")
 
-        prev_refine: tuple[float | None, str | None, str | None] | None = None
+        prev_refine: tuple[float | None, str | None] | None = None
         if validated_call_refine:
             snap_fn = getattr(self.transformer, "_snapshot_refine_options", None)
             if callable(snap_fn):
@@ -674,7 +672,6 @@ class QuantFuncMOSSImagePipeline:
             else:
                 prev_refine = (
                     getattr(self.transformer, "refine_step_pct", getattr(self.transformer, "_refine_step_pct", None)),
-                    getattr(self.transformer, "refine_algo", getattr(self.transformer, "_refine_algo", None)),
                     getattr(
                         self.transformer,
                         "refine_step_anchor",
@@ -684,7 +681,6 @@ class QuantFuncMOSSImagePipeline:
             apply_loader_refine_options(
                 self.transformer,
                 refine_step_pct=refine_step_pct,
-                refine_algo=refine_algo,
                 refine_step_anchor=refine_step_anchor,
             )
 
@@ -908,8 +904,7 @@ class QuantFuncMOSSImagePipeline:
                 if prev_refine is not None:
                     self.transformer.set_refine_options(
                         refine_step_pct=prev_refine[0],
-                        refine_algo=prev_refine[1],
-                        refine_step_anchor=prev_refine[2],
+                        refine_step_anchor=prev_refine[1],
                     )
 
     def _build_refine_backend(
@@ -1145,7 +1140,6 @@ def load_moss_image_pipeline(
     refs_speedup: bool = False,
     condition_select: ConditionSelectConfig | Mapping[str, Any] | None = None,
     refine_step_pct: float | None = None,
-    refine_algo: str | None = None,
     refine_step_anchor: str | None = None,
     transformer: QuantFuncMOSSImageTransformer2DModel | None = None,
     vae: Any | None = None,
@@ -1166,8 +1160,9 @@ def load_moss_image_pipeline(
     )
     validate_loader_refine_options(
         refine_step_pct=refine_step_pct,
-        refine_algo=refine_algo,
         refine_step_anchor=refine_step_anchor,
+        extra_kwargs=kwargs,
+        loader_name="load_moss_image_pipeline()",
     )
     if not isinstance(refs_speedup, bool):
         raise ValueError(f"refs_speedup must be bool, got {refs_speedup!r}")
@@ -1195,7 +1190,6 @@ def load_moss_image_pipeline(
             refs_speedup=refs_speedup,
             condition_select=condition_select,
             refine_step_pct=refine_step_pct,
-            refine_algo=refine_algo,
             refine_step_anchor=refine_step_anchor,
             **xfm_kwargs,
         )
@@ -1220,7 +1214,6 @@ def load_moss_image_pipeline(
         apply_loader_refine_options(
             transformer,
             refine_step_pct=refine_step_pct,
-            refine_algo=refine_algo,
             refine_step_anchor=refine_step_anchor,
         )
 

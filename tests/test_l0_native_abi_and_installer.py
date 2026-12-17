@@ -4818,7 +4818,12 @@ def test_v028_abi17_symbols_safe_fallback_and_refine_validation(fake_qf_lib: Fak
     """Verify ABI v17 (#58..#85) optional groups degrade cleanly on <0.0.28 and validate v0.0.28 session/create contracts."""
     from types import SimpleNamespace
 
-    from quantfunc.core.config import ParallelConfig, validate_refine_options
+    from quantfunc.core.config import (
+        DEFAULT_REFINE_ALGO,
+        VALID_REFINE_ALGOS,
+        ParallelConfig,
+        validate_refine_options,
+    )
 
     assert capi.QF_ABI_VERSION == 17
     assert capi.QF_SDK_EXPECTED_ENGINE_VERSION == "0.0.28"
@@ -4878,22 +4883,34 @@ def test_v028_abi17_symbols_safe_fallback_and_refine_validation(fake_qf_lib: Fak
     assert loader.has_native_clip_api(lib17) is True
 
     # Fail-closed validation of step-level refine options & ParallelConfig create gate
-    assert validate_refine_options(refine_step_pct=25.0, refine_algo="int8convrot", refine_step_anchor="first") == {
+    assert DEFAULT_REFINE_ALGO == "int8convrot"
+    assert VALID_REFINE_ALGOS == frozenset({"int8convrot"})
+    assert handle.DEFAULT_REFINE_ALGO == "int8convrot"
+    assert handle.VALID_REFINE_ALGOS == frozenset({"int8convrot"})
+    assert validate_refine_options(refine_step_pct=25.0, refine_step_anchor="first") == {
         "refine_step_pct": 25.0,
-        "refine_algo": "int8convrot",
         "refine_step_anchor": "first",
     }
     for bad_pct in (-1.0, 100.5, True, float("nan"), "25"):
         with pytest.raises((ValueError, TypeError)):
             validate_refine_options(refine_step_pct=bad_pct)
-    with pytest.raises(ValueError, match="refine_algo"):
-        validate_refine_options(refine_algo="invalid_algo")
+    for forbidden_algo in ("int8convrot", "2xq4", "invalid_algo"):
+        with pytest.raises(TypeError, match="refine_algo"):
+            validate_refine_options(refine_algo=forbidden_algo)  # type: ignore[call-arg]
     with pytest.raises(ValueError, match="refine_step_anchor"):
         validate_refine_options(refine_step_anchor="middle")
 
     with pytest.raises(errors.UnsupportedError, match="0.0.28"):
         handle.validate_session_options({"refine_step_pct": 25.0}, engine_version=(0, 0, 27))
-    assert handle.validate_session_options({"refine_step_pct": 25.0, "refine_algo": "2xq4"}, engine_version=(0, 0, 28)) is not None
+    with pytest.raises(errors.InvalidArgError, match="refine_algo"):
+        handle.validate_session_options({"refine_step_pct": 25.0, "refine_algo": "2xq4"}, engine_version=(0, 0, 28))
+    assert (
+        handle.validate_session_options(
+            {"refine_step_pct": 25.0, "refine_algo": "int8convrot"},
+            engine_version=(0, 0, 28),
+        )
+        is not None
+    )
 
     parallel_cfg = {"parallel": ParallelConfig(devices=(0, 1)).to_wire_dict()}
     assert handle.validate_create_config(parallel_cfg) is not None

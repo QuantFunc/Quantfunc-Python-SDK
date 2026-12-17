@@ -14,6 +14,7 @@ import ctypes
 import inspect
 import json
 import struct
+import textwrap
 from collections.abc import Callable
 from contextlib import nullcontext
 from pathlib import Path
@@ -775,38 +776,33 @@ def _all_13_dit_loaders() -> list[tuple[str, Callable[..., Any], type[Any], dict
 
 
 class _SpyRefineTransformer:
-    """Minimal QuantFunc-like transformer stub supporting snapshot + full-triple set_refine_options."""
+    """Minimal QuantFunc-like transformer stub supporting snapshot + 2-field set_refine_options."""
 
     _is_quantfunc_transformer = True
 
     def __init__(
         self,
         pct: float | None = 20.0,
-        algo: str | None = "2xq4",
         anchor: str | None = "last",
     ) -> None:
         self._refine_step_pct = pct
-        self._refine_algo = algo
         self._refine_step_anchor = anchor
         self.calls: list[dict[str, Any]] = []
 
-    def _snapshot_refine_options(self) -> tuple[float | None, str | None, str | None]:
-        return (self._refine_step_pct, self._refine_algo, self._refine_step_anchor)
+    def _snapshot_refine_options(self) -> tuple[float | None, str | None]:
+        return (self._refine_step_pct, self._refine_step_anchor)
 
     def set_refine_options(
         self,
         *,
         refine_step_pct: float | None = None,
-        refine_algo: str | None = None,
         refine_step_anchor: str | None = None,
     ) -> None:
         self._refine_step_pct = refine_step_pct
-        self._refine_algo = refine_algo
         self._refine_step_anchor = refine_step_anchor
         self.calls.append(
             {
                 "refine_step_pct": refine_step_pct,
-                "refine_algo": refine_algo,
                 "refine_step_anchor": refine_step_anchor,
             }
         )
@@ -816,12 +812,12 @@ def test_all_13_pipelines_forward_refine_options_new_transformer(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """S01: COMMON_TRANSFORMER_ACCEL_KWARGS intact, COMMON_REFINE_KWARGS added, all 13 loaders forward, non-MOSS 0.0 env override."""
+    """S01: COMMON_TRANSFORMER_ACCEL_KWARGS intact, COMMON_REFINE_KWARGS has no refine_algo, all 13 loaders forward, internal algo hardcoded."""
     assert pipe_common.COMMON_TRANSFORMER_ACCEL_KWARGS == frozenset(
         {"step_cache", "block_cache", "sol_config", "quality_enhance"}
     )
     assert pipe_common.COMMON_REFINE_KWARGS == frozenset(
-        {"refine_step_pct", "refine_algo", "refine_step_anchor"}
+        {"refine_step_pct", "refine_step_anchor"}
     )
 
     class _FakePipe:
@@ -836,6 +832,7 @@ def test_all_13_pipelines_forward_refine_options_new_transformer(
     dummy_path = str(tmp_path / "dummy.safetensors")
     for arch, loader_fn, model_cls, extra_kw in _all_13_dit_loaders():
         sig = inspect.signature(loader_fn)
+        assert "refine_algo" not in sig.parameters, f"{arch} loader must NOT expose refine_algo"
         for key in pipe_common.COMMON_REFINE_KWARGS:
             assert key in sig.parameters, f"{arch} loader missing {key!r}"
 
@@ -851,7 +848,6 @@ def test_all_13_pipelines_forward_refine_options_new_transformer(
             _sink.append({"path": str(path), **kw})
             return _SpyRefineTransformer(
                 pct=kw.get("refine_step_pct"),
-                algo=kw.get("refine_algo"),
                 anchor=kw.get("refine_step_anchor"),
             )
 
@@ -866,7 +862,6 @@ def test_all_13_pipelines_forward_refine_options_new_transformer(
             pipe = loader_fn(
                 dummy_path,
                 refine_step_pct=15.0,
-                refine_algo="2xq4",
                 refine_step_anchor="last",
                 attach_hooks=False,
                 scheduler=None,
@@ -877,10 +872,10 @@ def test_all_13_pipelines_forward_refine_options_new_transformer(
             assert len(captured) == expected_calls, arch
             for rec in captured:
                 assert rec["refine_step_pct"] == pytest.approx(15.0), arch
-                assert rec["refine_algo"] == "2xq4", arch
+                assert "refine_algo" not in rec, arch
                 assert rec["refine_step_anchor"] == "last", arch
 
-    # Non-MOSS explicit 0.0 + QF_REFINE_STEP_PCT env matrix on >=0.0.28 vs <0.0.28
+    # Non-MOSS explicit 0.0 + QF_REFINE_STEP_PCT / QF_REFINE_ALGO env matrix on >=0.0.28
     ckpts = _make_model_checkpoints(tmp_path)
     lib28 = FakeQFLib(engine_version=(0, 0, 28))
     m28 = QuantFuncFlux2Transformer2DModel.from_pretrained(
@@ -892,6 +887,7 @@ def test_all_13_pipelines_forward_refine_options_new_transformer(
     )
     try:
         monkeypatch.delenv("QF_REFINE_STEP_PCT", raising=False)
+        monkeypatch.setenv("QF_REFINE_ALGO", "2xq4")
         opts_no_env = m28._build_base_session_options()
         assert "refine_step_pct" not in opts_no_env
         assert "refine_algo" not in opts_no_env
@@ -901,6 +897,27 @@ def test_all_13_pipelines_forward_refine_options_new_transformer(
         opts_with_env = m28._build_base_session_options()
         assert opts_with_env["refine_step_pct"] == pytest.approx(0.0)
         assert "refine_algo" not in opts_with_env
+
+        # Positive pct > 0 ALWAYS emits hardcoded internal refine_algo="int8convrot" even when QF_REFINE_ALGO=2xq4
+        m28.set_refine_options(refine_step_pct=15.0, refine_step_anchor="first")
+        opts_pos = m28._build_base_session_options()
+        assert opts_pos["refine_step_pct"] == pytest.approx(15.0)
+        assert opts_pos["refine_algo"] == "int8convrot"
+        assert opts_pos["refine_step_anchor"] == "first"
+
+        # Mutation arm M-RA1: removing internal refine_algo="int8convrot" emission turns check RED!
+        import quantfunc.models.base as base_mod
+
+        res_src = textwrap.dedent(inspect.getsource(base_mod.QuantFuncBaseTransformer._resolve_refine_session_options))
+        mut_src = res_src.replace('out["refine_algo"] = DEFAULT_REFINE_ALGO', "pass", 1)
+        assert mut_src != res_src
+        ns_mut: dict[str, Any] = {}
+        exec(mut_src, base_mod.__dict__, ns_mut)
+        with monkeypatch.context() as mp:
+            mp.setattr(base_mod.QuantFuncBaseTransformer, "_resolve_refine_session_options", ns_mut["_resolve_refine_session_options"])
+            mut_opts = m28._build_base_session_options()
+            with pytest.raises(AssertionError):
+                assert mut_opts.get("refine_algo") == "int8convrot"
     finally:
         m28.close()
 
@@ -925,14 +942,14 @@ def test_all_13_pipelines_presupplied_transformer_refine_options(
 
     dummy_path = str(tmp_path / "dummy_pre.safetensors")
     for arch, loader_fn, _model_cls, extra_kw in _all_13_dit_loaders():
-        pre_xfm = _SpyRefineTransformer(pct=20.0, algo="2xq4", anchor="last")
+        pre_xfm = _SpyRefineTransformer(pct=20.0, anchor="last")
         call_kw: dict[str, Any] = dict(extra_kw)
         call_kw["transformer"] = pre_xfm
         if arch != "minimax_h3_image":
             call_kw["pipeline_cls"] = _FakePipe
         pre_xfm2: _SpyRefineTransformer | None = None
         if arch == "wan":
-            pre_xfm2 = _SpyRefineTransformer(pct=25.0, algo="2xq4", anchor="first")
+            pre_xfm2 = _SpyRefineTransformer(pct=25.0, anchor="first")
             call_kw["transformer_2"] = pre_xfm2
 
         loader_fn(
@@ -942,9 +959,9 @@ def test_all_13_pipelines_presupplied_transformer_refine_options(
             scheduler=None,
             **call_kw,
         )
-        assert pre_xfm._snapshot_refine_options() == (15.0, "2xq4", "last"), arch
+        assert pre_xfm._snapshot_refine_options() == (15.0, "last"), arch
         if pre_xfm2 is not None:
-            assert pre_xfm2._snapshot_refine_options() == (15.0, "2xq4", "first")
+            assert pre_xfm2._snapshot_refine_options() == (15.0, "first")
 
         # All-None on third-party transformer lacking set_refine_options -> strict no-op
         third_party = _ThirdPartyTransformer()
@@ -966,7 +983,7 @@ def test_all_13_pipelines_presupplied_transformer_refine_options(
             )
 
     # Mutation arm M-S1: bypassing apply_loader_refine_options turns pre-supplied check RED!
-    pre_m = _SpyRefineTransformer(pct=20.0, algo="2xq4", anchor="last")
+    pre_m = _SpyRefineTransformer(pct=20.0, anchor="last")
     with monkeypatch.context() as mp:
         mp.setattr(flux2_pipe, "apply_loader_refine_options", lambda *_a, **_kw: None)
         flux2_pipe.load_flux2_pipeline(
@@ -978,7 +995,7 @@ def test_all_13_pipelines_presupplied_transformer_refine_options(
             pipeline_cls=_FakePipe,
         )
     with pytest.raises(AssertionError):
-        assert pre_m._snapshot_refine_options() == (15.0, "2xq4", "last")
+        assert pre_m._snapshot_refine_options() == (15.0, "last")
 
 
 def test_refine_v028_version_gate_compat(
@@ -998,16 +1015,16 @@ def test_refine_v028_version_gate_compat(
         # Non-MOSS 0.0 + QF_REFINE_STEP_PCT=25 on 0.0.27 -> omits refine_* keys (no CA_OPT_KEY)
         monkeypatch.setenv("QF_REFINE_STEP_PCT", "25")
         opts_f27 = m_flux_27._build_base_session_options()
-        assert not (set(opts_f27) & pipe_common.COMMON_REFINE_KWARGS)
+        assert not (set(opts_f27) & (pipe_common.COMMON_REFINE_KWARGS | {"refine_algo"}))
 
         # MOSS implicit default on 0.0.27 -> omits refine_* keys
         opts_m27_def = m_moss_27._build_base_session_options()
-        assert not (set(opts_m27_def) & pipe_common.COMMON_REFINE_KWARGS)
+        assert not (set(opts_m27_def) & (pipe_common.COMMON_REFINE_KWARGS | {"refine_algo"}))
 
         # MOSS explicit 0.0 on 0.0.27 -> omits refine_* keys
         m_moss_27.set_refine_options(refine_step_pct=0.0)
         opts_m27_zero = m_moss_27._build_base_session_options()
-        assert not (set(opts_m27_zero) & pipe_common.COMMON_REFINE_KWARGS)
+        assert not (set(opts_m27_zero) & (pipe_common.COMMON_REFINE_KWARGS | {"refine_algo"}))
 
         # Explicit pct > 0.0 on 0.0.27 -> UnsupportedError mentioning 0.0.28 and quantfunc update
         m_moss_27.set_refine_options(refine_step_pct=5.0)
@@ -1017,19 +1034,16 @@ def test_refine_v028_version_gate_compat(
         with pytest.raises(UnsupportedError, match=r"0\.0\.28.*quantfunc update"):
             m_flux_27._build_base_session_options()
 
-        # raw_pct=None with explicit refine_algo / refine_step_anchor on 0.0.27 -> UnsupportedError on both MOSS & non-MOSS
+        # raw_pct=None with explicit refine_step_anchor on 0.0.27 -> UnsupportedError on both MOSS & non-MOSS
         for m_old in (m_moss_27, m_flux_27):
-            m_old.set_refine_options(refine_step_pct=None, refine_algo="2xq4", refine_step_anchor=None)
-            with pytest.raises(UnsupportedError, match=r"refine_algo.*0\.0\.28"):
-                m_old._build_base_session_options()
-            m_old.set_refine_options(refine_step_pct=None, refine_algo=None, refine_step_anchor="last")
+            m_old.set_refine_options(refine_step_pct=None, refine_step_anchor="last")
             with pytest.raises(UnsupportedError, match=r"refine_step_anchor.*0\.0\.28"):
                 m_old._build_base_session_options()
     finally:
         m_flux_27.close()
         m_moss_27.close()
 
-    # Positive 0.0.28: raw_pct=None + explicit refine_algo/refine_step_anchor on MOSS & non-MOSS, plus 100.0 upper bound
+    # Positive 0.0.28: raw_pct=None + explicit refine_step_anchor on MOSS & non-MOSS ALWAYS emits internal refine_algo="int8convrot", plus 100.0 upper bound
     lib28 = FakeQFLib(engine_version=(0, 0, 28))
     m_flux_28 = QuantFuncFlux2Transformer2DModel.from_pretrained(
         ckpts["flux2"], lib=lib28, api_key=_DUMMY_KEY, torch_dtype=torch.bfloat16
@@ -1038,22 +1052,23 @@ def test_refine_v028_version_gate_compat(
         ckpts["moss_image"], lib=lib28, api_key=_DUMMY_KEY, torch_dtype=torch.float32
     )
     try:
-        m_flux_28.set_refine_options(refine_step_pct=None, refine_algo="2xq4", refine_step_anchor="last")
+        m_flux_28.set_refine_options(refine_step_pct=None, refine_step_anchor="last")
         opts_f28_aa = m_flux_28._build_base_session_options()
         assert "refine_step_pct" not in opts_f28_aa
-        assert opts_f28_aa["refine_algo"] == "2xq4"
+        assert opts_f28_aa["refine_algo"] == "int8convrot"
         assert opts_f28_aa["refine_step_anchor"] == "last"
 
-        m_moss_28.set_refine_options(refine_step_pct=None, refine_algo="2xq4", refine_step_anchor="last")
+        m_moss_28.set_refine_options(refine_step_pct=None, refine_step_anchor="last")
         opts_m28_aa = m_moss_28._build_base_session_options()
         assert opts_m28_aa["refine_step_pct"] == pytest.approx(5.0)
-        assert opts_m28_aa["refine_algo"] == "2xq4"
+        assert opts_m28_aa["refine_algo"] == "int8convrot"
         assert opts_m28_aa["refine_step_anchor"] == "last"
 
         for m_ub in (m_flux_28, m_moss_28):
             m_ub.set_refine_options(refine_step_pct=100.0)
             opts_ub = m_ub._build_base_session_options()
             assert opts_ub["refine_step_pct"] == pytest.approx(100.0)
+            assert opts_ub["refine_algo"] == "int8convrot"
     finally:
         m_flux_28.close()
         m_moss_28.close()
@@ -1082,6 +1097,7 @@ def test_refine_v028_version_gate_compat(
         m_gate._lib = SimpleNamespace()
         stub_opts = m_gate._build_base_session_options()
         assert stub_opts["refine_step_pct"] == pytest.approx(5.0)
+        assert stub_opts["refine_algo"] == "int8convrot"
     finally:
         m_gate._lib = lib_ok
         m_gate.close()
@@ -1091,18 +1107,27 @@ def test_invalid_refine_options_fail_closed(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """S05: Invalid refine_* args rejected upfront with ValueError across all 13 loaders and MOSSPipeline.__call__."""
+    """S05: Invalid refine_* args rejected upfront (ValueError) and removed refine_algo rejected fail-closed (TypeError) across all 13 loaders, from_pretrained, set_refine_options, and MOSSPipeline.__call__."""
     dummy_path = str(tmp_path / "never_opened.safetensors")
-    bad_cases: tuple[dict[str, Any], ...] = (
+    bad_value_cases: tuple[dict[str, Any], ...] = (
         {"refine_step_pct": True},
         {"refine_step_pct": float("nan")},
         {"refine_step_pct": float("inf")},
         {"refine_step_pct": -1.0},
         {"refine_step_pct": 101.0},
-        {"refine_algo": "bad_algo"},
         {"refine_step_anchor": "middle"},
     )
+    forbidden_algo_cases: tuple[dict[str, Any], ...] = (
+        {"refine_algo": "int8convrot"},
+        {"refine_algo": "2xq4"},
+        {"refine_algo": "bad_algo"},
+    )
     for arch, loader_fn, model_cls, extra_kw in _all_13_dit_loaders():
+        # Model.from_pretrained rejects refine_algo fail-closed with TypeError before opening weights
+        for algo_kw in forbidden_algo_cases:
+            with pytest.raises(TypeError, match="refine_algo"):
+                model_cls.from_pretrained(dummy_path, **algo_kw)
+
         with monkeypatch.context() as mp:
             mp.setattr(
                 model_cls,
@@ -1111,9 +1136,12 @@ def test_invalid_refine_options_fail_closed(
                     lambda *_a, _arch=arch, **_kw: (_ for _ in ()).throw(AssertionError(f"{_arch} should fail before load"))
                 ),
             )
-            for bad_kw in bad_cases:
+            for bad_kw in bad_value_cases:
                 with pytest.raises(ValueError):
                     loader_fn(dummy_path, **extra_kw, **bad_kw)
+            for algo_kw in forbidden_algo_cases:
+                with pytest.raises(TypeError, match="refine_algo"):
+                    loader_fn(dummy_path, **extra_kw, **algo_kw)
 
     # MOSSPipeline.__call__ also fails closed before calling transformer
     pipe_stub = moss_pipe.QuantFuncMOSSImagePipeline(
@@ -1122,6 +1150,9 @@ def test_invalid_refine_options_fail_closed(
             reset_request_state=lambda: None,
         )  # type: ignore[arg-type]
     )
-    for bad_kw in bad_cases:
+    for bad_kw in bad_value_cases:
         with pytest.raises(ValueError):
             pipe_stub(prompt="a cat", **bad_kw)
+    for algo_kw in forbidden_algo_cases:
+        with pytest.raises(TypeError, match="refine_algo"):
+            pipe_stub(prompt="a cat", **algo_kw)

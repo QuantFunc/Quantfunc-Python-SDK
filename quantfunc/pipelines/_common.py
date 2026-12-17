@@ -77,7 +77,6 @@ COMMON_TRANSFORMER_ACCEL_KWARGS: frozenset[str] = frozenset(
 COMMON_REFINE_KWARGS: frozenset[str] = frozenset(
     {
         "refine_step_pct",
-        "refine_algo",
         "refine_step_anchor",
     }
 )
@@ -218,6 +217,8 @@ def validate_loader_accel_options(
 ) -> tuple[str, float, float, SolConfig | None]:
     """Validate canonical acceleration kwargs and reject non-canonical aliases fail-closed."""
     if extra_kwargs:
+        if "refine_algo" in extra_kwargs:
+            raise TypeError(f"{loader_name} got an unexpected keyword argument 'refine_algo'")
         for bad_key, canonical_key in _NONCANONICAL_ACCEL_KWARGS.items():
             if bad_key in extra_kwargs:
                 raise ValueError(
@@ -294,13 +295,15 @@ def apply_loader_accel_options(
 def validate_loader_refine_options(
     *,
     refine_step_pct: Any = None,
-    refine_algo: Any = None,
     refine_step_anchor: Any = None,
+    extra_kwargs: Mapping[str, Any] | None = None,
+    loader_name: str = "pipeline loader",
 ) -> dict[str, Any]:
     """Fail-closed validation for step-level activation refinement pipeline loader kwargs."""
+    if extra_kwargs and "refine_algo" in extra_kwargs:
+        raise TypeError(f"{loader_name} got an unexpected keyword argument 'refine_algo'")
     return validate_refine_options(
         refine_step_pct=refine_step_pct,
-        refine_algo=refine_algo,
         refine_step_anchor=refine_step_anchor,
     )
 
@@ -309,13 +312,11 @@ def apply_loader_refine_options(
     transformer: Any,
     *,
     refine_step_pct: Any = None,
-    refine_algo: Any = None,
     refine_step_anchor: Any = None,
 ) -> None:
     """Apply explicit step-level refinement options onto a pre-supplied transformer without clobbering siblings."""
     validated = validate_loader_refine_options(
         refine_step_pct=refine_step_pct,
-        refine_algo=refine_algo,
         refine_step_anchor=refine_step_anchor,
     )
     if not validated:
@@ -329,17 +330,14 @@ def apply_loader_refine_options(
         )
     snap_fn = getattr(transformer, "_snapshot_refine_options", None)
     if callable(snap_fn):
-        cur_pct, cur_algo, cur_anchor = snap_fn()
+        cur_pct, cur_anchor = snap_fn()
     else:
         cur_pct = getattr(transformer, "refine_step_pct", getattr(transformer, "_refine_step_pct", None))
-        cur_algo = getattr(transformer, "refine_algo", getattr(transformer, "_refine_algo", None))
         cur_anchor = getattr(transformer, "refine_step_anchor", getattr(transformer, "_refine_step_anchor", None))
     merged_pct = validated["refine_step_pct"] if "refine_step_pct" in validated else cur_pct
-    merged_algo = validated["refine_algo"] if "refine_algo" in validated else cur_algo
     merged_anchor = validated["refine_step_anchor"] if "refine_step_anchor" in validated else cur_anchor
     set_fn(
         refine_step_pct=merged_pct,
-        refine_algo=merged_algo,
         refine_step_anchor=merged_anchor,
     )
 

@@ -64,7 +64,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Upscaler option accepted for CLI parity with two-stage H3 workflows.",
     )
-    parser.add_argument("--upscaler-path", default=None, help="Optional local LBH 2D v1 upscaler .safetensors path.")
+    parser.add_argument("--upscaler-path", default=None, help="Optional local 3D/2D neural upscaler .safetensors path.")
     parser.add_argument("--upscaler-sharpness", type=int, default=3, help="Neural upscaler sharpness tier (1..6).")
     parser.add_argument("--cas-strength", type=float, default=0.12, help="Post-decode sharpening strength in [0, 1].")
     parser.add_argument(

@@ -66,9 +66,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--upscaler",
         choices=("neural", "interp", "bilinear", "nearest-exact", "bislerp"),
         default=None,
-        help="Latent upscaler backend ('neural' for LBH 2D v1 or interpolation mode).",
+        help="Latent upscaler backend ('neural' for default 3D / 2D upscaler or interpolation mode).",
     )
-    parser.add_argument("--upscaler-path", default=None, help="Optional local LBH 2D v1 upscaler .safetensors path.")
+    parser.add_argument("--upscaler-path", default=None, help="Optional local 3D/2D neural upscaler .safetensors path.")
     parser.add_argument("--upscaler-sharpness", type=int, default=3, help="Neural upscaler sharpness tier (1..6).")
     parser.add_argument(
         "--cas-strength",

@@ -1484,8 +1484,9 @@ def test_moss_refine_default_override_and_call_restore(
         assert opts_def["refine_algo"] == "int8convrot"
         assert opts_def["refine_step_anchor"] == "first"
 
-        # 2. Explicit 0.0 suppresses Engine 25% fallback & QF_REFINE_STEP_PCT env
+        # 2. Explicit 0.0 suppresses Engine 25% fallback & QF_REFINE_STEP_PCT env (without exposing refine_algo)
         monkeypatch.setenv("QF_REFINE_STEP_PCT", "25")
+        monkeypatch.setenv("QF_REFINE_ALGO", "2xq4")
         pipe.transformer.set_refine_options(refine_step_pct=0.0)
         pipe(
             prompt_embeds=pos,
@@ -1497,14 +1498,29 @@ def test_moss_refine_default_override_and_call_restore(
         )
         opts_zero = lib28.sessions[-1]["options"]
         assert opts_zero["refine_step_pct"] == pytest.approx(0.0)
+        assert "refine_algo" not in opts_zero
 
-        # 3. Pre-configure triple (20.0, '2xq4', 'last'): __call__(refine_step_pct=0.0) preserves siblings & restores in finally
+        # 2b. refine_algo is rejected fail-closed on transformer.set_refine_options & pipe.__call__
+        assert not hasattr(pipe.transformer, "refine_algo")
+        with pytest.raises(TypeError, match="refine_algo"):
+            pipe.transformer.set_refine_options(refine_step_pct=10.0, refine_algo="2xq4")  # type: ignore[call-arg]
+        with pytest.raises(TypeError, match="refine_algo"):
+            pipe(
+                prompt_embeds=pos,
+                width=64,
+                height=64,
+                num_inference_steps=2,
+                guidance_scale=1.0,
+                output_type="latent",
+                refine_algo="2xq4",  # type: ignore[call-arg]
+            )
+
+        # 3. Pre-configure pair (20.0, 'last'): __call__(refine_step_pct=0.0) preserves siblings & restores in finally
         pipe.transformer.set_refine_options(
             refine_step_pct=20.0,
-            refine_algo="2xq4",
             refine_step_anchor="last",
         )
-        observed_during_call: list[tuple[float | None, str | None, str | None]] = []
+        observed_during_call: list[tuple[float | None, str | None]] = []
 
         def _capture_step(_pipe: Any, _idx: int, _t: Any, _cb: Any) -> None:
             observed_during_call.append(pipe.transformer._snapshot_refine_options())
@@ -1519,11 +1535,26 @@ def test_moss_refine_default_override_and_call_restore(
             refine_step_pct=0.0,
             callback_on_step_end=_capture_step,
         )
-        assert observed_during_call and all(snap == (0.0, "2xq4", "last") for snap in observed_during_call)
+        assert observed_during_call and all(snap == (0.0, "last") for snap in observed_during_call)
         assert lib28.sessions[-1]["options"]["refine_step_pct"] == pytest.approx(0.0)
-        assert pipe.transformer._snapshot_refine_options() == (20.0, "2xq4", "last")
+        assert "refine_algo" not in lib28.sessions[-1]["options"]
+        assert pipe.transformer._snapshot_refine_options() == (20.0, "last")
 
-        # 4. Exception during __call__ STILL restores exact prior 3-tuple atomically
+        # 3b. Calling with restored pct=20.0 emits hardcoded refine_algo='int8convrot' even with QF_REFINE_ALGO=2xq4
+        pipe(
+            prompt_embeds=pos,
+            width=64,
+            height=64,
+            num_inference_steps=2,
+            guidance_scale=1.0,
+            output_type="latent",
+        )
+        opts_restored = lib28.sessions[-1]["options"]
+        assert opts_restored["refine_step_pct"] == pytest.approx(20.0)
+        assert opts_restored["refine_algo"] == "int8convrot"
+        assert opts_restored["refine_step_anchor"] == "last"
+
+        # 4. Exception during __call__ STILL restores exact prior 2-tuple atomically
         def _boom(_pipe: Any, _idx: int, _t: Any, _cb: Any) -> None:
             raise RuntimeError("injected step failure")
 
@@ -1538,7 +1569,7 @@ def test_moss_refine_default_override_and_call_restore(
                 refine_step_pct=10.0,
                 callback_on_step_end=_boom,
             )
-        assert pipe.transformer._snapshot_refine_options() == (20.0, "2xq4", "last")
+        assert pipe.transformer._snapshot_refine_options() == (20.0, "last")
 
         # 5. Mutation M-S2: removing finally restore in QuantFuncMOSSImagePipeline.__call__ turns restore check RED!
         call_src = textwrap.dedent(inspect.getsource(QuantFuncMOSSImagePipeline.__call__))
@@ -1560,7 +1591,7 @@ def test_moss_refine_default_override_and_call_restore(
                 refine_step_pct=0.0,
             )
             with pytest.raises(AssertionError):
-                assert pipe.transformer._snapshot_refine_options() == (20.0, "2xq4", "last")
-        pipe.transformer.set_refine_options(refine_step_pct=20.0, refine_algo="2xq4", refine_step_anchor="last")
+                assert pipe.transformer._snapshot_refine_options() == (20.0, "last")
+        pipe.transformer.set_refine_options(refine_step_pct=20.0, refine_step_anchor="last")
     finally:
         pipe.transformer.close()

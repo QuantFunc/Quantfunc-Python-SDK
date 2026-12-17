@@ -23,11 +23,11 @@
 
 <p align="center">
   <a href="#highlights">Highlights</a> &nbsp;·&nbsp;
-  <a href="#supported-model-families">Models (13 + 5 VSR)</a> &nbsp;·&nbsp;
+  <a href="#install--update">Install &amp; Update</a> &nbsp;·&nbsp;
+  <a href="#supported-model-families">Models (40 · 18 Families)</a> &nbsp;·&nbsp;
   <a href="#benchmarks-vs-diffusers--comfyui">Benchmarks</a> &nbsp;·&nbsp;
   <a href="#visual-quality">Visual Quality</a> &nbsp;·&nbsp;
   <a href="#quickstart">Quickstart</a> &nbsp;·&nbsp;
-  <a href="#installation">Installation</a> &nbsp;·&nbsp;
   <a href="#recipes--serving">Recipes</a> &nbsp;·&nbsp;
   <a href="#network-offline-policy--terms">Offline &amp; Terms</a> &nbsp;·&nbsp;
   <a href="CHANGELOG.md">Changelog</a>
@@ -53,6 +53,47 @@ Drop-in `L0 -> L4` native C++/CUDA runtime for `torch` & `diffusers` (`py3-none-
 
 - **New Algorithm & Fused 4-SM Native Kernels:** Unified cross-architecture checkpoint across SM75 / SM86 / SM89 / SM120 eliminating legacy auxiliary-branch overhead — verified **`1.41×–2.12×`** DiT blocks vs `INT8 ConvRot`, **`1,007.5 TFLOPS`** GEMM (`17/17`), and **`1,065 TFLOPS`** Attention (`48/48`, `5.33×` vs SDPA).
 - **Legacy `QuantFunc INT4 v2` Deprecation:** The legacy **`QuantFunc INT4 v2`** series is **deprecated and will no longer be supported in upcoming releases** — all new and future 4-bit releases ship exclusively in **`QuantFunc INT4 v3`**.
+
+---
+
+<a id="installation"></a>
+
+## Install & Update
+
+> **Zero background auto-pull:** `import quantfunc`, `load_lib()`, and `from_pretrained()` never download binaries in the background (`auto_install=False` by default). Explicitly install or update verified Engine `0.0.28` from **Cloudflare R2 (`https://releases.quantfunc.com/engine`)**.
+
+### First-Time Install
+
+```bash
+pip install "quantfunc[all] @ git+https://github.com/QuantFunc/Quantfunc-Python-SDK.git"
+# Targeted optional extras: [diffusers], [transformers], [hf], [modelscope], [video], [serve], [vae-fast]
+
+# Explicitly install cryptographically verified Engine 0.0.28 (add --mirror cn for CN mirror preference)
+quantfunc update
+
+# Inspect environment, engine status & anonymous Device ID (matches https://www.quantfunc.com/account)
+quantfunc doctor
+```
+
+### One-Command Update & Rollback
+
+```bash
+# Upgrade BOTH the SDK package and native engine
+quantfunc update --upgrade-pkg
+
+# Update native engine only / check / dry-run / CN mirror / signed version rollback
+quantfunc update --engine-only
+quantfunc update --check
+quantfunc update --dry-run
+quantfunc update --engine-only --mirror cn
+quantfunc update --engine-only --version 0.0.28
+```
+
+**Signed R2 Manifests, Cache Paths & Offline Deployment:** **Live now (`v0.0.28`):** signed single-file manifest verified offline against pinned release public keys, dual-floor anti-downgrade, strong-`ETag` HTTP Range resume (`206 Partial Content`), and whole-file SHA-256 verification before installing exclusively into a user-writable cache (never `site-packages`). **Coming soon (next release):** hardware-backed Windows Authenticode code signing co-verified by **Google Cloud & SSL.com** (`MYNDEER LLC` + RFC 3161 timestamp), automatically enforced via native Win32 `WinVerifyTrust` (zero external shell subprocesses) once flipped on in the signed release manifest — zero client update required:
+- **Linux:** `~/.cache/quantfunc/engine/` (or `$XDG_CACHE_HOME/quantfunc/engine/`) · **Windows:** `%LOCALAPPDATA%\quantfunc\engine\`
+- **Mirrors, Rollback & Air-Gapped:** Use `--source auto|r2|cn` (retired `github`/`modelscope` engine sources fail closed; `[modelscope]` extra remains available for optional model weights), `--version X.Y.Z` (signed R2 rollback), `--base-url <https://...>` (add `--allow-private-mirror` / `QF_ALLOW_PRIVATE_MIRROR=1` for intranet HTTPS mirrors), `QF_ENGINE_OFFLINE_MANIFEST=1` (strict zero-egress offline mode), `QF_ENGINE_DIR=<dir>`, or `QF_NATIVE_SO_PATH=<path>`. (`QF_AUTO_UPDATE=0` is kept as a deprecated compatibility no-op.)
+- **Install / Runtime Deps / Update Guides & AI Agent Skills:** Full human guide [`docs/RUNTIME_DEPS_INSTALL.md`](docs/RUNTIME_DEPS_INSTALL.md) · Install Skill [`skills/quantfunc_install/SKILL.md`](skills/quantfunc_install/SKILL.md) · Update Skill [`skills/quantfunc_update/SKILL.md`](skills/quantfunc_update/SKILL.md)
+- **Requirements:** CUDA 12/13, `torch>=2.4`, NVIDIA SM75 / SM86 / SM89 / SM120 with **6 GB+ VRAM** (Linux or Windows).
 
 ---
 
@@ -94,13 +135,13 @@ All 5 architectures support **SM75 / SM86 / SM89 / SM120**, modular Multi-GPU (`
 
 | Super-Resolution / 4K Model | Variants & Modes | SDK Pipeline & Model Classes |
 |---|---|---|
-| **NVIDIA `Open-H3-Regenerate`** | **`2K`** / **`2K-IC`** / **Native `4K`** + 4-SM **`LatentResizer3D`** (`Ref2VA 2.0×`; Python SDK default; ComfyUI saved example workflows retain `1.5×` for backward compatibility) | `QuantFuncOpenH3RegeneratePipeline` · `MiniMaxH3NeuralLatentUpscaler` |
+| **NVIDIA `Open-H3-Regenerate`** | **`2K`** / **`2K-IC`** / **Native `4K`** + 4-SM **`LatentResizer3D`** (`minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors`, `2.0×` default across Python SDK & ComfyUI) | `QuantFuncOpenH3RegeneratePipeline` · `MiniMaxH3NeuralLatentUpscaler` |
 | **`PS-SR`** | **`fast`** (1-step) / **`quality`** (4-step Base+Draft) | `QuantFuncPSSRPipeline` · `QuantFuncPSSRTransformer3DModel` |
 | **`SeedVR2`** | **`3B`** / **`7B`** / **`7B-sharp`** | `QuantFuncSeedVR2Pipeline` · `QuantFuncSeedVR2Transformer` |
 | **`RelayVSR`** | **`x2`** / **`x4`** sparse-keyframe VSR | `QuantFuncRelayVSRPipeline` · `QuantFuncRelayVSRTransformer` |
 | **`FlashVSR` / `FlashVSR+`** | **`tiny_long`** / **`full`** + native **`TCDecoder`** | `QuantFuncFlashVSRPipeline` · `QuantFuncFlashVSRTransformer` |
 
-> **Universal Core Modules (`Engine 0.0.28` / `SDK 0.1.9`):** **`FastClipEncoder`** (`7` native text-encoder architectures, `1.87×–29.41×` across 4 SMs; `Qwen3.5-9B` not yet in Phase 1), **13/13 `QuantFuncFastVAE`** (incl. LTX-2.5 3-VAE), **Face Refine v2** (`FaceRefineConfig`), **`ParallelConfig`** multi-GPU, 4-SM **`LatentResizer3D`** (`Ref2VA 2.0×` SDK default; ComfyUI legacy workflows keep `1.5×`), and one-switch **`refs_speedup`** across all 10 reference families.
+> **Universal Core Modules (`Engine 0.0.28` / `SDK 0.1.9`):** **`FastClipEncoder`** (`7` native text-encoder architectures, `1.87×–29.41×` across 4 SMs; `Qwen3.5-9B` not yet in Phase 1), **13/13 `QuantFuncFastVAE`** (incl. LTX-2.5 3-VAE), **Face Refine v2** (`FaceRefineConfig`), **`ParallelConfig`** multi-GPU, 4-SM **`LatentResizer3D`** (`minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors`, `2.0×` default across Python SDK & ComfyUI), and one-switch **`refs_speedup`** across all 10 reference families.
 
 ---
 
@@ -500,7 +541,7 @@ Same-weight and matched-schedule measurements across **SM120 (RTX PRO 6000)**, *
 | **`RelayVSR x4`** *(21f × 2048²)* | **`1.57×`** warm / **`2.67×`** cold (`0.58` vs `0.91 s`) | **`1.36×`** warm / **`8.12×`** cold (`0.90` vs `1.22 s`) | **`1.32×`** warm / **`2.33×`** cold (`2.74` vs `3.61 s`) | **`1.57×`** warm / **`1.75×`** cold (`7.68` vs `12.04 s`) | `5.35–5.55 GiB` PASS 4/4 SM · **`45.18–47.03 dB`** (`0.9911–0.9928` SSIM) |
 | **`SeedVR2 3B`** *(17f × 1088²)* | **`2.63×`** (`4.58` vs `12.06 s`, `32.13 dB`) | **`2.72×`** (`7.09` vs `19.29 s`, `32.07 dB`) | **`1.09×`** warm / **`1.38×`** cold (`29.93` vs `32.71 s`) | **`96.74 s` `0-OOM`** *(Stock OOM)* | **`4.83–5.55 GiB`** PASS 4/4 SM (`T4 4.83` / `A10G 4.92` / `L40S 5.33` / `SM120 5.55`) |
 | **`FlashVSR`** *(21f × 2048²)* | **`7.98×`** (`10.03` vs `80.06 s`) | **`4.66×`** (`13.73` vs `63.96 s`) | **`31.60 s` `0-OOM`** *(Stock OOM)* | **`55.17 s` `0-OOM`** *(Stock OOM)* | `4.47–5.08 GiB` PASS (SM86 / SM89 / SM120) |
-| **`Open-H3-Regenerate 4K`** *(56f × 1440×2560)* | **`1.74×`** (`36.81` vs `63.99 s`, `27.97 dB` / `0.9402`, 6 GB `5.43 GiB`) | **`1.57×`** warm / **`1.44×`** cold (`73.93` vs `115.97 s`, `25.78 dB` / `0.8962` / `LPIPS 0.054` 2-tile) | **`226.39 s` `0-OOM`** *(6 GB `5.32 GiB`, Stock OOM)* | `UNVERIFIED:` *(Stock OOM; exceeds 40m test cap)* | SM89 6 GB `4.78 GiB` delta / `5.75 GiB` total `0-OOM` |
+| **`Open-H3-Regenerate 4K`** *(56f × 1440×2560)* | **`1.74×`** (`36.81` vs `63.99 s`, `27.97 dB` / `0.9402`, 6 GB `5.43 GiB`) | **`1.57×`** warm / **`1.44×`** cold (`73.93` vs `115.97 s`, `25.78 dB` / `0.8962` / `LPIPS 0.054` 2-tile) | **`226.39 s` `0-OOM`** *(6 GB `5.32 GiB`, Stock OOM)* | `Pending` *(Stock OOM; exceeds 40m benchmark cap)* | SM89 6 GB `4.78 GiB` delta / `5.75 GiB` total `0-OOM` |
 
 - **`QuantFunc INT4 v3` DiT Block Speedup vs `INT8 ConvRot` (4-SM Verified):** SM75 **`1.53×–2.12×`**, SM86 **`1.41×–1.93×`**, SM89 **`1.47×–1.80×`**, SM120 `NVFP4` **`1.49×–1.84×`** *(full end-to-end 4-bit updates for `MOSS-Image` & `MiniMax-H3`: Pending final benchmark)*.
 - **LTX-2.5 Full 3-VAE FastVAE:** **`1.26×–1.43×`** verified on **SM86 (A10 24 GB)** within `<= 5,632 MiB` peak VRAM *(SM75 / SM89 / SM120 combined 3-VAE timings: Pending final benchmark)*.
@@ -570,25 +611,6 @@ out = server.generate("ocean waves at sunset", overrides={"loras": [{"name": "st
 
 ---
 
-## Installation
-
-```bash
-pip install "quantfunc[all] @ git+https://github.com/QuantFunc/Quantfunc-Python-SDK.git"
-# Targeted optional extras: [diffusers], [transformers], [hf], [modelscope], [video], [serve], [vae-fast]
-quantfunc update [--mirror auto|global|cn]  # explicitly install cryptographically verified Engine 0.0.28 from https://releases.quantfunc.com/engine
-quantfunc doctor --print-gpu-id           # inspect environment & machine hardware identifier
-```
-
-**Manual Engine Installer, R2 Signed Manifests & Cache Path (Zero Auto-Pull):** `import quantfunc`, `load_lib()`, and `from_pretrained()` never download binaries in the background (`auto_install=False` by default). Explicitly run `quantfunc update` (or `quantfunc install-engine` / `quantfunc update-engine`; add `--upgrade-pkg` to upgrade the SDK first, or `--check` / `--dry-run`) to fetch Engine `0.0.28` from Cloudflare R2 (`https://releases.quantfunc.com/engine`, zero GitHub REST API calls, `--mirror auto|global|cn` honoring `QF_ENGINE_MIRROR`). **Live now (`v0.0.28`):** signed single-file manifest verified offline against pinned release public keys, dual-floor anti-downgrade, strong-`ETag` HTTP Range resume (`206 Partial Content`), and whole-file SHA-256 verification before installing exclusively into a user-writable cache (never `site-packages`). **Coming soon (next release):** hardware-backed Windows Authenticode code signing co-verified by **Google Cloud & SSL.com** (`MYNDEER LLC` + RFC 3161 timestamp), automatically enforced via native Win32 `WinVerifyTrust` (zero external shell subprocesses) once flipped on in the signed release manifest — zero client update required:
-- **Linux:** `~/.cache/quantfunc/engine/` (or `$XDG_CACHE_HOME/quantfunc/engine/`)
-- **Windows:** `%LOCALAPPDATA%\quantfunc\engine\`
-- **Mirrors, Rollback & Air-Gapped:** Use `--source auto|r2|cn` (retired `github`/`modelscope` engine sources fail closed; `[modelscope]` extra remains available for optional model weights), `--version X.Y.Z` (signed R2 rollback), `--base-url <https://...>` (add `--allow-private-mirror` / `QF_ALLOW_PRIVATE_MIRROR=1` for intranet HTTPS mirrors), `QF_ENGINE_OFFLINE_MANIFEST=1` (strict zero-egress offline mode), `QF_ENGINE_DIR=<dir>`, or `QF_NATIVE_SO_PATH=<path>`. (`QF_AUTO_UPDATE=0` is kept as a deprecated compatibility no-op.)
-- **Install / Runtime Deps / Update Guides & AI Agent Skills:** Full human guide [`docs/RUNTIME_DEPS_INSTALL.md`](docs/RUNTIME_DEPS_INSTALL.md) · Install Skill [`skills/quantfunc_install/SKILL.md`](skills/quantfunc_install/SKILL.md) · Update Skill [`skills/quantfunc_update/SKILL.md`](skills/quantfunc_update/SKILL.md)
-
-**Requirements:** CUDA 12/13, `torch>=2.4`, NVIDIA SM75 / SM86 / SM89 / SM120 with **6 GB+ VRAM** (Linux or Windows).
-
----
-
 ## Recipes & Serving
 
 - **One-Switch Reference Speedup (`refs_speedup`, `Engine >= 0.0.26` / `0.0.27`):** Pass `refs_speedup=True` (or CLI `--refs-speedup`, or advanced `ConditionSelectConfig`) across all **10** reference-conditioning models (**MiniMax-H3** with automatic adaptive single-stage and two-stage `--split-step` scheduling, **MiniMax-H3-Image**, **Qwen-Image-2.1**, **MOSS-Image**, **Qwen-Image 60L**, **FLUX.2**, **FLUX.3**, **Ideogram 4.6 dev**, **Z-Image Omni**, and **FIBO 2.0**), plus per-request `ServingPipeline` / `POST /v1/generate` overrides.
@@ -633,7 +655,7 @@ quantfunc doctor --print-gpu-id           # inspect environment & machine hardwa
       <tr>
         <td align="left"><b>L4</b></td>
         <td align="left"><code>quantfunc.pipelines</code>, <code>quantfunc.cli</code></td>
-        <td align="left">All generative loaders + <code>QuantFuncPSSRPipeline</code> / <code>QuantFuncOpenH3RegeneratePipeline</code> / <code>QuantFuncSeedVR2Pipeline</code> / <code>QuantFuncRelayVSRPipeline</code> / <code>QuantFuncFlashVSRPipeline</code>, unified 3D <code>MiniMaxH3NeuralLatentUpscaler</code> (<code>Ref2VA 2.0x</code>; Python SDK default; ComfyUI saved example workflows retain <code>1.5×</code> for backward compatibility), multi-GPU pass-through, <code>export_av_mp4</code>, <code>ServingPipeline</code>, <code>quantfunc</code> CLI</td>
+        <td align="left">All generative loaders + <code>QuantFuncPSSRPipeline</code> / <code>QuantFuncOpenH3RegeneratePipeline</code> / <code>QuantFuncSeedVR2Pipeline</code> / <code>QuantFuncRelayVSRPipeline</code> / <code>QuantFuncFlashVSRPipeline</code>, unified 3D <code>MiniMaxH3NeuralLatentUpscaler</code> (<code>minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors</code>, <code>2.0×</code> default across Python SDK &amp; ComfyUI), multi-GPU pass-through, <code>export_av_mp4</code>, <code>ServingPipeline</code>, <code>quantfunc</code> CLI</td>
       </tr>
     </tbody>
   </table>
@@ -668,7 +690,7 @@ quantfunc doctor --print-gpu-id           # inspect environment & machine hardwa
     <tr>
       <td align="left"><b>Optional Authenticated Workflows &amp; Privacy</b></td>
       <td align="left"><b>Authenticated flows only</b></td>
-      <td align="left"><b>Ephemeral containers (<code>QF_LICENSE_MODE=cloud_lease</code>):</b> Supported alongside <code>QUANTFUNC_API_KEY</code> on stateless containers (AutoDL / RunPod / Modal).<br><b>Hostname (<code>machine_name</code>):</b> Only during explicit authenticated activation/refresh requests, an optional sanitized OS hostname (<code>&lt;= 128</code> UTF-8 bytes) may be sent strictly for device identification in <a href="https://www.quantfunc.com/account">Account Portal</a> (never sent during offline inference). Zero background inference heartbeats.</td>
+      <td align="left"><b>Ephemeral containers (<code>QF_LICENSE_MODE=cloud_lease</code>):</b> Supported alongside <code>QUANTFUNC_API_KEY</code> on stateless containers (AutoDL / RunPod / Modal).<br><b>Zero OS Hostname Collection:</b> OS hostnames are <b>never</b> collected or transmitted on any path (offline or authenticated). Only an anonymous GPU hardware-derived Device ID (inspectable via <code>quantfunc doctor --print-gpu-id</code> / <code>[QuantFunc] Device ID</code>) is used for seat binding and self-service unbinding in <a href="https://www.quantfunc.com/account">Account Portal</a>. Zero background inference heartbeats.</td>
     </tr>
     <tr>
       <td align="left"><b>Manual engine install / update</b></td>
@@ -698,7 +720,7 @@ Full bilingual release history: [`CHANGELOG.md`](CHANGELOG.md).
 
 ### SDK 0.1.9 · Engine 0.0.28
 
-- **Fast CLIP (4-SM Verified `1.87×–29.41×`), Multi-GPU (`1.85×` on `2× L40S`), LTX-2.5 3-VAE (`1.26×–1.43×` SM86), 5 Native VSR / 4K Upscalers, `LatentResizer3D`, Face Refine v2, Step-Level Refinement, Sealed/4-bit H3 Video VAE & Signed R2 Updates (`0.1.9`):** Upgraded to the **94-symbol C-API (ABI `17`)** (`#1..#94`, safe `UnsupportedError` on legacy `< 0.0.28` engines); added **`FastClipEncoder` / `load_fast_clip`** (7 native text-encoder architectures covering `Qwen3-4B/8B`, `Qwen3-VL-4B/8B/32B`, `Qwen2.5-VL-7B`, `Mistral-Small-3.1-24B`, `Llama-3-8B`, `Gemma-3-12B`, `Gemma-4-12B/31B`, `UMT5-XXL`; `Qwen3.5-9B` not yet in Phase 1; verified **`1.87×–29.41×`** across SM75 / SM86 / SM89 / SM120 with `881.2 ms` `0-OOM` Gemma3-12B on T4 vs Stock OOM + `quantfunc clip-convert`), `ParallelConfig` multi-GPU execution (up to **`1.6–1.8×`** on consumer GPUs without NVLink; verified **`1.85×`** MiniMax-H3 FL2VA, **`1.27×`** PS-SR `47.00 dB`, and **`1.15×`** Face Refine v2 `99.0 dB` on `2× L40S`), **LTX-2.5 full 3-VAE Native FastVAE** (**`1.26×–1.43×`** on SM86 A10 `<= 5,632 MiB`; SM75/SM89/SM120 3-VAE pending), 4-SM native **`LatentResizer3D`** (`Ref2VA 2.0×`; Python SDK default; ComfyUI saved example workflows retain `1.5×` for backward compatibility), **NVIDIA `QuantFuncOpenH3RegeneratePipeline`** (verified SM120/SM89/SM86: **`1.74×`** Native 4K on SM120 / **`1.57×` warm [`1.44×` cold]** on SM89 [`115.97 s → 73.93 s`, `PSNR 25.78 dB`, `SSIM 0.8962`, `LPIPS 0.054` on 48 GB 2-tile VAE decode; 6 GB stress `4.78 GiB` delta / `5.75 GiB` total `0-OOM`] / `226.39 s` `0-OOM` on SM86; SM75 `UNVERIFIED:` [Stock OOM; exceeds 40m test cap]), **`QuantFuncPSSRPipeline`** (**`1.90×`** SM120 `40.70 dB` / **`2.02×`** SM89 / `0-OOM` SM86 & SM75; **`1.27×`** `47.00 dB` on `2× L40S`), **`QuantFuncSeedVR2Pipeline`** (**`2.63×`** SM120 / **`2.72×`** SM89 / **`1.09×` warm** SM86 / `96.74 s` `0-OOM` SM75; 6 GB stress **`4.83–5.55 GiB` PASS 4/4 SM** [`T4 4.83` / `A10G 4.92` / `L40S 5.33` / `RTX PRO 6000 5.55`]) / **`QuantFuncRelayVSRPipeline`** (4/4 SM verified on `x4`: **`1.32×–1.57×` warm / `1.75×–8.12×` cold**, `45.18–47.03 dB`) / **`QuantFuncFlashVSRPipeline`** (**`7.98×`** SM120 / **`4.66×`** SM89 / `0-OOM` SM86 & SM75), **`FLUX.2 Klein 9B`** (4-SM verified **`2.04×`** T4 / **`1.99×`** A10G / **`3.32×`** L40S / **`23.46×`** SM120) plus 4-bit DiT block speedups (**`1.41×–2.12×`** vs `INT8 ConvRot`), **Face Refine v2** + explicit `refine_step_pct` / `refine_algo` / `refine_step_anchor` across all 13 DiT loaders (with MOSS-Image default step-0 refinement), native **Sealed & 4-bit MiniMax-H3 Video VAE** encode/decode support via `load_vae()` & `QuantFuncMiniMaxH3VideoVAE`, static `engine_manifest.json` (`--mirror auto|global|cn`, pinned-key signed R2 manifest + dual-floor anti-downgrade + SHA-256 live now; hardware-backed Google Cloud & SSL.com Windows `MYNDEER LLC` Authenticode + RFC 3161 timestamp coming soon in the next release and auto-enforced via native Win32 `WinVerifyTrust` once enabled in the signed manifest), `--print-gpu-id`, and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+- **Fast CLIP (4-SM Verified `1.87×–29.41×`), Multi-GPU (`1.85×` on `2× L40S`), LTX-2.5 3-VAE (`1.26×–1.43×` SM86), 5 Native VSR / 4K Upscalers, `LatentResizer3D`, Face Refine v2, Step-Level Refinement, Sealed/4-bit H3 Video VAE & Signed R2 Updates (`0.1.9`):** Upgraded to the **94-symbol C-API (ABI `17`)** (`#1..#94`, safe `UnsupportedError` on legacy `< 0.0.28` engines); added **`FastClipEncoder` / `load_fast_clip`** (7 native text-encoder architectures covering `Qwen3-4B/8B`, `Qwen3-VL-4B/8B/32B`, `Qwen2.5-VL-7B`, `Mistral-Small-3.1-24B`, `Llama-3-8B`, `Gemma-3-12B`, `Gemma-4-12B/31B`, `UMT5-XXL`; `Qwen3.5-9B` not yet in Phase 1; verified **`1.87×–29.41×`** across SM75 / SM86 / SM89 / SM120 with `881.2 ms` `0-OOM` Gemma3-12B on T4 vs Stock OOM + `quantfunc clip-convert`), `ParallelConfig` multi-GPU execution (up to **`1.6–1.8×`** on consumer GPUs without NVLink; verified **`1.85×`** MiniMax-H3 FL2VA, **`1.27×`** PS-SR `47.00 dB`, and **`1.15×`** Face Refine v2 `99.0 dB` on `2× L40S`), **LTX-2.5 full 3-VAE Native FastVAE** (**`1.26×–1.43×`** on SM86 A10 `<= 5,632 MiB`; SM75/SM89/SM120 3-VAE pending), 4-SM native **`LatentResizer3D`** (`minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors`, `2.0×` default across Python SDK & ComfyUI), **NVIDIA `QuantFuncOpenH3RegeneratePipeline`** (verified SM120/SM89/SM86: **`1.74×`** Native 4K on SM120 / **`1.57×` warm [`1.44×` cold]** on SM89 [`115.97 s → 73.93 s`, `PSNR 25.78 dB`, `SSIM 0.8962`, `LPIPS 0.054` on 48 GB 2-tile VAE decode; 6 GB stress `4.78 GiB` delta / `5.75 GiB` total `0-OOM`] / `226.39 s` `0-OOM` on SM86; SM75 pending [Stock OOM; exceeds 40m benchmark cap]), **`QuantFuncPSSRPipeline`** (**`1.90×`** SM120 `40.70 dB` / **`2.02×`** SM89 / `0-OOM` SM86 & SM75; **`1.27×`** `47.00 dB` on `2× L40S`), **`QuantFuncSeedVR2Pipeline`** (**`2.63×`** SM120 / **`2.72×`** SM89 / **`1.09×` warm** SM86 / `96.74 s` `0-OOM` SM75; 6 GB stress **`4.83–5.55 GiB` PASS 4/4 SM** [`T4 4.83` / `A10G 4.92` / `L40S 5.33` / `RTX PRO 6000 5.55`]) / **`QuantFuncRelayVSRPipeline`** (4/4 SM verified on `x4`: **`1.32×–1.57×` warm / `1.75×–8.12×` cold**, `45.18–47.03 dB`) / **`QuantFuncFlashVSRPipeline`** (**`7.98×`** SM120 / **`4.66×`** SM89 / `0-OOM` SM86 & SM75), **`FLUX.2 Klein 9B`** (4-SM verified **`2.04×`** T4 / **`1.99×`** A10G / **`3.32×`** L40S / **`23.46×`** SM120) plus 4-bit DiT block speedups (**`1.41×–2.12×`** vs `INT8 ConvRot`), **Face Refine v2** + explicit `refine_step_pct` / `refine_step_anchor` across all 13 DiT loaders (with MOSS-Image default step-0 refinement), native **Sealed & 4-bit MiniMax-H3 Video VAE** encode/decode support via `load_vae()` & `QuantFuncMiniMaxH3VideoVAE`, static `engine_manifest.json` (`--mirror auto|global|cn`, pinned-key signed R2 manifest + dual-floor anti-downgrade + SHA-256 live now; hardware-backed Google Cloud & SSL.com Windows `MYNDEER LLC` Authenticode + RFC 3161 timestamp coming soon in the next release and auto-enforced via native Win32 `WinVerifyTrust` once enabled in the signed manifest), `--print-gpu-id`, and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
 ### SDK 0.1.8 · Engine 0.0.27
 

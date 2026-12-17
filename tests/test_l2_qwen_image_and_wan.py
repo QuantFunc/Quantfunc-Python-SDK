@@ -1069,25 +1069,25 @@ def test_dual_expert_router_refine_atomic_and_no_sibling_erase(
     lo = QuantFuncWanTransformer3DModel.from_pretrained(p_lo, lib=fake_v027_lib, api_key=_DUMMY_KEY, torch_dtype=torch.bfloat16)
     router = Wan22DualExpertRouter(hi, lo, boundary_ratio=0.875)
     try:
-        router.set_refine_options(refine_step_pct=20.0, refine_algo="2xq4", refine_step_anchor="last")
-        assert hi._snapshot_refine_options() == (20.0, "2xq4", "last")
-        assert lo._snapshot_refine_options() == (20.0, "2xq4", "last")
-        assert (router.refine_step_pct, router.refine_algo, router.refine_step_anchor) == (20.0, "2xq4", "last")
+        assert not hasattr(router, "refine_algo")
+        with pytest.raises(TypeError, match="refine_algo"):
+            router.set_refine_options(refine_step_pct=20.0, refine_algo="2xq4", refine_step_anchor="last")  # type: ignore[call-arg]
+
+        router.set_refine_options(refine_step_pct=20.0, refine_step_anchor="last")
+        assert hi._snapshot_refine_options() == (20.0, "last")
+        assert lo._snapshot_refine_options() == (20.0, "last")
+        assert (router.refine_step_pct, router.refine_step_anchor) == (20.0, "last")
 
         # Single-property setters MUST preserve sibling fields on both experts
         router.refine_step_pct = 10.0
-        assert hi._snapshot_refine_options() == (10.0, "2xq4", "last")
-        assert lo._snapshot_refine_options() == (10.0, "2xq4", "last")
-
-        router.refine_algo = "int8convrot"
-        assert hi._snapshot_refine_options() == (10.0, "int8convrot", "last")
-        assert lo._snapshot_refine_options() == (10.0, "int8convrot", "last")
+        assert hi._snapshot_refine_options() == (10.0, "last")
+        assert lo._snapshot_refine_options() == (10.0, "last")
 
         router.refine_step_anchor = "first"
-        assert hi._snapshot_refine_options() == (10.0, "int8convrot", "first")
-        assert lo._snapshot_refine_options() == (10.0, "int8convrot", "first")
+        assert hi._snapshot_refine_options() == (10.0, "first")
+        assert lo._snapshot_refine_options() == (10.0, "first")
 
-        # Atomic rollback: when low expert raises, high expert rolls back ALL 3 fields
+        # Atomic rollback: when low expert raises, high expert rolls back ALL fields
         with monkeypatch.context() as mp:
             mp.setattr(
                 lo,
@@ -1095,12 +1095,12 @@ def test_dual_expert_router_refine_atomic_and_no_sibling_erase(
                 lambda **_kw: (_ for _ in ()).throw(RuntimeError("low expert failed")),
             )
             with pytest.raises(RuntimeError, match="low expert failed"):
-                router.set_refine_options(refine_step_pct=35.0, refine_algo="2xq4", refine_step_anchor="last")
-        assert hi._snapshot_refine_options() == (10.0, "int8convrot", "first")
-        assert lo._snapshot_refine_options() == (10.0, "int8convrot", "first")
+                router.set_refine_options(refine_step_pct=35.0, refine_step_anchor="last")
+        assert hi._snapshot_refine_options() == (10.0, "first")
+        assert lo._snapshot_refine_options() == (10.0, "first")
 
-        # Mutation M-S3: naive setter passing None for siblings erases refine_algo -> RED!
-        router.set_refine_options(refine_step_pct=20.0, refine_algo="2xq4", refine_step_anchor="last")
+        # Mutation M-S3: naive setter passing None for siblings erases refine_step_anchor -> RED!
+        router.set_refine_options(refine_step_pct=20.0, refine_step_anchor="last")
         naive_prop = property(
             fget=Wan22DualExpertRouter.refine_step_pct.fget,
             fset=lambda self_r, val: self_r.set_refine_options(refine_step_pct=val),
@@ -1109,6 +1109,6 @@ def test_dual_expert_router_refine_atomic_and_no_sibling_erase(
             mp.setattr(Wan22DualExpertRouter, "refine_step_pct", naive_prop)
             router.refine_step_pct = 10.0
             with pytest.raises(AssertionError):
-                assert hi._snapshot_refine_options() == (10.0, "2xq4", "last")
+                assert hi._snapshot_refine_options() == (10.0, "last")
     finally:
         router.close()

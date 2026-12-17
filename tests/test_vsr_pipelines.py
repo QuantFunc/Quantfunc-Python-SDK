@@ -250,6 +250,42 @@ def test_sdk_legacy_bridge_security_guards(tmp_path: Path, monkeypatch: pytest.M
         pvsr.ensure_safetensors_artifact(bomb, allowed_roots=[models])
     monkeypatch.undo()
 
+    # CR #2 DEFECT-3: HF Hub symlinked .safetensors -> extensionless blob target must succeed & keep .safetensors path
+    hf_root = models / "hf_hub"
+    hf_blobs = hf_root / "blobs"
+    hf_snap = hf_root / "snapshots" / "rev001"
+    hf_blobs.mkdir(parents=True)
+    hf_snap.mkdir(parents=True)
+    blob_target = hf_blobs / ("a" * 64)
+    _write_safetensors_empty(blob_target)
+    hf_link = hf_snap / "relayvsr_x4.safetensors"
+    os.symlink(os.path.relpath(blob_target, hf_snap), hf_link)
+    out_hf = pvsr.ensure_safetensors_artifact(hf_link, allowed_roots=[models])
+    assert out_hf.endswith("relayvsr_x4.safetensors")
+    assert Path(out_hf).read_bytes() == blob_target.read_bytes()
+
+    # Symlinked .safetensors pointing to non-safetensors garbage blob -> rejected fail-closed
+    bad_blob = hf_blobs / ("b" * 64)
+    bad_blob.write_bytes(b"not a safetensors header at all")
+    bad_link = hf_snap / "corrupt.safetensors"
+    os.symlink(os.path.relpath(bad_blob, hf_snap), bad_link)
+    with pytest.raises(ValueError):
+        pvsr.ensure_safetensors_artifact(bad_link, allowed_roots=[models])
+
+    # Symlinked .safetensors escaping allowed_roots -> rejected fail-closed
+    outside_blob = tmp_path / ("c" * 64)
+    _write_safetensors_empty(outside_blob)
+    esc_link = hf_snap / "escape.safetensors"
+    os.symlink(outside_blob, esc_link)
+    with pytest.raises(ValueError, match="escapes"):
+        pvsr.ensure_safetensors_artifact(esc_link, allowed_roots=[models])
+
+    # Symlink located outside allowed_roots pointing to an in-root extensionless blob -> rejected fail-closed
+    outside_link = tmp_path / "outside_link.safetensors"
+    os.symlink(blob_target, outside_link)
+    with pytest.raises(ValueError, match="escapes"):
+        pvsr.ensure_safetensors_artifact(outside_link, allowed_roots=[models])
+
     # Zero leaked temp files
     assert [p for p in cache.iterdir() if ".tmp." in p.name] == []
 

@@ -614,7 +614,6 @@ def load_ltx25_pipeline(
     devices: Sequence[int] | None = None,
     license_path: str | os.PathLike[str] | None = None,
     refine_step_pct: float | None = None,
-    refine_algo: str | None = None,
     refine_step_anchor: str | None = None,
     pipeline_cls: Any | None = None,
     **kwargs: Any,
@@ -622,8 +621,9 @@ def load_ltx25_pipeline(
     """Load an LTX-2.5 AV pipeline with a QuantFunc-accelerated transformer and optional FastVAE(s)."""
     validate_loader_refine_options(
         refine_step_pct=refine_step_pct,
-        refine_algo=refine_algo,
         refine_step_anchor=refine_step_anchor,
+        extra_kwargs=kwargs,
+        loader_name="load_ltx25_pipeline()",
     )
     if kwargs.get("vae") is not None and vae_path is not None:
         raise ValueError("Cannot pass both 'vae' and 'vae_path' to load_ltx25_pipeline().")
@@ -644,7 +644,6 @@ def load_ltx25_pipeline(
             "devices": devices,
             "license_path": license_path,
             "refine_step_pct": refine_step_pct,
-            "refine_algo": refine_algo,
             "refine_step_anchor": refine_step_anchor,
         }
         if connectors_path is not None:
@@ -657,7 +656,6 @@ def load_ltx25_pipeline(
         apply_loader_refine_options(
             transformer,
             refine_step_pct=refine_step_pct,
-            refine_algo=refine_algo,
             refine_step_anchor=refine_step_anchor,
         )
 

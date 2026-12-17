@@ -3,7 +3,7 @@
 Encodes first/last keyframes through ``pipe.vae.encode(...)`` (via
 ``encode_h3_image_latent``) and binds them via ``transformer.set_av_conditions(keyframes=...)``,
 then runs ``make_minimax_h3_two_stage_stages`` (splitting Flex or linear sigmas,
-upscaling only the visual stream via LBH 2D v1 ``MiniMaxH3NeuralLatentUpscaler``
+upscaling only the visual stream via 3D/2D ``MiniMaxH3NeuralLatentUpscaler``
 or interpolation, dropping stale Stage-1 spatial inputs via
 ``reuse_h3_stage2_conditioning``, and applying post-decode ``apply_image_cas``)
 while re-encoding Stage-2 high-resolution keyframes in
@@ -69,9 +69,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--upscaler",
         choices=("neural", "interp", "bilinear", "nearest-exact", "bislerp"),
         default=None,
-        help="Latent upscaler backend ('neural' for LBH 2D v1 or interpolation mode).",
+        help="Latent upscaler backend ('neural' for default 3D / 2D upscaler or interpolation mode).",
     )
-    parser.add_argument("--upscaler-path", default=None, help="Optional local LBH 2D v1 upscaler .safetensors path.")
+    parser.add_argument("--upscaler-path", default=None, help="Optional local 3D/2D neural upscaler .safetensors path.")
     parser.add_argument("--upscaler-sharpness", type=int, default=3, help="Neural upscaler sharpness tier (1..6).")
     parser.add_argument(
         "--cas-strength",

@@ -1535,7 +1535,6 @@ def load_minimax_h3_pipeline(
     devices: Sequence[int] | None = None,
     license_path: str | os.PathLike[str] | None = None,
     refine_step_pct: float | None = None,
-    refine_algo: str | None = None,
     refine_step_anchor: str | None = None,
     pipeline_cls: Any | None = None,
     **kwargs: Any,
@@ -1551,8 +1550,9 @@ def load_minimax_h3_pipeline(
         raise ValueError(f"refs_speedup must be bool, got {refs_speedup!r}")
     validate_loader_refine_options(
         refine_step_pct=refine_step_pct,
-        refine_algo=refine_algo,
         refine_step_anchor=refine_step_anchor,
+        extra_kwargs=kwargs,
+        loader_name="load_minimax_h3_pipeline()",
     )
     _validate_h3_vae_args(kwargs.get("vae"), vae_path)
 
@@ -1598,7 +1598,6 @@ def load_minimax_h3_pipeline(
                 devices=devices,
                 license_path=license_path,
                 refine_step_pct=refine_step_pct,
-                refine_algo=refine_algo,
                 refine_step_anchor=refine_step_anchor,
             )
             created_transformer = transformer
@@ -1611,7 +1610,6 @@ def load_minimax_h3_pipeline(
             apply_loader_refine_options(
                 transformer,
                 refine_step_pct=refine_step_pct,
-                refine_algo=refine_algo,
                 refine_step_anchor=refine_step_anchor,
             )
 

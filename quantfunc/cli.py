@@ -25,7 +25,6 @@ from quantfunc.core.config import (
     DEFAULT_SERVER_URL,
     OFFLOAD_MODES,
     PARALLEL_STRATEGIES,
-    REFINE_ALGOS,
     REFINE_STEP_ANCHORS,
     _atomic_write_config_json,
     default_config_path,
@@ -1737,7 +1736,6 @@ def _validate_cli_model_options(
     devices: str | Sequence[int] | None = None,
     parallel_strategy: str | None = None,
     refine_step_pct: float | None = None,
-    refine_algo: str | None = None,
     refine_step_anchor: str | None = None,
     upscale_factor: int | None = None,
 ) -> dict[str, float] | None:
@@ -1805,10 +1803,9 @@ def _validate_cli_model_options(
             devices=parsed_devs or (0,),
             strategy=parallel_strategy or "auto",
         )
-    if refine_step_pct is not None or refine_algo is not None or refine_step_anchor is not None:
+    if refine_step_pct is not None or refine_step_anchor is not None:
         validate_refine_options(
             refine_step_pct=refine_step_pct,
-            refine_algo=refine_algo,
             refine_step_anchor=refine_step_anchor,
         )
     if upscale_factor is not None:
@@ -1899,7 +1896,6 @@ def _load_cli_pipeline(
     devices: Sequence[int] | None = None,
     parallel_strategy: str | None = None,
     refine_step_pct: float | None = None,
-    refine_algo: str | None = None,
     refine_step_anchor: str | None = None,
     license_path: str | None = None,
     upscale_factor: int | None = None,
@@ -1926,7 +1922,6 @@ def _load_cli_pipeline(
         devices=devices,
         parallel_strategy=parallel_strategy,
         refine_step_pct=refine_step_pct,
-        refine_algo=refine_algo,
         refine_step_anchor=refine_step_anchor,
         upscale_factor=upscale_factor,
     )
@@ -1944,7 +1939,6 @@ def _load_cli_pipeline(
             ("devices", list(devices) if devices is not None else None),
             ("license_path", license_path),
             ("refine_step_pct", refine_step_pct),
-            ("refine_algo", refine_algo),
             ("refine_step_anchor", refine_step_anchor),
         ):
             if opt_v is not None and _pipe_accepts_kwarg(fn, opt_k):
@@ -2153,12 +2147,11 @@ def _load_cli_pipeline(
     else:  # pragma: no cover - defensive
         raise ValueError(f"Unsupported model architecture {arch!r}")
 
-    if refine_step_pct is not None or refine_algo is not None or refine_step_anchor is not None:
+    if refine_step_pct is not None or refine_step_anchor is not None:
         xfm = getattr(pipe, "transformer", None)
         if xfm is not None and callable(getattr(xfm, "set_refine_options", None)):
             xfm.set_refine_options(
                 refine_step_pct=refine_step_pct,
-                refine_algo=refine_algo,
                 refine_step_anchor=refine_step_anchor,
             )
 
@@ -2218,7 +2211,6 @@ def _build_serving_pipeline_from_args(args: argparse.Namespace) -> tuple[str, An
     parsed_devices = _parse_cli_devices(getattr(args, "devices", None))
     parallel_strategy = getattr(args, "parallel_strategy", None)
     refine_step_pct = getattr(args, "refine_step_pct", None)
-    refine_algo = getattr(args, "refine_algo", None)
     refine_step_anchor = getattr(args, "refine_step_anchor", None)
     license_path = getattr(args, "license_path", None)
     _validate_cli_model_options(
@@ -2232,7 +2224,6 @@ def _build_serving_pipeline_from_args(args: argparse.Namespace) -> tuple[str, An
         devices=parsed_devices,
         parallel_strategy=parallel_strategy,
         refine_step_pct=refine_step_pct,
-        refine_algo=refine_algo,
         refine_step_anchor=refine_step_anchor,
     )
     if isinstance(args.port, bool) or not isinstance(args.port, int) or not (0 <= args.port <= _MAX_TCP_PORT):
@@ -2277,8 +2268,6 @@ def _build_serving_pipeline_from_args(args: argparse.Namespace) -> tuple[str, An
         load_kw["parallel_strategy"] = parallel_strategy
     if refine_step_pct is not None:
         load_kw["refine_step_pct"] = refine_step_pct
-    if refine_algo is not None:
-        load_kw["refine_algo"] = refine_algo
     if refine_step_anchor is not None:
         load_kw["refine_step_anchor"] = refine_step_anchor
     if license_path is not None:
@@ -2433,7 +2422,6 @@ def _cmd_render(args: argparse.Namespace) -> int:
         parsed_devices = _parse_cli_devices(getattr(args, "devices", None))
         parallel_strategy = getattr(args, "parallel_strategy", None)
         refine_step_pct = getattr(args, "refine_step_pct", None)
-        refine_algo = getattr(args, "refine_algo", None)
         refine_step_anchor = getattr(args, "refine_step_anchor", None)
         license_path = getattr(args, "license_path", None)
         upscale_factor = getattr(args, "upscale_factor", None)
@@ -2457,7 +2445,6 @@ def _cmd_render(args: argparse.Namespace) -> int:
             devices=parsed_devices,
             parallel_strategy=parallel_strategy,
             refine_step_pct=refine_step_pct,
-            refine_algo=refine_algo,
             refine_step_anchor=refine_step_anchor,
             upscale_factor=upscale_factor,
         )
@@ -2552,8 +2539,6 @@ def _cmd_render(args: argparse.Namespace) -> int:
             render_load_kw["parallel_strategy"] = parallel_strategy
         if refine_step_pct is not None:
             render_load_kw["refine_step_pct"] = refine_step_pct
-        if refine_algo is not None:
-            render_load_kw["refine_algo"] = refine_algo
         if refine_step_anchor is not None:
             render_load_kw["refine_step_anchor"] = refine_step_anchor
         if license_path is not None:
@@ -3490,7 +3475,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--devices", default=None, help="Comma-separated multi-GPU device indices (e.g. '0,1').")
     p_serve.add_argument("--parallel-strategy", choices=PARALLEL_STRATEGIES, default=None, help="Multi-GPU parallel strategy.")
     p_serve.add_argument("--refine-step-pct", type=float, default=None, help="Step-level activation refine percentage in [0, 100].")
-    p_serve.add_argument("--refine-algo", choices=REFINE_ALGOS, default=None, help="Step-level activation refine algorithm.")
     p_serve.add_argument("--refine-step-anchor", choices=REFINE_STEP_ANCHORS, default=None, help="Step-level refine anchor mode.")
     p_serve.add_argument("--license-path", default=None, help="Optional explicit license file path.")
     p_serve.set_defaults(func=_cmd_serve)
@@ -3519,7 +3503,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_render.add_argument("--devices", default=None, help="Comma-separated multi-GPU device indices (e.g. '0,1').")
     p_render.add_argument("--parallel-strategy", choices=PARALLEL_STRATEGIES, default=None, help="Multi-GPU parallel strategy.")
     p_render.add_argument("--refine-step-pct", type=float, default=None, help="Step-level activation refine percentage in [0, 100].")
-    p_render.add_argument("--refine-algo", choices=REFINE_ALGOS, default=None, help="Step-level activation refine algorithm.")
     p_render.add_argument("--refine-step-anchor", choices=REFINE_STEP_ANCHORS, default=None, help="Step-level refine anchor mode.")
     p_render.add_argument("--license-path", default=None, help="Optional explicit license file path.")
     p_render.add_argument("--negative-prompt", default=None, help="Optional negative prompt.")

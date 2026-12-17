@@ -638,7 +638,6 @@ def load_wan_pipeline(
     devices: Sequence[int] | None = None,
     license_path: str | os.PathLike[str] | None = None,
     refine_step_pct: float | None = None,
-    refine_algo: str | None = None,
     refine_step_anchor: str | None = None,
     pipeline_cls: Any | None = None,
     **kwargs: Any,
@@ -655,8 +654,9 @@ def load_wan_pipeline(
     )
     validate_loader_refine_options(
         refine_step_pct=refine_step_pct,
-        refine_algo=refine_algo,
         refine_step_anchor=refine_step_anchor,
+        extra_kwargs=kwargs,
+        loader_name="load_wan_pipeline()",
     )
     if variant not in ("t2v", "i2v", "ti2v"):
         raise ValueError(f"Unsupported Wan 2.2 variant {variant!r}; expected 't2v', 'i2v', or 'ti2v'.")
@@ -693,7 +693,6 @@ def load_wan_pipeline(
             devices=devices,
             license_path=license_path,
             refine_step_pct=refine_step_pct,
-            refine_algo=refine_algo,
             refine_step_anchor=refine_step_anchor,
         )
     else:
@@ -708,7 +707,6 @@ def load_wan_pipeline(
         apply_loader_refine_options(
             transformer,
             refine_step_pct=refine_step_pct,
-            refine_algo=refine_algo,
             refine_step_anchor=refine_step_anchor,
         )
     transformer_2 = kwargs.pop("transformer_2", None)
@@ -725,7 +723,6 @@ def load_wan_pipeline(
             devices=devices,
             license_path=license_path,
             refine_step_pct=refine_step_pct,
-            refine_algo=refine_algo,
             refine_step_anchor=refine_step_anchor,
         )
     elif transformer_2 is not None:
@@ -740,7 +737,6 @@ def load_wan_pipeline(
         apply_loader_refine_options(
             transformer_2,
             refine_step_pct=refine_step_pct,
-            refine_algo=refine_algo,
             refine_step_anchor=refine_step_anchor,
         )
 

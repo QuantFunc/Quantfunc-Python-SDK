@@ -24,6 +24,7 @@ import math
 import operator
 import os
 import re
+import struct
 import sys
 import threading
 from collections.abc import Callable, Mapping, Sequence
@@ -40,8 +41,10 @@ from quantfunc.core.checkpoint import (
 )
 from quantfunc.core.config import (
     MAX_VRAM_BUDGET_MB,
+    AuthConfig,
     ParallelConfig,
     normalize_parallel_config,
+    resolve_auth,
     sync_native_auth_config,
     validate_runtime_memory_options,
 )
@@ -1187,6 +1190,7 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
         latents_mean: Sequence[float] | None = None,
         latents_std: Sequence[float] | None = None,
         temperal_downsample: Sequence[bool] | None = None,
+        auth_config: AuthConfig | None = None,
     ) -> None:
         super().__init__()
         self.info = info
@@ -1217,6 +1221,7 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
         self._native_handle: NativeFastVaeHandle | LazyNativeFastVaeHandle | None = native_handle
         self._native_device: torch.device = torch.device(device)
         self._compute_dtype: torch.dtype = compute_dtype
+        self._auth_config: AuthConfig | None = auth_config
         self._parallel_rank_pin: int | None = None
         self._qf_is_native_vae: bool = True
         self.backend: str = "native"
@@ -1411,7 +1416,7 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
             )
         if isinstance(nh, LazyNativeFastVaeHandle):
             if not nh.materialized:
-                sync_native_auth_config(nh.lib, device_id=nh.device_id)
+                sync_native_auth_config(nh.lib, self._auth_config, device_id=nh.device_id)
             return nh.ensure()
         nh._require_live("ensure()")
         return nh
@@ -1420,7 +1425,7 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
         nh = self._native_handle
         if nh is None:
             return ColdNeed(None, "native VAE handle closed")
-        sync_native_auth_config(nh.lib, device_id=nh.device_id)
+        sync_native_auth_config(nh.lib, self._auth_config, device_id=nh.device_id)
         if isinstance(nh, LazyNativeVaeHandle):
             return nh.estimate_vram()
         return NativeVaeHandle.estimate_vram(
@@ -1480,13 +1485,13 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
                 if nh is not None:
                     if isinstance(nh, LazyNativeFastVaeHandle):
                         if nh.materialized and new_dev_id != nh.device_id:
-                            sync_native_auth_config(nh.lib, device_id=new_dev_id)
+                            sync_native_auth_config(nh.lib, self._auth_config, device_id=new_dev_id)
                         nh.migrate_device(new_dev_id)
                     elif new_dev_id != nh.device_id:
                         old = nh
                         self._native_handle = None
                         old.destroy()
-                        sync_native_auth_config(old.lib, device_id=new_dev_id)
+                        sync_native_auth_config(old.lib, self._auth_config, device_id=new_dev_id)
                         self._native_handle = NativeFastVaeHandle.create(
                             old.lib,
                             weights_path=old.weights_path,
@@ -2125,6 +2130,9 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
         subfolder: str | None = None,
         cache_dir: str | os.PathLike[str] | None = None,
         token: str | None = None,
+        api_key: str | None = None,
+        server_url: str | None = None,
+        license_path: str | os.PathLike[str] | None = None,
         parallel: ParallelConfig | Mapping[str, Any] | None = None,
         devices: Sequence[int] | None = None,
     ) -> QuantFuncVAE:
@@ -2272,6 +2280,27 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
                     )
                 create_cfg["parallel"] = vae_wire
 
+        eff_license_path: str | None = None
+        if license_path is not None:
+            raw_lic = os.fspath(license_path)
+            if not isinstance(raw_lic, str) or not raw_lic.strip() or "\x00" in raw_lic:
+                raise ValueError(
+                    f"license_path must be a non-empty string without NUL bytes, got {license_path!r}"
+                )
+            eff_license_path = raw_lic.strip()
+        auth_cfg: AuthConfig | None = (
+            resolve_auth(
+                api_key=api_key,
+                server_url=server_url,
+                cache_dir=cache_dir,
+                required=False,
+            )
+            if any(v is not None for v in (api_key, server_url, cache_dir))
+            else None
+        )
+        if eff_license_path is not None:
+            create_cfg["license_path"] = eff_license_path
+
         if lazy:
             handle: LazyNativeFastVaeHandle = LazyNativeFastVaeHandle(
                 lib,
@@ -2280,7 +2309,7 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
                 config_dict=create_cfg,
             )
         else:
-            sync_native_auth_config(lib, device_id=dev_id)
+            sync_native_auth_config(lib, auth_cfg, device_id=dev_id)
             real = NativeFastVaeHandle.create(
                 lib,
                 weights_path=ckpt_path,
@@ -2306,6 +2335,7 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
                 latents_mean=latents_mean,
                 latents_std=latents_std,
                 temperal_downsample=temperal_downsample,
+                auth_config=auth_cfg,
             )
             model.eval()
             return model
@@ -2399,6 +2429,9 @@ class QuantFuncAudioVAE(_BaseModelMixin, _BaseConfigMixin):
         subfolder: str | None = None,
         cache_dir: str | os.PathLike[str] | None = None,
         token: str | None = None,
+        api_key: str | None = None,
+        server_url: str | None = None,
+        license_path: str | os.PathLike[str] | None = None,
         lib: Any | None = None,
     ) -> QuantFuncAudioVAE:
         pinned_memory, _offload, vram_budget_mb = validate_runtime_memory_options(
@@ -2447,8 +2480,28 @@ class QuantFuncAudioVAE(_BaseModelMixin, _BaseConfigMixin):
             lib=eff_lib,
             checkpoint_dtype=info.checkpoint_dtype,
         )
-        create_cfg = {"vram_budget_mb": int(vram_budget_mb), "pinned_memory": bool(pinned_memory)}
-        sync_native_auth_config(eff_lib, device_id=dev_id)
+        create_cfg: dict[str, Any] = {
+            "vram_budget_mb": int(vram_budget_mb),
+            "pinned_memory": bool(pinned_memory),
+        }
+        if license_path is not None:
+            raw_lic = os.fspath(license_path)
+            if not isinstance(raw_lic, str) or not raw_lic.strip() or "\x00" in raw_lic:
+                raise ValueError(
+                    f"license_path must be a non-empty string without NUL bytes, got {license_path!r}"
+                )
+            create_cfg["license_path"] = raw_lic.strip()
+        auth_cfg: AuthConfig | None = (
+            resolve_auth(
+                api_key=api_key,
+                server_url=server_url,
+                cache_dir=cache_dir,
+                required=False,
+            )
+            if any(v is not None for v in (api_key, server_url, cache_dir))
+            else None
+        )
+        sync_native_auth_config(eff_lib, auth_cfg, device_id=dev_id)
         handle = NativeAudioVaeHandle.create(
             eff_lib, weights_path=ckpt_path, device_id=dev_id, config_json=create_cfg
         )
@@ -2506,11 +2559,18 @@ class QuantFuncAudioVAE(_BaseModelMixin, _BaseConfigMixin):
         in_sr = int(sample_rate) if sample_rate is not None else self.input_sample_rate
         target_sr = max(1, int(self.input_sample_rate))
         n_samp = int(w_in.shape[2])
-        resampled_len = (
-            n_samp
-            if in_sr == target_sr or in_sr <= 0
-            else max(1, int(math.floor(float(n_samp) * float(target_sr) / float(in_sr) + 0.5)))
-        )
+        if in_sr == target_sr or in_sr <= 0:
+            resampled_len = n_samp
+        else:
+            g = math.gcd(int(in_sr), int(target_sr))
+            f_len = struct.unpack(
+                "<f",
+                struct.pack(
+                    "<f",
+                    float((int(target_sr) // g) * int(n_samp)) / float(int(in_sr) // g),
+                ),
+            )[0]
+            resampled_len = max(1, int(math.ceil(f_len)))
         mel_hop = max(1, int(self.mel_hop_length))
         ds = max(1, int(self.latent_downsample_factor))
         mel_frames = (resampled_len // mel_hop) + 1
@@ -2616,6 +2676,10 @@ def load_vae(
             device=device,
             vram_budget_mb=vram_budget_mb,
             pinned_memory=pinned_memory,
+            cache_dir=cache_dir,
+            api_key=api_key,
+            server_url=server_url,
+            license_path=license_path,
             **kwargs,
         )
 
@@ -2635,6 +2699,10 @@ def load_vae(
         offload_mode=offload_mode,
         pinned_memory=pinned_memory,
         lazy=lazy,
+        cache_dir=cache_dir,
+        api_key=api_key,
+        server_url=server_url,
+        license_path=license_path,
         parallel=parallel,
         devices=devices,
         **fwd_kw,
