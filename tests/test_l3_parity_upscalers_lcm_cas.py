@@ -1047,6 +1047,7 @@ def test_h3_upscaler_fp32_3d_caps_and_adaptive_chunking(
     )
 
     clear_h3_upscaler_cache()
+    monkeypatch.setattr("quantfunc.native.installer.has_ready_so", lambda **_kw: False)
     ckpt_3d, ref_3d = _build_tiny_3d_h3_upscaler_ckpt(tmp_path / "tiny_3d.safetensors", seed=51)
     ckpt_3d_prefixed, _ = _build_tiny_3d_h3_upscaler_ckpt(
         tmp_path / "tiny_3d_prefixed.safetensors", key_prefix="upscaler.", seed=51

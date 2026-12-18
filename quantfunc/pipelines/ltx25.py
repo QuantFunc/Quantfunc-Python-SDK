@@ -613,6 +613,7 @@ def load_ltx25_pipeline(
     parallel: Any = None,
     devices: Sequence[int] | None = None,
     license_path: str | os.PathLike[str] | None = None,
+    refine_steps: int | None = None,
     refine_step_pct: float | None = None,
     refine_step_anchor: str | None = None,
     pipeline_cls: Any | None = None,
@@ -620,6 +621,7 @@ def load_ltx25_pipeline(
 ) -> Any:
     """Load an LTX-2.5 AV pipeline with a QuantFunc-accelerated transformer and optional FastVAE(s)."""
     validate_loader_refine_options(
+        refine_steps=refine_steps,
         refine_step_pct=refine_step_pct,
         refine_step_anchor=refine_step_anchor,
         extra_kwargs=kwargs,
@@ -643,6 +645,7 @@ def load_ltx25_pipeline(
             "parallel": parallel,
             "devices": devices,
             "license_path": license_path,
+            "refine_steps": refine_steps,
             "refine_step_pct": refine_step_pct,
             "refine_step_anchor": refine_step_anchor,
         }
@@ -655,6 +658,7 @@ def load_ltx25_pipeline(
     else:
         apply_loader_refine_options(
             transformer,
+            refine_steps=refine_steps,
             refine_step_pct=refine_step_pct,
             refine_step_anchor=refine_step_anchor,
         )

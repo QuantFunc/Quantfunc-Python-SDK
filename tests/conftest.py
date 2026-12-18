@@ -541,6 +541,7 @@ class FakeQFLib:
                 "api_key": _decode_cstr(cfg.api_key),
                 "cache_dir": _decode_cstr(cfg.cache_dir),
                 "device_id": int(cfg.device_id),
+                "plugin_promo_code": _decode_cstr(cfg.plugin_promo_code),
             }
         )
         return self._ok()

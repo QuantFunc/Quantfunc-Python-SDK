@@ -731,6 +731,7 @@ def load_ideogram46_pipeline(
     scheduler: str | None = "euler",
     refs_speedup: bool = False,
     condition_select: ConditionSelectConfig | Mapping[str, Any] | None = None,
+    refine_steps: int | None = None,
     refine_step_pct: float | None = None,
     refine_step_anchor: str | None = None,
     transformer: QuantFuncIdeogram46Transformer2DModel | None = None,
@@ -751,6 +752,7 @@ def load_ideogram46_pipeline(
         loader_name="load_ideogram46_pipeline()",
     )
     validate_loader_refine_options(
+        refine_steps=refine_steps,
         refine_step_pct=refine_step_pct,
         refine_step_anchor=refine_step_anchor,
         extra_kwargs=kwargs,
@@ -779,6 +781,7 @@ def load_ideogram46_pipeline(
             sol_config=sol_config,
             refs_speedup=refs_speedup,
             condition_select=condition_select,
+            refine_steps=refine_steps,
             refine_step_pct=refine_step_pct,
             refine_step_anchor=refine_step_anchor,
             **xfm_kwargs,
@@ -799,6 +802,7 @@ def load_ideogram46_pipeline(
         )
         apply_loader_refine_options(
             transformer,
+            refine_steps=refine_steps,
             refine_step_pct=refine_step_pct,
             refine_step_anchor=refine_step_anchor,
         )

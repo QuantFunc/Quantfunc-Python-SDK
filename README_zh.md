@@ -39,7 +39,7 @@
 
 ## 核心亮点
 
-面向 `torch` 与 `diffusers` 的 `L0 -> L4` 原生 C++/CUDA 加速运行时（`py3-none-any`），由 **Engine `0.0.28`** 驱动，覆盖 **SM75 / SM86 / SM89 / SM120**（Linux & Windows，CUDA 12/13）—— **1–3 行代码**原生支持 **18 大系列 / 架构、共 40 款细分模型（13 大扩散生成系列 · 27 款模型 + 5 大视频超分/4K 架构 · 13 款模型），配套全 13/13 原生 FastVAE 与 12 款具名 FastCLIP 文本编码器（7 大原生架构）**。
+面向 `torch` 与 `diffusers` 的 `L0 -> L4` 原生 C++/CUDA 加速运行时（`py3-none-any`），由 **Engine `0.0.29`** 驱动，覆盖 **SM75 / SM86 / SM89 / SM120**（Linux & Windows，CUDA 12/13）—— **1–3 行代码**原生支持 **18 大系列 / 架构、共 40 款细分模型（13 大扩散生成系列 · 27 款模型 + 5 大视频超分/4K 架构 · 13 款模型），配套全 13/13 原生 FastVAE 与 12 款具名 FastCLIP 文本编码器（7 大原生架构）**。
 
 | 核心能力 | 四代显卡真机实测亮点 | 关键结论 |
 |---|---|---|
@@ -60,7 +60,7 @@
 
 ## 安装与更新
 
-> **零后台自动拉取：** `import quantfunc`、`load_lib()` 与 `from_pretrained()` 默认 100% 离线、绝不静默下载或启动后台线程（`auto_install=False`）。Engine `0.0.28` 仅在你显式运行更新命令时从 **Cloudflare R2（`https://releases.quantfunc.com/engine`）** 拉取并验签。
+> **零后台自动拉取：** `import quantfunc`、`load_lib()` 与 `from_pretrained()` 默认 100% 离线、绝不静默下载或启动后台线程（`auto_install=False`）。Engine `0.0.29` 仅在你显式运行更新命令时从 **Cloudflare R2（`https://releases.quantfunc.com/engine`）** 拉取并验签。
 
 ### 首次安装
 
@@ -68,7 +68,7 @@
 pip install "quantfunc[all] @ git+https://github.com/QuantFunc/Quantfunc-Python-SDK.git"
 # 按需安装可选分组：[diffusers]、[transformers]、[hf]、[modelscope]、[video]、[serve]、[vae-fast]
 
-# 显式安装经签名与 SHA-256 校验的 Engine 0.0.28（国内可加 --mirror cn）
+# 显式安装经签名与 SHA-256 校验的 Engine 0.0.29（国内可加 --mirror cn）
 quantfunc update
 
 # 检查环境、引擎状态与匿名 Device ID（与 https://www.quantfunc.com/account 逐字符对应）
@@ -89,7 +89,7 @@ quantfunc update --engine-only --mirror cn
 quantfunc update --engine-only --version 0.0.28
 ```
 
-**R2 签名清单、缓存路径与离线部署：** **现已上线（`v0.0.28`）：** 自包含签名清单离线公钥验签 + 双下限防降级 + HTTP 字节区间断点续传（支持强 `ETag` 与 `206 Partial Content`）+ 全文件 SHA-256 校验，仅写入用户可写缓存目录（绝不写入 `site-packages`）。**即将上线（下个版本）：** 由 **Google Cloud 与 SSL.com** 硬件托管联合认证的 Windows Authenticode 代码签名（`MYNDEER LLC` + RFC 3161 时间戳），待签名清单开启后通过原生 Win32 `WinVerifyTrust`（零外部 Shell 子进程）自动强制校验，无需更新客户端：
+**R2 签名清单、缓存路径与离线部署：** **现已上线（`v0.0.29`）：** 自包含签名清单离线公钥验签 + 双下限防降级 + HTTP 字节区间断点续传（支持强 `ETag` 与 `206 Partial Content`）+ 全文件 SHA-256 校验，仅写入用户可写缓存目录（绝不写入 `site-packages`）。**即将上线（下个版本）：** 由 **Google Cloud 与 SSL.com** 硬件托管联合认证的 Windows Authenticode 代码签名（`MYNDEER LLC` + RFC 3161 时间戳），待签名清单开启后通过原生 Win32 `WinVerifyTrust`（零外部 Shell 子进程）自动强制校验，无需更新客户端：
 - **Linux：** `~/.cache/quantfunc/engine/`（或 `$XDG_CACHE_HOME/quantfunc/engine/`）· **Windows：** `%LOCALAPPDATA%\quantfunc\engine\`
 - **镜像源、回退与离线隔离：** 支持 `--source auto|r2|cn`（旧 `github`/`modelscope` 引擎源已退役并显式报错；可选 `[modelscope]` 分组仍保留用于按需下载模型权重）、`--version X.Y.Z`（R2 签名回退）、`--base-url <https://...>`（企业内网 HTTPS 镜像加 `--allow-private-mirror` / `QF_ALLOW_PRIVATE_MIRROR=1`）、`QF_ENGINE_OFFLINE_MANIFEST=1`（严格零外网离线模式）、`QF_ENGINE_DIR` 或 `QF_NATIVE_SO_PATH`。（`QF_AUTO_UPDATE=0` 保留为已废弃的兼容 no-op。）
 - **完整安装 / 运行依赖 / 更新指南与 AI Agent Skills：** 人工手册 [`docs/RUNTIME_DEPS_INSTALL.md`](docs/RUNTIME_DEPS_INSTALL.md) · 安装 Skill [`skills/quantfunc_install/SKILL.md`](skills/quantfunc_install/SKILL.md) · 更新 Skill [`skills/quantfunc_update/SKILL.md`](skills/quantfunc_update/SKILL.md)
@@ -105,7 +105,7 @@ quantfunc update --engine-only --version 0.0.28
 |---|---|---|:---:|---|
 | 1 | **FLUX.2** | **`Klein 4B`** / **`Klein 9B`** *（全 4 代卡实测最高 **`23.46×`**）* / **`Dev` (32B)** — 文生图 + 多图编辑 + `refs_speedup` | *官方 `INT8` / `BF16`（后续规划 `INT4 v3`）* | `QuantFuncVAE`（`flux2-vae`）· `FastClipEncoder`（`Qwen3-4B/8B`、`Mistral-Small-3.1-24B`） |
 | 2 | **FLUX.3 Image** | **`5.6B Base`** / **`Distilled`** — 文生图 + 多图参考编辑 + `refs_speedup` | *官方 `INT8` / `BF16`（后续规划 `INT4 v3`）* | `QuantFuncVAE`（`flux2-vae`）· `FastClipEncoder`（`Qwen3-VL-4B`） |
-| 3 | **MiniMax-H3** *(33B AV)* | **`Ref2VA`**（4 步 / 6 步） / **`FL2VA`**（6 步 Flex、渐进音视频、多卡并行） | **✅ 已发布（`v3` `INT4` / `NVFP4`）** | `QuantFuncMiniMaxH3VideoVAE`（标准版与极速版 4-bit）· `FastClipEncoder`（`Qwen3-VL-32B`） |
+| 3 | **MiniMax-H3** *(33B AV)* | **`Ref2VA`**（4 步 / 6 步） / **`FL2VA`**（4 步 / 6 步 Flex、渐进音视频、多卡并行） | **✅ 已发布（`v3` `INT4` / `NVFP4`）** | `QuantFuncMiniMaxH3VideoVAE`（标准版与极速版 4-bit）· `FastClipEncoder`（`Qwen3-VL-32B`） |
 | 4 | **MiniMax-H3-Image** | 文生图 / 多参考图编辑（`refs_speedup`） | *官方 `INT8` / `BF16`（后续规划 `INT4 v3`）* | `QuantFuncMiniMaxH3VideoVAE` · `FastClipEncoder`（`Qwen3-VL-4B`） |
 | 5 | **MOSS-Image** | **`T2I`** / **`Edit`**（4 步蒸馏 + 首步精修，`refs_speedup`） | **✅ 已发布（`v3` `INT4` / `NVFP4`）** | `QuantFuncVAE`（`flux2-vae`）· `FastClipEncoder`（`Qwen3.5-9B`，Phase 1 暂未纳入原生 Fast CLIP） |
 | 6 | **LTX-2.5** *(22B AV)* | 22B 音视频 DiT + 96 层 Connectors、多卡并行 | *早期 `v2`（已淘汰）/ 官方 `INT8`* | `QuantFuncVAE` + `QuantFuncAudioVAE`（**完整 3-VAE**：Video NA/Conv + 48 kHz Audio & HiFi-GAN BWE）· `FastClipEncoder`（`Gemma-3-12B`） |
@@ -125,7 +125,7 @@ quantfunc update --engine-only --version 0.0.28
 
 | Hugging Face 仓库 | 组件角色 | 公开权重文件名 |
 |---|---|---|
-| [`QuantFunc/Minimax-H3-Quantfunc-4bit`](https://huggingface.co/QuantFunc/Minimax-H3-Quantfunc-4bit) | **MiniMax-H3 DiT** | `minimax_h3_fl2va_6step_quantfunc_int4.safetensors` · `minimax_h3_fl2va_6step_quantfunc_nvfp4.safetensors` · `minimax_h3_fl2va_6step_quantfunc_int8convRot.safetensors`<br>`minimax_h3_ref2va_6step_quantfunc_int4.safetensors` · `minimax_h3_ref2va_6step_quantfunc_nvfp4.safetensors` · `minimax_h3_ref2va_6step_quantfunc_int8convRot.safetensors`<br>`minimax_h3_ref2va_4step_quantfunc_int4.safetensors` · `minimax_h3_ref2va_4step_quantfunc_nvfp4.safetensors` · `minimax_h3_ref2va_4step_quantfunc_int8convRot.safetensors` |
+| [`QuantFunc/Minimax-H3-Quantfunc-4bit`](https://huggingface.co/QuantFunc/Minimax-H3-Quantfunc-4bit) | **MiniMax-H3 DiT** | `minimax_h3_fl2va_4step_quantfunc_int4.safetensors` · `minimax_h3_fl2va_4step_quantfunc_nvfp4.safetensors`<br>`minimax_h3_fl2va_6step_quantfunc_int4.safetensors` · `minimax_h3_fl2va_6step_quantfunc_nvfp4.safetensors` · `minimax_h3_fl2va_6step_quantfunc_int8convRot.safetensors`<br>`minimax_h3_ref2va_6step_quantfunc_int4.safetensors` · `minimax_h3_ref2va_6step_quantfunc_nvfp4.safetensors` · `minimax_h3_ref2va_6step_quantfunc_int8convRot.safetensors`<br>`minimax_h3_ref2va_4step_quantfunc_int4.safetensors` · `minimax_h3_ref2va_4step_quantfunc_nvfp4.safetensors` · `minimax_h3_ref2va_4step_quantfunc_int8convRot.safetensors` |
 | [`QuantFunc/Minimax-H3-Quantfunc-4bit`](https://huggingface.co/QuantFunc/Minimax-H3-Quantfunc-4bit) | **MiniMax-H3 Video VAE** | `minimax_h3_video_vae_36L_quantfunc_int4.safetensors` · `minimax_h3_video_vae_36L_quantfunc_nvfp4.safetensors`<br>`minimax_h3_fast_vae_24L_quantfunc_int4.safetensors` · `minimax_h3_fast_vae_24L_quantfunc_nvfp4.safetensors` |
 | [`QuantFunc/Moss-Quantfunc-4bit`](https://huggingface.co/QuantFunc/Moss-Quantfunc-4bit) | **MOSS-Image 4 步 DiT** | `moss_t2i_4steps_quantfunc_int4.safetensors` · `moss_t2i_4steps_quantfunc_nvfp4.safetensors`<br>`moss_edit_4steps_quantfunc_int4.safetensors` · `moss_edit_4steps_quantfunc_nvfp4.safetensors` |
 
@@ -695,7 +695,7 @@ out = server.generate("ocean waves at sunset", overrides={"loras": [{"name": "st
     <tr>
       <td align="left"><b>引擎手动安装 / 更新</b></td>
       <td align="left">仅显式 CLI 执行（HTTPS + SHA-256）</td>
-      <td align="left"><code>import quantfunc</code>、<code>load_lib()</code> 与 <code>from_pretrained()</code> 零自动拉取；手动运行 <code>quantfunc update</code> 从 Cloudflare R2（<code>https://releases.quantfunc.com/engine</code>）拉取并验签更新 —— <b>现已上线（<code>v0.0.28</code>）</b>：自包含签名清单离线公钥验签 + 双下限防降级 + HTTP 字节区间断点续传（支持强 <code>ETag</code> 与 <code>206 Partial Content</code>）+ 全文件 SHA-256；<b>即将上线（下个版本）</b>：<b>Google Cloud 与 SSL.com</b> 硬件托管联合认证的 Windows <code>MYNDEER LLC</code> Authenticode + RFC 3161 时间戳，待签名清单开启后通过原生 Win32 <code>WinVerifyTrust</code> 自动强制校验（无需更新客户端）；<code>QF_ENGINE_OFFLINE_MANIFEST=1</code> 严格零外网离线；<code>QF_AUTO_UPDATE=0</code> 保留为废弃兼容 no-op，可用 <code>QF_NATIVE_SO_PATH</code> 覆写。</td>
+      <td align="left"><code>import quantfunc</code>、<code>load_lib()</code> 与 <code>from_pretrained()</code> 零自动拉取；手动运行 <code>quantfunc update</code> 从 Cloudflare R2（<code>https://releases.quantfunc.com/engine</code>）拉取并验签更新 —— <b>现已上线（<code>v0.0.29</code>）</b>：自包含签名清单离线公钥验签 + 双下限防降级 + HTTP 字节区间断点续传（支持强 <code>ETag</code> 与 <code>206 Partial Content</code>）+ 全文件 SHA-256；<b>即将上线（下个版本）</b>：<b>Google Cloud 与 SSL.com</b> 硬件托管联合认证的 Windows <code>MYNDEER LLC</code> Authenticode + RFC 3161 时间戳，待签名清单开启后通过原生 Win32 <code>WinVerifyTrust</code> 自动强制校验（无需更新客户端）；<code>QF_ENGINE_OFFLINE_MANIFEST=1</code> 严格零外网离线；<code>QF_AUTO_UPDATE=0</code> 保留为废弃兼容 no-op，可用 <code>QF_NATIVE_SO_PATH</code> 覆写。</td>
     </tr>
   </tbody>
 </table>
@@ -717,6 +717,10 @@ out = server.generate("ocean waves at sunset", overrides={"loras": [{"name": "st
 ## 最近更新
 
 完整双语更新历史见 [`CHANGELOG.md`](CHANGELOG.md)。
+
+### SDK 0.1.11 · Engine 0.0.29
+
+- **整数步数精修（`refine_steps`）、插件推广码透传、专业卡席位保护与 Engine `0.0.29` 稳定性更新（`0.1.11`）：** 在全 13 个 DiT 加载器、模型封装、`RuntimeOverrides` 与 CLI 新增直观整数步数参数 `refine_steps`（`0..64`、`--refine-steps`、`refine_steps_to_pct`），按会话总步数自动无损换算并完整向后兼容 `refine_step_pct`（同时传入二者将安全报错）；新增 `quantfunc.set_plugin_code()` / `quantfunc.get_plugin_code()`、`AuthConfig.plugin_promo_code` 及 `QUANTFUNC_PLUGIN_CODE` / `QF_PLUGIN_CODE` 环境变量透传至原生 `QFAuthConfig` 与 CLI `quantfunc license activate/refresh`（`X-QF-Plugin-Code`），补齐 `PRO_CARD_NOT_ALLOWED` 授权引导元数据，内置严格 8 位字母表清洗、非法输入静默忽略以及面向 Engine `0.0.28` / `0.0.29` 的 40B/48B 自动双向兼容（ABI `17`、`94` 符号）；配合 Engine `0.0.29` 专业卡席位预检、多代 GPU 推理稳定性及画面空间一致性改进。
 
 ### SDK 0.1.10 · Engine 0.0.28
 

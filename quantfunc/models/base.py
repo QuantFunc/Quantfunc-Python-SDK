@@ -45,7 +45,9 @@ from quantfunc.core.config import (
     ParallelConfig,
     normalize_attention_backend,
     normalize_parallel_config,
+    refine_steps_to_pct,
     resolve_auth,
+    sync_native_auth_config,
     validate_refine_options,
 )
 from quantfunc.core.lora import (
@@ -674,6 +676,7 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         self._peer_release_on_last_step: bool | None = None
         self._peer_policy: str | None = None
         self._parallel_rank_pin: int | None = None
+        self._refine_steps: int | None = None
         self._refine_step_pct: float | None = None
         self._refine_step_anchor: str | None = None
         self._scratch: dict[str, torch.Tensor] = {}
@@ -766,6 +769,7 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         wire_dtype: str | None = None,
         devices: Sequence[int] | None = None,
         license_path: str | os.PathLike[str] | None = None,
+        refine_steps: int | None = None,
         refine_step_pct: float | None = None,
         refine_step_anchor: str | None = None,
         **kwargs: Any,
@@ -812,6 +816,7 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
             else int(device_id)
         )
         validated_refine = validate_refine_options(
+            refine_steps=refine_steps,
             refine_step_pct=refine_step_pct,
             refine_step_anchor=refine_step_anchor,
         )
@@ -941,6 +946,7 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
                 auth_config=auth_cfg,
                 extra_create_config=extra_create,
             )
+            sync_native_auth_config(native_lib, auth_cfg, device_id=eff_device_id)
             live_handle = QFEngineHandle.create(
                 native_lib,
                 weights_path=resolved_weights,
@@ -969,6 +975,7 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         model.set_quality_enhance(quality_enhance)
         if validated_refine:
             model.set_refine_options(
+                refine_steps=validated_refine.get("refine_steps"),
                 refine_step_pct=validated_refine.get("refine_step_pct"),
                 refine_step_anchor=validated_refine.get("refine_step_anchor"),
             )
@@ -1142,6 +1149,7 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
             cache_dir=self._engine_config.cache_dir,
         )
         create_dict = self._build_create_dict()
+        sync_native_auth_config(self._lib, self._auth_config, device_id=self._device_id)
         new_handle = QFEngineHandle.create(
             self._lib,
             weights_path=self._weights_path,
@@ -1354,6 +1362,14 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
     @property
     def active_loras(self) -> list[LoRAEntry]:
         return list(self._lora_manager.active_loras)
+
+    @property
+    def refine_steps(self) -> int | None:
+        return getattr(self, "_refine_steps", None)
+
+    @refine_steps.setter
+    def refine_steps(self, value: int | None) -> None:
+        self._merge_refine_options(refine_steps=value)
 
     @property
     def refine_step_pct(self) -> float | None:
@@ -1897,17 +1913,36 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
             getattr(self, "_refine_step_anchor", None),
         )
 
+    def _snapshot_refine_state(self) -> tuple[int | None, float | None, str | None]:
+        """Return the raw configured ``(refine_steps, refine_step_pct, refine_step_anchor)`` triple."""
+        return (
+            getattr(self, "_refine_steps", None),
+            getattr(self, "_refine_step_pct", None),
+            getattr(self, "_refine_step_anchor", None),
+        )
+
     def _merge_refine_options(
         self,
         *,
+        refine_steps: Any = _UNSET,
         refine_step_pct: Any = _UNSET,
         refine_step_anchor: Any = _UNSET,
-    ) -> tuple[float | None, str | None]:
+    ) -> tuple[int | None, float | None, str | None]:
         """Merge non-unset overrides onto current refine options without clobbering siblings."""
-        prev = self._snapshot_refine_options()
-        new_pct = prev[0] if refine_step_pct is _UNSET else refine_step_pct
-        new_anchor = prev[1] if refine_step_anchor is _UNSET else refine_step_anchor
+        prev = self._snapshot_refine_state()
+        prev_steps, prev_pct, prev_anchor = prev
+        if refine_steps is not _UNSET and refine_steps is not None and refine_step_pct is _UNSET:
+            new_steps = refine_steps
+            new_pct = None
+        elif refine_step_pct is not _UNSET and refine_step_pct is not None and refine_steps is _UNSET:
+            new_steps = None
+            new_pct = refine_step_pct
+        else:
+            new_steps = prev_steps if refine_steps is _UNSET else refine_steps
+            new_pct = prev_pct if refine_step_pct is _UNSET else refine_step_pct
+        new_anchor = prev_anchor if refine_step_anchor is _UNSET else refine_step_anchor
         self.set_refine_options(
+            refine_steps=new_steps,
             refine_step_pct=new_pct,
             refine_step_anchor=new_anchor,
         )
@@ -1916,20 +1951,39 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
     def set_refine_options(
         self,
         *,
+        refine_steps: int | None = None,
         refine_step_pct: float | None = None,
         refine_step_anchor: str | None = None,
     ) -> None:
         """Configure step-level activation refinement parameters for subsequent sessions."""
         validated = validate_refine_options(
+            refine_steps=refine_steps,
             refine_step_pct=refine_step_pct,
             refine_step_anchor=refine_step_anchor,
         )
+        self._refine_steps = validated.get("refine_steps")
         self._refine_step_pct = validated.get("refine_step_pct")
         self._refine_step_anchor = validated.get("refine_step_anchor")
 
-    def _resolve_refine_session_options(self) -> dict[str, Any]:
+    def _resolve_refine_total_steps(self, *, total_steps: int | None = None) -> int:
+        """Resolve the exact step count passed to ``session_begin`` for ``refine_steps`` conversion."""
+        if total_steps is not None and not isinstance(total_steps, bool) and int(total_steps) > 0:
+            return int(total_steps)
+        tracker = getattr(self, "_session_tracker", None)
+        if tracker is not None and callable(getattr(tracker, "_active_schedule_and_total_steps", None)):
+            _, planned = tracker._active_schedule_and_total_steps()
+            if isinstance(planned, int) and not isinstance(planned, bool) and planned > 0:
+                return int(planned)
+        staged = getattr(self, "_staged_schedule", None)
+        if staged is not None and getattr(staged, "num_steps", 0) > 0:
+            return int(staged.num_steps)
+        return int(getattr(self, "_default_steps", DEFAULT_AUTO_SESSION_MAX_STEPS))
+
+    def _resolve_refine_session_options(self, *, total_steps: int | None = None) -> dict[str, Any]:
         """Resolve effective step-level refinement session options with v0.0.28 version gating."""
-        raw_pct, raw_anchor = self._snapshot_refine_options()
+        raw_steps, raw_pct, raw_anchor = self._snapshot_refine_state()
+        if raw_steps is not None and raw_pct is not None:
+            raise ValueError("Pass at most one of 'refine_steps' or 'refine_step_pct', not both")
         default_pair = self._DEFAULT_REFINE_OPTIONS
         has_engine_default = bool(self._ENGINE_HAS_DEFAULT_REFINE)
         has_env_pct = bool(os.environ.get("QF_REFINE_STEP_PCT", "").strip())
@@ -1959,18 +2013,33 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
             )
 
         out: dict[str, Any] = {}
-        if raw_pct is not None:
-            pct_f = float(raw_pct)
-            if pct_f > 0.0:
+        eff_pct: float | None = None
+        is_steps_mode = raw_steps is not None
+        if raw_steps is not None:
+            steps_i = int(raw_steps)
+            if steps_i <= 0:
+                eff_pct = 0.0
+            else:
+                eff_total = self._resolve_refine_total_steps(total_steps=total_steps)
+                eff_pct = refine_steps_to_pct(steps_i, eff_total)
+        elif raw_pct is not None:
+            eff_pct = float(raw_pct)
+
+        if eff_pct is not None:
+            if eff_pct > 0.0:
                 if not supports_v028:
                     _fail_v028(("refine_step_pct",))
-                out["refine_step_pct"] = pct_f
+                out["refine_step_pct"] = eff_pct
                 out["refine_algo"] = DEFAULT_REFINE_ALGO
-                eff_anchor = raw_anchor if raw_anchor is not None else (default_pair[1] if default_pair else None)
+                eff_anchor = (
+                    raw_anchor
+                    if raw_anchor is not None
+                    else (default_pair[1] if default_pair else ("auto" if is_steps_mode else None))
+                )
                 if eff_anchor is not None:
                     out["refine_step_anchor"] = str(eff_anchor)
                 return out
-            # Explicit 0.0 disables refinement: emit on >= 0.0.28 when needed to suppress engine default or env.
+            # Explicit 0 / 0.0 disables refinement: emit on >= 0.0.28 when needed to suppress engine default or env.
             if (has_engine_default or has_env_pct) and supports_v028:
                 out["refine_step_pct"] = 0.0
             return out
@@ -2048,7 +2117,7 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         rank_pin = getattr(self, "_parallel_rank_pin", None)
         if rank_pin is not None:
             opts["parallel_rank_pin"] = int(rank_pin)
-        refine_opts = self._resolve_refine_session_options()
+        refine_opts = self._resolve_refine_session_options(total_steps=total_steps)
         if refine_opts:
             opts.update(refine_opts)
         return opts
@@ -2163,6 +2232,7 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
             device_id=self._device_id,
             config_json=self._build_create_dict(),
         )
+        sync_native_auth_config(self._lib, self._auth_config, device_id=self._device_id)
         return estimate_vram(self._lib, params)
 
     def close(self) -> None:

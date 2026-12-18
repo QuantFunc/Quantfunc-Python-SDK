@@ -27,6 +27,7 @@ from quantfunc.core.config import (
     PARALLEL_STRATEGIES,
     REFINE_STEP_ANCHORS,
     _atomic_write_config_json,
+    _normalize_plugin_promo_code,
     default_config_path,
     redact_api_key,
     resolve_auth,
@@ -1193,6 +1194,7 @@ def _post_license_json(
     payload: Mapping[str, Any],
     *,
     api_key: str = "",
+    plugin_promo_code: str = "",
 ) -> tuple[int, dict[str, Any]]:
     base = validate_https_url(server_url.rstrip("/")).rstrip("/")
     url = validate_https_url(f"{base}{endpoint}")
@@ -1204,6 +1206,9 @@ def _post_license_json(
     }
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
+    norm_promo = _normalize_plugin_promo_code(plugin_promo_code)
+    if norm_promo:
+        headers["X-QF-Plugin-Code"] = norm_promo
     req = urllib.request.Request(url, data=body_bytes, headers=headers, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
@@ -1444,7 +1449,10 @@ def _cmd_license_activate(args: argparse.Namespace) -> int:
         if gpu_label:
             req_body["gpu_models_summary" if is_trial else "gpu_label"] = str(gpu_label)
 
-        status, resp_body = _post_license_json(server_url, endpoint, req_body, api_key=raw_key)
+        promo_code = auth.plugin_promo_code if auth is not None else ""
+        status, resp_body = _post_license_json(
+            server_url, endpoint, req_body, api_key=raw_key, plugin_promo_code=promo_code
+        )
         if status >= 400:
             print(_format_license_http_error(status, resp_body), file=sys.stderr)
             return 1
@@ -1503,7 +1511,10 @@ def _cmd_license_refresh(args: argparse.Namespace) -> int:
             "client_version": __version__,
             "current_sig_ed25519": cur_doc.get("sig_ed25519", ""),
         }
-        status, resp_body = _post_license_json(server_url, "/api/v1/license/checkin", req_body, api_key=raw_key)
+        promo_code = auth.plugin_promo_code if auth is not None else ""
+        status, resp_body = _post_license_json(
+            server_url, "/api/v1/license/checkin", req_body, api_key=raw_key, plugin_promo_code=promo_code
+        )
         if status >= 400:
             print(_format_license_http_error(status, resp_body), file=sys.stderr)
             return 1
@@ -1735,6 +1746,7 @@ def _validate_cli_model_options(
     use_two_stage: bool = False,
     devices: str | Sequence[int] | None = None,
     parallel_strategy: str | None = None,
+    refine_steps: int | None = None,
     refine_step_pct: float | None = None,
     refine_step_anchor: str | None = None,
     upscale_factor: int | None = None,
@@ -1803,8 +1815,9 @@ def _validate_cli_model_options(
             devices=parsed_devs or (0,),
             strategy=parallel_strategy or "auto",
         )
-    if refine_step_pct is not None or refine_step_anchor is not None:
+    if refine_steps is not None or refine_step_pct is not None or refine_step_anchor is not None:
         validate_refine_options(
+            refine_steps=refine_steps,
             refine_step_pct=refine_step_pct,
             refine_step_anchor=refine_step_anchor,
         )
@@ -1895,6 +1908,7 @@ def _load_cli_pipeline(
     refs_speedup: bool = False,
     devices: Sequence[int] | None = None,
     parallel_strategy: str | None = None,
+    refine_steps: int | None = None,
     refine_step_pct: float | None = None,
     refine_step_anchor: str | None = None,
     license_path: str | None = None,
@@ -1921,6 +1935,7 @@ def _load_cli_pipeline(
         refs_speedup=refs_speedup,
         devices=devices,
         parallel_strategy=parallel_strategy,
+        refine_steps=refine_steps,
         refine_step_pct=refine_step_pct,
         refine_step_anchor=refine_step_anchor,
         upscale_factor=upscale_factor,
@@ -1938,6 +1953,7 @@ def _load_cli_pipeline(
             ("parallel", eff_parallel),
             ("devices", list(devices) if devices is not None else None),
             ("license_path", license_path),
+            ("refine_steps", refine_steps),
             ("refine_step_pct", refine_step_pct),
             ("refine_step_anchor", refine_step_anchor),
         ):
@@ -2147,10 +2163,11 @@ def _load_cli_pipeline(
     else:  # pragma: no cover - defensive
         raise ValueError(f"Unsupported model architecture {arch!r}")
 
-    if refine_step_pct is not None or refine_step_anchor is not None:
+    if refine_steps is not None or refine_step_pct is not None or refine_step_anchor is not None:
         xfm = getattr(pipe, "transformer", None)
         if xfm is not None and callable(getattr(xfm, "set_refine_options", None)):
             xfm.set_refine_options(
+                refine_steps=refine_steps,
                 refine_step_pct=refine_step_pct,
                 refine_step_anchor=refine_step_anchor,
             )
@@ -2210,6 +2227,7 @@ def _build_serving_pipeline_from_args(args: argparse.Namespace) -> tuple[str, An
     refs_speedup = bool(getattr(args, "refs_speedup", False))
     parsed_devices = _parse_cli_devices(getattr(args, "devices", None))
     parallel_strategy = getattr(args, "parallel_strategy", None)
+    refine_steps = getattr(args, "refine_steps", None)
     refine_step_pct = getattr(args, "refine_step_pct", None)
     refine_step_anchor = getattr(args, "refine_step_anchor", None)
     license_path = getattr(args, "license_path", None)
@@ -2223,6 +2241,7 @@ def _build_serving_pipeline_from_args(args: argparse.Namespace) -> tuple[str, An
         refs_speedup=refs_speedup,
         devices=parsed_devices,
         parallel_strategy=parallel_strategy,
+        refine_steps=refine_steps,
         refine_step_pct=refine_step_pct,
         refine_step_anchor=refine_step_anchor,
     )
@@ -2266,6 +2285,8 @@ def _build_serving_pipeline_from_args(args: argparse.Namespace) -> tuple[str, An
         load_kw["devices"] = parsed_devices
     if parallel_strategy is not None:
         load_kw["parallel_strategy"] = parallel_strategy
+    if refine_steps is not None:
+        load_kw["refine_steps"] = refine_steps
     if refine_step_pct is not None:
         load_kw["refine_step_pct"] = refine_step_pct
     if refine_step_anchor is not None:
@@ -2421,6 +2442,7 @@ def _cmd_render(args: argparse.Namespace) -> int:
         refs_speedup = bool(getattr(args, "refs_speedup", False))
         parsed_devices = _parse_cli_devices(getattr(args, "devices", None))
         parallel_strategy = getattr(args, "parallel_strategy", None)
+        refine_steps = getattr(args, "refine_steps", None)
         refine_step_pct = getattr(args, "refine_step_pct", None)
         refine_step_anchor = getattr(args, "refine_step_anchor", None)
         license_path = getattr(args, "license_path", None)
@@ -2444,6 +2466,7 @@ def _cmd_render(args: argparse.Namespace) -> int:
             use_two_stage=use_two_stage_flag,
             devices=parsed_devices,
             parallel_strategy=parallel_strategy,
+            refine_steps=refine_steps,
             refine_step_pct=refine_step_pct,
             refine_step_anchor=refine_step_anchor,
             upscale_factor=upscale_factor,
@@ -2537,6 +2560,8 @@ def _cmd_render(args: argparse.Namespace) -> int:
             render_load_kw["devices"] = parsed_devices
         if parallel_strategy is not None:
             render_load_kw["parallel_strategy"] = parallel_strategy
+        if refine_steps is not None:
+            render_load_kw["refine_steps"] = refine_steps
         if refine_step_pct is not None:
             render_load_kw["refine_step_pct"] = refine_step_pct
         if refine_step_anchor is not None:
@@ -3474,7 +3499,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--stdlib", action="store_true", default=False, help="Force stdlib ThreadingHTTPServer instead of FastAPI/uvicorn.")
     p_serve.add_argument("--devices", default=None, help="Comma-separated multi-GPU device indices (e.g. '0,1').")
     p_serve.add_argument("--parallel-strategy", choices=PARALLEL_STRATEGIES, default=None, help="Multi-GPU parallel strategy.")
-    p_serve.add_argument("--refine-step-pct", type=float, default=None, help="Step-level activation refine percentage in [0, 100].")
+    p_serve.add_argument("--refine-steps", type=int, default=None, help="Exact number of steps using step-level activation refinement in [0, 64] (recommended; mutually exclusive with --refine-step-pct).")
+    p_serve.add_argument("--refine-step-pct", type=float, default=None, help="Legacy step-level activation refine percentage in [0, 100].")
     p_serve.add_argument("--refine-step-anchor", choices=REFINE_STEP_ANCHORS, default=None, help="Step-level refine anchor mode.")
     p_serve.add_argument("--license-path", default=None, help="Optional explicit license file path.")
     p_serve.set_defaults(func=_cmd_serve)
@@ -3502,7 +3528,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_render.add_argument("--upscale-factor", type=int, default=None, help="Upscale factor for RelayVSR/FlashVSR (2 or 4).")
     p_render.add_argument("--devices", default=None, help="Comma-separated multi-GPU device indices (e.g. '0,1').")
     p_render.add_argument("--parallel-strategy", choices=PARALLEL_STRATEGIES, default=None, help="Multi-GPU parallel strategy.")
-    p_render.add_argument("--refine-step-pct", type=float, default=None, help="Step-level activation refine percentage in [0, 100].")
+    p_render.add_argument("--refine-steps", type=int, default=None, help="Exact number of steps using step-level activation refinement in [0, 64] (recommended; mutually exclusive with --refine-step-pct).")
+    p_render.add_argument("--refine-step-pct", type=float, default=None, help="Legacy step-level activation refine percentage in [0, 100].")
     p_render.add_argument("--refine-step-anchor", choices=REFINE_STEP_ANCHORS, default=None, help="Step-level refine anchor mode.")
     p_render.add_argument("--license-path", default=None, help="Optional explicit license file path.")
     p_render.add_argument("--negative-prompt", default=None, help="Optional negative prompt.")

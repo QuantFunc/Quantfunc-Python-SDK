@@ -1,6 +1,6 @@
-# QuantFunc Python SDK — Installation, Runtime Dependencies & Update Guide (`v0.1.10` · `Engine 0.0.28`)
+# QuantFunc Python SDK — Installation, Runtime Dependencies & Update Guide (`v0.1.11` · `Engine 0.0.29`)
 
-This guide covers installing and updating the **QuantFunc Python SDK** (`v0.1.10`) and **Engine `0.0.28`** from **Cloudflare R2 (`https://releases.quantfunc.com/engine`)**, configuring official NVIDIA `cu12`/`cu13` runtime dependencies cleanly without dual-cuBLAS conflicts, and verifying native loading end to end.
+This guide covers installing and updating the **QuantFunc Python SDK** (`v0.1.11`) and **Engine `0.0.29`** from **Cloudflare R2 (`https://releases.quantfunc.com/engine`)**, configuring official NVIDIA `cu12`/`cu13` runtime dependencies cleanly without dual-cuBLAS conflicts, and verifying native loading end to end.
 
 > **AI Agent One-Step Skills:**
 > - **Install Skill:** [`skills/quantfunc_install/SKILL.md`](../skills/quantfunc_install/SKILL.md)
@@ -16,7 +16,7 @@ This guide covers installing and updating the **QuantFunc Python SDK** (`v0.1.10
 pip install "quantfunc[all] @ git+https://github.com/QuantFunc/Quantfunc-Python-SDK.git"
 # Targeted extras: [diffusers], [transformers], [hf], [modelscope], [video], [serve], [vae-fast]
 
-# 2. Explicitly install cryptographically verified Engine 0.0.28 from Cloudflare R2
+# 2. Explicitly install cryptographically verified Engine 0.0.29 from Cloudflare R2
 quantfunc update --engine-only
 
 # 3. Verify environment and native engine health
@@ -41,7 +41,7 @@ quantfunc doctor --json
 
 ## 2. Runtime Dependencies & Anti-Duplicate cuBLAS Guide
 
-Engine `0.0.28` no longer depends on legacy monolithic CUDA math/vision runtime archives.
+Engine `>= 0.0.28` no longer depends on legacy monolithic CUDA math/vision runtime archives.
 
 ### Branch A — Standard Environment With Matching PyTorch CUDA (`12.x` or `13.x`)
 
@@ -129,6 +129,6 @@ print('kernel qf_kernel_plugin_abi_version:', int(klib.qf_kernel_plugin_abi_vers
 ## 中文简要说明（安装、官方 CUDA 依赖与安全更新）
 
 - **一键 Agent Skills**：让你的 AI 助手直接读取 [`skills/quantfunc_install/SKILL.md`](../skills/quantfunc_install/SKILL.md)（全新安装 + 依赖体检 + 启动验活）或 [`skills/quantfunc_update/SKILL.md`](../skills/quantfunc_update/SKILL.md)（3 分支安全更新 + 验活 + 签名回退）。
-- **单一 R2 官方引擎源**：Engine `0.0.28` 起全部原生二进制统一托管于 Cloudflare R2（`https://releases.quantfunc.com/engine`）—— **现已上线（`v0.0.28`）**：自包含签名清单离线公钥验签 + 双下限防降级 + HTTP 字节区间断点续传（支持强 `ETag` 与 `206 Partial Content`）+ 全文件 SHA-256 强校验；**即将上线（下个版本）**：由 **Google Cloud 与 SSL.com** 硬件托管联合认证的 Windows Authenticode（`MYNDEER LLC` + RFC 3161 时间戳），待签名清单开启后通过原生 Win32 `WinVerifyTrust` 自动强制校验，客户端无需更新。旧 `--source github` / `modelscope` 已退役（可选 `[modelscope]` extra 仍保留用于按需下载第三方**模型权重**）。
+- **单一 R2 官方引擎源**：Engine `0.0.28` 起全部原生二进制统一托管于 Cloudflare R2（`https://releases.quantfunc.com/engine`）—— **现已上线（`v0.0.29`）**：自包含签名清单离线公钥验签 + 双下限防降级 + HTTP 字节区间断点续传（支持强 `ETag` 与 `206 Partial Content`）+ 全文件 SHA-256 强校验；**即将上线（下个版本）**：由 **Google Cloud 与 SSL.com** 硬件托管联合认证的 Windows Authenticode（`MYNDEER LLC` + RFC 3161 时间戳），待签名清单开启后通过原生 Win32 `WinVerifyTrust` 自动强制校验，客户端无需更新。旧 `--source github` / `modelscope` 已退役（可选 `[modelscope]` extra 仍保留用于按需下载第三方**模型权重**）。
 - **防双 cuBLAS 冲突**：已装匹配主版本 PyTorch CUDA（`12.x` / `13.x`）的环境**禁止**向引擎目录重复复制 CUDA 库；无 PyTorch 的独立 C-API 环境按上表精确下载 4 组合官方 NVIDIA wheel 并强校验 SHA-256 后平铺提取 2–3 个库文件（支持清华 / 阿里云 PyPI 镜像与 NVIDIA CDN 直连，均须强制校验官方 SHA-256）。
-- **端到端验收**：安装或更新后执行 `quantfunc doctor --json` 与上方双库探针（核验 Host `qf_version == "0.0.28"`、硬件查询及 Kernel `qf_kernel_plugin_abi_version == 17`）。
+- **端到端验收**：安装或更新后执行 `quantfunc doctor --json` 与上方双库探针（核验 Host `qf_version == "0.0.29"`、硬件查询及 Kernel `qf_kernel_plugin_abi_version == 17`）。

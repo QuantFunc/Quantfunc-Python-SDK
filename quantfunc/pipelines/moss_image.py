@@ -15,6 +15,7 @@ from typing import Any
 import torch
 
 from quantfunc.core.cond_select import ConditionKeepPlan, ConditionSelectConfig
+from quantfunc.core.session import StagedSchedule
 from quantfunc.core.sol import SolConfig
 from quantfunc.enhance import (
     FaceRefineConfig,
@@ -593,11 +594,13 @@ class QuantFuncMOSSImagePipeline:
         face_refine: FaceRefineConfig | RegionRefineConfig | None = None,
         region_track: RegionTrackBundle | Mapping[str, Any] | None = None,
         ref_images: Any = None,
+        refine_steps: int | None = None,
         refine_step_pct: float | None = None,
         refine_step_anchor: str | None = None,
     ) -> Any:
         # Eager validation before allocating or running native sessions.
         validated_call_refine = validate_loader_refine_options(
+            refine_steps=refine_steps,
             refine_step_pct=refine_step_pct,
             refine_step_anchor=refine_step_anchor,
         )
@@ -664,22 +667,29 @@ class QuantFuncMOSSImagePipeline:
         if prompt is None and prompt_embeds is None:
             raise ValueError("MOSS-Image pipeline requires `prompt` or `prompt_embeds`")
 
-        prev_refine: tuple[float | None, str | None] | None = None
+        prev_refine: tuple[int | None, float | None, str | None] | None = None
         if validated_call_refine:
-            snap_fn = getattr(self.transformer, "_snapshot_refine_options", None)
-            if callable(snap_fn):
-                prev_refine = snap_fn()
+            state_fn = getattr(self.transformer, "_snapshot_refine_state", None)
+            if callable(state_fn):
+                prev_refine = state_fn()
             else:
-                prev_refine = (
-                    getattr(self.transformer, "refine_step_pct", getattr(self.transformer, "_refine_step_pct", None)),
-                    getattr(
+                snap_fn = getattr(self.transformer, "_snapshot_refine_options", None)
+                if callable(snap_fn):
+                    prev_pct, prev_anchor = snap_fn()
+                else:
+                    prev_pct = getattr(
+                        self.transformer, "refine_step_pct", getattr(self.transformer, "_refine_step_pct", None)
+                    )
+                    prev_anchor = getattr(
                         self.transformer,
                         "refine_step_anchor",
                         getattr(self.transformer, "_refine_step_anchor", None),
-                    ),
-                )
+                    )
+                prev_steps = getattr(self.transformer, "refine_steps", getattr(self.transformer, "_refine_steps", None))
+                prev_refine = (prev_steps, prev_pct, prev_anchor)
             apply_loader_refine_options(
                 self.transformer,
+                refine_steps=refine_steps,
                 refine_step_pct=refine_step_pct,
                 refine_step_anchor=refine_step_anchor,
             )
@@ -803,6 +813,19 @@ class QuantFuncMOSSImagePipeline:
             ctrl_lat = concat_latent_image if concat_latent_image is not None else control_latents
             sched = self._prepare_scheduler(eff_sigmas, exec_dev)
             timesteps = getattr(sched, "timesteps", None)
+            if (
+                getattr(self.transformer, "_staged_schedule", None) is None
+                and getattr(getattr(self.transformer, "_session_tracker", None), "explicit_session", None) is None
+                and callable(getattr(self.transformer, "set_staged_schedule", None))
+            ):
+                self.transformer.set_staged_schedule(
+                    StagedSchedule(
+                        sigmas=tuple(eff_sigmas),
+                        num_steps=len(eff_sigmas) - 1,
+                        guidance_scale=cfg_scale,
+                        do_cfg=do_cfg,
+                    )
+                )
 
             with torch.no_grad():
                 for step_idx in range(len(eff_sigmas) - 1):
@@ -902,10 +925,18 @@ class QuantFuncMOSSImagePipeline:
                 self.transformer.reset_request_state()
             finally:
                 if prev_refine is not None:
-                    self.transformer.set_refine_options(
-                        refine_step_pct=prev_refine[0],
-                        refine_step_anchor=prev_refine[1],
-                    )
+                    set_fn = self.transformer.set_refine_options
+                    if _callable_accepts_kwarg(set_fn, "refine_steps"):
+                        set_fn(
+                            refine_steps=prev_refine[0],
+                            refine_step_pct=prev_refine[1],
+                            refine_step_anchor=prev_refine[2],
+                        )
+                    else:
+                        set_fn(
+                            refine_step_pct=prev_refine[1],
+                            refine_step_anchor=prev_refine[2],
+                        )
 
     def _build_refine_backend(
         self,
@@ -1139,6 +1170,7 @@ def load_moss_image_pipeline(
     default_rope_options: Mapping[str, float] | None = None,
     refs_speedup: bool = False,
     condition_select: ConditionSelectConfig | Mapping[str, Any] | None = None,
+    refine_steps: int | None = None,
     refine_step_pct: float | None = None,
     refine_step_anchor: str | None = None,
     transformer: QuantFuncMOSSImageTransformer2DModel | None = None,
@@ -1159,6 +1191,7 @@ def load_moss_image_pipeline(
         loader_name="load_moss_image_pipeline()",
     )
     validate_loader_refine_options(
+        refine_steps=refine_steps,
         refine_step_pct=refine_step_pct,
         refine_step_anchor=refine_step_anchor,
         extra_kwargs=kwargs,
@@ -1189,6 +1222,7 @@ def load_moss_image_pipeline(
             default_rope_options=default_rope_options,
             refs_speedup=refs_speedup,
             condition_select=condition_select,
+            refine_steps=refine_steps,
             refine_step_pct=refine_step_pct,
             refine_step_anchor=refine_step_anchor,
             **xfm_kwargs,
@@ -1213,6 +1247,7 @@ def load_moss_image_pipeline(
         )
         apply_loader_refine_options(
             transformer,
+            refine_steps=refine_steps,
             refine_step_pct=refine_step_pct,
             refine_step_anchor=refine_step_anchor,
         )

@@ -8,6 +8,7 @@ import operator
 import os
 import re
 import secrets
+import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -18,6 +19,7 @@ from quantfunc.native.handle import (
     VALID_KEEP_HOST_BACKUP_POLICIES,
     VALID_REFINE_ALGOS,
     VALID_REFINE_STEP_ANCHORS,
+    _normalize_plugin_promo_code,
     configure_native_auth,
     probe_multigpu_entitlement,
 )
@@ -44,6 +46,7 @@ OFFLOAD_MODES: tuple[str, ...] = ("auto", "resident", "block_offload")
 PRODUCER_STREAM_MODES: tuple[str, ...] = ("sync", "torch_current")
 MAX_VRAM_BUDGET_MB: int = (1 << 44) - 1  # floor(UINT64_MAX / 1 MiB)
 MAX_CACHE_THRESH: float = 100.0
+MAX_REFINE_STEPS: int = 64
 REFINE_STEP_ANCHORS: tuple[str, ...] = ("auto", "first", "last")
 
 PARALLEL_MAX_WORLD: int = 8
@@ -65,6 +68,32 @@ _ENV_SERVER_URL = "QF_SERVER_URL"
 _ENV_CONFIG_PATH = "QF_CONFIG_PATH"
 _ENV_LEGACY_KEYFILE = "QF_NATIVE_KEYFILE"
 _ENV_CACHE_DIR = "QF_CACHE_DIR"
+_ENV_PLUGIN_CODE = "QUANTFUNC_PLUGIN_CODE"
+_ENV_PLUGIN_CODE_ALT = "QF_PLUGIN_CODE"
+_PLUGIN_CODE_LOCK = threading.Lock()
+_EXPLICIT_PLUGIN_CODE: str | None = None
+
+
+def set_plugin_code(code: str | None) -> str | None:
+    """Set or clear the process-level plugin code; invalid/empty values silently clear and return ``None``."""
+    global _EXPLICIT_PLUGIN_CODE
+    normalized = _normalize_plugin_promo_code(code) or None
+    with _PLUGIN_CODE_LOCK:
+        _EXPLICIT_PLUGIN_CODE = normalized
+    return normalized
+
+
+def get_plugin_code() -> str | None:
+    """Return effective normalized plugin code (``set_plugin_code`` > ``QUANTFUNC_PLUGIN_CODE`` > ``QF_PLUGIN_CODE``)."""
+    with _PLUGIN_CODE_LOCK:
+        explicit = _EXPLICIT_PLUGIN_CODE
+    if explicit:
+        return explicit
+    for env_name in (_ENV_PLUGIN_CODE, _ENV_PLUGIN_CODE_ALT):
+        norm = _normalize_plugin_promo_code(os.environ.get(env_name, ""))
+        if norm:
+            return norm
+    return None
 
 
 def default_config_path() -> str:
@@ -180,13 +209,42 @@ class QualityConfig:
         return 1.0 if self.quality_enhance else float(self.default_ratio)
 
 
+def refine_steps_to_pct(refine_steps: int, total_steps: int) -> float:
+    """Convert an exact step count into the equivalent refinement percentage for ``total_steps``.
+
+    Maps ``refine_steps <= 0`` or ``total_steps <= 0`` to ``0.0``,
+    ``refine_steps >= total_steps`` to ``100.0``, and interior values
+    ``1 <= refine_steps < total_steps`` to the interval midpoint
+    ``(refine_steps - 0.5) * 100.0 / float(total_steps)`` so ceiling-based
+    step quantization recovers ``refine_steps`` losslessly.
+    """
+    if isinstance(refine_steps, bool) or not isinstance(refine_steps, int):
+        raise ValueError(f"refine_steps must be an int, got {refine_steps!r}")
+    if isinstance(total_steps, bool) or not isinstance(total_steps, int):
+        raise ValueError(f"total_steps must be an int, got {total_steps!r}")
+    if refine_steps <= 0 or total_steps <= 0:
+        return 0.0
+    if refine_steps >= total_steps:
+        return 100.0
+    return (float(refine_steps) - 0.5) * 100.0 / float(total_steps)
+
+
 def validate_refine_options(
     *,
+    refine_steps: Any = None,
     refine_step_pct: Any = None,
     refine_step_anchor: Any = None,
 ) -> dict[str, Any]:
     """Fail-closed validation for step-level activation refinement session parameters."""
+    if refine_steps is not None and refine_step_pct is not None:
+        raise ValueError("Pass at most one of 'refine_steps' or 'refine_step_pct', not both")
     opts: dict[str, Any] = {}
+    if refine_steps is not None:
+        if isinstance(refine_steps, bool) or not isinstance(refine_steps, int):
+            raise ValueError(f"refine_steps must be an int, got {refine_steps!r}")
+        if not (0 <= refine_steps <= MAX_REFINE_STEPS):
+            raise ValueError(f"refine_steps must be in [0, {MAX_REFINE_STEPS}], got {refine_steps!r}")
+        opts["refine_steps"] = int(refine_steps)
     if refine_step_pct is not None:
         opts["refine_step_pct"] = _validate_finite_range(refine_step_pct, "refine_step_pct", 0.0, 100.0)
     if refine_step_anchor is not None:
@@ -536,11 +594,14 @@ class AuthConfig:
     server_url: str = DEFAULT_SERVER_URL
     cache_dir: str = ""
     source: str = "none"
+    plugin_promo_code: str = ""
 
     def __repr__(self) -> str:
+        safe_promo = _normalize_plugin_promo_code(self.plugin_promo_code)
         return (
             f"AuthConfig(api_key={redact_api_key(self.api_key)!r}, "
-            f"server_url={self.server_url!r}, cache_dir={self.cache_dir!r}, source={self.source!r})"
+            f"server_url={self.server_url!r}, cache_dir={self.cache_dir!r}, "
+            f"source={self.source!r}, plugin_promo_code={safe_promo!r})"
         )
 
 
@@ -560,6 +621,7 @@ def resolve_auth(
     server_url: str | None = None,
     cache_dir: str | os.PathLike[str] | None = None,
     keyfile: str | os.PathLike[str] | None = None,
+    plugin_promo_code: str | None = None,
     required: bool = False,
     require_key: bool = False,
 ) -> AuthConfig:
@@ -607,11 +669,14 @@ def resolve_auth(
         else str(file_cfg.get("cache_dir") or "").strip() or default_cache_dir()
     )
 
+    resolved_promo = _normalize_plugin_promo_code(plugin_promo_code) or (get_plugin_code() or "")
+
     return AuthConfig(
         api_key=resolved_key,
         server_url=resolved_url,
         cache_dir=resolved_cache,
         source=source,
+        plugin_promo_code=resolved_promo,
     )
 
 
@@ -731,12 +796,14 @@ def sync_native_auth_config(
     eff_url = (eff_auth.server_url or DEFAULT_SERVER_URL).strip()
     validate_https_url(eff_url)
     eff_cache = (eff_auth.cache_dir or "").strip() or default_cache_dir()
+    eff_promo = _normalize_plugin_promo_code(eff_auth.plugin_promo_code) or (get_plugin_code() or "")
     configure_native_auth(
         lib,
         server_url=eff_url,
         api_key=eff_auth.api_key or "",
         cache_dir=eff_cache,
         device_id=device_id,
+        plugin_promo_code=eff_promo,
     )
     return eff_auth
 
@@ -768,6 +835,7 @@ __all__ = [
     "OFFLOAD_MODES",
     "PRODUCER_STREAM_MODES",
     "MAX_VRAM_BUDGET_MB",
+    "MAX_REFINE_STEPS",
     "DEFAULT_REFINE_ALGO",
     "VALID_REFINE_ALGOS",
     "REFINE_STEP_ANCHORS",
@@ -784,6 +852,7 @@ __all__ = [
     "default_cache_dir",
     "normalize_attention_backend",
     "validate_runtime_memory_options",
+    "refine_steps_to_pct",
     "validate_refine_options",
     "normalize_parallel_config",
     "CacheConfig",
@@ -798,4 +867,6 @@ __all__ = [
     "redact_api_key",
     "save_api_key",
     "clear_api_key",
+    "set_plugin_code",
+    "get_plugin_code",
 ]

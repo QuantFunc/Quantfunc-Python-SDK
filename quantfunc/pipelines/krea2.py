@@ -309,6 +309,7 @@ def load_krea2_pipeline(
     offload_mode: str | None = None,
     attach_hooks: bool = True,
     scheduler: str | None = "res_multistep",
+    refine_steps: int | None = None,
     refine_step_pct: float | None = None,
     refine_step_anchor: str | None = None,
     pipeline_cls: Any | None = None,
@@ -316,6 +317,7 @@ def load_krea2_pipeline(
 ) -> Any:
     """Load a Krea-2 pipeline with a QuantFunc-accelerated transformer."""
     validate_loader_refine_options(
+        refine_steps=refine_steps,
         refine_step_pct=refine_step_pct,
         refine_step_anchor=refine_step_anchor,
         extra_kwargs=kwargs,
@@ -333,12 +335,14 @@ def load_krea2_pipeline(
             transformer_path or model_id_or_path,
             torch_dtype=torch_dtype,
             attention_backend=attention_backend,
+            refine_steps=refine_steps,
             refine_step_pct=refine_step_pct,
             refine_step_anchor=refine_step_anchor,
         )
     else:
         apply_loader_refine_options(
             transformer,
+            refine_steps=refine_steps,
             refine_step_pct=refine_step_pct,
             refine_step_anchor=refine_step_anchor,
         )

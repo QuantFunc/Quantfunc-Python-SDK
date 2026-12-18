@@ -817,7 +817,7 @@ def test_all_13_pipelines_forward_refine_options_new_transformer(
         {"step_cache", "block_cache", "sol_config", "quality_enhance"}
     )
     assert pipe_common.COMMON_REFINE_KWARGS == frozenset(
-        {"refine_step_pct", "refine_step_anchor"}
+        {"refine_steps", "refine_step_pct", "refine_step_anchor"}
     )
 
     class _FakePipe:
@@ -1110,6 +1110,12 @@ def test_invalid_refine_options_fail_closed(
     """S05: Invalid refine_* args rejected upfront (ValueError) and removed refine_algo rejected fail-closed (TypeError) across all 13 loaders, from_pretrained, set_refine_options, and MOSSPipeline.__call__."""
     dummy_path = str(tmp_path / "never_opened.safetensors")
     bad_value_cases: tuple[dict[str, Any], ...] = (
+        {"refine_steps": True},
+        {"refine_steps": False},
+        {"refine_steps": 1.5},
+        {"refine_steps": -1},
+        {"refine_steps": 65},
+        {"refine_steps": 1, "refine_step_pct": 5.0},
         {"refine_step_pct": True},
         {"refine_step_pct": float("nan")},
         {"refine_step_pct": float("inf")},

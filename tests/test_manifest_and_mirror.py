@@ -239,11 +239,11 @@ def test_sdk_engine_manifest_schema_and_sibling_parity() -> None:
 
     doc = json.loads(raw)
     assert doc["schema"] == 2
-    assert doc["engine_version"] == "0.0.28"
+    assert doc["engine_version"] == "0.0.29"
     assert doc["status"] == "RELEASED"
     assert doc["min_comfy_version"] == "0.0.22"
     assert doc["min_sdk_version"] == "0.1.9"
-    assert doc["release_notes_url"] == "https://releases.quantfunc.com/engine/0.0.28/RELEASE_NOTES.md"
+    assert doc["release_notes_url"] == "https://releases.quantfunc.com/engine/0.0.29/RELEASE_NOTES.md"
     assert doc["sources"] == {
         "r2_base": "https://releases.quantfunc.com/engine",
         "cn_base": None,
@@ -265,20 +265,20 @@ def test_sdk_engine_manifest_schema_and_sibling_parity() -> None:
         for major, entry in majors.items():
             host_e = entry["host"]
             assert VALID_TAG_ASSET_RE.fullmatch(host_e["asset_name"])
-            assert host_e["rel_path"].startswith(f"0.0.28/{expected_os_seg}/")
+            assert host_e["rel_path"].startswith(f"0.0.29/{expected_os_seg}/")
             assert isinstance(host_e["sha256"], str) and SHA256_HEX_RE.fullmatch(host_e["sha256"])
             assert type(host_e["size_bytes"]) is int and host_e["size_bytes"] > 0
             asset_count += 1
             assert set(entry["kernels"]) == {"sm75", "sm86", "sm89", "sm120a"}
             for sm_name, k_entry in entry["kernels"].items():
                 assert VALID_TAG_ASSET_RE.fullmatch(k_entry["asset_name"]), (plat, major, sm_name)
-                assert k_entry["rel_path"].startswith(f"0.0.28/{expected_os_seg}/{sm_name}/")
+                assert k_entry["rel_path"].startswith(f"0.0.29/{expected_os_seg}/{sm_name}/")
                 assert isinstance(k_entry["sha256"], str) and SHA256_HEX_RE.fullmatch(k_entry["sha256"])
                 assert type(k_entry["size_bytes"]) is int and k_entry["size_bytes"] > 0
                 asset_count += 1
     assert asset_count == 20
 
-    sibling_manifest = REPO_ROOT.parent / "comfyui-quantfunc-v028" / "configs" / "engine_manifest.json"
+    sibling_manifest = REPO_ROOT.parent / "comfyui-quantfunc-r52-rel" / "configs" / "engine_manifest.json"
     if sibling_manifest.is_file():
         assert raw == sibling_manifest.read_text(encoding="utf-8")
 
@@ -293,8 +293,8 @@ def test_mirror_ordering_regex_guards_and_tamper_refusal(tmp_path: Path) -> None
     # With cn_base=None, both global and cn mirrors cleanly route to R2
     global_urls = qf_inst.build_manifest_direct_urls(doc, asset, mirror="global")
     cn_urls = qf_inst.build_manifest_direct_urls(doc, asset, mirror="cn")
-    assert global_urls == [("r2", "https://releases.quantfunc.com/engine/0.0.28/windows/quantfunc.dll")]
-    assert cn_urls == [("r2", "https://releases.quantfunc.com/engine/0.0.28/windows/quantfunc.dll")]
+    assert global_urls == [("r2", "https://releases.quantfunc.com/engine/0.0.29/windows/quantfunc.dll")]
+    assert cn_urls == [("r2", "https://releases.quantfunc.com/engine/0.0.29/windows/quantfunc.dll")]
     assert all(url.startswith("https://") and ("api." + "github.com") not in url.lower() for _, url in global_urls)
 
     # With cn_base populated, global -> [r2], cn -> [cn, r2], source="cn" -> [cn]
@@ -516,7 +516,7 @@ def test_manifest_driven_install_check_and_pending_fallback(
     raw_doc = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
     assert raw_doc["status"] == "RELEASED"
     bundled_rel = qf_inst.resolve_manifest_release(raw_doc, plat_key="linux", major=12, sm=89, mirror="cn")
-    assert bundled_rel is not None and bundled_rel["version"] == "0.0.28"
+    assert bundled_rel is not None and bundled_rel["version"] == "0.0.29"
     assert SHA256_HEX_RE.fullmatch(bundled_rel["host"]["sha256"])
     assert bundled_rel["host"]["urls"][0][1].startswith("https://releases.quantfunc.com/engine/")
 
@@ -579,7 +579,7 @@ def test_manifest_driven_install_check_and_pending_fallback(
     # 1. check_engine_update uses static manifest directly without HTTP fetch (even if Stage-2 pubkeys active)
     monkeypatch.setattr(qf_inst, "_engine_http_open", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("unexpected HTTP call")))
     upd = qf_inst.check_engine_update(engine_dir=engine_dir, mirror="cn")
-    assert upd.update_available is True and upd.latest_version == "0.0.28" and "manifest" in upd.detail
+    assert upd.update_available is True and upd.latest_version == "0.0.29" and "manifest" in upd.detail
     assert upd.status == "update_available" and upd.manifest_source == "bundled"
 
     # 2. Tampered download against active manifest fails closed with zero fallback
@@ -617,8 +617,8 @@ def test_manifest_driven_install_check_and_pending_fallback(
     )
     monkeypatch.setattr(qf_inst, "_engine_fetch_to", _valid_fetch)
     installed = qf_inst.install_engine(engine_dir=engine_dir, mirror="cn")
-    assert installed is not None and installed["version"] == "0.0.28"
-    assert addon_calls == [("0.0.28", "sm89", 12)]
+    assert installed is not None and installed["version"] == "0.0.29"
+    assert addon_calls == [("0.0.29", "sm89", 12)]
     assert len(fetched_urls) == 2 and all(("api." + "github.com") not in u for u in fetched_urls)
     assert all("releases.quantfunc.com/engine/" in u for u in fetched_urls)
     upd_after = qf_inst.check_engine_update(engine_dir=engine_dir, mirror="cn")
@@ -793,7 +793,7 @@ def test_sdk_r2_envelope_state_machine_rollback_and_sources(
     monkeypatch.setattr(qf_inst, "_ENGINE_MANIFEST_PATH", str(MANIFEST_PATH))
     upd_airgap_ok = qf_inst.check_engine_update(engine_dir=tmp_path / "airgap_ok")
     assert upd_airgap_ok.update_available is True
-    assert upd_airgap_ok.latest_version == "0.0.28"
+    assert upd_airgap_ok.latest_version == "0.0.29"
     assert upd_airgap_ok.manifest_source == "bundled"
     assert http_hits == []
 

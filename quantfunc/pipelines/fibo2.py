@@ -1142,6 +1142,7 @@ def load_fibo2_pipeline(
     default_rope_options: Mapping[str, float] | None = None,
     refs_speedup: bool = False,
     condition_select: ConditionSelectConfig | Mapping[str, Any] | None = None,
+    refine_steps: int | None = None,
     refine_step_pct: float | None = None,
     refine_step_anchor: str | None = None,
     transformer: QuantFuncFibo2Transformer | None = None,
@@ -1162,6 +1163,7 @@ def load_fibo2_pipeline(
         loader_name="load_fibo2_pipeline()",
     )
     validate_loader_refine_options(
+        refine_steps=refine_steps,
         refine_step_pct=refine_step_pct,
         refine_step_anchor=refine_step_anchor,
         extra_kwargs=kwargs,
@@ -1196,6 +1198,7 @@ def load_fibo2_pipeline(
             default_rope_options=default_rope_options,
             refs_speedup=refs_speedup,
             condition_select=condition_select,
+            refine_steps=refine_steps,
             refine_step_pct=refine_step_pct,
             refine_step_anchor=refine_step_anchor,
             **xfm_kwargs,
@@ -1218,6 +1221,7 @@ def load_fibo2_pipeline(
         )
         apply_loader_refine_options(
             transformer,
+            refine_steps=refine_steps,
             refine_step_pct=refine_step_pct,
             refine_step_anchor=refine_step_anchor,
         )

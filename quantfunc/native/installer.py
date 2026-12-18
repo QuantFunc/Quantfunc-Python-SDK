@@ -1597,7 +1597,7 @@ def _current_sdk_version() -> str:
                     return m.group(1)
     except OSError:
         pass
-    return "0.1.10"
+    return "0.1.11"
 
 
 def _extract_manifest_plan(

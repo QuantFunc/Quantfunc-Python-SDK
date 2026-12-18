@@ -5,6 +5,32 @@ All notable changes to **QuantFunc Python SDK** are documented in this file.
 
 ---
 
+## [0.1.11] - 2026-12-18 (Engine 0.0.29)
+
+> Release tag: `v0.1.11-engine-0.0.29` · Package version: `0.1.11` · Engine: `0.0.29` · C-API ABI: `17` (`94` symbols)
+
+### English
+
+- **Intuitive Step-Count Refinement (`refine_steps`):**
+  - Added integer `refine_steps: int | None = None` (`0..64`, CLI `--refine-steps`, plus `refine_steps_to_pct`) across `QuantFuncBaseTransformer`, `Wan22DualExpertRouter`, `RuntimeOverrides` / `apply_runtime_overrides` (with lossless rollback), all 13 DiT pipeline loaders, and `QuantFuncMOSSImagePipeline.__call__`, automatically converting exact step counts for each session's total step budget while retaining full backward compatibility with `refine_step_pct` (passing both simultaneously fails closed with `ValueError`) and requiring zero native engine changes.
+- **Plugin Code API & Environment Propagation:**
+  - Added `quantfunc.set_plugin_code(code)` and `quantfunc.get_plugin_code()`, optional `AuthConfig.plugin_promo_code`, and `resolve_auth(..., plugin_promo_code=...)` with deterministic precedence (`AuthConfig` > `set_plugin_code()` > `QUANTFUNC_PLUGIN_CODE` > `QF_PLUGIN_CODE`), strict 8-character sanitization, redacted `AuthConfig.__repr__`, and silent invalid-input fallback so malformed codes never block authentication or inference.
+- **Bidirectional `QFAuthConfig` ABI Compatibility (`0.0.28` <-> `0.0.29`):**
+  - Appended `plugin_promo_code` to `QFAuthConfig` with automatic 40B/48B fail-safe sizing in `configure_native_auth` and safe `ctypes._CFuncPtr` lazy binding for unbound native libraries, maintaining 100% compatibility with Engine `0.0.28` and ABI `17` (`94` symbols); also forwards sanitized `X-QF-Plugin-Code` on `quantfunc license activate/refresh` and registers `PRO_CARD_NOT_ALLOWED` guidance metadata.
+  - Updated expected engine version pin (`QF_SDK_EXPECTED_ENGINE_VERSION = "0.0.29"`) and HTTP user-agent (`QuantFunc-SDK/0.0.29`) alongside Engine `0.0.29` pro-card seat preflight checks, cross-SM inference stability, and spatial consistency updates.
+
+### 简体中文
+
+- **更直观的整数步数精修参数（`refine_steps`）：**
+  - 在 `QuantFuncBaseTransformer`、`Wan22DualExpertRouter`、`RuntimeOverrides` / `apply_runtime_overrides`（支持异常安全无损回滚）、全 13 个 DiT 管线加载器、CLI（`--refine-steps`）与 `QuantFuncMOSSImagePipeline.__call__` 新增整数步数参数 `refine_steps: int | None = None`（`0..64`，配套 `refine_steps_to_pct`），在每次会话按精确总步数自动无损换算下发，同时完整向后兼容已有 `refine_step_pct`（同次调用同时传入二者将安全抛 `ValueError`），且无需重新编译原生引擎。
+- **插件推广码接口与环境变量透传：**
+  - 新增 `quantfunc.set_plugin_code(code)` / `quantfunc.get_plugin_code()`、可选字段 `AuthConfig.plugin_promo_code` 与 `resolve_auth(..., plugin_promo_code=...)`，按确定优先级（`AuthConfig` > `set_plugin_code()` > `QUANTFUNC_PLUGIN_CODE` > `QF_PLUGIN_CODE`）透传，内置严格 8 位安全清洗、`AuthConfig.__repr__` 脱敏及非法值静默降级，确保绝不阻断鉴权或推理。
+- **`QFAuthConfig` 双向 ABI 兼容（`0.0.28` <-> `0.0.29`）：**
+  - 在 `QFAuthConfig` 尾部扩展 `plugin_promo_code`，并在 `configure_native_auth` 中内置 40B/48B 自动降级与 `ctypes._CFuncPtr` 安全懒绑定，完整兼容旧版 Engine `0.0.28` 与 ABI `17`（`94` 符号）；同步在 `quantfunc license activate/refresh` 透传清洗后的 `X-QF-Plugin-Code` 并补齐 `PRO_CARD_NOT_ALLOWED` 授权引导元数据。
+  - 同步更新引擎版本锚点（`QF_SDK_EXPECTED_ENGINE_VERSION = "0.0.29"`）与 HTTP User-Agent（`QuantFunc-SDK/0.0.29`），配合 Engine `0.0.29` 专业卡席位预检、多代 GPU 推理稳定性及画面空间一致性改进。
+
+---
+
 ## [0.1.10] - 2026-12-17 (Engine 0.0.28)
 
 > Release tag: `v0.1.10-engine-0.0.28` · Package version: `0.1.10` · Engine: `0.0.28` · C-API ABI: `17` (`94` symbols)

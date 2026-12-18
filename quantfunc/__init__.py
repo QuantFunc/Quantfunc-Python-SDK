@@ -11,7 +11,7 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
-__version__ = "0.1.10"
+__version__ = "0.1.11"
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # L0: quantfunc.native
@@ -64,7 +64,11 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "SPARSE_PROFILES": ("quantfunc.core.sol", "SPARSE_PROFILES"),
     "SolConfig": ("quantfunc.core.sol", "SolConfig"),
     "ATTENTION_BACKENDS": ("quantfunc.core.config", "ATTENTION_BACKENDS"),
+    "MAX_REFINE_STEPS": ("quantfunc.core.config", "MAX_REFINE_STEPS"),
+    "REFINE_STEP_ANCHORS": ("quantfunc.core.config", "REFINE_STEP_ANCHORS"),
     "normalize_attention_backend": ("quantfunc.core.config", "normalize_attention_backend"),
+    "refine_steps_to_pct": ("quantfunc.core.config", "refine_steps_to_pct"),
+    "validate_refine_options": ("quantfunc.core.config", "validate_refine_options"),
     "ParallelConfig": ("quantfunc.core.config", "ParallelConfig"),
     "CacheConfig": ("quantfunc.core.config", "CacheConfig"),
     "QualityConfig": ("quantfunc.core.config", "QualityConfig"),
@@ -77,6 +81,8 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "redact_api_key": ("quantfunc.core.config", "redact_api_key"),
     "save_api_key": ("quantfunc.core.config", "save_api_key"),
     "clear_api_key": ("quantfunc.core.config", "clear_api_key"),
+    "set_plugin_code": ("quantfunc.core.config", "set_plugin_code"),
+    "get_plugin_code": ("quantfunc.core.config", "get_plugin_code"),
     "StagedSchedule": ("quantfunc.core.session", "StagedSchedule"),
     "SamplingSession": ("quantfunc.core.session", "SamplingSession"),
     "AutoSessionTracker": ("quantfunc.core.session", "AutoSessionTracker"),

@@ -267,6 +267,7 @@ def test_abi_25_symbols_and_structs(fake_qf_lib: FakeQFLib) -> None:
         "api_key",
         "cache_dir",
         "device_id",
+        "plugin_promo_code",
     ]
     assert [f[0] for f in capi.QFDeviceCaps._fields_] == [
         "struct_size",
@@ -2192,7 +2193,7 @@ def test_s08_version_bump_l0_zero_torch_and_0_0_19_compat_matrix(
 ) -> None:
     import quantfunc
 
-    assert quantfunc.__version__ == "0.1.10"
+    assert quantfunc.__version__ == "0.1.11"
     assert installer.ENGINE_COMPAT_VERSION == "0.0.08"
 
     # L0 pure-stdlib direct import check with torch + all 7 optional deps blocked
@@ -4826,7 +4827,7 @@ def test_v028_abi17_symbols_safe_fallback_and_refine_validation(fake_qf_lib: Fak
     )
 
     assert capi.QF_ABI_VERSION == 17
-    assert capi.QF_SDK_EXPECTED_ENGINE_VERSION == "0.0.28"
+    assert capi.QF_SDK_EXPECTED_ENGINE_VERSION == "0.0.29"
 
     # Optional v0.0.28 C-API groups must degrade cleanly to False on a 57-symbol engine
     legacy_57 = SimpleNamespace()
@@ -4971,7 +4972,7 @@ def test_engine_http_open_sets_custom_user_agent_for_cloudflare_r2(monkeypatch):
 
     monkeypatch.setattr(installer.urllib.request, "build_opener", lambda *h: _FakeOpener())
     expected_ua = f"QuantFunc-SDK/{installer.QF_SDK_EXPECTED_ENGINE_VERSION}"
-    assert installer._ENGINE_HTTP_USER_AGENT == expected_ua == "QuantFunc-SDK/0.0.28"
+    assert installer._ENGINE_HTTP_USER_AGENT == expected_ua == "QuantFunc-SDK/0.0.29"
     resp = installer._engine_http_open(
         "https://releases.quantfunc.com/engine/latest_manifest.json",
         headers={"Range": "bytes=0-15"},

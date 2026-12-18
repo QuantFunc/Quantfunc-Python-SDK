@@ -1536,6 +1536,7 @@ def load_minimax_h3_pipeline(
     parallel: Any = None,
     devices: Sequence[int] | None = None,
     license_path: str | os.PathLike[str] | None = None,
+    refine_steps: int | None = None,
     refine_step_pct: float | None = None,
     refine_step_anchor: str | None = None,
     pipeline_cls: Any | None = None,
@@ -1551,6 +1552,7 @@ def load_minimax_h3_pipeline(
     if not isinstance(refs_speedup, bool):
         raise ValueError(f"refs_speedup must be bool, got {refs_speedup!r}")
     validate_loader_refine_options(
+        refine_steps=refine_steps,
         refine_step_pct=refine_step_pct,
         refine_step_anchor=refine_step_anchor,
         extra_kwargs=kwargs,
@@ -1599,6 +1601,7 @@ def load_minimax_h3_pipeline(
                 parallel=parallel,
                 devices=devices,
                 license_path=license_path,
+                refine_steps=refine_steps,
                 refine_step_pct=refine_step_pct,
                 refine_step_anchor=refine_step_anchor,
             )
@@ -1611,6 +1614,7 @@ def load_minimax_h3_pipeline(
             )
             apply_loader_refine_options(
                 transformer,
+                refine_steps=refine_steps,
                 refine_step_pct=refine_step_pct,
                 refine_step_anchor=refine_step_anchor,
             )

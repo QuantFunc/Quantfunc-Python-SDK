@@ -95,6 +95,7 @@ def load_qwenimage21_pipeline(
     scheduler: str | None = "res_multistep",
     refs_speedup: bool = False,
     condition_select: ConditionSelectConfig | Mapping[str, Any] | None = None,
+    refine_steps: int | None = None,
     refine_step_pct: float | None = None,
     refine_step_anchor: str | None = None,
     pipeline_cls: Any | None = None,
@@ -104,6 +105,7 @@ def load_qwenimage21_pipeline(
     if not isinstance(refs_speedup, bool):
         raise ValueError(f"refs_speedup must be bool, got {refs_speedup!r}")
     validate_loader_refine_options(
+        refine_steps=refine_steps,
         refine_step_pct=refine_step_pct,
         refine_step_anchor=refine_step_anchor,
         extra_kwargs=kwargs,
@@ -137,6 +139,7 @@ def load_qwenimage21_pipeline(
             attention_backend=attention_backend,
             refs_speedup=refs_speedup,
             condition_select=condition_select,
+            refine_steps=refine_steps,
             refine_step_pct=refine_step_pct,
             refine_step_anchor=refine_step_anchor,
         )
@@ -148,6 +151,7 @@ def load_qwenimage21_pipeline(
         )
         apply_loader_refine_options(
             transformer,
+            refine_steps=refine_steps,
             refine_step_pct=refine_step_pct,
             refine_step_anchor=refine_step_anchor,
         )

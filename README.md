@@ -39,7 +39,7 @@
 
 ## Highlights
 
-Drop-in `L0 -> L4` native C++/CUDA runtime for `torch` & `diffusers` (`py3-none-any`), powered by **Engine `0.0.28`** across **SM75 / SM86 / SM89 / SM120** (Linux & Windows, CUDA 12/13) — **1–3 lines of code** for **40 models across 18 families (13 diffusion families · 27 models + 5 native VSR/4K architectures · 13 models), plus 13/13 native FastVAE and 12 FastCLIP text encoders (7 native architectures)**.
+Drop-in `L0 -> L4` native C++/CUDA runtime for `torch` & `diffusers` (`py3-none-any`), powered by **Engine `0.0.29`** across **SM75 / SM86 / SM89 / SM120** (Linux & Windows, CUDA 12/13) — **1–3 lines of code** for **40 models across 18 families (13 diffusion families · 27 models + 5 native VSR/4K architectures · 13 models), plus 13/13 native FastVAE and 12 FastCLIP text encoders (7 native architectures)**.
 
 | Capability | Headline Verified Numbers (4-SM Real Silicon) | Key Takeaway |
 |---|---|---|
@@ -60,7 +60,7 @@ Drop-in `L0 -> L4` native C++/CUDA runtime for `torch` & `diffusers` (`py3-none-
 
 ## Install & Update
 
-> **Zero background auto-pull:** `import quantfunc`, `load_lib()`, and `from_pretrained()` never download binaries in the background (`auto_install=False` by default). Explicitly install or update verified Engine `0.0.28` from **Cloudflare R2 (`https://releases.quantfunc.com/engine`)**.
+> **Zero background auto-pull:** `import quantfunc`, `load_lib()`, and `from_pretrained()` never download binaries in the background (`auto_install=False` by default). Explicitly install or update verified Engine `0.0.29` from **Cloudflare R2 (`https://releases.quantfunc.com/engine`)**.
 
 ### First-Time Install
 
@@ -68,7 +68,7 @@ Drop-in `L0 -> L4` native C++/CUDA runtime for `torch` & `diffusers` (`py3-none-
 pip install "quantfunc[all] @ git+https://github.com/QuantFunc/Quantfunc-Python-SDK.git"
 # Targeted optional extras: [diffusers], [transformers], [hf], [modelscope], [video], [serve], [vae-fast]
 
-# Explicitly install cryptographically verified Engine 0.0.28 (add --mirror cn for CN mirror preference)
+# Explicitly install cryptographically verified Engine 0.0.29 (add --mirror cn for CN mirror preference)
 quantfunc update
 
 # Inspect environment, engine status & anonymous Device ID (matches https://www.quantfunc.com/account)
@@ -89,7 +89,7 @@ quantfunc update --engine-only --mirror cn
 quantfunc update --engine-only --version 0.0.28
 ```
 
-**Signed R2 Manifests, Cache Paths & Offline Deployment:** **Live now (`v0.0.28`):** signed single-file manifest verified offline against pinned release public keys, dual-floor anti-downgrade, strong-`ETag` HTTP Range resume (`206 Partial Content`), and whole-file SHA-256 verification before installing exclusively into a user-writable cache (never `site-packages`). **Coming soon (next release):** hardware-backed Windows Authenticode code signing co-verified by **Google Cloud & SSL.com** (`MYNDEER LLC` + RFC 3161 timestamp), automatically enforced via native Win32 `WinVerifyTrust` (zero external shell subprocesses) once flipped on in the signed release manifest — zero client update required:
+**Signed R2 Manifests, Cache Paths & Offline Deployment:** **Live now (`v0.0.29`):** signed single-file manifest verified offline against pinned release public keys, dual-floor anti-downgrade, strong-`ETag` HTTP Range resume (`206 Partial Content`), and whole-file SHA-256 verification before installing exclusively into a user-writable cache (never `site-packages`). **Coming soon (next release):** hardware-backed Windows Authenticode code signing co-verified by **Google Cloud & SSL.com** (`MYNDEER LLC` + RFC 3161 timestamp), automatically enforced via native Win32 `WinVerifyTrust` (zero external shell subprocesses) once flipped on in the signed release manifest — zero client update required:
 - **Linux:** `~/.cache/quantfunc/engine/` (or `$XDG_CACHE_HOME/quantfunc/engine/`) · **Windows:** `%LOCALAPPDATA%\quantfunc\engine\`
 - **Mirrors, Rollback & Air-Gapped:** Use `--source auto|r2|cn` (retired `github`/`modelscope` engine sources fail closed; `[modelscope]` extra remains available for optional model weights), `--version X.Y.Z` (signed R2 rollback), `--base-url <https://...>` (add `--allow-private-mirror` / `QF_ALLOW_PRIVATE_MIRROR=1` for intranet HTTPS mirrors), `QF_ENGINE_OFFLINE_MANIFEST=1` (strict zero-egress offline mode), `QF_ENGINE_DIR=<dir>`, or `QF_NATIVE_SO_PATH=<path>`. (`QF_AUTO_UPDATE=0` is kept as a deprecated compatibility no-op.)
 - **Install / Runtime Deps / Update Guides & AI Agent Skills:** Full human guide [`docs/RUNTIME_DEPS_INSTALL.md`](docs/RUNTIME_DEPS_INSTALL.md) · Install Skill [`skills/quantfunc_install/SKILL.md`](skills/quantfunc_install/SKILL.md) · Update Skill [`skills/quantfunc_update/SKILL.md`](skills/quantfunc_update/SKILL.md)
@@ -105,7 +105,7 @@ quantfunc update --engine-only --version 0.0.28
 |---|---|---|:---:|---|
 | 1 | **FLUX.2** | **`Klein 4B`** / **`Klein 9B`** *(4-SM verified up to **`23.46×`**)* / **`Dev` (32B)** — T2I + Multi-Ref Edit + `refs_speedup` | *Official `INT8` / `BF16` (`INT4 v3` planned)* | `QuantFuncVAE` (`flux2-vae`) · `FastClipEncoder` (`Qwen3-4B/8B`, `Mistral-Small-3.1-24B`) |
 | 2 | **FLUX.3 Image** | **`5.6B Base`** / **`Distilled`** — T2I + Multi-Ref Edit + `refs_speedup` | *Official `INT8` / `BF16` (`INT4 v3` planned)* | `QuantFuncVAE` (`flux2-vae`) · `FastClipEncoder` (`Qwen3-VL-4B`) |
-| 3 | **MiniMax-H3** *(33B AV)* | **`Ref2VA`** (4-step & 6-step) / **`FL2VA`** (6-step Flex, progressive AV, Multi-GPU) | **✅ Published (`v3` `INT4` / `NVFP4`)** | `QuantFuncMiniMaxH3VideoVAE` (Standard & Fast 4-bit) · `FastClipEncoder` (`Qwen3-VL-32B`) |
+| 3 | **MiniMax-H3** *(33B AV)* | **`Ref2VA`** (4-step & 6-step) / **`FL2VA`** (4-step & 6-step Flex, progressive AV, Multi-GPU) | **✅ Published (`v3` `INT4` / `NVFP4`)** | `QuantFuncMiniMaxH3VideoVAE` (Standard & Fast 4-bit) · `FastClipEncoder` (`Qwen3-VL-32B`) |
 | 4 | **MiniMax-H3-Image** | T2I / Multi-Ref Image Edit (`refs_speedup`) | *Official `INT8` / `BF16` (`INT4 v3` planned)* | `QuantFuncMiniMaxH3VideoVAE` · `FastClipEncoder` (`Qwen3-VL-4B`) |
 | 5 | **MOSS-Image** | **`T2I`** / **`Edit`** (4-step distilled + step-0 refinement, `refs_speedup`) | **✅ Published (`v3` `INT4` / `NVFP4`)** | `QuantFuncVAE` (`flux2-vae`) · `FastClipEncoder` (`Qwen3.5-9B`, not yet in Phase 1 native Fast CLIP) |
 | 6 | **LTX-2.5** *(22B AV)* | 22B AV DiT + 96-layer Connectors, Multi-GPU | *Legacy `v2` (deprecated) / Official `INT8`* | `QuantFuncVAE` + `QuantFuncAudioVAE` (**Full 3-VAE**: Video NA/Conv + 48 kHz Audio & HiFi-GAN BWE) · `FastClipEncoder` (`Gemma-3-12B`) |
@@ -125,7 +125,7 @@ quantfunc update --engine-only --version 0.0.28
 
 | Hugging Face Repo | Role | Public Checkpoint Filenames |
 |---|---|---|
-| [`QuantFunc/Minimax-H3-Quantfunc-4bit`](https://huggingface.co/QuantFunc/Minimax-H3-Quantfunc-4bit) | **MiniMax-H3 DiT** | `minimax_h3_fl2va_6step_quantfunc_int4.safetensors` · `minimax_h3_fl2va_6step_quantfunc_nvfp4.safetensors` · `minimax_h3_fl2va_6step_quantfunc_int8convRot.safetensors`<br>`minimax_h3_ref2va_6step_quantfunc_int4.safetensors` · `minimax_h3_ref2va_6step_quantfunc_nvfp4.safetensors` · `minimax_h3_ref2va_6step_quantfunc_int8convRot.safetensors`<br>`minimax_h3_ref2va_4step_quantfunc_int4.safetensors` · `minimax_h3_ref2va_4step_quantfunc_nvfp4.safetensors` · `minimax_h3_ref2va_4step_quantfunc_int8convRot.safetensors` |
+| [`QuantFunc/Minimax-H3-Quantfunc-4bit`](https://huggingface.co/QuantFunc/Minimax-H3-Quantfunc-4bit) | **MiniMax-H3 DiT** | `minimax_h3_fl2va_4step_quantfunc_int4.safetensors` · `minimax_h3_fl2va_4step_quantfunc_nvfp4.safetensors`<br>`minimax_h3_fl2va_6step_quantfunc_int4.safetensors` · `minimax_h3_fl2va_6step_quantfunc_nvfp4.safetensors` · `minimax_h3_fl2va_6step_quantfunc_int8convRot.safetensors`<br>`minimax_h3_ref2va_6step_quantfunc_int4.safetensors` · `minimax_h3_ref2va_6step_quantfunc_nvfp4.safetensors` · `minimax_h3_ref2va_6step_quantfunc_int8convRot.safetensors`<br>`minimax_h3_ref2va_4step_quantfunc_int4.safetensors` · `minimax_h3_ref2va_4step_quantfunc_nvfp4.safetensors` · `minimax_h3_ref2va_4step_quantfunc_int8convRot.safetensors` |
 | [`QuantFunc/Minimax-H3-Quantfunc-4bit`](https://huggingface.co/QuantFunc/Minimax-H3-Quantfunc-4bit) | **MiniMax-H3 Video VAE** | `minimax_h3_video_vae_36L_quantfunc_int4.safetensors` · `minimax_h3_video_vae_36L_quantfunc_nvfp4.safetensors`<br>`minimax_h3_fast_vae_24L_quantfunc_int4.safetensors` · `minimax_h3_fast_vae_24L_quantfunc_nvfp4.safetensors` |
 | [`QuantFunc/Moss-Quantfunc-4bit`](https://huggingface.co/QuantFunc/Moss-Quantfunc-4bit) | **MOSS-Image 4-Step DiT** | `moss_t2i_4steps_quantfunc_int4.safetensors` · `moss_t2i_4steps_quantfunc_nvfp4.safetensors`<br>`moss_edit_4steps_quantfunc_int4.safetensors` · `moss_edit_4steps_quantfunc_nvfp4.safetensors` |
 
@@ -695,7 +695,7 @@ out = server.generate("ocean waves at sunset", overrides={"loras": [{"name": "st
     <tr>
       <td align="left"><b>Manual engine install / update</b></td>
       <td align="left">Explicit CLI only (HTTPS + SHA-256)</td>
-      <td align="left">Zero silent downloads on <code>import quantfunc</code>, <code>load_lib()</code>, or <code>from_pretrained()</code>; run <code>quantfunc update</code> explicitly to fetch binaries from Cloudflare R2 (<code>https://releases.quantfunc.com/engine</code>) — <b>live now (<code>v0.0.28</code>)</b>: signed single-file manifest verified offline against pinned release public keys + dual-floor anti-downgrade + strong-<code>ETag</code> HTTP Range resume (<code>206 Partial Content</code>) + whole-file SHA-256; <b>coming soon (next release)</b>: hardware-backed <b>Google Cloud &amp; SSL.com</b> Windows <code>MYNDEER LLC</code> Authenticode + RFC 3161 timestamp, automatically enforced via native Win32 <code>WinVerifyTrust</code> once flipped on in the signed release manifest (zero client update required); <code>QF_ENGINE_OFFLINE_MANIFEST=1</code> for strict air-gap; <code>QF_AUTO_UPDATE=0</code> retained as deprecated no-op; override with <code>QF_NATIVE_SO_PATH</code>.</td>
+      <td align="left">Zero silent downloads on <code>import quantfunc</code>, <code>load_lib()</code>, or <code>from_pretrained()</code>; run <code>quantfunc update</code> explicitly to fetch binaries from Cloudflare R2 (<code>https://releases.quantfunc.com/engine</code>) — <b>live now (<code>v0.0.29</code>)</b>: signed single-file manifest verified offline against pinned release public keys + dual-floor anti-downgrade + strong-<code>ETag</code> HTTP Range resume (<code>206 Partial Content</code>) + whole-file SHA-256; <b>coming soon (next release)</b>: hardware-backed <b>Google Cloud &amp; SSL.com</b> Windows <code>MYNDEER LLC</code> Authenticode + RFC 3161 timestamp, automatically enforced via native Win32 <code>WinVerifyTrust</code> once flipped on in the signed release manifest (zero client update required); <code>QF_ENGINE_OFFLINE_MANIFEST=1</code> for strict air-gap; <code>QF_AUTO_UPDATE=0</code> retained as deprecated no-op; override with <code>QF_NATIVE_SO_PATH</code>.</td>
     </tr>
   </tbody>
 </table>
@@ -717,6 +717,10 @@ Full network policy: [`docs/NETWORK.md`](docs/NETWORK.md) · Install & runtime d
 ## Recent Updates
 
 Full bilingual release history: [`CHANGELOG.md`](CHANGELOG.md).
+
+### SDK 0.1.11 · Engine 0.0.29
+
+- **Intuitive Step-Count Refinement (`refine_steps`), Plugin Code Propagation, Pro-Card Seat Protection & Engine `0.0.29` Stability (`0.1.11`):** Added intuitive integer `refine_steps` (`0..64`, CLI `--refine-steps`, `refine_steps_to_pct`, plus `RuntimeOverrides` / `apply_runtime_overrides` support with lossless rollback) across all 13 DiT loaders and transformers with lossless per-session conversion and full backward compatibility for `refine_step_pct` (fail-closed `ValueError` when both are specified simultaneously); added `quantfunc.set_plugin_code()` / `quantfunc.get_plugin_code()`, `AuthConfig.plugin_promo_code`, `QUANTFUNC_PLUGIN_CODE` / `QF_PLUGIN_CODE` propagation across native `QFAuthConfig` and CLI `quantfunc license activate/refresh` (`X-QF-Plugin-Code`), `PRO_CARD_NOT_ALLOWED` guidance metadata, strict 8-character sanitization, silent invalid-input fallback, and automatic 40B/48B backward compatibility across Engine `0.0.28` and `0.0.29` (ABI `17`, `94` symbols). Paired with Engine `0.0.29` pro-card seat preflight checks, cross-SM inference stability, and spatial consistency updates.
 
 ### SDK 0.1.10 · Engine 0.0.28
 

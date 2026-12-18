@@ -33,7 +33,18 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--height", type=int, default=1024)
     parser.add_argument("--steps", type=int, default=4)
     parser.add_argument("--guidance-scale", type=float, default=1.0)
-    parser.add_argument("--refine-step-pct", type=float, default=5.0)
+    parser.add_argument(
+        "--refine-steps",
+        type=int,
+        default=None,
+        help="Exact number of steps using step-level activation refinement in [0, 64] (default: 1).",
+    )
+    parser.add_argument(
+        "--refine-step-pct",
+        type=float,
+        default=None,
+        help="Legacy percentage-based step refinement in [0, 100] (mutually exclusive with --refine-steps).",
+    )
     parser.add_argument("--refine-step-anchor", default="first")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--output", default="moss_image_t2i.png")
@@ -42,11 +53,15 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def main(argv: Sequence[str] | None = None) -> None:
     args = parse_args(argv)
+    eff_refine_steps = args.refine_steps
+    if eff_refine_steps is None and args.refine_step_pct is None:
+        eff_refine_steps = 1
     pipe = load_moss_image_pipeline(
         args.model_id,
         transformer_path=args.transformer,
         vae_path=args.vae,
         torch_dtype=torch.bfloat16,
+        refine_steps=eff_refine_steps,
         refine_step_pct=args.refine_step_pct,
         refine_step_anchor=args.refine_step_anchor,
     )

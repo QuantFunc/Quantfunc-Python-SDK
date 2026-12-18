@@ -155,6 +155,34 @@ _CODE_METADATA: dict[str, tuple[bool, str, str, str, str]] = {
         _DEFAULT_ACCOUNT_URL,
         "Please upgrade your QuantFunc client and engine to continue.",
     ),
+    "PRO_CARD_NOT_ALLOWED": (
+        False,
+        "upgrade",
+        _DEFAULT_UPGRADE_URL,
+        _DEFAULT_ACCOUNT_URL,
+        "This workstation or professional GPU requires a Studio, Team, or Enterprise plan.",
+    ),
+    "GPU_COUNT_LIMIT_EXCEEDED": (
+        False,
+        "upgrade",
+        _DEFAULT_UPGRADE_URL,
+        _DEFAULT_ACCOUNT_URL,
+        "This machine exceeds the GPU count limit for your current plan. Upgrade to continue.",
+    ),
+    "BINDING_OFFLINE_LOCKED": (
+        False,
+        "manage_devices",
+        _DEFAULT_UPGRADE_URL,
+        _DEFAULT_ACCOUNT_URL,
+        "This device slot is locked for offline use. Manage devices in your account portal.",
+    ),
+    "K_SM120_USE_NVFP4": (
+        False,
+        "use_nvfp4",
+        _DEFAULT_INSTALL_URL,
+        _DEFAULT_ACCOUNT_URL,
+        "Please select the NVFP4 checkpoint for RTX 50 / Blackwell (SM120) GPUs.",
+    ),
 }
 
 

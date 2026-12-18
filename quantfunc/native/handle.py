@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .capi import (
+    _QF_AUTH_CONFIG_V1_SIZE,
     QF_ERR_INTERNAL,
     QF_ERR_INVALID_ARG,
     QF_MAX_STEP_REFS,
@@ -3318,6 +3319,29 @@ def _refresh_cache_dir_best_effort(cache_dir: str | None = None, *, config_json:
         pass
 
 
+_PLUGIN_PROMO_ALPHABET: frozenset[str] = frozenset("ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
+_PLUGIN_PROMO_MAX_RAW_LEN: int = 128
+_PLUGIN_PROMO_LEN: int = 8
+_MIN_ENGINE_VERSION_PLUGIN_PROMO: tuple[int, int, int] = (0, 0, 29)
+
+
+def _normalize_plugin_promo_code(raw: Any) -> str:
+    """Validate and normalize an 8-char plugin code, silently returning ``""`` on invalid input."""
+    if not isinstance(raw, str) or len(raw) > _PLUGIN_PROMO_MAX_RAW_LEN:
+        return ""
+    for ch in raw:
+        code = ord(ch)
+        if (code < 0x20 or code == 0x7F) and ch != "\t":
+            return ""
+    trimmed = raw.strip(" \t")
+    if len(trimmed) != _PLUGIN_PROMO_LEN or not trimmed.isascii():
+        return ""
+    upper = trimmed.upper()
+    if not all(ch in _PLUGIN_PROMO_ALPHABET for ch in upper):
+        return ""
+    return upper
+
+
 def configure_native_auth(
     lib: Any,
     *,
@@ -3325,6 +3349,7 @@ def configure_native_auth(
     api_key: str = "",
     cache_dir: str = "",
     device_id: int = 0,
+    plugin_promo_code: str = "",
 ) -> bool:
     """Synchronize auth and cache configuration into native ``qf_auth_configure`` (#6)."""
     if lib is None:
@@ -3336,17 +3361,22 @@ def configure_native_auth(
         if is_real_cdll:
             raise UnsupportedError("Loaded QuantFunc engine does not expose qf_auth_configure (#6)")
         return False
-    if is_real_cdll and getattr(fn, "argtypes", None) is None:
+    if is_real_cdll and isinstance(fn, ctypes._CFuncPtr) and getattr(fn, "argtypes", None) is None:
         fn.restype = ctypes.c_int
         fn.argtypes = [ctypes.POINTER(QFAuthConfig)]
+
+    eff_ver = resolve_effective_engine_version(lib) if is_real_cdll else None
+    use_v1_size = is_real_cdll and (eff_ver is None or eff_ver < _MIN_ENGINE_VERSION_PLUGIN_PROMO)
 
     s_url = str(server_url or "").strip()
     s_key = str(api_key or "").strip()
     s_cache = str(cache_dir or "").strip() or _default_sdk_cache_dir()
     _refresh_cache_dir_best_effort(s_cache)
+    s_promo = "" if use_v1_size else _normalize_plugin_promo_code(plugin_promo_code)
 
     keep: list[bytes] = []
-    cfg = QFAuthConfig(struct_size=ctypes.sizeof(QFAuthConfig), device_id=dev)
+    struct_size = _QF_AUTH_CONFIG_V1_SIZE if use_v1_size else ctypes.sizeof(QFAuthConfig)
+    cfg = QFAuthConfig(struct_size=struct_size, device_id=dev)
     if s_url:
         b_url = s_url.encode("utf-8")
         keep.append(b_url)
@@ -3365,6 +3395,12 @@ def configure_native_auth(
         cfg.cache_dir = b_cache
     else:
         cfg.cache_dir = None
+    if s_promo:
+        b_promo = s_promo.encode("utf-8")
+        keep.append(b_promo)
+        cfg.plugin_promo_code = b_promo
+    else:
+        cfg.plugin_promo_code = None
     cfg._keep = keep
 
     st = int(fn(ctypes.byref(cfg)))

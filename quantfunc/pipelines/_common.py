@@ -76,6 +76,7 @@ COMMON_TRANSFORMER_ACCEL_KWARGS: frozenset[str] = frozenset(
 )
 COMMON_REFINE_KWARGS: frozenset[str] = frozenset(
     {
+        "refine_steps",
         "refine_step_pct",
         "refine_step_anchor",
     }
@@ -294,6 +295,7 @@ def apply_loader_accel_options(
 
 def validate_loader_refine_options(
     *,
+    refine_steps: Any = None,
     refine_step_pct: Any = None,
     refine_step_anchor: Any = None,
     extra_kwargs: Mapping[str, Any] | None = None,
@@ -303,6 +305,7 @@ def validate_loader_refine_options(
     if extra_kwargs and "refine_algo" in extra_kwargs:
         raise TypeError(f"{loader_name} got an unexpected keyword argument 'refine_algo'")
     return validate_refine_options(
+        refine_steps=refine_steps,
         refine_step_pct=refine_step_pct,
         refine_step_anchor=refine_step_anchor,
     )
@@ -311,11 +314,13 @@ def validate_loader_refine_options(
 def apply_loader_refine_options(
     transformer: Any,
     *,
+    refine_steps: Any = None,
     refine_step_pct: Any = None,
     refine_step_anchor: Any = None,
 ) -> None:
     """Apply explicit step-level refinement options onto a pre-supplied transformer without clobbering siblings."""
     validated = validate_loader_refine_options(
+        refine_steps=refine_steps,
         refine_step_pct=refine_step_pct,
         refine_step_anchor=refine_step_anchor,
     )
@@ -328,18 +333,45 @@ def apply_loader_refine_options(
             f"step-level refinement options ({', '.join(sorted(validated))}); "
             "expected a QuantFunc transformer exposing set_refine_options()."
         )
-    snap_fn = getattr(transformer, "_snapshot_refine_options", None)
-    if callable(snap_fn):
-        cur_pct, cur_anchor = snap_fn()
+    state_fn = getattr(transformer, "_snapshot_refine_state", None)
+    if callable(state_fn):
+        cur_steps, cur_pct, cur_anchor = state_fn()
     else:
-        cur_pct = getattr(transformer, "refine_step_pct", getattr(transformer, "_refine_step_pct", None))
-        cur_anchor = getattr(transformer, "refine_step_anchor", getattr(transformer, "_refine_step_anchor", None))
-    merged_pct = validated["refine_step_pct"] if "refine_step_pct" in validated else cur_pct
+        snap_fn = getattr(transformer, "_snapshot_refine_options", None)
+        if callable(snap_fn):
+            cur_pct, cur_anchor = snap_fn()
+        else:
+            cur_pct = getattr(transformer, "refine_step_pct", getattr(transformer, "_refine_step_pct", None))
+            cur_anchor = getattr(transformer, "refine_step_anchor", getattr(transformer, "_refine_step_anchor", None))
+        cur_steps = getattr(transformer, "refine_steps", getattr(transformer, "_refine_steps", None))
+
+    if "refine_steps" in validated:
+        merged_steps = validated["refine_steps"]
+        merged_pct = None
+    elif "refine_step_pct" in validated:
+        merged_steps = None
+        merged_pct = validated["refine_step_pct"]
+    else:
+        merged_steps = cur_steps
+        merged_pct = cur_pct
     merged_anchor = validated["refine_step_anchor"] if "refine_step_anchor" in validated else cur_anchor
-    set_fn(
-        refine_step_pct=merged_pct,
-        refine_step_anchor=merged_anchor,
-    )
+
+    if _callable_accepts_kwarg(set_fn, "refine_steps"):
+        set_fn(
+            refine_steps=merged_steps,
+            refine_step_pct=merged_pct,
+            refine_step_anchor=merged_anchor,
+        )
+    else:
+        if merged_steps is not None:
+            raise TypeError(
+                f"Pre-supplied transformer {type(transformer).__name__!r} set_refine_options() "
+                "does not accept 'refine_steps'."
+            )
+        set_fn(
+            refine_step_pct=merged_pct,
+            refine_step_anchor=merged_anchor,
+        )
 
 
 def apply_loader_cond_select_options(

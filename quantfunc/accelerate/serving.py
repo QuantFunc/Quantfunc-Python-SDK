@@ -50,6 +50,8 @@ _KNOWN_OVERRIDE_KEYS: frozenset[str] = frozenset(
         "loras",
         "default_steps",
         "sampler",
+        "refine_steps",
+        "refine_step_anchor",
     }
 )
 _VALID_AV_CONDITION_KEYS: frozenset[str] = frozenset(
@@ -195,6 +197,77 @@ def snapshot_loras(transformer: Any) -> list[Any]:
     if hasattr(transformer, "loras"):
         return list(transformer.loras)
     return []
+
+
+def _snapshot_refine_state(transformer: Any) -> tuple[int | None, float | None, str | None]:
+    """Capture current ``(refine_steps, refine_step_pct, refine_step_anchor)`` from ``transformer``."""
+    snap3 = getattr(transformer, "_snapshot_refine_state", None)
+    if callable(snap3):
+        raw = snap3()
+        return (raw[0], raw[1], raw[2])
+    snap2 = getattr(transformer, "_snapshot_refine_options", None)
+    if callable(snap2):
+        pct, anchor = snap2()
+        return (getattr(transformer, "_refine_steps", None), pct, anchor)
+    return (
+        getattr(transformer, "_refine_steps", getattr(transformer, "refine_steps", None)),
+        getattr(transformer, "_refine_step_pct", getattr(transformer, "refine_step_pct", None)),
+        getattr(transformer, "_refine_step_anchor", getattr(transformer, "refine_step_anchor", None)),
+    )
+
+
+def _apply_refine_to_transformer(
+    transformer: Any,
+    *,
+    refine_steps: Any,
+    refine_step_anchor: Any,
+) -> tuple[int | None, float | None, str | None] | None:
+    """Apply refine overrides when ``transformer`` exposes ``set_refine_options``; no-op on minimal stubs."""
+    set_fn = getattr(transformer, "set_refine_options", None)
+    if not callable(set_fn):
+        return None
+    prev = _snapshot_refine_state(transformer)
+    prev_steps, prev_pct, prev_anchor = prev
+    if refine_steps is not UNSET:
+        if refine_steps is not None:
+            new_steps: int | None = refine_steps
+            new_pct: float | None = None
+        else:
+            new_steps = None
+            new_pct = prev_pct
+    else:
+        new_steps = prev_steps
+        new_pct = prev_pct
+    new_anchor = prev_anchor if refine_step_anchor is UNSET else refine_step_anchor
+    if _callable_accepts_kwarg(set_fn, "refine_steps"):
+        set_fn(
+            refine_steps=new_steps,
+            refine_step_pct=new_pct,
+            refine_step_anchor=new_anchor,
+        )
+        return prev
+    if refine_step_anchor is not UNSET:
+        set_fn(refine_step_pct=new_pct, refine_step_anchor=new_anchor)
+        return prev
+    return None
+
+
+def _restore_refine_on_transformer(
+    transformer: Any,
+    prev: tuple[int | None, float | None, str | None],
+) -> None:
+    set_fn = getattr(transformer, "set_refine_options", None)
+    if not callable(set_fn):
+        return
+    prev_steps, prev_pct, prev_anchor = prev
+    if _callable_accepts_kwarg(set_fn, "refine_steps"):
+        set_fn(
+            refine_steps=prev_steps,
+            refine_step_pct=prev_pct,
+            refine_step_anchor=prev_anchor,
+        )
+    else:
+        set_fn(refine_step_pct=prev_pct, refine_step_anchor=prev_anchor)
 
 
 def _callable_accepts_kwarg(fn: Any, name: str) -> bool:
@@ -492,6 +565,17 @@ def apply_runtime_overrides(
                 else:
                     transformer._default_steps = parsed.default_steps
 
+            if parsed.refine_steps is not UNSET or parsed.refine_step_anchor is not UNSET:
+                prev_refine = _apply_refine_to_transformer(
+                    transformer,
+                    refine_steps=parsed.refine_steps,
+                    refine_step_anchor=parsed.refine_step_anchor,
+                )
+                if prev_refine is not None:
+                    rec = ("__refine__", prev_refine)
+                    saved.append(rec)
+                    rollback_saved.append(rec)
+
             if effective_loras is not UNSET:
                 prev_loras = snapshot_loras(transformer)
                 lora_entries = (
@@ -603,6 +687,8 @@ def restore_runtime_overrides(
                         transformer.set_default_steps(prev)
                     else:
                         transformer._default_steps = prev
+                elif key == "__refine__":
+                    _restore_refine_on_transformer(transformer, prev)
                 elif key.startswith("attr:"):
                     attr_name = key[5:]
                     if prev is _MISSING:

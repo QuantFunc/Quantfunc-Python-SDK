@@ -317,6 +317,9 @@ def test_cli_doctor_print_gpu_id_license_lifecycle_and_409_dynamic_slots(
 
     import quantfunc.cli as cli
 
+    monkeypatch.setenv("QF_ENGINE_DIR", str(tmp_path / "empty_engine_dir"))
+    monkeypatch.delenv("QF_NATIVE_SO_PATH", raising=False)
+
     # 1. SDK compute_machine_gpu_uuid reproduces G1 & G2 golden vectors byte-for-byte
     g1_uuid, g1_sha, _ = cli.compute_machine_gpu_uuid(
         [
@@ -626,6 +629,8 @@ def test_cli_keyless_trial_and_structured_stderr(
     lic_trial = tmp_path / "trial_lic.json"
     monkeypatch.delenv("QUANTFUNC_API_KEY", raising=False)
     monkeypatch.setenv("QF_CONFIG_PATH", str(cfg_missing))
+    monkeypatch.setenv("QF_ENGINE_DIR", str(tmp_path / "empty_engine_dir"))
+    monkeypatch.delenv("QF_NATIVE_SO_PATH", raising=False)
 
     calls: list[tuple[str, dict[str, Any], dict[str, str]]] = []
     trial_doc = {
@@ -1078,7 +1083,10 @@ def test_sdk_all_non_xfm_auth_sync_vsr_pssr_order_and_multigpu(
     with pytest.raises(ValueError, match="device_id"):
         sync_native_auth_config(spy_lib, device_id=-1)
     try:
-        real_cdll = ctypes.CDLL(None)
+        import ctypes.util
+
+        libc_name = ctypes.util.find_library("c")
+        real_cdll = ctypes.CDLL(libc_name) if libc_name else ctypes.CDLL(None)
     except OSError:
         real_cdll = None
     if real_cdll is not None:
@@ -1491,6 +1499,9 @@ def test_device_id_default_visibility_loader_and_privacy_mutations(
     import quantfunc.cli as cli
     from quantfunc.native import errors, loader
 
+    monkeypatch.setenv("QF_ENGINE_DIR", str(tmp_path / "empty_engine_dir"))
+    monkeypatch.delenv("QF_NATIVE_SO_PATH", raising=False)
+
     g1_uuid = "3a0e1295-7e34-5cb3-b44a-2f1e391e5be1"
     g1_sha = "3a0e12957e34ecb3344a2f1e391e5be14214d82cb5494f1b90b646eecc5777c5"
     g2_uuid = "9a6c01e9-a43f-5a24-b81c-f83e09777484"
@@ -1816,4 +1827,75 @@ def test_default_cache_dir_windows_localappdata_and_posix_xdg_parity(
             mp.delenv("XDG_CACHE_HOME", raising=False)
             mp.setattr(os.path, "expanduser", lambda p: fake_home if p == "~" else p)
             assert fn() == os.path.abspath(os.path.join(fake_home, ".cache", "quantfunc"))
+
+
+def test_dit_base_transformer_syncs_plugin_code_before_create_recreate_and_estimate(
+    tmp_path: Path,
+    monkeypatch: Any,
+    fake_qf_lib: Any,
+) -> None:
+    """R52 Seat A DEFECT-1: all 13 DiT families sync set_plugin_code() -> qf_auth_configure before xfm create/recreate/estimate."""
+    pytest.importorskip("torch")
+    import quantfunc
+    from quantfunc.models.krea2 import QuantFuncKrea2Transformer2DModel
+
+    weights = tmp_path / "krea2-turbo-quantfunc-int4-r128.safetensors"
+    weights.write_bytes(b"\x08\x00\x00\x00\x00\x00\x00\x00{}")
+
+    order: list[str] = []
+    orig_auth = fake_qf_lib.qf_auth_configure
+    orig_create = fake_qf_lib.qf_xfm_create
+    orig_est = fake_qf_lib.qf_xfm_estimate_vram
+
+    def _rec_auth(cfg_ptr: Any) -> int:
+        order.append("qf_auth_configure")
+        return int(orig_auth(cfg_ptr))
+
+    def _rec_create(params_ptr: Any, out_ptr: Any) -> int:
+        order.append("qf_xfm_create")
+        return int(orig_create(params_ptr, out_ptr))
+
+    def _rec_est(params_ptr: Any, out_ptr: Any) -> int:
+        order.append("qf_xfm_estimate_vram")
+        return int(orig_est(params_ptr, out_ptr))
+
+    fake_qf_lib.qf_auth_configure = _rec_auth
+    fake_qf_lib.qf_xfm_create = _rec_create
+    fake_qf_lib.qf_xfm_estimate_vram = _rec_est
+
+    try:
+        monkeypatch.setenv("QUANTFUNC_PLUGIN_CODE", "ENV23456")
+        assert quantfunc.set_plugin_code("DKT34567") == "DKT34567"
+
+        model = QuantFuncKrea2Transformer2DModel.from_pretrained(
+            str(weights),
+            lib=fake_qf_lib,
+            device_id=0,
+        )
+        try:
+            assert order.index("qf_auth_configure") < order.index("qf_xfm_create")
+            assert fake_qf_lib.auth_configs[-1]["plugin_promo_code"] == "DKT34567"
+
+            # estimate_vram() and _recreate_handle_on_device() also sync qf_auth_configure before native calls
+            order.clear()
+            model.estimate_vram()
+            assert order.index("qf_auth_configure") < order.index("qf_xfm_estimate_vram")
+            assert fake_qf_lib.auth_configs[-1]["plugin_promo_code"] == "DKT34567"
+
+            order.clear()
+            model._recreate_handle_on_device(0)
+            assert order.index("qf_auth_configure") < order.index("qf_xfm_create")
+            assert fake_qf_lib.auth_configs[-1]["plugin_promo_code"] == "DKT34567"
+
+            # When _auth_config is None, live set_plugin_code() updates are picked up dynamically
+            order.clear()
+            model._auth_config = None
+            assert quantfunc.set_plugin_code("EST45678") == "EST45678"
+            model.estimate_vram()
+            assert order.index("qf_auth_configure") < order.index("qf_xfm_estimate_vram")
+            assert fake_qf_lib.auth_configs[-1]["plugin_promo_code"] == "EST45678"
+        finally:
+            model.close()
+    finally:
+        quantfunc.set_plugin_code(None)
 

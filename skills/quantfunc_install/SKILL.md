@@ -1,14 +1,14 @@
 ---
 name: quantfunc_install
-description: "Install QuantFunc Python SDK (v0.1.10) and cryptographically verified Engine 0.0.28 from Cloudflare R2 (https://releases.quantfunc.com/engine), configure official NVIDIA cu12/cu13 runtime dependencies without dual-cuBLAS conflicts, and run end-to-end startup verification with clean shutdown."
+description: "Install QuantFunc Python SDK (v0.1.11) and cryptographically verified Engine 0.0.29 from Cloudflare R2 (https://releases.quantfunc.com/engine), configure official NVIDIA cu12/cu13 runtime dependencies without dual-cuBLAS conflicts, and run end-to-end startup verification with clean shutdown."
 ---
 
-# QuantFunc Python SDK — Install Skill (`v0.1.10` · `Engine 0.0.28`)
+# QuantFunc Python SDK — Install Skill (`v0.1.11` · `Engine 0.0.29`)
 
-Use this skill to install the **QuantFunc Python SDK** (`pip` / `uv` / `conda`) and its **Engine `0.0.28`** native libraries on Linux or Windows (`x86_64` / `AMD64`, consumer & workstation GPUs **SM75 / SM86 / SM89 / SM120**, CUDA `12` or `13`).
+Use this skill to install the **QuantFunc Python SDK** (`pip` / `uv` / `conda`) and its **Engine `0.0.29`** native libraries on Linux or Windows (`x86_64` / `AMD64`, consumer & workstation GPUs **SM75 / SM86 / SM89 / SM120**, CUDA `12` or `13`).
 
-- **Official Engine Release Endpoint:** `https://releases.quantfunc.com/engine` (Cloudflare R2 — **live now (`v0.0.28`)**: signed single-file manifest verified offline against pinned release public keys, dual-floor anti-downgrade, strong-`ETag` HTTP Range resume (`206 Partial Content`), and whole-file SHA-256 verification; **coming soon (next release)**: hardware-backed **Google Cloud & SSL.com** Windows `MYNDEER LLC` Authenticode + RFC 3161 timestamp, automatically enforced via native Win32 `WinVerifyTrust` once enabled in the signed release manifest with zero client update required).
-- **No Monolithic Runtime Archive:** Engine `0.0.28` no longer depends on legacy monolithic CUDA math/vision runtime archives.
+- **Official Engine Release Endpoint:** `https://releases.quantfunc.com/engine` (Cloudflare R2 — **live now (`v0.0.29`)**: signed single-file manifest verified offline against pinned release public keys, dual-floor anti-downgrade, strong-`ETag` HTTP Range resume (`206 Partial Content`), and whole-file SHA-256 verification; **coming soon (next release)**: hardware-backed **Google Cloud & SSL.com** Windows `MYNDEER LLC` Authenticode + RFC 3161 timestamp, automatically enforced via native Win32 `WinVerifyTrust` once enabled in the signed release manifest with zero client update required).
+- **No Monolithic Runtime Archive:** Engine `>= 0.0.28` no longer depends on legacy monolithic CUDA math/vision runtime archives.
 - **Zero Auto-Pull:** `import quantfunc` and `load_lib()` never download binaries automatically. All engine installs happen via explicit `quantfunc update` / `quantfunc install-engine` into a user-writable cache (never into `site-packages`).
 
 ---
@@ -61,7 +61,7 @@ uv pip install "quantfunc[all] @ git+https://github.com/QuantFunc/Quantfunc-Pyth
 
 ---
 
-## Step 3: Download & Verify Engine `0.0.28` from Cloudflare R2
+## Step 3: Download & Verify Engine `0.0.29` from Cloudflare R2
 
 - **With PyTorch CUDA installed (auto-detects CUDA major and GPU SM):**
   ```bash
@@ -142,7 +142,7 @@ Never declare installation complete until **all** checks below pass:
 quantfunc doctor --json
 ```
 
-Confirm `sdk_version` is `0.1.10`, `engine_dir` points to the expected user cache, and `engine_status` has no error.
+Confirm `sdk_version` is `0.1.11`, `engine_dir` points to the expected user cache, and `engine_status` has no error.
 
 ### 5.2 Isolated Dual-Library Native Probe (Host + Kernel Plugin)
 
@@ -163,7 +163,7 @@ so_path = Path(resolve_so_path())
 lib = load_lib(so_path=str(so_path))
 lib.qf_version.restype = ctypes.c_char_p
 host_ver = lib.qf_version().decode('utf-8')
-assert host_ver == '0.0.28', f'unexpected host qf_version: {host_ver!r}'
+assert host_ver == '0.0.29', f'unexpected host qf_version: {host_ver!r}'
 
 hw = query_hardware_ids(lib, device_id=0)
 print('host_ok:', {'so': str(so_path), 'qf_version': host_ver, 'physical_gpus': int(hw.physical_gpu_count), 'used_nvml': bool(hw.used_nvml)})

@@ -96,7 +96,11 @@ class QFAuthConfig(ctypes.Structure):
         ("api_key", ctypes.c_char_p),
         ("cache_dir", ctypes.c_char_p),
         ("device_id", ctypes.c_int32),
+        ("plugin_promo_code", ctypes.c_char_p),
     ]
+
+
+_QF_AUTH_CONFIG_V1_SIZE: int = QFAuthConfig.plugin_promo_code.offset
 
 
 class QFDeviceCaps(ctypes.Structure):
@@ -563,7 +567,7 @@ _OPTIONAL_AUDIO_VAE_CAPI_SIGNATURES = (
 # ── ABI v17 / v0.0.28 Additive Constants & Structs (#58..#85 + v2 Enhance) ───
 
 QF_ABI_VERSION = 17
-QF_SDK_EXPECTED_ENGINE_VERSION = "0.0.28"
+QF_SDK_EXPECTED_ENGINE_VERSION = "0.0.29"
 
 # Enhance v2 additive flag bits & Open-H3-Regen presets (#54..#57 compatible)
 QF_ENHANCE_PLAN_FLAG_V2_TRACKER = 1 << 1

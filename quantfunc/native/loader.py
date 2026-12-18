@@ -1023,6 +1023,9 @@ def _read_runtime_version_string(lib: Any) -> str | None:
         return None
     if not callable(fn):
         return None
+    if isinstance(fn, ctypes._CFuncPtr):
+        fn.restype = ctypes.c_char_p
+        fn.argtypes = []
     try:
         raw = fn()
     except Exception:  # noqa: BLE001

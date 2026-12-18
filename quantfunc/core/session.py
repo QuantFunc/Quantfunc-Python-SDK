@@ -318,6 +318,10 @@ class AutoSessionTracker:
         return self._bound_max_ctx_seq
 
     @property
+    def bound_total_steps(self) -> int:
+        return self._bound_total_steps
+
+    @property
     def active_branch_count(self) -> int:
         return self._same_sigma_branch_count
 

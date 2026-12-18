@@ -954,25 +954,41 @@ class Wan22DualExpertRouter:
             getattr(self.high_noise_transformer, "refine_step_anchor", None),
         )
 
+    def _snapshot_refine_state(self) -> tuple[int | None, float | None, str | None]:
+        """Return the current ``(refine_steps, refine_step_pct, refine_step_anchor)`` triple from high-noise expert."""
+        state_fn = getattr(self.high_noise_transformer, "_snapshot_refine_state", None)
+        if callable(state_fn):
+            return state_fn()
+        pct, anchor = self._snapshot_refine_options()
+        return (
+            getattr(self.high_noise_transformer, "refine_steps", None),
+            pct,
+            anchor,
+        )
+
     def set_refine_options(
         self,
         *,
+        refine_steps: int | None = None,
         refine_step_pct: float | None = None,
         refine_step_anchor: str | None = None,
     ) -> None:
-        """Configure step-level activation refinement atomically on both experts with full 2-field rollback."""
-        prev_pct, prev_anchor = self._snapshot_refine_options()
+        """Configure step-level activation refinement atomically on both experts with full 3-field rollback."""
+        prev_steps, prev_pct, prev_anchor = self._snapshot_refine_state()
         self.high_noise_transformer.set_refine_options(
+            refine_steps=refine_steps,
             refine_step_pct=refine_step_pct,
             refine_step_anchor=refine_step_anchor,
         )
         try:
             self.low_noise_transformer.set_refine_options(
+                refine_steps=refine_steps,
                 refine_step_pct=refine_step_pct,
                 refine_step_anchor=refine_step_anchor,
             )
         except Exception:
             self.high_noise_transformer.set_refine_options(
+                refine_steps=prev_steps,
                 refine_step_pct=prev_pct,
                 refine_step_anchor=prev_anchor,
             )
@@ -1028,13 +1044,27 @@ class Wan22DualExpertRouter:
         self.set_sol(config)
 
     @property
+    def refine_steps(self) -> int | None:
+        return self._snapshot_refine_state()[0]
+
+    @refine_steps.setter
+    def refine_steps(self, value: int | None) -> None:
+        _, cur_pct, cur_anchor = self._snapshot_refine_state()
+        self.set_refine_options(
+            refine_steps=value,
+            refine_step_pct=None if value is not None else cur_pct,
+            refine_step_anchor=cur_anchor,
+        )
+
+    @property
     def refine_step_pct(self) -> float | None:
         return self._snapshot_refine_options()[0]
 
     @refine_step_pct.setter
     def refine_step_pct(self, value: float | None) -> None:
-        _, cur_anchor = self._snapshot_refine_options()
+        cur_steps, _, cur_anchor = self._snapshot_refine_state()
         self.set_refine_options(
+            refine_steps=None if value is not None else cur_steps,
             refine_step_pct=value,
             refine_step_anchor=cur_anchor,
         )
@@ -1045,8 +1075,9 @@ class Wan22DualExpertRouter:
 
     @refine_step_anchor.setter
     def refine_step_anchor(self, value: str | None) -> None:
-        cur_pct, _ = self._snapshot_refine_options()
+        cur_steps, cur_pct, _ = self._snapshot_refine_state()
         self.set_refine_options(
+            refine_steps=cur_steps,
             refine_step_pct=cur_pct,
             refine_step_anchor=value,
         )

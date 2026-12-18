@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from typing import Any, Final
 
 from .cond_select import ConditionSelectConfig
-from .config import CacheConfig, normalize_attention_backend
+from .config import CacheConfig, normalize_attention_backend, validate_refine_options
 from .lora import LoRAEntry, normalize_lora_entries
 from .sol import SolConfig
 
@@ -59,6 +59,8 @@ _CANONICAL_FIELDS: frozenset[str] = frozenset(
         "loras",
         "default_steps",
         "sampler",
+        "refine_steps",
+        "refine_step_anchor",
     }
 )
 _ALIAS_MAP: dict[str, str] = {
@@ -88,6 +90,8 @@ class RuntimeOverrides:
     loras: tuple[LoRAEntry, ...] | _UnsetType = UNSET
     default_steps: int | _UnsetType = UNSET
     sampler: str | _UnsetType = UNSET
+    refine_steps: int | None | _UnsetType = UNSET
+    refine_step_anchor: str | None | _UnsetType = UNSET
 
     def __post_init__(self) -> None:
         if self.quality_enhance is not UNSET:
@@ -168,6 +172,16 @@ class RuntimeOverrides:
                     f"RuntimeOverrides.sampler must be one of {VALID_SAMPLERS}, got {self.sampler!r}"
                 )
 
+        if self.refine_steps is not UNSET or self.refine_step_anchor is not UNSET:
+            validated_refine = validate_refine_options(
+                refine_steps=None if self.refine_steps is UNSET else self.refine_steps,
+                refine_step_anchor=None if self.refine_step_anchor is UNSET else self.refine_step_anchor,
+            )
+            if self.refine_steps is not UNSET and self.refine_steps is not None:
+                object.__setattr__(self, "refine_steps", validated_refine["refine_steps"])
+            if self.refine_step_anchor is not UNSET and self.refine_step_anchor is not None:
+                object.__setattr__(self, "refine_step_anchor", validated_refine["refine_step_anchor"])
+
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> RuntimeOverrides:
         """Parse a strict JSON mapping into ``RuntimeOverrides`` (supports legacy cache-key compatibility aliases)."""
@@ -234,6 +248,8 @@ class RuntimeOverrides:
             and self.loras is UNSET
             and self.default_steps is UNSET
             and self.sampler is UNSET
+            and self.refine_steps is UNSET
+            and self.refine_step_anchor is UNSET
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -268,6 +284,12 @@ class RuntimeOverrides:
             out["default_steps"] = int(self.default_steps)
         if self.sampler is not UNSET:
             out["sampler"] = str(self.sampler)
+        if self.refine_steps is not UNSET:
+            out["refine_steps"] = None if self.refine_steps is None else int(self.refine_steps)
+        if self.refine_step_anchor is not UNSET:
+            out["refine_step_anchor"] = (
+                None if self.refine_step_anchor is None else str(self.refine_step_anchor)
+            )
         return out
 
 
