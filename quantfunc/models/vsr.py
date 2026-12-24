@@ -1794,7 +1794,13 @@ def _load_pos_emb_from_path_bounded(
 
             obj = _st_load(raw)
         else:
-            obj = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=True)
+            from quantfunc.core.checkpoint import load_torch_weights_only_compat  # noqa: PLC0415
+
+            obj = load_torch_weights_only_compat(
+                io.BytesIO(raw),
+                torch,
+                max_unpacked_bytes=len(raw),
+            )
         tensor = _extract_pos_emb_tensor(obj, torch_mod=torch)
         validated = validate_seedvr2_context_emb(
             tensor,

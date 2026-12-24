@@ -30,7 +30,8 @@ jobs:
         run: |
           python3 -m pip install --upgrade pip build
           python3 -m pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.4"
-          python3 -m pip install pytest numpy "safetensors>=0.4.0" Pillow fastapi pydantic httpx "av>=12.0.0" "diffusers>=0.30.0" transformers "accelerate>=0.30.0"
+          # imageio-ffmpeg: ffmpeg fallback MP4 export test; torchsde: diffusers DPMSolverSDEScheduler unit test
+          python3 -m pip install pytest numpy "safetensors>=0.4.0" Pillow fastapi pydantic httpx "av>=12.0.0" imageio-ffmpeg torchsde "diffusers>=0.30.0" transformers "accelerate>=0.30.0"
 
       - name: Build Pure-Python Wheel & Source Distribution
         run: |

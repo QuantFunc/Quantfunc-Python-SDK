@@ -23,8 +23,11 @@ from pathlib import Path
 from typing import Any
 
 from quantfunc.core import config as _cfg
-from quantfunc.core.checkpoint import is_reparse_point as _is_reparse_point
-from quantfunc.core.checkpoint import sniff_safetensors_header as _sniff_safetensors_header
+from quantfunc.core.checkpoint import (
+    is_reparse_point as _is_reparse_point,
+    load_torch_weights_only_compat as _load_torch_weights_only_compat,
+    sniff_safetensors_header as _sniff_safetensors_header,
+)
 from quantfunc.models import vsr as _mvsr
 from quantfunc.native import loader as _loader
 from quantfunc.pipelines import media as _media
@@ -260,8 +263,11 @@ def ensure_safetensors_artifact(
                     f"Legacy ZIP checkpoint uncompressed size ({total_uncompressed} bytes) exceeds 4 GiB limit"
                 )
         # Unconditional rewind outside ZIP branch so non-ZIP pickle .pth files do not EOFError
-        f.seek(0)
-        loaded = torch_mod.load(f, map_location="cpu", weights_only=True)
+        loaded = _load_torch_weights_only_compat(
+            f,
+            torch_mod,
+            max_unpacked_bytes=max_unpacked_bytes,
+        )
 
     tensors = _extract_whitelisted_tensors(
         loaded,

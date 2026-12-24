@@ -13,6 +13,7 @@ import fnmatch
 import json
 import math
 import os
+import pickle
 import re
 import stat
 import struct
@@ -1432,6 +1433,221 @@ def probe_or_verify_sealed_family_header(
     }
 
 
+def _load_legacy_nonzip_pth_restricted(
+    f: Any,
+    torch_mod: Any,
+    *,
+    max_unpacked_bytes: int,
+) -> Any:
+    """Strict zero-RCE weights-only loader for pre-1.6 non-ZIP PyTorch `.pth` files (PyTorch >= 2.16 compat).
+
+    Enforces file-backed allocation bounds (CWE-770), requires every allocated root storage to be
+    fully populated from the stream (CWE-908), and never invokes `weights_only=False`.
+    """
+    f.seek(0, os.SEEK_END)
+    file_size = int(f.tell())
+    f.seek(0)
+    if file_size <= 0:
+        raise ValueError("Legacy checkpoint rejected under weights_only policy: empty file")
+    effective_budget = min(int(max_unpacked_bytes), file_size)
+
+    class _ZeroGlobalUnpickler(pickle.Unpickler):
+        def find_class(self, module: str, name: str) -> Any:
+            raise ValueError(
+                f"Legacy checkpoint rejected under weights_only policy: disallowed header global {module}.{name}"
+            )
+
+    ser_mod = getattr(torch_mod, "serialization", None)
+    expected_magic = getattr(ser_mod, "MAGIC_NUMBER", 0x1950A86A20F9469CFC6C)
+    expected_proto = getattr(ser_mod, "PROTOCOL_VERSION", 1001)
+    if expected_magic is None or expected_proto is None:
+        raise ValueError("Legacy checkpoint rejected under weights_only policy: missing PyTorch serialization constants")
+
+    magic_number = _ZeroGlobalUnpickler(f).load()
+    if magic_number != expected_magic:
+        raise ValueError("Legacy checkpoint rejected under weights_only policy: invalid magic number")
+
+    protocol_version = _ZeroGlobalUnpickler(f).load()
+    if protocol_version != expected_proto:
+        raise ValueError(
+            f"Legacy checkpoint rejected under weights_only policy: unsupported protocol version {protocol_version!r}"
+        )
+
+    sys_info = _ZeroGlobalUnpickler(f).load()
+    if not isinstance(sys_info, dict) or sys_info.get("little_endian") is not True:
+        raise ValueError("Legacy checkpoint rejected under weights_only policy: unsupported sys_info endianness")
+
+    storage_dtype_names = {
+        "FloatStorage": "float32",
+        "HalfStorage": "float16",
+        "BFloat16Storage": "bfloat16",
+        "DoubleStorage": "float64",
+        "IntStorage": "int32",
+        "LongStorage": "int64",
+        "ShortStorage": "int16",
+        "CharStorage": "int8",
+        "ByteStorage": "uint8",
+        "BoolStorage": "bool",
+    }
+    storage_dtypes: dict[str, Any] = {}
+    for sname, dt_attr in storage_dtype_names.items():
+        dt = getattr(torch_mod, dt_attr, None)
+        if dt is not None:
+            storage_dtypes[sname] = dt
+
+    class _StorageTag:
+        __slots__ = ("dtype",)
+
+        def __init__(self, dtype: Any) -> None:
+            self.dtype = dtype
+
+        def __setstate__(self, _state: Any) -> None:
+            raise ValueError("Legacy checkpoint rejected under weights_only policy: storage tag mutation forbidden")
+
+    root_storages: dict[Any, Any] = {}
+    view_storages: dict[Any, Any] = {}
+    allocated_bytes = 0
+
+    def _require_hashable_key(key: Any, label: str) -> Any:
+        try:
+            hash(key)
+        except TypeError as exc:
+            raise ValueError(
+                f"Legacy checkpoint rejected under weights_only policy: non-hashable {label}"
+            ) from exc
+        return key
+
+    class _RestrictedLegacyUnpickler(pickle.Unpickler):
+        def find_class(self, module: str, name: str) -> Any:
+            if module == "collections" and name == "OrderedDict":
+                return OrderedDict
+            if module == "torch._utils" and name in ("_rebuild_tensor_v2", "_rebuild_tensor"):
+                fn = getattr(getattr(torch_mod, "_utils", None), name, None)
+                if callable(fn):
+                    return fn
+            if module == "torch" and name in storage_dtypes:
+                return _StorageTag(storage_dtypes[name])
+            raise ValueError(
+                f"Legacy checkpoint rejected under weights_only policy: disallowed global {module}.{name}"
+            )
+
+        def persistent_load(self, saved_id: Any) -> Any:
+            nonlocal allocated_bytes
+            if not isinstance(saved_id, tuple) or len(saved_id) != 6:
+                raise ValueError("Legacy checkpoint rejected under weights_only policy: invalid persistent_load id")
+            typename = saved_id[0]
+            if isinstance(typename, bytes):
+                typename = typename.decode("ascii", errors="strict")
+            if typename != "storage":
+                raise ValueError(
+                    f"Legacy checkpoint rejected under weights_only policy: disallowed persistent_load type {typename!r}"
+                )
+            storage_tag, root_key, _location, numel, view_metadata = saved_id[1:]
+            if not isinstance(storage_tag, _StorageTag) or type(numel) is not int or numel < 0:
+                raise ValueError("Legacy checkpoint rejected under weights_only policy: malformed storage descriptor")
+            root_key = _require_hashable_key(root_key, "root_key")
+            if root_key in view_storages:
+                raise ValueError("Legacy checkpoint rejected under weights_only policy: root/view key collision")
+            dtype = storage_tag.dtype
+            itemsize = int(dtype.itemsize)
+            nbytes = numel * itemsize
+            if root_key not in root_storages:
+                if allocated_bytes + nbytes > effective_budget:
+                    raise ValueError(
+                        f"Legacy checkpoint unpacked storage ({allocated_bytes + nbytes} bytes) exceeds limit "
+                        f"({effective_budget} bytes; max_unpacked_bytes={max_unpacked_bytes} bytes)"
+                    )
+                allocated_bytes += nbytes
+                raw_st = torch_mod.UntypedStorage(nbytes)
+                root_storages[root_key] = torch_mod.storage.TypedStorage(
+                    wrap_storage=raw_st, dtype=dtype, _internal=True
+                )
+            typed_storage = root_storages[root_key]
+            if typed_storage.dtype != dtype:
+                raise ValueError("Legacy checkpoint rejected under weights_only policy: storage dtype mismatch")
+            if view_metadata is not None:
+                if not isinstance(view_metadata, tuple) or len(view_metadata) != 3:
+                    raise ValueError("Legacy checkpoint rejected under weights_only policy: invalid view_metadata")
+                view_key, off, view_size = view_metadata
+                view_key = _require_hashable_key(view_key, "view_key")
+                if view_key in root_storages:
+                    raise ValueError("Legacy checkpoint rejected under weights_only policy: view/root key collision")
+                if type(off) is not int or type(view_size) is not int or off < 0 or view_size < 0:
+                    raise ValueError("Legacy checkpoint rejected under weights_only policy: invalid storage view bounds")
+                off_b = off * itemsize
+                end_b = off_b + view_size * itemsize
+                if end_b > int(typed_storage._untyped_storage.nbytes()):
+                    raise ValueError("Legacy checkpoint rejected under weights_only policy: storage view out of range")
+                if view_key not in view_storages:
+                    view_storages[view_key] = torch_mod.storage.TypedStorage(
+                        wrap_storage=typed_storage._untyped_storage[off_b:end_b],
+                        dtype=dtype,
+                        _internal=True,
+                    )
+                return view_storages[view_key]
+            return typed_storage
+
+    result = _RestrictedLegacyUnpickler(f).load()
+    storage_keys = _ZeroGlobalUnpickler(f).load()
+    if not isinstance(storage_keys, list):
+        raise ValueError("Legacy checkpoint rejected under weights_only policy: invalid storage key table")
+    seen_root_keys: set[Any] = set()
+    hdr_size = struct.calcsize("<q")
+    chunk_limit = 4 << 20
+    for key in storage_keys:
+        key = _require_hashable_key(key, "storage_key")
+        if key in seen_root_keys:
+            raise ValueError(f"Legacy checkpoint rejected under weights_only policy: duplicate storage key {key!r}")
+        if key not in root_storages:
+            raise ValueError(f"Legacy checkpoint rejected under weights_only policy: unknown storage key {key!r}")
+        seen_root_keys.add(key)
+        hdr = f.read(hdr_size)
+        if len(hdr) != hdr_size:
+            raise ValueError("Legacy checkpoint rejected under weights_only policy: truncated storage header")
+        (n_elems,) = struct.unpack("<q", hdr)
+        typed_storage = root_storages[key]
+        itemsize = int(typed_storage.dtype.itemsize)
+        expected_nbytes = int(typed_storage._untyped_storage.nbytes())
+        if n_elems < 0 or n_elems * itemsize != expected_nbytes:
+            raise ValueError("Legacy checkpoint rejected under weights_only policy: storage length mismatch")
+        if expected_nbytes > 0:
+            dst_untyped = typed_storage._untyped_storage
+            buf = bytearray(min(expected_nbytes, chunk_limit))
+            mv = memoryview(buf)
+            pos = 0
+            while pos < expected_nbytes:
+                need = min(len(buf), expected_nbytes - pos)
+                got = f.readinto(mv[:need])
+                if not got:
+                    raise ValueError("Legacy checkpoint rejected under weights_only policy: truncated storage payload")
+                src_chunk = torch_mod.frombuffer(buf, dtype=torch_mod.uint8, count=got).untyped_storage()
+                dst_untyped[pos : pos + got].copy_(src_chunk)
+                pos += got
+    if seen_root_keys != set(root_storages.keys()):
+        raise ValueError("Legacy checkpoint rejected under weights_only policy: unpopulated storage keys")
+    return result
+
+
+def load_torch_weights_only_compat(
+    f: Any,
+    torch_mod: Any,
+    *,
+    max_unpacked_bytes: int,
+) -> Any:
+    """Load a PyTorch checkpoint with `weights_only=True`, safely handling pre-1.6 non-ZIP `.pth` on PyTorch >= 2.16."""
+    f.seek(0)
+    try:
+        return torch_mod.load(f, map_location="cpu", weights_only=True)
+    except pickle.UnpicklingError as exc:
+        if "not in the zipfile format" in str(exc).lower():
+            return _load_legacy_nonzip_pth_restricted(
+                f,
+                torch_mod,
+                max_unpacked_bytes=max_unpacked_bytes,
+            )
+        raise ValueError(f"Legacy checkpoint rejected under weights_only policy: {exc}") from exc
+
+
 __all__ = [
     "PresetMetadata",
     "is_reparse_point",
@@ -1448,4 +1664,5 @@ __all__ = [
     "bundled_preset_dir",
     "resolve_checkpoint",
     "resolve_transformer_config",
+    "load_torch_weights_only_compat",
 ]

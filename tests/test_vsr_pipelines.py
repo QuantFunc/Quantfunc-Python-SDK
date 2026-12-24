@@ -1604,3 +1604,266 @@ def test_r161_seedvr2_pos_emb_discovery_and_fail_closed(
     assert mut_calls == [1], "M10 survived: mutated pipeline did not bypass bare-checkpoint guard"
 
 
+def test_torch216_restricted_legacy_nonzip_pth_security_and_seedvr2_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify PyTorch >= 2.16 non-ZIP `.pth` fallback across ensure_safetensors_artifact & SeedVR2 pos_emb, plus CWE-908/CWE-770/RCE/sparse."""
+    import collections
+    import io
+    import pickle
+    import struct
+    from safetensors.torch import load_file as _st_load_file
+    from quantfunc.core import checkpoint as _ckpt
+
+    class _Torch216Proxy:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(torch, name)
+
+        def load(self, f: Any, *args: Any, **kwargs: Any) -> Any:
+            if kwargs.get("weights_only", False):
+                raise pickle.UnpicklingError(
+                    "Cannot use ``weights_only=True`` with a checkpoint that is not in the zipfile format"
+                )
+            return torch.load(f, *args, **kwargs)
+
+    class _TorchOtherUnpicklingProxy:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(torch, name)
+
+        def load(self, f: Any, *args: Any, **kwargs: Any) -> Any:
+            raise pickle.UnpicklingError("Weights only load failed: unsupported global foo.Bar")
+
+    t216 = _Torch216Proxy()
+    models = tmp_path / "models"
+    cache = tmp_path / "cache"
+    models.mkdir()
+    cache.mkdir()
+
+    # 1) Positive: single tensor + nested OrderedDict + shared storage view under simulated PyTorch 2.16
+    want = torch.arange(24, dtype=torch.float16).reshape(1, 3, 8)
+    p_single = models / "posi_prompt_emb.pth"
+    torch.save(want, p_single, _use_new_zipfile_serialization=False)
+    out_st = pvsr.ensure_safetensors_artifact(p_single, allowed_roots=[models], cache_dir=cache, torch_mod=t216)
+    assert torch.equal(_st_load_file(out_st)["positive_conditioning"], want)
+
+    backing = torch.arange(16, dtype=torch.float32)
+    nested = collections.OrderedDict([("state_dict", collections.OrderedDict([("a", backing[:8]), ("b", backing[8:])]))])
+    p_nested = models / "nested.pth"
+    torch.save(nested, p_nested, _use_new_zipfile_serialization=False)
+    out_nested = pvsr.ensure_safetensors_artifact(p_nested, allowed_roots=[models], cache_dir=cache, torch_mod=t216)
+    got_nested = _st_load_file(out_nested)
+    assert torch.equal(got_nested["a"], backing[:8]) and torch.equal(got_nested["b"], backing[8:])
+
+    # 2) Positive: SeedVR2 pos_emb legacy non-ZIP `.pth` routed through core.checkpoint.load_torch_weights_only_compat
+    p_pos = models / "pos_emb.pth"
+    want_pos = torch.randn((4, mvsr.SEEDVR2_TXT_IN_DIM), dtype=torch.bfloat16)
+    torch.save(want_pos, p_pos, _use_new_zipfile_serialization=False)
+    monkeypatch.setattr(torch, "load", t216.load)
+    got_pos = mvsr._load_pos_emb_from_path_bounded(str(p_pos), expected_dim=mvsr.SEEDVR2_TXT_IN_DIM, strict_errors=True)
+    assert got_pos is not None and torch.equal(got_pos, want_pos.unsqueeze(0))
+
+    # 3) Negative: non-zipfile UnpicklingError -> ValueError("weights_only")
+    with pytest.raises(ValueError, match="weights_only"):
+        _ckpt.load_torch_weights_only_compat(io.BytesIO(b"junk"), _TorchOtherUnpicklingProxy(), max_unpacked_bytes=1024)
+
+    # 4) Negative: RCE os.system & sparse tensor rejected (zero execution)
+    class _RCE:
+        def __reduce__(self) -> tuple[Any, tuple[str]]:
+            return (os.system, ("echo SHOULD_NEVER_EXEC_RCE",))
+
+    p_rce = models / "rce.pth"
+    torch.save({"evil": _RCE()}, p_rce, _use_new_zipfile_serialization=False)
+    with pytest.raises(ValueError, match="disallowed global"):
+        pvsr.ensure_safetensors_artifact(p_rce, allowed_roots=[models], cache_dir=cache, torch_mod=t216)
+
+    p_sp = models / "sparse.pth"
+    torch.save(
+        {"sp": torch.sparse_coo_tensor(torch.tensor([[0], [0]]), torch.tensor([1.0]), (2, 2))},
+        p_sp,
+        _use_new_zipfile_serialization=False,
+    )
+    with pytest.raises(ValueError, match="weights_only"):
+        pvsr.ensure_safetensors_artifact(p_sp, allowed_roots=[models], cache_dir=cache, torch_mod=t216)
+
+    # 5) Negative CWE-908 & CWE-770: omitted/duplicate/view storage_keys and unbacked 512 MiB allocation DoS
+    def _craft_legacy(storage_numel: int, keys_list: list[Any], raw_tail: bytes = b"", view_meta: Any = None) -> io.BytesIO:
+        buf = io.BytesIO()
+        pickle.dump(torch.serialization.MAGIC_NUMBER, buf, protocol=2)
+        pickle.dump(torch.serialization.PROTOCOL_VERSION, buf, protocol=2)
+        pickle.dump({"protocol_version": 1001, "little_endian": True, "type_sizes": {"short": 2, "int": 4, "long": 4}}, buf, protocol=2)
+
+        class _Ref:
+            pass
+
+        class _P(pickle.Pickler):
+            def persistent_id(self, obj: Any) -> Any:
+                if isinstance(obj, _Ref):
+                    return ("storage", torch.ByteStorage, "0", "cpu", storage_numel, view_meta)
+                return None
+
+        _P(buf, protocol=2).dump(_Ref())
+        pickle.dump(keys_list, buf, protocol=2)
+        buf.write(raw_tail)
+        buf.seek(0)
+        return buf
+
+    with pytest.raises(ValueError, match="unpopulated"):
+        _ckpt._load_legacy_nonzip_pth_restricted(_craft_legacy(16, []), torch, max_unpacked_bytes=1 << 20)
+
+    tail_dup = struct.pack("<q", 4) + b"AAAA" + struct.pack("<q", 4) + b"BBBB"
+    with pytest.raises(ValueError, match="duplicate"):
+        _ckpt._load_legacy_nonzip_pth_restricted(_craft_legacy(4, ["0", "0"], tail_dup), torch, max_unpacked_bytes=1 << 20)
+
+    with pytest.raises(ValueError, match="unknown storage key"):
+        _ckpt._load_legacy_nonzip_pth_restricted(
+            _craft_legacy(4, ["0", "v0"], tail_dup, view_meta=("v0", 0, 4)), torch, max_unpacked_bytes=1 << 20
+        )
+
+    with pytest.raises(ValueError, match="exceeds limit"):
+        _ckpt._load_legacy_nonzip_pth_restricted(
+            _craft_legacy(512 * 1024 * 1024, ["0"]), torch, max_unpacked_bytes=4 << 30
+        )
+
+    with open(p_single, "rb") as fh:
+        with pytest.raises(ValueError, match="max_unpacked_bytes=16"):
+            _ckpt._load_legacy_nonzip_pth_restricted(fh, torch, max_unpacked_bytes=16)
+
+    # 6) Multi-chunk readinto loop (> 4 MiB: 4 MiB + 16 B) verifies multi-iteration copy & tail chunk
+    want_big = torch.arange(2_097_160, dtype=torch.int16)
+    p_big = models / "big_chunked.pth"
+    torch.save(want_big, p_big, _use_new_zipfile_serialization=False)
+    with open(p_big, "rb") as fh:
+        got_big = _ckpt.load_torch_weights_only_compat(fh, t216, max_unpacked_bytes=16 << 20)
+    assert torch.equal(got_big, want_big)
+
+    # 7) Positive view_metadata slice value verification & empty 0-numel storage
+    tail_view = struct.pack("<q", 8) + bytes(range(10, 18))
+    got_view = _ckpt._load_legacy_nonzip_pth_restricted(
+        _craft_legacy(8, ["0"], tail_view, view_meta=("v0", 2, 4)),
+        torch,
+        max_unpacked_bytes=1 << 20,
+    )
+    assert list(got_view) == [12, 13, 14, 15]
+    got_empty = _ckpt._load_legacy_nonzip_pth_restricted(
+        _craft_legacy(0, ["0"], struct.pack("<q", 0)),
+        torch,
+        max_unpacked_bytes=1 << 20,
+    )
+    assert len(got_empty) == 0
+
+    # 8) Complete negative branch matrix: empty/magic/proto/endian/BUILD/collisions/hashability/truncation
+    def _craft_custom(
+        refs: list[tuple[Any, ...]],
+        keys_list: Any,
+        raw_tail: bytes = b"",
+        *,
+        magic: Any = torch.serialization.MAGIC_NUMBER,
+        proto: Any = torch.serialization.PROTOCOL_VERSION,
+        sys_info: Any = None,
+    ) -> io.BytesIO:
+        buf = io.BytesIO()
+        pickle.dump(magic, buf, protocol=2)
+        pickle.dump(proto, buf, protocol=2)
+        pickle.dump(
+            {"protocol_version": 1001, "little_endian": True, "type_sizes": {"short": 2, "int": 4, "long": 4}}
+            if sys_info is None
+            else sys_info,
+            buf,
+            protocol=2,
+        )
+        markers = [object() for _ in refs]
+        ref_map = {id(m): r for m, r in zip(markers, refs)}
+
+        class _P2(pickle.Pickler):
+            def persistent_id(self, obj: Any) -> Any:
+                return ref_map.get(id(obj))
+
+        _P2(buf, protocol=2).dump(markers)
+        pickle.dump(keys_list, buf, protocol=2)
+        buf.write(raw_tail)
+        buf.seek(0)
+        return buf
+
+    with pytest.raises(ValueError, match="empty file"):
+        _ckpt._load_legacy_nonzip_pth_restricted(io.BytesIO(b""), torch, max_unpacked_bytes=1024)
+    with pytest.raises(ValueError, match="invalid magic number"):
+        _ckpt._load_legacy_nonzip_pth_restricted(_craft_custom([], [], magic=12345), torch, max_unpacked_bytes=1024)
+    with pytest.raises(ValueError, match="unsupported protocol version"):
+        _ckpt._load_legacy_nonzip_pth_restricted(_craft_custom([], [], proto=999), torch, max_unpacked_bytes=1024)
+    with pytest.raises(ValueError, match="unsupported sys_info endianness"):
+        _ckpt._load_legacy_nonzip_pth_restricted(_craft_custom([], [], sys_info={"little_endian": False}), torch, max_unpacked_bytes=1024)
+
+    buf_build = io.BytesIO()
+    pickle.dump(torch.serialization.MAGIC_NUMBER, buf_build, protocol=2)
+    pickle.dump(torch.serialization.PROTOCOL_VERSION, buf_build, protocol=2)
+    pickle.dump({"little_endian": True}, buf_build, protocol=2)
+    buf_build.write(b"\x80\x02ctorch\nByteStorage\n}\x8c\x05dtypeq\x00Nsb.")
+    buf_build.seek(0)
+    with pytest.raises(ValueError, match="storage tag mutation forbidden"):
+        _ckpt._load_legacy_nonzip_pth_restricted(buf_build, torch, max_unpacked_bytes=1024)
+
+    with pytest.raises(ValueError, match="storage dtype mismatch"):
+        _ckpt._load_legacy_nonzip_pth_restricted(
+            _craft_custom(
+                [("storage", torch.ByteStorage, "0", "cpu", 4, None), ("storage", torch.FloatStorage, "0", "cpu", 4, None)],
+                ["0"],
+                struct.pack("<q", 4) + b"AAAA",
+            ),
+            torch,
+            max_unpacked_bytes=1 << 20,
+        )
+    with pytest.raises(ValueError, match="view/root key collision"):
+        _ckpt._load_legacy_nonzip_pth_restricted(
+            _craft_custom([("storage", torch.ByteStorage, "0", "cpu", 4, ("0", 0, 2))], ["0"], struct.pack("<q", 4) + b"AAAA"),
+            torch,
+            max_unpacked_bytes=1 << 20,
+        )
+    with pytest.raises(ValueError, match="root/view key collision"):
+        _ckpt._load_legacy_nonzip_pth_restricted(
+            _craft_custom(
+                [("storage", torch.ByteStorage, "0", "cpu", 4, ("v0", 0, 2)), ("storage", torch.ByteStorage, "v0", "cpu", 4, None)],
+                ["0", "v0"],
+                struct.pack("<q", 4) + b"AAAA" + struct.pack("<q", 4) + b"BBBB",
+            ),
+            torch,
+            max_unpacked_bytes=1 << 20,
+        )
+    with pytest.raises(ValueError, match="non-hashable root_key"):
+        _ckpt._load_legacy_nonzip_pth_restricted(
+            _craft_custom([("storage", torch.ByteStorage, ["bad"], "cpu", 4, None)], [], b""),
+            torch,
+            max_unpacked_bytes=1 << 20,
+        )
+    with pytest.raises(ValueError, match="non-hashable view_key"):
+        _ckpt._load_legacy_nonzip_pth_restricted(
+            _craft_custom([("storage", torch.ByteStorage, "0", "cpu", 4, (["bad"], 0, 2))], ["0"], struct.pack("<q", 4) + b"AAAA"),
+            torch,
+            max_unpacked_bytes=1 << 20,
+        )
+    with pytest.raises(ValueError, match="non-hashable storage_key"):
+        _ckpt._load_legacy_nonzip_pth_restricted(
+            _craft_custom([("storage", torch.ByteStorage, "0", "cpu", 4, None)], [["bad"]], struct.pack("<q", 4) + b"AAAA"),
+            torch,
+            max_unpacked_bytes=1 << 20,
+        )
+    with pytest.raises(ValueError, match="storage view out of range"):
+        _ckpt._load_legacy_nonzip_pth_restricted(
+            _craft_custom([("storage", torch.ByteStorage, "0", "cpu", 4, ("v0", 2, 4))], ["0"], struct.pack("<q", 4) + b"AAAA"),
+            torch,
+            max_unpacked_bytes=1 << 20,
+        )
+    with pytest.raises(ValueError, match="invalid storage key table"):
+        _ckpt._load_legacy_nonzip_pth_restricted(
+            _craft_custom([("storage", torch.ByteStorage, "0", "cpu", 4, None)], "0", struct.pack("<q", 4) + b"AAAA"),
+            torch,
+            max_unpacked_bytes=1 << 20,
+        )
+    with pytest.raises(ValueError, match="truncated storage header"):
+        _ckpt._load_legacy_nonzip_pth_restricted(_craft_legacy(4, ["0"], b"\x01\x02"), torch, max_unpacked_bytes=1 << 20)
+    with pytest.raises(ValueError, match="storage length mismatch"):
+        _ckpt._load_legacy_nonzip_pth_restricted(_craft_legacy(4, ["0"], struct.pack("<q", 2) + b"AA"), torch, max_unpacked_bytes=1 << 20)
+    with pytest.raises(ValueError, match="truncated storage payload"):
+        _ckpt._load_legacy_nonzip_pth_restricted(_craft_legacy(4, ["0"], struct.pack("<q", 4) + b"AA"), torch, max_unpacked_bytes=1 << 20)
+
+
+
