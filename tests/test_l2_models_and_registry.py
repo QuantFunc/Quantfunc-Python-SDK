@@ -688,7 +688,7 @@ def test_ltx25_contracts_stg_guard_and_frozen_audio(tmp_path: Path) -> None:
             assert m._active_cache_context == "cond"
         assert m._active_cache_context is None
 
-        # 3. Dual av_unprocessed_ctx=False concatenates video + audio embeddings; sigma=750 -> 0.75; ratio=0.80
+        # 3. Dual av_unprocessed_ctx=False concatenates video + audio embeddings; sigma=750 -> 0.75; ratio=1.0 (ComfyUI parity)
         vid_5d = torch.randn(1, 128, 3, 2, 2, dtype=torch.float32)  # F=3, H=2, W=2 -> N_vid=12
         aud_4d = torch.randn(1, 8, 5, 16, dtype=torch.float32)  # La=5
         v_ctx = torch.randn(1, 6, 4096, dtype=torch.float32)
@@ -708,7 +708,7 @@ def test_ltx25_contracts_stg_guard_and_frozen_audio(tmp_path: Path) -> None:
         assert lib.steps[-1]["sigma"] == pytest.approx(0.75)
         assert lib.steps[-1]["context_dims"] == [1, 6, 4096 + 2048]
         assert lib.sessions[-1]["options"]["av_unprocessed_ctx"] is False
-        assert lib.sessions[-1]["options"][WIRE_QUALITY_RATIO_KEY] == pytest.approx(0.80)
+        assert lib.sessions[-1]["options"][WIRE_QUALITY_RATIO_KEY] == pytest.approx(1.0)
 
         # Dual av_unprocessed_ctx=True passes single stream
         m.end_session_if_open()

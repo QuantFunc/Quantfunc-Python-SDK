@@ -239,11 +239,11 @@ def test_sdk_engine_manifest_schema_and_sibling_parity() -> None:
 
     doc = json.loads(raw)
     assert doc["schema"] == 2
-    assert doc["engine_version"] == "0.0.29"
+    assert doc["engine_version"] == "0.0.30"
     assert doc["status"] == "RELEASED"
     assert doc["min_comfy_version"] == "0.0.22"
     assert doc["min_sdk_version"] == "0.1.9"
-    assert doc["release_notes_url"] == "https://releases.quantfunc.com/engine/0.0.29/RELEASE_NOTES.md"
+    assert doc["release_notes_url"] == "https://releases.quantfunc.com/engine/0.0.30/RELEASE_NOTES.md"
     assert doc["sources"] == {
         "r2_base": "https://releases.quantfunc.com/engine",
         "cn_base": None,
@@ -265,20 +265,20 @@ def test_sdk_engine_manifest_schema_and_sibling_parity() -> None:
         for major, entry in majors.items():
             host_e = entry["host"]
             assert VALID_TAG_ASSET_RE.fullmatch(host_e["asset_name"])
-            assert host_e["rel_path"].startswith(f"0.0.29/{expected_os_seg}/")
+            assert host_e["rel_path"].startswith(f"0.0.30/{expected_os_seg}/")
             assert isinstance(host_e["sha256"], str) and SHA256_HEX_RE.fullmatch(host_e["sha256"])
             assert type(host_e["size_bytes"]) is int and host_e["size_bytes"] > 0
             asset_count += 1
             assert set(entry["kernels"]) == {"sm75", "sm86", "sm89", "sm120a"}
             for sm_name, k_entry in entry["kernels"].items():
                 assert VALID_TAG_ASSET_RE.fullmatch(k_entry["asset_name"]), (plat, major, sm_name)
-                assert k_entry["rel_path"].startswith(f"0.0.29/{expected_os_seg}/{sm_name}/")
+                assert k_entry["rel_path"].startswith(f"0.0.30/{expected_os_seg}/{sm_name}/")
                 assert isinstance(k_entry["sha256"], str) and SHA256_HEX_RE.fullmatch(k_entry["sha256"])
                 assert type(k_entry["size_bytes"]) is int and k_entry["size_bytes"] > 0
                 asset_count += 1
     assert asset_count == 20
 
-    sibling_manifest = REPO_ROOT.parent / "comfyui-quantfunc-r52-rel" / "configs" / "engine_manifest.json"
+    sibling_manifest = REPO_ROOT.parent / "comfyui-quantfunc-v030" / "configs" / "engine_manifest.json"
     if sibling_manifest.is_file():
         assert raw == sibling_manifest.read_text(encoding="utf-8")
 
@@ -293,8 +293,8 @@ def test_mirror_ordering_regex_guards_and_tamper_refusal(tmp_path: Path) -> None
     # With cn_base=None, both global and cn mirrors cleanly route to R2
     global_urls = qf_inst.build_manifest_direct_urls(doc, asset, mirror="global")
     cn_urls = qf_inst.build_manifest_direct_urls(doc, asset, mirror="cn")
-    assert global_urls == [("r2", "https://releases.quantfunc.com/engine/0.0.29/windows/quantfunc.dll")]
-    assert cn_urls == [("r2", "https://releases.quantfunc.com/engine/0.0.29/windows/quantfunc.dll")]
+    assert global_urls == [("r2", "https://releases.quantfunc.com/engine/0.0.30/windows/quantfunc.dll")]
+    assert cn_urls == [("r2", "https://releases.quantfunc.com/engine/0.0.30/windows/quantfunc.dll")]
     assert all(url.startswith("https://") and ("api." + "github.com") not in url.lower() for _, url in global_urls)
 
     # With cn_base populated, global -> [r2], cn -> [cn, r2], source="cn" -> [cn]
@@ -345,16 +345,20 @@ def test_mirror_ordering_regex_guards_and_tamper_refusal(tmp_path: Path) -> None
 
 
 def test_installer_zero_powershell_and_valid_ast() -> None:
-    inst_path = REPO_ROOT / "quantfunc" / "native" / "installer.py"
-    src = inst_path.read_text(encoding="utf-8")
-    tree = ast.parse(src, filename=str(inst_path))
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                assert alias.name != "subprocess"
-        elif isinstance(node, ast.ImportFrom):
-            assert node.module != "subprocess"
-    assert "powershell" not in src.lower()
+    from tests._source_map import resolve_logical_paths
+
+    paths = resolve_logical_paths(REPO_ROOT, "quantfunc/native/installer.py")
+    assert len(paths) >= 5, f"Expected installer facade + _installer/* submodules, got {paths}"
+    for inst_path in paths:
+        src = inst_path.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=str(inst_path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert alias.name != "subprocess", f"Forbidden subprocess import in {inst_path}"
+            elif isinstance(node, ast.ImportFrom):
+                assert node.module != "subprocess", f"Forbidden subprocess import in {inst_path}"
+        assert "powershell" not in src.lower(), f"Forbidden powershell token in {inst_path}"
 
 
 def test_windows_winverifytrust_ctypes_mock_and_mirror_routing(
@@ -516,7 +520,7 @@ def test_manifest_driven_install_check_and_pending_fallback(
     raw_doc = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
     assert raw_doc["status"] == "RELEASED"
     bundled_rel = qf_inst.resolve_manifest_release(raw_doc, plat_key="linux", major=12, sm=89, mirror="cn")
-    assert bundled_rel is not None and bundled_rel["version"] == "0.0.29"
+    assert bundled_rel is not None and bundled_rel["version"] == "0.0.30"
     assert SHA256_HEX_RE.fullmatch(bundled_rel["host"]["sha256"])
     assert bundled_rel["host"]["urls"][0][1].startswith("https://releases.quantfunc.com/engine/")
 
@@ -579,7 +583,7 @@ def test_manifest_driven_install_check_and_pending_fallback(
     # 1. check_engine_update uses static manifest directly without HTTP fetch (even if Stage-2 pubkeys active)
     monkeypatch.setattr(qf_inst, "_engine_http_open", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("unexpected HTTP call")))
     upd = qf_inst.check_engine_update(engine_dir=engine_dir, mirror="cn")
-    assert upd.update_available is True and upd.latest_version == "0.0.29" and "manifest" in upd.detail
+    assert upd.update_available is True and upd.latest_version == "0.0.30" and "manifest" in upd.detail
     assert upd.status == "update_available" and upd.manifest_source == "bundled"
 
     # 2. Tampered download against active manifest fails closed with zero fallback
@@ -617,8 +621,8 @@ def test_manifest_driven_install_check_and_pending_fallback(
     )
     monkeypatch.setattr(qf_inst, "_engine_fetch_to", _valid_fetch)
     installed = qf_inst.install_engine(engine_dir=engine_dir, mirror="cn")
-    assert installed is not None and installed["version"] == "0.0.29"
-    assert addon_calls == [("0.0.29", "sm89", 12)]
+    assert installed is not None and installed["version"] == "0.0.30"
+    assert addon_calls == [("0.0.30", "sm89", 12)]
     assert len(fetched_urls) == 2 and all(("api." + "github.com") not in u for u in fetched_urls)
     assert all("releases.quantfunc.com/engine/" in u for u in fetched_urls)
     upd_after = qf_inst.check_engine_update(engine_dir=engine_dir, mirror="cn")
@@ -793,7 +797,7 @@ def test_sdk_r2_envelope_state_machine_rollback_and_sources(
     monkeypatch.setattr(qf_inst, "_ENGINE_MANIFEST_PATH", str(MANIFEST_PATH))
     upd_airgap_ok = qf_inst.check_engine_update(engine_dir=tmp_path / "airgap_ok")
     assert upd_airgap_ok.update_available is True
-    assert upd_airgap_ok.latest_version == "0.0.29"
+    assert upd_airgap_ok.latest_version == "0.0.30"
     assert upd_airgap_ok.manifest_source == "bundled"
     assert http_hits == []
 
@@ -1411,9 +1415,13 @@ def _load_mutated_installer(
     target_func: str,
     predicate: Any,
 ) -> types.ModuleType:
-    inst_path = REPO_ROOT / "quantfunc" / "native" / "installer.py"
-    src = inst_path.read_text(encoding="utf-8")
-    tree = ast.parse(src, filename=str(inst_path))
+    from tests._source_map import resolve_logical_paths
+
+    inst_paths = [
+        p
+        for p in resolve_logical_paths(REPO_ROOT, "quantfunc/native/installer.py")
+        if p.parent.name == "_installer"
+    ]
     mutated = {"count": 0}
 
     class _GuardKiller(ast.NodeTransformer):
@@ -1434,18 +1442,33 @@ def _load_mutated_installer(
                 return ast.copy_location(ast.Pass(), node)
             return self.generic_visit(node)
 
-    new_tree = _GuardKiller().visit(tree)
-    ast.fix_missing_locations(new_tree)
+        def visit_ImportFrom(self, node: ast.ImportFrom) -> ast.AST | None:
+            # Strip sibling `from . import ...` so all 4 _installer submodules share one isolated `mod`
+            if node.level == 1 and node.module is None:
+                return None
+            return node
+
+    trees: list[tuple[Path, ast.Module]] = []
+    for p in inst_paths:
+        tree = ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
+        new_tree = _GuardKiller().visit(tree)
+        ast.fix_missing_locations(new_tree)
+        trees.append((p, new_tree))
     assert mutated["count"] >= 1, f"Mutation did not match any AST guard inside {target_func}"
 
-    mod_name = f"quantfunc.native._mut_{target_func}"
+    mod_name = f"quantfunc.native._installer._mut_{target_func}"
     mod = types.ModuleType(mod_name)
     mod.__dict__["__name__"] = mod_name
-    mod.__dict__["__package__"] = "quantfunc.native"
-    mod.__dict__["__file__"] = str(inst_path)
+    mod.__dict__["__package__"] = "quantfunc.native._installer"
+    mod.__dict__["__file__"] = str(inst_paths[0])
+    mod.__dict__["_m"] = mod
+    mod.__dict__["_b"] = mod
+    mod.__dict__["_a"] = mod
+    mod.__dict__["_mod"] = mod
     sys.modules[mod_name] = mod
     try:
-        exec(compile(new_tree, f"<mutated:{target_func}>", "exec"), mod.__dict__)
+        for p, new_tree in trees:
+            exec(compile(new_tree, f"<mutated:{target_func}:{p.name}>", "exec"), mod.__dict__)
     finally:
         sys.modules.pop(mod_name, None)
     return mod
@@ -1953,7 +1976,7 @@ def test_dual_mirror_cn_r2_tamper_zero_fallback(
     host_b29 = b"\x7fELF-valid-host-0029"
     kern_b29 = b"\x7fELF-valid-kern-0029"
     doc_cn_r2 = _make_populated_r2_manifest(
-        engine_version="0.0.29",
+        engine_version="0.0.30",
         cn_base="https://cn-edge.quantfunc.com/engine",
         host_bytes=host_b29,
         kern_bytes=kern_b29,
@@ -1966,8 +1989,8 @@ def test_dual_mirror_cn_r2_tamper_zero_fallback(
     env_bytes = _make_signed_envelope(doc_cn_r2, seed_v1)
     routes: dict[str, bytes] = {
         "https://releases.quantfunc.com/engine/latest_manifest.json": env_bytes,
-        "https://cn-edge.quantfunc.com/engine/0.0.29/linux/libquantfunc.so": tampered_same_len,
-        "https://releases.quantfunc.com/engine/0.0.29/linux/libquantfunc.so": host_b29,
+        "https://cn-edge.quantfunc.com/engine/0.0.30/linux/libquantfunc.so": tampered_same_len,
+        "https://releases.quantfunc.com/engine/0.0.30/linux/libquantfunc.so": host_b29,
     }
     hits: list[str] = []
 
@@ -1980,16 +2003,16 @@ def test_dual_mirror_cn_r2_tamper_zero_fallback(
 
     with pytest.raises(RuntimeError, match="SHA-256"):
         qf_inst.install_engine(engine_dir=tmp_path / "tamper_sha", mirror="cn", source="auto")
-    assert "https://cn-edge.quantfunc.com/engine/0.0.29/linux/libquantfunc.so" in hits
-    assert [u for u in hits if u.startswith("https://releases.quantfunc.com/engine/0.0.29/")] == []
+    assert "https://cn-edge.quantfunc.com/engine/0.0.30/linux/libquantfunc.so" in hits
+    assert [u for u in hits if u.startswith("https://releases.quantfunc.com/engine/0.0.30/")] == []
 
     # 2. Oversize tamper on primary 'cn' -> RuntimeError, 0 artifact hits on 'r2'
     hits.clear()
-    routes["https://cn-edge.quantfunc.com/engine/0.0.29/linux/libquantfunc.so"] = host_b29 + b"EXTRA"
+    routes["https://cn-edge.quantfunc.com/engine/0.0.30/linux/libquantfunc.so"] = host_b29 + b"EXTRA"
     with pytest.raises(RuntimeError, match="exceeded expected size"):
         qf_inst.install_engine(engine_dir=tmp_path / "tamper_size", mirror="cn", source="auto")
-    assert "https://cn-edge.quantfunc.com/engine/0.0.29/linux/libquantfunc.so" in hits
-    assert [u for u in hits if u.startswith("https://releases.quantfunc.com/engine/0.0.29/")] == []
+    assert "https://cn-edge.quantfunc.com/engine/0.0.30/linux/libquantfunc.so" in hits
+    assert [u for u in hits if u.startswith("https://releases.quantfunc.com/engine/0.0.30/")] == []
 
 
 def test_branch_b_resolve_so_path_without_torch(
@@ -2141,8 +2164,8 @@ def test_stage2a_pinned_pubkey_and_manifest_windows_authenticode_policy(
     monkeypatch.setattr(qf_inst, "verify_windows_authenticode", _spy_win_auth)
 
     active_routes: dict[str, bytes] = {
-        "https://releases.quantfunc.com/engine/0.0.29/windows/quantfunc.dll": host_win,
-        "https://releases.quantfunc.com/engine/0.0.29/windows/sm89/libquantfunc_kernels.dll": kern_win,
+        "https://releases.quantfunc.com/engine/0.0.30/windows/quantfunc.dll": host_win,
+        "https://releases.quantfunc.com/engine/0.0.30/windows/sm89/libquantfunc_kernels.dll": kern_win,
     }
 
     def _open_win(url: str, headers: dict[str, str] | None = None) -> _ScriptedResponse:
@@ -2154,7 +2177,7 @@ def test_stage2a_pinned_pubkey_and_manifest_windows_authenticode_policy(
     monkeypatch.setattr(qf_inst, "_engine_http_open", _open_win)
 
     # (a) Positive: signed manifest with windows_authenticode.required=False skips WinVerifyTrust
-    doc_skip = _make_populated_r2_manifest(engine_version="0.0.29", host_bytes=host_win, kern_bytes=kern_win)
+    doc_skip = _make_populated_r2_manifest(engine_version="0.0.30", host_bytes=host_win, kern_bytes=kern_win)
     doc_skip["windows_authenticode"] = {
         "required": False,
         "subject_org": "MYNDEER LLC",
@@ -2164,7 +2187,7 @@ def test_stage2a_pinned_pubkey_and_manifest_windows_authenticode_policy(
     active_routes["https://releases.quantfunc.com/engine/latest_manifest.json"] = _make_signed_envelope(doc_skip, seed_v1)
     auth_calls.clear()
     res_skip = qf_inst.install_engine(engine_dir=tmp_path / "win_skip_ok")
-    assert res_skip is not None and res_skip["version"] == "0.0.29"
+    assert res_skip is not None and res_skip["version"] == "0.0.30"
     assert auth_calls == []
 
     # Even when required=False, PE zero-CUDA host import guard STILL enforces fail-closed!
@@ -2174,7 +2197,7 @@ def test_stage2a_pinned_pubkey_and_manifest_windows_authenticode_policy(
     host_cuda_leaks.clear()
 
     # (b) Negative & positive: signed manifest with required=True + custom org casing 'myndeer LLC'
-    doc_req_custom = _make_populated_r2_manifest(engine_version="0.0.29", host_bytes=host_win, kern_bytes=kern_win)
+    doc_req_custom = _make_populated_r2_manifest(engine_version="0.0.30", host_bytes=host_win, kern_bytes=kern_win)
     doc_req_custom["windows_authenticode"] = {
         "required": True,
         "subject_org": "myndeer LLC",
@@ -2187,7 +2210,7 @@ def test_stage2a_pinned_pubkey_and_manifest_windows_authenticode_policy(
     auth_calls.clear()
     auth_result[0] = (True, "ok")
     res_custom = qf_inst.install_engine(engine_dir=tmp_path / "win_req_ok")
-    assert res_custom is not None and res_custom["version"] == "0.0.29"
+    assert res_custom is not None and res_custom["version"] == "0.0.30"
     assert len(auth_calls) == 2 and all(org == "myndeer LLC" for _n, org in auth_calls)
 
     # Rejects BOTH ok_auth is False AND ok_auth is None (fail-closed!)
@@ -2199,7 +2222,7 @@ def test_stage2a_pinned_pubkey_and_manifest_windows_authenticode_policy(
         assert len(auth_calls) == 1 and auth_calls[0][1] == "myndeer LLC"
 
     # (c) Missing windows_authenticode in signed manifest defaults fail-closed to (True, 'MYNDEER LLC')
-    doc_missing_wa = _make_populated_r2_manifest(engine_version="0.0.29", host_bytes=host_win, kern_bytes=kern_win)
+    doc_missing_wa = _make_populated_r2_manifest(engine_version="0.0.30", host_bytes=host_win, kern_bytes=kern_win)
     doc_missing_wa.pop("windows_authenticode", None)
     active_routes["https://releases.quantfunc.com/engine/latest_manifest.json"] = _make_signed_envelope(
         doc_missing_wa, seed_v1

@@ -32,8 +32,8 @@ def test_pssr_registry_allowlists_and_l2_layering(tmp_path: Path) -> None:
     spec = get_model_spec("pssr")
     assert spec.engine_arch == "pssr"
     assert mpssr.PSSR_SPEC["vae_arch"] == "wan21_causal3d"
-    assert len(mpssr.PSSR_CREATE_CONFIG_ALLOWLIST) == 22
-    assert len(mpssr.PSSR_SESSION_OPTIONS_ALLOWLIST) == 43
+    assert len(mpssr.PSSR_CREATE_CONFIG_ALLOWLIST) == 23
+    assert len(mpssr.PSSR_SESSION_OPTIONS_ALLOWLIST) == 48
     assert ctypes.sizeof(mpssr.QFEnhanceVsrPostprocessParams) > ctypes.sizeof(ctypes.c_size_t)
     assert ctypes.sizeof(mpssr.QFPssrTilePlanParams) > ctypes.sizeof(ctypes.c_size_t)
 
@@ -125,7 +125,7 @@ def test_transformer_dual_mode_ctx_key_isolation_and_guards(tmp_path: Path) -> N
         draft_model_path=draft,
         empty_context_path=ctx_good,
         attention_backend="int8",
-        parallel={"devices": [0, 1], "strategy": "stage_split"},
+        parallel={"devices": [0, 1], "strategy": "auto"},
         _step_runner=_step_runner,
         _sm_probe=lambda _idx: 89,
     )
@@ -831,3 +831,141 @@ def test_pssr_native_execution_without_runner_license_and_version_clamping(tmp_p
             assert tuple(res_auto.frames.shape) == (5, 96, 144, 3)
         finally:
             pipe_auto.close()
+
+
+def test_pssr_parallel_wire_dict_and_vae_forward(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S02 (P/N/M): PSSR DiT/VAE wire dict via to_wire_dict + license_path forward & reject 4 strategies."""
+    from conftest import FakeQFLib, _FakeSym
+
+    from quantfunc.core.config import ENGINE_PARALLEL_WIRE_KEYS, normalize_parallel_config
+    from quantfunc.native import capi
+
+    base = _write_safetensors(
+        tmp_path / "pssr_base_30l.safetensors",
+        {"patch_embedding.weight": ("BF16", [1536, 32, 1, 2, 2])},
+    )
+    ctx_file = tmp_path / "empty_prompt_context.safetensors"
+    ctx_hdr = json.dumps(
+        {"context": {"dtype": "F32", "shape": [1, 4, 4096], "data_offsets": [0, 4 * 4096 * 4]}}
+    ).encode("utf-8")
+    ctx_file.write_bytes(len(ctx_hdr).to_bytes(8, "little") + ctx_hdr + b"\x00" * (4 * 4096 * 4))
+    ctx_good = str(ctx_file)
+    vae_file = tmp_path / "pssr_wan21_vae.safetensors"
+    vae_file.write_bytes(b"vae")
+    lic_file = tmp_path / "pssr.lic"
+    lic_file.write_text("lic", encoding="utf-8")
+
+    class _PssrWireStubLib(FakeQFLib):
+        def __init__(self) -> None:
+            super().__init__(engine_version=(0, 0, 28))
+            self.qf_default_vae_create_params = _FakeSym(
+                lambda: capi.QFVaeCreateParams(struct_size=ctypes.sizeof(capi.QFVaeCreateParams))
+            )
+            self.qf_vae_estimate_vram = _FakeSym(lambda _p, _e: capi.QF_OK)
+            self.qf_vae_create = _FakeSym(lambda _p, _o: capi.QF_OK)
+            self.qf_vae_destroy = _FakeSym(lambda _v: capi.QF_OK)
+            self.qf_default_vae_decode_params = _FakeSym(
+                lambda: capi.QFVaeDecodeParams(struct_size=ctypes.sizeof(capi.QFVaeDecodeParams))
+            )
+            self.qf_default_vae_decode_batch_params = _FakeSym(
+                lambda: capi.QFVaeDecodeBatchParams(struct_size=ctypes.sizeof(capi.QFVaeDecodeBatchParams))
+            )
+            self.qf_vae_query_output_shape = _FakeSym(lambda *_a: capi.QF_OK)
+            self.qf_vae_decode = _FakeSym(lambda *_a: capi.QF_OK)
+            self.qf_vae_decode_batch = _FakeSym(lambda *_a: capi.QF_OK)
+            self.qf_vae_unload_vram = _FakeSym(lambda *_a: capi.QF_OK)
+            self.qf_vae_resident_vram_bytes = _FakeSym(lambda *_a: capi.QF_OK)
+            self.qf_default_upscale_tile_plan_params = _FakeSym(
+                lambda: capi.QFUpscaleTilePlanParams(struct_size=ctypes.sizeof(capi.QFUpscaleTilePlanParams))
+            )
+            self.qf_upscale_plan_tiles = _FakeSym(self._plan_tiles)
+            self.qf_default_enhance_vsr_postprocess_params = _FakeSym(
+                lambda: capi.QFEnhanceVsrPostprocessParams(struct_size=ctypes.sizeof(capi.QFEnhanceVsrPostprocessParams))
+            )
+            self.qf_enhance_vsr_postprocess = _FakeSym(lambda _p: capi.QF_OK)
+
+        @staticmethod
+        def _plan_tiles(plan_ptr: Any) -> int:
+            plan_ptr._obj.out_num_tiles.contents.value = 1
+            return capi.QF_OK
+
+    # S02-P: auto strategy -> transformer & vae wire dicts + license_path forwarded to NativeVaeHandle.create
+    par_in = {"devices": [0, 1], "strategy": "auto", "vae_strategy": "vae_spatial_tile"}
+    par_obj = normalize_parallel_config(par_in)
+    assert par_obj is not None
+    pipe = ppssr.load_pssr_pipeline(
+        base,
+        vae_path=vae_file,
+        empty_context_path=ctx_good,
+        parallel=par_in,
+        license_path=lic_file,
+        _lib=_PssrWireStubLib(),
+        _sm_probe=lambda _i: 89,
+    )
+    try:
+        dit_cfg = pipe.transformer.build_create_config()
+        assert dit_cfg["parallel"] == par_obj.to_wire_dict(role="transformer")
+        assert set(dit_cfg["parallel"].keys()) <= set(ENGINE_PARALLEL_WIRE_KEYS)
+        assert dit_cfg["license_path"] == str(lic_file)
+
+        captured_vae: list[dict[str, Any]] = []
+
+        class _StopAfterVaeCreate(RuntimeError):
+            pass
+
+        def _cap_vae_create(_lib: Any, *, weights_path: Any, device_id: int, config_json: Any) -> Any:
+            captured_vae.append({"weights_path": str(weights_path), "device_id": device_id, "cfg": dict(config_json)})
+            raise _StopAfterVaeCreate("captured")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(ppssr._handle.NativeVaeHandle, "create", staticmethod(_cap_vae_create))
+            mp.setattr(ppssr._loader, "resolve_native_compute_dtype", lambda *_a, **_kw: torch.bfloat16)
+            mp.setattr(ppssr, "sync_native_auth_config", lambda *_a, **_kw: None)
+            with pytest.raises(_StopAfterVaeCreate):
+                pipe(torch.rand((5, 64, 96, 3)), mode="fast", scale=1.5)
+        assert len(captured_vae) == 1
+        assert captured_vae[0]["cfg"]["parallel"] == par_obj.to_wire_dict(role="vae")
+        assert set(captured_vae[0]["cfg"]["parallel"].keys()) <= set(ENGINE_PARALLEL_WIRE_KEYS)
+        assert captured_vae[0]["cfg"]["license_path"] == str(lic_file)
+    finally:
+        pipe.close()
+
+    # S02-N: reject cfg_parallel, hybrid_cfg_sp, ulysses_sp, stage_split, pipeline_split
+    for bad_strat in ("cfg_parallel", "hybrid_cfg_sp", "ulysses_sp", "stage_split", "pipeline_split"):
+        with pytest.raises(ValueError, match="strategy|Unsupported"):
+            mpssr.QuantFuncPSSRTransformer3DModel.from_single_file(
+                base,
+                empty_context_path=ctx_good,
+                parallel={"devices": [0, 1], "strategy": bad_strat},
+                _sm_probe=lambda _i: 89,
+            )
+
+    # S02-M: mutating both FORBIDDEN and VALID strategy sets breaks the guard without touching _REGISTRY!
+    assert "stage_split" not in mpssr.VALID_PSSR_PARALLEL_STRATEGIES
+    assert "ulysses_sp" not in mpssr.VALID_PSSR_PARALLEL_STRATEGIES
+    assert "stage_split" in mpssr.FORBIDDEN_PSSR_PARALLEL_STRATEGIES
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            mpssr,
+            "FORBIDDEN_PSSR_PARALLEL_STRATEGIES",
+            mpssr.FORBIDDEN_PSSR_PARALLEL_STRATEGIES - {"stage_split"},
+        )
+        mp.setattr(
+            mpssr,
+            "VALID_PSSR_PARALLEL_STRATEGIES",
+            (*mpssr.VALID_PSSR_PARALLEL_STRATEGIES, "stage_split"),
+        )
+        mut_res = mpssr.normalize_pssr_parallel_payload(
+            {"devices": [0, 1], "strategy": "stage_split"},
+            sm_probe=lambda _i: 89,
+        )
+        assert mut_res is not None and mut_res["strategy"] == "stage_split"
+    with pytest.raises(ValueError, match="strategy|Unsupported"):
+        mpssr.normalize_pssr_parallel_payload(
+            {"devices": [0, 1], "strategy": "stage_split"},
+            sm_probe=lambda _i: 89,
+        )
+

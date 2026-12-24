@@ -11,7 +11,12 @@ from typing import Any
 
 import torch
 
-from quantfunc.core.checkpoint import PresetMetadata, bundled_preset_dir, sniff_safetensors_header
+from quantfunc.core.checkpoint import (
+    PresetMetadata,
+    bundled_preset_dir,
+    probe_or_verify_sealed_family_header,
+    sniff_safetensors_header,
+)
 from quantfunc.core.cond_select import (
     ConditionKeepPlan,
     ConditionSelectConfig,
@@ -181,7 +186,11 @@ def _metadata_has_zero_cond_t(meta: Any, weights_path: str) -> bool:
     return False
 
 
-def validate_qwen_image_checkpoint(weights_path: str | None) -> dict[str, Any]:
+def validate_qwen_image_checkpoint(
+    weights_path: str | None,
+    *,
+    lib: Any = None,
+) -> dict[str, Any]:
     """Fail-closed header check and variant probe (T2I 2512, Edit 2509/2511, Layered)."""
     default_info: dict[str, Any] = {
         "default_ref_method": _DEFAULT_REF_LATENTS_METHOD,
@@ -195,6 +204,18 @@ def validate_qwen_image_checkpoint(weights_path: str | None) -> dict[str, Any]:
         and os.path.isfile(weights_path)
     ):
         return default_info
+
+    probe = probe_or_verify_sealed_family_header(
+        weights_path,
+        "qwen_image",
+        lib=lib,
+        accepted_family_aliases=("qwen_image_2511",),
+    )
+    if probe["is_sealed"]:
+        out = dict(default_info)
+        out["sealed"] = True
+        out["tier"] = probe["tier"]
+        return out
 
     header = sniff_safetensors_header(weights_path)
     if not header:
@@ -414,6 +435,9 @@ def _build_qwen_image_lora_policy(weights_path: str | None) -> LoRACompatibility
         "QuantFuncQwenImageTransformer2DModel",
     ),
     engine_arch="qwen_image",
+    supports_vae_path=True,
+    supports_refs_speedup=True,
+    supports_ref_latents_method=True,
 )
 class QuantFuncQwenImageTransformer2DModel(QuantFuncBaseTransformer):
     """Drop-in Qwen-Image 60L transformer supporting T2I (2512), Edit (2509/2511), Layered, and 2x2 refs."""
@@ -434,7 +458,7 @@ class QuantFuncQwenImageTransformer2DModel(QuantFuncBaseTransformer):
         ps = _resolve_positive_int(self.config, "patch_size", preset_doc.get("ref_patch_size", 2))
         self._ref_patch_hw = (ps, ps)
 
-        probe = validate_qwen_image_checkpoint(self._weights_path)
+        probe = validate_qwen_image_checkpoint(self._weights_path, lib=self._lib)
         self._default_ref_method_val: str = str(
             self.config.get("default_ref_method", probe["default_ref_method"])
             if probe["default_ref_method"] == _DEFAULT_REF_LATENTS_METHOD
@@ -504,7 +528,7 @@ class QuantFuncQwenImageTransformer2DModel(QuantFuncBaseTransformer):
         _ = (config_path, preset, kwargs)
         _resolve_positive_int(config, "latent_channels", config.get("out_channels"))
         _resolve_positive_int(config, "joint_attention_dim", config.get("context_in_dim"))
-        validate_qwen_image_checkpoint(weights_path)
+        validate_qwen_image_checkpoint(weights_path, lib=kwargs.get("_native_lib"))
         return {}
 
     def _patched_ref_grid(self, ref: torch.Tensor) -> tuple[int, int]:
@@ -715,6 +739,94 @@ class QuantFuncQwenImageTransformer2DModel(QuantFuncBaseTransformer):
         stream_ptr = self._producer_stream_ptr(x_in)
         out_buf = torch.empty_like(x_in)
         zero_slots = [0] * len(refs)
+
+        if self._can_attempt_cfg_parallel_b2(
+            batch=batch,
+            sigmas=sigmas,
+            sigma_eps=_SIGMA_UPJUMP_TOL,
+            allow_explicit_session=False,
+        ):
+            sig0 = float(sigmas[0])
+            idx1 = 1 if cb > 1 else 0
+            if biases_per_sample is not None:
+                c0 = ctx_in[0:1]
+                c1 = ctx_in[idx1 : idx1 + 1]
+                bias0 = biases_per_sample[0]
+                bias1 = biases_per_sample[1]
+            else:
+                c0, c1 = self._slice_b2_cfg_contexts(ctx_in)
+                bias0 = None
+                bias1 = None
+            fp0 = self._context_fingerprint(encoder_hidden_states, 0)
+            fp1 = self._context_fingerprint(encoder_hidden_states, idx1)
+            opts = self._build_base_session_options(
+                has_refs=has_refs,
+                batch=batch,
+                single_cond_group=False,
+            )
+            if canon_method is not None:
+                opts["ref_latents_method"] = canon_method
+            if add_t is not None:
+                opts["additional_t_cond"] = int(add_t)
+            if step_ref_keep_masks is not None:
+                opts["step_ref_keep_masks"] = [
+                    (dict(m) if m is not None else None) for m in step_ref_keep_masks
+                ]
+            if cond_select_schedule is not None:
+                opts["cond_select_schedule"] = dict(cond_select_schedule)
+
+            def _exec_qimg_b2(step_idx: int, total_steps: int, ctx_key: int, packed_ctx: torch.Tensor) -> None:
+                if x_in.ndim == _RANK_5D and int(x_in.shape[2]) == 1:
+                    x_b2_step = x_in.squeeze(2).contiguous()
+                    o_b2_step = out_buf.squeeze(2)
+                else:
+                    x_b2_step = x_in.contiguous()
+                    o_b2_step = out_buf
+                if has_refs:
+                    ref_b2 = [r.to(device=dev, dtype=x_b2_step.dtype).contiguous() for r in refs]
+                    self._run_step_refs(
+                        latent_in=x_b2_step,
+                        velocity_out=o_b2_step,
+                        sigma=sig0,
+                        step_index=step_idx,
+                        total_steps=total_steps,
+                        context=packed_ctx,
+                        ref_latents=ref_b2,
+                        image_slots=zero_slots,
+                        cfg_context_key=ctx_key,
+                        producer_stream=stream_ptr,
+                    )
+                else:
+                    self._run_step(
+                        latent_in=x_b2_step,
+                        velocity_out=o_b2_step,
+                        sigma=sig0,
+                        step_index=step_idx,
+                        total_steps=total_steps,
+                        context=packed_ctx,
+                        cfg_context_key=ctx_key,
+                        producer_stream=stream_ptr,
+                    )
+
+            if self._run_cfg_parallel_b2(
+                c0=c0,
+                c1=c1,
+                sig0_id=fp0,
+                sig1_id=fp1,
+                sigma=sig0,
+                opts=opts,
+                geometry_key=geom_key,
+                width=pixel_w,
+                height=pixel_h,
+                producer_stream=stream_ptr,
+                prepare_and_run=_exec_qimg_b2,
+                bias0=bias0,
+                bias1=bias1,
+            ):
+                sample = out_buf.to(dtype=orig_dtype)
+                if return_dict:
+                    return Transformer2DModelOutput(sample=sample)
+                return (sample,)
 
         for i in range(batch):
             with self._step_error_cleanup():

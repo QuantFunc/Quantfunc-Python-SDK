@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import math
 import os
-import re
 import warnings
 from collections.abc import Mapping, Sequence
 from types import SimpleNamespace
@@ -13,6 +12,7 @@ from typing import Any
 import torch
 
 from quantfunc.accelerate.hooks import _get_hook_state, attach_session_hooks
+from quantfunc.core.cond_select import ConditionSelectConfig
 from quantfunc.enhance import (
     CallbackRefineBackend,
     FaceRefineConfig,
@@ -25,8 +25,11 @@ from quantfunc.pipelines._common import (
     _callable_accepts_named_kwarg,
     align_canvas_up,
     align_frame_count,
+    apply_loader_cond_select_options,
     apply_loader_refine_options,
+    resolve_pipeline_parallel_args,
     apply_optional_face_refine,
+    attach_diffusers_edit_ref_pixels_wrapper,
     attach_pipeline_face_refine,
     finalize_pipeline_load,
     import_diffusers_class,
@@ -39,6 +42,7 @@ from quantfunc.pipelines._common import (
 )
 from quantfunc.sampling.bundle import LatentBundle
 from quantfunc.sampling.lcm import FlowMatchLCMScheduler
+from quantfunc.sampling.policy import is_stochastic_scheduler
 from quantfunc.sampling.renoise import FlowMatchRenoise
 from quantfunc.sampling.res_multistep import (
     FlowMatchResMultistepScheduler,
@@ -60,7 +64,6 @@ LTX25_STAGE1_DISTILLED_SIGMAS: tuple[float, ...] = (
 )
 LTX25_STAGE2_SIGMAS: tuple[float, ...] = (0.85, 0.725, 0.4219, 0.0)
 _DEFAULT_STAGE2_SIGMAS: tuple[float, ...] = LTX25_STAGE2_SIGMAS
-_STOCHASTIC_SCHEDULER_CLASS_RE = re.compile(r"(?:lcm|ddpm|ancestral|sde)", re.IGNORECASE)
 
 
 class LTX2NeuralLatentUpscaler:
@@ -234,24 +237,22 @@ def ensure_deterministic_scheduler(pipe_or_scheduler: Any) -> Any:
 
     cls_name = type(sched).__name__
     sampler_mode = getattr(sched, "sampler_mode", None) if _has_direct_attr(sched, "sampler_mode") else None
-    cfg_init = getattr(sched, "config", None)
-    algo_type = (
-        cfg_init.get("algorithm_type", "")
-        if isinstance(cfg_init, Mapping)
-        else getattr(cfg_init, "algorithm_type", "")
+    is_stoch, stoch_reason = is_stochastic_scheduler(sched)
+    needs_replace = is_stoch and stoch_reason.startswith(
+        ("class:", "sampler_mode:", "algorithm_type:", "orig_sampler_name:", "invalid_attr:")
     )
-    is_lcm_mode = sampler_mode == "lcm"
-    is_stoch_class = bool(_STOCHASTIC_SCHEDULER_CLASS_RE.search(cls_name))
-    is_sde_algo = isinstance(algo_type, str) and "sde" in algo_type.lower()
 
-    if is_lcm_mode or is_stoch_class or is_sde_algo:
+    if needs_replace:
         if isinstance(sched, FlowMatchResMultistepScheduler) and not isinstance(
             sched, FlowMatchLCMScheduler
         ):
             sched.sampler_mode = "euler"
             changes.append(f"sampler_mode:{sampler_mode}->euler")
         else:
-            raw_cfg = _extract_scheduler_config(sched)
+            try:
+                raw_cfg = _extract_scheduler_config(sched)
+            except Exception:  # noqa: BLE001 - hostile scheduler.config fails closed to default euler config
+                raw_cfg = {}
             new_sched = FlowMatchResMultistepScheduler.from_config(raw_cfg, sampler_mode="euler")
 
             orig_shift = getattr(sched, "shift", None) if _has_direct_attr(sched, "shift") else None
@@ -610,16 +611,24 @@ def load_ltx25_pipeline(
     attach_hooks: bool = True,
     deterministic_scheduler: bool = True,
     scheduler: str | None = "res_multistep",
+    refs_speedup: bool = False,
+    condition_select: ConditionSelectConfig | Mapping[str, Any] | None = None,
     parallel: Any = None,
-    devices: Sequence[int] | None = None,
+    devices: int | Sequence[int] | str | None = None,
     license_path: str | os.PathLike[str] | None = None,
     refine_steps: int | None = None,
     refine_step_pct: float | None = None,
     refine_step_anchor: str | None = None,
+    weight_bit_mode: str = "auto",
+    prefix_2x: str | None = None,
+    cuda_graph_mode: str | None = None,
     pipeline_cls: Any | None = None,
+    gpu_devices: int | Sequence[int] | str | None = None,
     **kwargs: Any,
 ) -> Any:
     """Load an LTX-2.5 AV pipeline with a QuantFunc-accelerated transformer and optional FastVAE(s)."""
+    if not isinstance(refs_speedup, bool):
+        raise ValueError(f"refs_speedup must be bool, got {refs_speedup!r}")
     validate_loader_refine_options(
         refine_steps=refine_steps,
         refine_step_pct=refine_step_pct,
@@ -631,6 +640,7 @@ def load_ltx25_pipeline(
         raise ValueError("Cannot pass both 'vae' and 'vae_path' to load_ltx25_pipeline().")
     if kwargs.get("audio_vae") is not None and audio_vae_path is not None:
         raise ValueError("Cannot pass both 'audio_vae' and 'audio_vae_path' to load_ltx25_pipeline().")
+    eff_parallel, eff_devices = resolve_pipeline_parallel_args(parallel, devices, gpu_devices)
     cls = pipeline_cls or import_diffusers_class(
         "diffusers",
         "LTX2Pipeline",
@@ -642,12 +652,17 @@ def load_ltx25_pipeline(
         xfm_kwargs: dict[str, Any] = {
             "torch_dtype": torch_dtype,
             "attention_backend": attention_backend,
-            "parallel": parallel,
-            "devices": devices,
+            "refs_speedup": refs_speedup,
+            "condition_select": condition_select,
+            "parallel": eff_parallel,
+            "devices": eff_devices,
             "license_path": license_path,
             "refine_steps": refine_steps,
             "refine_step_pct": refine_step_pct,
             "refine_step_anchor": refine_step_anchor,
+            "weight_bit_mode": weight_bit_mode,
+            "prefix_2x": prefix_2x,
+            "cuda_graph_mode": cuda_graph_mode,
         }
         if connectors_path is not None:
             xfm_kwargs["connectors_path"] = connectors_path
@@ -656,6 +671,11 @@ def load_ltx25_pipeline(
             **xfm_kwargs,
         )
     else:
+        apply_loader_cond_select_options(
+            transformer,
+            refs_speedup=refs_speedup,
+            condition_select=condition_select,
+        )
         apply_loader_refine_options(
             transformer,
             refine_steps=refine_steps,
@@ -670,8 +690,9 @@ def load_ltx25_pipeline(
         pipe_kwargs["vae"] = load_vae(
             vae_path,
             torch_dtype=vae_dtype if vae_dtype is not None else torch_dtype,
-            parallel=parallel,
-            devices=devices,
+            parallel=eff_parallel,
+            devices=eff_devices,
+            license_path=license_path,
         )
     if audio_vae_path is not None:
         from quantfunc.models.vae import load_vae  # noqa: PLC0415
@@ -679,6 +700,7 @@ def load_ltx25_pipeline(
         pipe_kwargs["audio_vae"] = load_vae(
             audio_vae_path,
             torch_dtype=vae_dtype if vae_dtype is not None else torch_dtype,
+            license_path=license_path,
         )
     if torch_dtype is not None:
         pipe_kwargs["torch_dtype"] = torch_dtype
@@ -692,11 +714,16 @@ def load_ltx25_pipeline(
     )
     if deterministic_scheduler:
         ensure_deterministic_scheduler(pipe)
-    return attach_pipeline_face_refine(
+    pipe = attach_pipeline_face_refine(
         pipe,
         build_ltx25_refine_backend,
         is_video=True,
         label="LTX25Pipeline",
+    )
+    return attach_diffusers_edit_ref_pixels_wrapper(
+        pipe,
+        label="LTX25Pipeline",
+        allow_video_5d=True,
     )
 
 

@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import json
 import math
+import sys
 import time
+import weakref
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from quantfunc.core._scheduler_policy import is_stochastic_scheduler
 from quantfunc.native.capi import QF_ERR_BUSY
 from quantfunc.native.errors import EngineBusyError
 
@@ -29,19 +32,24 @@ def _normalize_cuda_device(dev_or_none: Any = None) -> Any:
 
 def _maybe_soft_empty_torch_cache(dev_or_none: Any = None) -> bool:
     """Release excess PyTorch CUDA caching-allocator headroom (>= 256 MiB) before session_begin."""
-    try:
-        import torch  # noqa: PLC0415
-    except Exception:  # noqa: BLE001
+    torch = sys.modules.get("torch")
+    if torch is None:
         return False
     try:
-        if not torch.cuda.is_available():
+        cuda_mod = getattr(torch, "cuda", None)
+        if cuda_mod is None:
+            return False
+        is_init = getattr(cuda_mod, "is_initialized", None)
+        if callable(is_init) and not is_init():
+            return False
+        if not callable(getattr(cuda_mod, "is_available", None)) or not cuda_mod.is_available():
             return False
         dev = _normalize_cuda_device(dev_or_none)
-        reserved = int(torch.cuda.memory_reserved(dev) if dev is not None else torch.cuda.memory_reserved())
-        allocated = int(torch.cuda.memory_allocated(dev) if dev is not None else torch.cuda.memory_allocated())
+        reserved = int(cuda_mod.memory_reserved(dev) if dev is not None else cuda_mod.memory_reserved())
+        allocated = int(cuda_mod.memory_allocated(dev) if dev is not None else cuda_mod.memory_allocated())
         if (reserved - allocated) < _TORCH_CACHE_SOFT_EMPTY_MIN_BYTES:
             return False
-        torch.cuda.empty_cache()
+        cuda_mod.empty_cache()
         return True
     except Exception:  # noqa: BLE001
         return False
@@ -77,6 +85,45 @@ class CtxKeyAssigner:
         return len(self._id_to_key)
 
 
+class _WeakOrDirectRef:
+    """Weakref holder for live schedulers, falling back only when a type forbids weakrefs."""
+
+    __slots__ = ("_weak", "_strong")
+
+    def __init__(self, obj: Any | None) -> None:
+        if obj is None:
+            self._weak: weakref.ReferenceType[Any] | None = None
+            self._strong: Any | None = None
+            return
+        try:
+            self._weak = weakref.ref(obj)
+            self._strong = None
+        except TypeError:
+            self._weak = None
+            self._strong = obj
+
+    def __call__(self) -> Any | None:
+        return self._weak() if self._weak is not None else self._strong
+
+
+def _make_scheduler_ref(scheduler: Any | None) -> _WeakOrDirectRef | None:
+    return _WeakOrDirectRef(scheduler) if scheduler is not None else None
+
+
+def _make_weak_method_callback(bound_method: Callable[[], Any]) -> Callable[[], Any]:
+    """Wrap a bound method with ``weakref.WeakMethod`` to avoid owner self-reference cycles."""
+    try:
+        wm = weakref.WeakMethod(bound_method)
+    except TypeError:
+        return bound_method
+
+    def _invoke() -> Any:
+        fn = wm()
+        return fn() if fn is not None else None
+
+    return _invoke
+
+
 @dataclass(frozen=True)
 class StagedSchedule:
     """Exact denoising schedule pushed by Tier-1 pipeline hooks or Tier-3 explicit sessions."""
@@ -87,6 +134,8 @@ class StagedSchedule:
     do_cfg: bool = False
     timestep_scale: float | None = None
     use_cursor_indexing: bool = False
+    is_stochastic_sampler: bool = False
+    stochastic_reason: str = ""
 
     def __post_init__(self) -> None:
         if isinstance(self.num_steps, bool) or not isinstance(self.num_steps, int) or self.num_steps <= 0:
@@ -112,6 +161,8 @@ class StagedSchedule:
                 )
             object.__setattr__(self, "timestep_scale", ts)
         object.__setattr__(self, "use_cursor_indexing", bool(self.use_cursor_indexing))
+        object.__setattr__(self, "is_stochastic_sampler", bool(self.is_stochastic_sampler))
+        object.__setattr__(self, "stochastic_reason", str(self.stochastic_reason))
         converted = tuple(float(s) for s in self.sigmas)
         if any(not math.isfinite(s) for s in converted):
             raise ValueError("StagedSchedule.sigmas must contain only finite floats")
@@ -185,19 +236,39 @@ class SamplingSession:
         self.on_session_end = on_session_end
         self.session_handle: Any = None
         self._active: bool = False
+        self._bound_scheduler_ref: _WeakOrDirectRef | None = None
 
         if self.num_steps is not None and self.num_steps <= 0:
             raise ValueError(f"SamplingSession.num_steps must be positive, got {self.num_steps!r}")
+
+    def set_bound_scheduler(self, scheduler: Any | None) -> None:
+        """Bind a live scheduler via weakref so in-place mutations take effect immediately."""
+        self._bound_scheduler_ref = _make_scheduler_ref(scheduler)
+
+    @property
+    def bound_scheduler(self) -> Any | None:
+        ref = self._bound_scheduler_ref
+        return ref() if ref is not None else None
+
+    def live_stochastic_status(self) -> tuple[bool, str]:
+        """Classify the live bound scheduler when alive, otherwise ``(False, "")``."""
+        sched = self.bound_scheduler
+        if sched is not None:
+            return is_stochastic_scheduler(sched)
+        return (False, "")
 
     @property
     def schedule(self) -> StagedSchedule | None:
         if self.sigmas:
             steps = self.num_steps if self.num_steps is not None else max(1, len(self.sigmas) - 1)
+            is_stoch, reason = self.live_stochastic_status()
             return StagedSchedule(
                 sigmas=self.sigmas,
                 num_steps=steps,
                 guidance_scale=self.guidance_scale,
                 do_cfg=self.do_cfg,
+                is_stochastic_sampler=is_stoch,
+                stochastic_reason=reason,
             )
         return None
 
@@ -273,6 +344,7 @@ class AutoSessionTracker:
 
         self._staged_schedule: StagedSchedule | None = None
         self._explicit_session: SamplingSession | None = None
+        self._bound_scheduler_ref: _WeakOrDirectRef | None = None
         self._ctx_assigner = CtxKeyAssigner()
 
         self._session_open: bool = False
@@ -347,6 +419,34 @@ class AutoSessionTracker:
     def set_schedule(self, schedule: StagedSchedule | None) -> None:
         """Alias for ``set_staged_schedule``."""
         self.set_staged_schedule(schedule)
+
+    def set_bound_scheduler(self, scheduler: Any | None) -> None:
+        """Bind a live scheduler via weakref so in-place mutations take effect immediately."""
+        self._bound_scheduler_ref = _make_scheduler_ref(scheduler)
+
+    @property
+    def bound_scheduler(self) -> Any | None:
+        ref = self._bound_scheduler_ref
+        return ref() if ref is not None else None
+
+    def live_stochastic_status(self) -> tuple[bool, str]:
+        """Inspect live bound scheduler first, falling back to explicit/staged schedule flags."""
+        exp = self._explicit_session
+        if exp is not None and exp.bound_scheduler is not None:
+            return exp.live_stochastic_status()
+        live_sched = self.bound_scheduler
+        if live_sched is not None:
+            return is_stochastic_scheduler(live_sched)
+        if exp is not None:
+            exp_sched = exp.schedule
+            if exp_sched is not None:
+                return (bool(exp_sched.is_stochastic_sampler), str(exp_sched.stochastic_reason))
+        if self._staged_schedule is not None:
+            return (
+                bool(self._staged_schedule.is_stochastic_sampler),
+                str(self._staged_schedule.stochastic_reason),
+            )
+        return (False, "")
 
     def assign_ctx_key(self, sig_id: Any) -> int:
         """Pre-assign or look up the uint64 conditioning key for ``sig_id`` without modifying session state."""
@@ -472,7 +572,7 @@ class AutoSessionTracker:
                 need_open = True
             elif opts_sig != self._bound_options_sig:
                 need_open = True
-                options_only_rotate = not (sigma_upjump or steps_exhausted)
+                options_only_rotate = (schedule is not None) or not (sigma_upjump or steps_exhausted)
 
         if need_open:
             if preserve_ctx_state_on_options_rotate and options_only_rotate:
@@ -625,12 +725,13 @@ class AutoSessionTracker:
             preserve_ctx_state_on_options_rotate=preserve_ctx_state_on_options_rotate,
         )
 
-    def end_session_if_open(self) -> tuple[bool, bool]:
+    def end_session_if_open(self, *, preserve_cursor: bool = False) -> tuple[bool, bool]:
         """Close any active native session via handle and reset tracker state."""
         was_open, ok = self._handle.end_session_if_open()
         if ok or not was_open:
             self._reset_session_tracking()
-            self._step_cursor = 0
+            if not preserve_cursor:
+                self._step_cursor = 0
         return (bool(was_open), bool(ok))
 
     def close_if_open(self) -> bool:

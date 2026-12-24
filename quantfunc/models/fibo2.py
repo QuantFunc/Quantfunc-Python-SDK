@@ -12,11 +12,15 @@ from typing import Any
 
 import torch
 
-from quantfunc.core.checkpoint import PresetMetadata, sniff_safetensors_header
+from quantfunc.core.checkpoint import (
+    PresetMetadata,
+    probe_or_verify_sealed_family_header,
+    sniff_safetensors_header,
+)
 from quantfunc.core.cond_select import ConditionKeepPlan, ConditionSelectConfig
 from quantfunc.core.config import DEFAULT_MAX_CONTEXT_SEQ
 from quantfunc.core.registry import register_model
-from quantfunc.core.session import SamplingSession
+from quantfunc.core.session import SamplingSession, _make_weak_method_callback
 from quantfunc.models.base import (
     QuantFuncBaseTransformer,
     Transformer2DModelOutput,
@@ -239,6 +243,7 @@ def validate_fibo2_checkpoint(
     weights_path: str | None,
     *,
     config: Mapping[str, Any] | None = None,
+    lib: Any = None,
 ) -> None:
     """Fail-closed header check: accepts Repacked & Diffusers single-file FIBO 2.0; rejects shards & foreign models."""
     if not (isinstance(weights_path, str) and weights_path):
@@ -249,6 +254,10 @@ def validate_fibo2_checkpoint(
             f"FIBO 2.0 sharded index files are not directly loadable; merge shards via converter first: {weights_path}"
         )
     if not (low.endswith(".safetensors") and os.path.isfile(weights_path)):
+        return
+
+    probe = probe_or_verify_sealed_family_header(weights_path, "fibo2", lib=lib)
+    if probe["is_sealed"]:
         return
 
     header = sniff_safetensors_header(weights_path)
@@ -352,6 +361,9 @@ def _validate_session_options_for_fibo2(opts: Mapping[str, Any]) -> dict[str, An
         "QuantFuncFibo2Transformer2DModel",
     ),
     engine_arch="fibo2",
+    supports_vae_path=True,
+    supports_refs_speedup=True,
+    supports_rope_scale=True,
 )
 class QuantFuncFibo2Transformer(QuantFuncBaseTransformer):
     """Drop-in FIBO 2.0 (Dev & Edit-Turbo) 4D transformer supporting T2I, text_render, and multi-ref edit."""
@@ -380,7 +392,7 @@ class QuantFuncFibo2Transformer(QuantFuncBaseTransformer):
         self._req_rope_options: dict[str, float] | None = None
         self._active_ref_latents: list[torch.Tensor] | None = None
         self._packed_b2_ctx_cache: dict[tuple[Any, ...], torch.Tensor] = {}
-        validate_fibo2_checkpoint(self._weights_path, config=self.config)
+        validate_fibo2_checkpoint(self._weights_path, config=self.config, lib=self._lib)
 
     @property
     def in_channels(self) -> int:
@@ -423,7 +435,7 @@ class QuantFuncFibo2Transformer(QuantFuncBaseTransformer):
         n_layers = _resolve_positive_int(config, "n_layers")
         _resolve_positive_int(config, "cap_feat_dim")
         _resolve_injection_layers(config, n_layers)
-        validate_fibo2_checkpoint(weights_path, config=config)
+        validate_fibo2_checkpoint(weights_path, config=config, lib=kwargs.get("_native_lib"))
         if "default_rope_options" in kwargs:
             kwargs["default_rope_options"] = _validate_fibo2_rope_options(
                 kwargs["default_rope_options"]
@@ -449,9 +461,16 @@ class QuantFuncFibo2Transformer(QuantFuncBaseTransformer):
             return
         self._active_ref_latents = self._validate_ref_latents_list(ref_latents, batch=1)
 
-    def _clear_session_ctx_caches(self) -> None:
-        self._session_ctx_keepalive.clear()
+    def _clear_session_bind_caches(self) -> None:
+        super()._clear_session_bind_caches()
         self._packed_b2_ctx_cache.clear()
+
+    def _clear_session_ctx_caches(self) -> None:
+        self._clear_session_bind_caches()
+
+    def _clear_subclass_vram_caches(self) -> None:
+        self._packed_b2_ctx_cache.clear()
+        self._active_ref_latents = None
 
     def _can_use_batched_cfg_b2(self, device: torch.device) -> bool:
         """Return True iff VRAM budget/headroom safely supports native B=2 CFG batching.
@@ -615,6 +634,7 @@ class QuantFuncFibo2Transformer(QuantFuncBaseTransformer):
         if options:
             merged_opts.update(_validate_session_options_for_fibo2(options))
         merged_opts = _validate_session_options_for_fibo2(merged_opts)
+        self._validate_cond_select_wire_options(merged_opts)
 
         eff_mcd = tuple(int(d) for d in max_context_dims)
         if eff_mcd == (0, 0, 0):
@@ -631,7 +651,7 @@ class QuantFuncFibo2Transformer(QuantFuncBaseTransformer):
             options=merged_opts,
             sigmas=sigmas,
             do_cfg=bool(do_cfg),
-            on_session_end=self._clear_session_ctx_caches,
+            on_session_end=_make_weak_method_callback(self._clear_session_bind_caches),
         )
 
     def _validate_timestep_input(self, timestep: Any, batch: int) -> None:
@@ -825,9 +845,100 @@ class QuantFuncFibo2Transformer(QuantFuncBaseTransformer):
         explicit_sess = tracker.explicit_session
         seq0 = sample_seq_lens[0] if batch >= 1 else 0
         seq1 = sample_seq_lens[1] if batch >= _CFG_B2_MAX_BATCH else 0
+        eff_b2_parallel = self._can_attempt_cfg_parallel_b2(
+            batch=batch,
+            sigmas=sigmas,
+            sigma_eps=_SIGMA_UPJUMP_TOL,
+        )
+        b2_parallel_attempted = False
+        if eff_b2_parallel:
+            b2_parallel_attempted = True
+            sig0 = float(sigmas[0])
+            idx1 = 1 if ctx_b > 1 else 0
+            c0 = encoder_hidden_states[0:1, :seq0, :]
+            c1 = encoder_hidden_states[idx1 : idx1 + 1, :seq1, :]
+            fp0 = (self._context_fingerprint((encoder_hidden_states, encoder_attention_mask), 0), int(seq0))
+            fp1 = (self._context_fingerprint((encoder_hidden_states, encoder_attention_mask), idx1), int(seq1))
+            cond_qf_dtype = _torch_dtype_to_qf(c0.dtype)
+            sample_geom_key = geom_key + (cond_qf_dtype, batch)
+            if explicit_sess is not None:
+                exp_steps = (
+                    int(explicit_sess.num_steps)
+                    if explicit_sess.num_steps is not None
+                    else tracker.bound_total_steps
+                )
+                opts = self._build_base_session_options(
+                    has_refs=has_refs,
+                    batch=batch,
+                    single_cond_group=not explicit_sess.do_cfg and batch == 1,
+                    sigmas=explicit_sess.sigmas,
+                    total_steps=exp_steps,
+                )
+            else:
+                opts = self._build_base_session_options(
+                    has_refs=has_refs,
+                    batch=batch,
+                    single_cond_group=False,
+                )
+            if eff_rope:
+                opts["rope_options"] = dict(eff_rope)
+            if step_ref_keep_masks is not None:
+                opts["step_ref_keep_masks"] = [
+                    (dict(m) if m is not None else None) for m in step_ref_keep_masks
+                ]
+            if cond_select_schedule is not None:
+                opts["cond_select_schedule"] = dict(cond_select_schedule)
+
+            def _exec_fibo_b2(step_idx: int, total_steps: int, ctx_key: int, packed_ctx: torch.Tensor) -> None:
+                x_b2 = hidden_states.to(device=dev, dtype=act_torch_dtype).contiguous()
+                if has_refs:
+                    ref_b2 = [r.to(device=dev, dtype=act_torch_dtype).contiguous() for r in refs_seq]
+                    self._run_step_refs(
+                        latent_in=x_b2,
+                        velocity_out=out_latent,
+                        sigma=sig0,
+                        step_index=step_idx,
+                        total_steps=total_steps,
+                        context=packed_ctx,
+                        ref_latents=ref_b2,
+                        image_slots=[0] * len(ref_b2),
+                        cfg_context_key=ctx_key,
+                        producer_stream=stream_ptr,
+                    )
+                else:
+                    self._run_step(
+                        latent_in=x_b2,
+                        velocity_out=out_latent,
+                        sigma=sig0,
+                        step_index=step_idx,
+                        total_steps=total_steps,
+                        context=packed_ctx,
+                        cfg_context_key=ctx_key,
+                        producer_stream=stream_ptr,
+                    )
+
+            if self._run_cfg_parallel_b2(
+                c0=c0,
+                c1=c1,
+                sig0_id=fp0,
+                sig1_id=fp1,
+                sigma=sig0,
+                opts=opts,
+                geometry_key=sample_geom_key,
+                width=pixel_w,
+                height=pixel_h,
+                producer_stream=stream_ptr,
+                prepare_and_run=_exec_fibo_b2,
+            ):
+                sample = out_latent.to(dtype=orig_dtype)
+                if return_dict:
+                    return Transformer2DModelOutput(sample=sample)
+                return (sample,)
+
         packed_seq = seq0 + seq1
         can_dispatch_b2 = (
-            batch == _CFG_B2_MAX_BATCH
+            not b2_parallel_attempted
+            and batch == _CFG_B2_MAX_BATCH
             and self._can_use_batched_cfg_b2(dev)
             and abs(float(sigmas[0]) - float(sigmas[1])) <= _SIGMA_UPJUMP_TOL
             and (seq0 == seq1 or seq0 <= _VARLEN_MAX_SEQ_LEN)

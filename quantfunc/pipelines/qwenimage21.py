@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import os
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import torch
 
 from quantfunc.core.cond_select import ConditionSelectConfig
+from quantfunc.core.config import ParallelConfig
 from quantfunc.enhance import SdkRefineBackend
 from quantfunc.models.qwenimage21 import QuantFuncQwenImage21Transformer2DModel
 from quantfunc.pipelines._common import (
     _callable_accepts_kwarg,
     apply_loader_cond_select_options,
     apply_loader_refine_options,
+    resolve_pipeline_parallel_args,
+    attach_diffusers_edit_ref_pixels_wrapper,
     attach_pipeline_face_refine,
     finalize_pipeline_load,
     import_diffusers_class,
@@ -98,7 +102,14 @@ def load_qwenimage21_pipeline(
     refine_steps: int | None = None,
     refine_step_pct: float | None = None,
     refine_step_anchor: str | None = None,
+    parallel: ParallelConfig | Mapping[str, Any] | None = None,
+    devices: int | Sequence[int] | str | None = None,
+    license_path: str | os.PathLike[str] | None = None,
+    weight_bit_mode: str = "auto",
+    prefix_2x: str | None = None,
+    cuda_graph_mode: str | None = None,
     pipeline_cls: Any | None = None,
+    gpu_devices: int | Sequence[int] | str | None = None,
     **kwargs: Any,
 ) -> Any:
     """Load a Qwen-Image-2.1 T2I or Edit pipeline with a QuantFunc transformer."""
@@ -131,6 +142,7 @@ def load_qwenimage21_pipeline(
             repo_hint="https://github.com/QwenLM/Qwen-Image",
         )
 
+    eff_parallel, eff_devices = resolve_pipeline_parallel_args(parallel, devices, gpu_devices)
     transformer = kwargs.pop("transformer", None)
     if transformer is None:
         transformer = QuantFuncQwenImage21Transformer2DModel.from_pretrained(
@@ -142,6 +154,13 @@ def load_qwenimage21_pipeline(
             refine_steps=refine_steps,
             refine_step_pct=refine_step_pct,
             refine_step_anchor=refine_step_anchor,
+            parallel=eff_parallel,
+            devices=eff_devices,
+            gpu_devices=None,
+            license_path=license_path,
+            weight_bit_mode=weight_bit_mode,
+            prefix_2x=prefix_2x,
+            cuda_graph_mode=cuda_graph_mode,
         )
     else:
         apply_loader_cond_select_options(
@@ -167,12 +186,18 @@ def load_qwenimage21_pipeline(
         offload=offload_mode,
         scheduler=scheduler,
     )
-    return attach_pipeline_face_refine(
+    pipe = attach_pipeline_face_refine(
         pipe,
         build_qwenimage21_refine_backend,
         is_video=False,
         label="QwenImage21Pipeline",
     )
+    if variant == "edit":
+        pipe = attach_diffusers_edit_ref_pixels_wrapper(
+            pipe,
+            label="QwenImage21EditPipeline",
+        )
+    return pipe
 
 
 def build_qwenimage21_refine_backend(

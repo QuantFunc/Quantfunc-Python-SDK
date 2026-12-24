@@ -28,6 +28,7 @@ from quantfunc.core.checkpoint import sniff_safetensors_header as _sniff_safeten
 from quantfunc.models import vsr as _mvsr
 from quantfunc.native import loader as _loader
 from quantfunc.pipelines import media as _media
+from .base_pipeline import BaseQuantFuncPipeline
 
 _ENV_VSR_CACHE_DIR = "QF_VSR_CACHE_DIR"
 _MAX_LEGACY_CKPT_BYTES: int = 1 << 31  # 2 GiB
@@ -35,6 +36,20 @@ _MAX_UNPACKED_BYTES: int = 1 << 32  # 4 GiB
 _CACHE_KEY_HEX_LEN: int = 24
 _CACHE_DIR_MODE: int = 0o700
 _WRAPPER_KEYS: frozenset[str] = frozenset({"state_dict", "model"})
+
+
+def _resolve_vsr_pipeline_parallel(
+    parallel_config: Any,
+    devices: int | Sequence[int] | str | None,
+    gpu_devices: int | Sequence[int] | str | None,
+) -> Any:
+    if devices is None and gpu_devices is None:
+        return parallel_config
+    return _cfg.normalize_parallel_config(
+        parallel_config=parallel_config,
+        devices=devices,
+        gpu_devices=gpu_devices,
+    )
 
 
 def _is_contained_in_roots(canon_path: str, allowed_roots: Sequence[str]) -> bool:
@@ -436,7 +451,7 @@ def _read_video_with_audio(path: str | os.PathLike[str], torch_mod: Any) -> tupl
     return vid_tensor, fps, audio_waveform, sr
 
 
-class _BaseQuantFuncVsrPipeline:
+class _BaseQuantFuncVsrPipeline(_mvsr._VsrNativeRuntimeCompatMixin, BaseQuantFuncPipeline):
     """Shared lifecycle, auth resolution, color_fix, RGBA, and audio-preserving video export."""
 
     arch: str = ""
@@ -452,60 +467,33 @@ class _BaseQuantFuncVsrPipeline:
     ) -> None:
         self.transformer = transformer
         self.vsr_config = transformer.vsr_config
-        if api_key is None and cache_dir is None and getattr(transformer, "_auth", None) is not None:
-            self._auth = transformer._auth
+        xfm_auth = getattr(transformer, "_auth", None)
+        if api_key is None and cache_dir is None and xfm_auth is not None:
+            self._auth = xfm_auth
+        elif isinstance(xfm_auth, _cfg.AuthConfig):
+            self._auth = _cfg.resolve_auth(
+                api_key=api_key if api_key is not None else (xfm_auth.api_key or None),
+                server_url=xfm_auth.server_url or None,
+                cache_dir=cache_dir if cache_dir is not None else (xfm_auth.cache_dir or None),
+                plugin_promo_code=xfm_auth.plugin_promo_code or None,
+                fallback_endpoints=xfm_auth.fallback_endpoints,
+            )
         else:
             self._auth = _cfg.resolve_auth(api_key=api_key, cache_dir=cache_dir)
-        self._lib = lib if lib is not None else transformer._lib
-        self._lib_load_error: Exception | None = getattr(transformer, "_lib_load_error", None)
         self._runner = runner
-        if self._lib is None and self._runner is None:
-            dev_id = int(transformer.parallel_config["devices"][0]) if getattr(transformer, "parallel_config", None) else 0
-            self._lib, self._lib_load_error = _loader.try_load_lib(device_id=dev_id)
-        if self._lib is not None:
-            _mvsr.assert_vsr_engine_version(self._lib)
+        self._runtime = _mvsr.QuantFuncVsrRuntime(
+            transformer=transformer,
+            explicit_lib=lib,
+            auth=self._auth,
+            skip_autoload=(runner is not None),
+        )
 
     def _run_native_vsr_tile(self, **step_kw: Any) -> Any:
-        if self._lib is None:
-            dev_id = (
-                int(self.transformer.parallel_config["devices"][0])
-                if getattr(self.transformer, "parallel_config", None)
-                else 0
-            )
-            self._lib, load_exc = _loader.try_load_lib(device_id=dev_id)
-            err = load_exc or self._lib_load_error
-            if self._lib is None:
-                detail = f": {err}" if err is not None else ""
-                raise RuntimeError(f"QuantFunc native runtime (>= 0.0.28) or runner callback required{detail}") from err
-            _cfg.sync_native_auth_config(self._lib, self._auth, device_id=dev_id)
-        _mvsr.assert_vsr_engine_version(self._lib)
-        if self.transformer._xfm_ctx is None:
-            raise RuntimeError(
-                f"QuantFunc VSR native transformer handle was not initialized for arch={self.arch!r}."
-            )
-        if self.arch == "flashvsr" and "vae_arch" not in step_kw:
-            step_kw = {**step_kw, "vae_arch": getattr(self.transformer, "vae_arch", None)}
-        return _mvsr.execute_native_vsr_step(
-            self._lib,
-            xfm_ctx=self.transformer._xfm_ctx,
-            vae_ctx=self.transformer._vae_ctx,
-            arch=self.arch,
-            sm_probe=getattr(self.transformer, "_sm_probe", None),
-            **step_kw,
-        )
+        return self._runtime.run_native_vsr_tile(arch=self.arch, **step_kw)
 
     @property
     def api_key_present(self) -> bool:
         return bool(self._auth.api_key)
-
-    def close(self) -> None:
-        self.transformer.close()
-
-    def __enter__(self) -> _BaseQuantFuncVsrPipeline:
-        return self
-
-    def __exit__(self, *_args: Any) -> None:
-        self.close()
 
     def _finish_frames(
         self,
@@ -526,16 +514,13 @@ class _BaseQuantFuncVsrPipeline:
             align_corners=False,
         ).clamp(0.0, 1.0)
         ref = ref_nchw.permute(0, 2, 3, 1).contiguous()
-        corrected = _mvsr.apply_vsr_color_fix_streaming(
+        corrected = self._runtime.apply_color_fix(
             upscaled_f32,
             ref,
             mode=color_mode,
             luminance_weight=float(self.vsr_config["default_luminance_weight"]),
             fidelity_blend=fidelity_blend,
             wavelet_levels=int(self.vsr_config["default_wavelet_levels"]),
-            lib=self._lib,
-            vae_ctx=self.transformer._vae_ctx,
-            xfm_ctx=self.transformer._xfm_ctx,
             torch_mod=torch_mod,
         ).float()
         if alpha is None:
@@ -614,7 +599,11 @@ class QuantFuncSeedVR2Pipeline(_BaseQuantFuncVsrPipeline):
         runner: Callable[..., Any] | None = None,
         sm_probe: Callable[[int], int | None] | None = None,
         device_count_probe: Callable[[], int | None] | None = None,
+        devices: int | Sequence[int] | str | None = None,
+        gpu_devices: int | Sequence[int] | str | None = None,
+        pos_emb_path: str | os.PathLike[str] | None = None,
     ) -> QuantFuncSeedVR2Pipeline:
+        eff_parallel_config = _resolve_vsr_pipeline_parallel(parallel_config, devices, gpu_devices)
         dit_st = ensure_safetensors_artifact(dit_path, allowed_roots=allowed_roots, cache_dir=cache_dir)
         vae_st = ensure_safetensors_artifact(vae_path, allowed_roots=allowed_roots, cache_dir=cache_dir)
         model = _mvsr.QuantFuncSeedVR2Transformer(
@@ -624,7 +613,7 @@ class QuantFuncSeedVR2Pipeline(_BaseQuantFuncVsrPipeline):
             attention_backend=attention_backend,
             offload_mode=offload_mode,
             vram_budget_mb=vram_budget_mb,
-            parallel_config=parallel_config,
+            parallel_config=eff_parallel_config,
             license_path=license_path,
             api_key=api_key,
             cache_dir=cache_dir,
@@ -632,6 +621,7 @@ class QuantFuncSeedVR2Pipeline(_BaseQuantFuncVsrPipeline):
             sm_probe=sm_probe,
             device_count_probe=device_count_probe,
             _auto_load_lib=(lib is None and runner is None),
+            pos_emb_path=pos_emb_path,
         )
         return cls(model, api_key=api_key, cache_dir=cache_dir, lib=lib, runner=runner)
 
@@ -665,12 +655,28 @@ class QuantFuncSeedVR2Pipeline(_BaseQuantFuncVsrPipeline):
             vcfg["default_sigma"] if noise_scale is None else noise_scale,
             name="noise_scale",
         )
-        if context_emb is not None:
+        eff_ctx_emb = (
+            context_emb
+            if context_emb is not None
+            else getattr(self.transformer, "default_context_emb", None)
+        )
+        if eff_ctx_emb is not None:
             _mvsr.validate_seedvr2_context_emb(
-                context_emb,
+                eff_ctx_emb,
                 expected_dim=int(vcfg.get("txt_in_dim", _mvsr.SEEDVR2_TXT_IN_DIM)),
                 batch_size=1,
                 torch_mod=torch,
+            )
+        elif (
+            self._runner is None
+            and bool(getattr(self.transformer, "_dit_header_populated", False))
+            and not bool(getattr(self.transformer, "has_embedded_pos_cond", False))
+        ):
+            raise ValueError(
+                f"SeedVR2 DiT checkpoint {os.path.basename(self.transformer.dit_path)!r} does not contain "
+                "an embedded 'positive_conditioning' tensor and no external pos_emb/context_emb was found. "
+                "Provide pos_emb.safetensors / pos_emb.pt via pos_emb_path=..., QF_SEEDVR2_POS_EMB_PATH, "
+                "or pass context_emb=... at call time."
             )
         c_mode = str(vcfg["default_color_mode"] if color_correction is None else color_correction)
         _mvsr.color_mode_to_enum(c_mode)
@@ -708,7 +714,13 @@ class QuantFuncSeedVR2Pipeline(_BaseQuantFuncVsrPipeline):
                 chunk_pad = chunk
 
             def _tile_fn(
-                t_in: Any, t_h: int, t_w: int, rect: dict[str, int], _plen: int = plen, _start: int = start
+                t_in: Any,
+                t_h: int,
+                t_w: int,
+                rect: dict[str, int],
+                _plen: int = plen,
+                _start: int = start,
+                _is_final: bool = (start + clen >= n_frames),
             ) -> Any:
                 if self._runner is not None:
                     runner_kw: dict[str, Any] = {
@@ -721,8 +733,8 @@ class QuantFuncSeedVR2Pipeline(_BaseQuantFuncVsrPipeline):
                         "seed": seed,
                         "padded_chunk_len": _plen,
                     }
-                    if context_emb is not None:
-                        runner_kw["context_emb"] = context_emb
+                    if eff_ctx_emb is not None:
+                        runner_kw["context_emb"] = eff_ctx_emb
                     return self._runner(**runner_kw)
                 return self._run_native_vsr_tile(
                     tile_rgb=t_in,
@@ -731,9 +743,10 @@ class QuantFuncSeedVR2Pipeline(_BaseQuantFuncVsrPipeline):
                     sigma=eff_sigma,
                     noise_amp=noise_amp,
                     seed=seed,
-                    context_emb=context_emb,
+                    context_emb=eff_ctx_emb,
                     tile_index=int(rect["tile_index"]),
                     stream_chunk_index=_start,
+                    is_final_stream_chunk=_is_final,
                     torch_mod=torch,
                 )
 
@@ -748,7 +761,7 @@ class QuantFuncSeedVR2Pipeline(_BaseQuantFuncVsrPipeline):
                 vram_budget_bytes=budget_bytes,
                 bytes_per_out_px=bpp,
                 tile_fn=_tile_fn,
-                lib=self._lib,
+                lib=self._runtime.lib,
                 torch_mod=torch,
             )
             chunks.append(up_chunk[:clen])
@@ -788,7 +801,10 @@ class QuantFuncRelayVSRPipeline(_BaseQuantFuncVsrPipeline):
         runner: Callable[..., Any] | None = None,
         sm_probe: Callable[[int], int | None] | None = None,
         device_count_probe: Callable[[], int | None] | None = None,
+        devices: int | Sequence[int] | str | None = None,
+        gpu_devices: int | Sequence[int] | str | None = None,
     ) -> QuantFuncRelayVSRPipeline:
+        eff_parallel_config = _resolve_vsr_pipeline_parallel(parallel_config, devices, gpu_devices)
         dit_st = ensure_safetensors_artifact(dit_path, allowed_roots=allowed_roots, cache_dir=cache_dir)
         vae_st = ensure_safetensors_artifact(vae_path, allowed_roots=allowed_roots, cache_dir=cache_dir)
         model = _mvsr.QuantFuncRelayVSRTransformer(
@@ -798,7 +814,7 @@ class QuantFuncRelayVSRPipeline(_BaseQuantFuncVsrPipeline):
             attention_backend=attention_backend,
             offload_mode=offload_mode,
             vram_budget_mb=vram_budget_mb,
-            parallel_config=parallel_config,
+            parallel_config=eff_parallel_config,
             license_path=license_path,
             api_key=api_key,
             cache_dir=cache_dir,
@@ -906,7 +922,7 @@ class QuantFuncRelayVSRPipeline(_BaseQuantFuncVsrPipeline):
             vram_budget_bytes=budget_bytes,
             bytes_per_out_px=int(vcfg["bytes_per_out_px"]),
             tile_fn=_tile_fn,
-            lib=self._lib,
+            lib=self._runtime.lib,
             torch_mod=torch,
         )
         return self._finish_frames(
@@ -947,22 +963,27 @@ class QuantFuncFlashVSRPipeline(_BaseQuantFuncVsrPipeline):
         runner: Callable[..., Any] | None = None,
         sm_probe: Callable[[int], int | None] | None = None,
         device_count_probe: Callable[[], int | None] | None = None,
+        devices: int | Sequence[int] | str | None = None,
+        gpu_devices: int | Sequence[int] | str | None = None,
     ) -> QuantFuncFlashVSRPipeline:
+        eff_parallel_config = _resolve_vsr_pipeline_parallel(parallel_config, devices, gpu_devices)
         dit_st = ensure_safetensors_artifact(dit_path, allowed_roots=allowed_roots, cache_dir=cache_dir)
         dec_st = ensure_safetensors_artifact(vae_or_tcdecoder_path, allowed_roots=allowed_roots, cache_dir=cache_dir)
+        norm_lq_proj = _mvsr.normalize_vsr_optional_artifact_path(lq_proj_path)
+        norm_prompt_emb = _mvsr.normalize_vsr_optional_artifact_path(prompt_emb_path)
         lq_st = (
-            ensure_safetensors_artifact(lq_proj_path, allowed_roots=allowed_roots, cache_dir=cache_dir)
-            if lq_proj_path is not None
+            ensure_safetensors_artifact(norm_lq_proj, allowed_roots=allowed_roots, cache_dir=cache_dir)
+            if norm_lq_proj is not None
             else None
         )
         prompt_st = (
             ensure_safetensors_artifact(
-                prompt_emb_path,
+                norm_prompt_emb,
                 allowed_roots=allowed_roots,
                 cache_dir=cache_dir,
                 single_tensor_key="positive_conditioning",
             )
-            if prompt_emb_path is not None
+            if norm_prompt_emb is not None
             else None
         )
         model = _mvsr.QuantFuncFlashVSRTransformer(
@@ -976,7 +997,7 @@ class QuantFuncFlashVSRPipeline(_BaseQuantFuncVsrPipeline):
             attention_backend=attention_backend,
             offload_mode=offload_mode,
             vram_budget_mb=vram_budget_mb,
-            parallel_config=parallel_config,
+            parallel_config=eff_parallel_config,
             license_path=license_path,
             api_key=api_key,
             cache_dir=cache_dir,
@@ -1104,6 +1125,7 @@ class QuantFuncFlashVSRPipeline(_BaseQuantFuncVsrPipeline):
                 kv_ratio=kv_val,
                 local_range=lr_val,
                 upscale_factor=scale,
+                is_final_stream_chunk=True,
                 torch_mod=torch,
             )
 
@@ -1118,7 +1140,7 @@ class QuantFuncFlashVSRPipeline(_BaseQuantFuncVsrPipeline):
             vram_budget_bytes=budget_bytes,
             bytes_per_out_px=int(vcfg["bytes_per_out_px"]),
             tile_fn=_tile_fn,
-            lib=self._lib,
+            lib=self._runtime.lib,
             torch_mod=torch,
         )
         return self._finish_frames(

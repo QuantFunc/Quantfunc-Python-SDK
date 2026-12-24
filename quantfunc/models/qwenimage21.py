@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -49,6 +50,7 @@ def _normalize_img_shapes(img_shapes: Any) -> list[tuple[int, int, int]]:
     pipeline_classes=("QwenImage21Pipeline",),
     transformer_classes=("QwenImage21Transformer2DModel",),
     engine_arch="qwenimage21",
+    supports_refs_speedup=True,
 )
 class QuantFuncQwenImage21Transformer2DModel(QuantFuncBaseTransformer):
     """Drop-in Qwen-Image-2.1 transformer supporting T2I, multi-reference Edit, and full-quality guard."""
@@ -62,11 +64,11 @@ class QuantFuncQwenImage21Transformer2DModel(QuantFuncBaseTransformer):
         self._split_cfg_forced_full: bool = False
         self._last_sigma: float | None = None
 
-    def _end_session_if_open(self) -> tuple[bool, bool]:
+    def _end_session_if_open(self, *, preserve_cursor: bool = False) -> tuple[bool, bool]:
         self._session_opened_ratio = None
         self._split_cfg_forced_full = False
         self._last_sigma = None
-        return super()._end_session_if_open()
+        return super()._end_session_if_open(preserve_cursor=preserve_cursor)
 
     def set_staged_schedule(self, schedule: Any) -> None:
         self._session_opened_ratio = None
@@ -254,6 +256,31 @@ class QuantFuncQwenImage21Transformer2DModel(QuantFuncBaseTransformer):
             prev = raw_slot
         return slots
 
+    def _resolve_step_ref_select_options(
+        self,
+        *args: Any,
+        **kwargs: Any,
+    ) -> tuple[list[dict[str, Any] | None] | None, dict[str, Any] | None]:
+        """Sacrosanct Invariant S-1: lock Qwen-Image-2.1 to static/dense_tail_steps=0 on BOTH auto and explicit paths.
+
+        Prevents any sparse-to-dense flip from invalidating Exact Prefix Cache (QF_QWEN21_PREFIX_CACHE).
+        """
+        step_ref_keep_masks, cond_select_schedule = super()._resolve_step_ref_select_options(
+            *args, **kwargs
+        )
+        if cond_select_schedule is not None:
+            mode = str(cond_select_schedule.get("mode", "static"))
+            dts = int(cond_select_schedule.get("dense_tail_steps", 0) or 0)
+            if mode != "static" or dts != 0:
+                warnings.warn(
+                    "Qwen-Image-2.1 locks condition selection to schedule='static', dense_tail_steps=0 "
+                    f"(clamping requested mode={mode!r}, dense_tail_steps={dts}) to preserve Exact Prefix Cache.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+            cond_select_schedule = None
+        return step_ref_keep_masks, cond_select_schedule
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -353,7 +380,74 @@ class QuantFuncQwenImage21Transformer2DModel(QuantFuncBaseTransformer):
         stream_ptr = self._producer_stream_ptr(x_in)
         cond_qf_dtype = _torch_dtype_to_qf(ctx_in.dtype)
 
-        for i in range(batch):
+        b2_dispatched = False
+        if self._can_attempt_cfg_parallel_b2(batch=batch, sigmas=sigmas):
+            sig0 = float(sigmas[0])
+            c0, c1 = self._slice_b2_cfg_contexts(ctx_in)
+            if has_refs and slots and (int(c0.shape[1]) < max(slots) or int(c1.shape[1]) < max(slots)):
+                idx1_ctx = 1 if int(ctx_in.shape[0]) > 1 else 0
+                c0 = ctx_in[0:1]
+                c1 = ctx_in[idx1_ctx : idx1_ctx + 1]
+            fp0 = self._context_fingerprint(encoder_hidden_states, 0)
+            fp1 = self._context_fingerprint(encoder_hidden_states, 1 if int(encoder_hidden_states.shape[0]) > 1 else 0)
+            opts = self._build_base_session_options(
+                has_refs=has_refs,
+                batch=batch,
+                single_cond_group=False,
+            )
+            if step_ref_keep_masks is not None:
+                opts["step_ref_keep_masks"] = [
+                    (dict(m) if m is not None else None) for m in step_ref_keep_masks
+                ]
+            if cond_select_schedule is not None:
+                opts["cond_select_schedule"] = dict(cond_select_schedule)
+
+            def _exec_qi21_b2(step_idx: int, total_steps: int, ctx_key: int, packed_ctx: torch.Tensor) -> None:
+                x_b2 = x_in.contiguous()
+                self._session_opened_ratio = float(opts[WIRE_QUALITY_RATIO_KEY])
+                if has_refs:
+                    ref_b2 = [r.to(device=dev, dtype=x_b2.dtype).contiguous() for r in refs]
+                    self._run_step_refs(
+                        latent_in=x_b2,
+                        velocity_out=out4d,
+                        sigma=sig0,
+                        step_index=step_idx,
+                        total_steps=total_steps,
+                        context=packed_ctx,
+                        ref_latents=ref_b2,
+                        image_slots=slots,
+                        cfg_context_key=ctx_key,
+                        producer_stream=stream_ptr,
+                    )
+                else:
+                    self._run_step(
+                        latent_in=x_b2,
+                        velocity_out=out4d,
+                        sigma=sig0,
+                        step_index=step_idx,
+                        total_steps=total_steps,
+                        context=packed_ctx,
+                        cfg_context_key=ctx_key,
+                        producer_stream=stream_ptr,
+                    )
+                self._last_sigma = sig0
+
+            b2_dispatched = self._run_cfg_parallel_b2(
+                c0=c0,
+                c1=c1,
+                sig0_id=fp0,
+                sig1_id=fp1,
+                sigma=sig0,
+                opts=opts,
+                geometry_key=geom_key,
+                width=pixel_w,
+                height=pixel_h,
+                producer_stream=stream_ptr,
+                prepare_and_run=_exec_qi21_b2,
+            )
+
+        if not b2_dispatched:
+          for i in range(batch):
             with self._step_error_cleanup():
                 xi = x_in[i : i + 1].contiguous()
                 oi = self._ensure_scratch("qi21_out", tuple(xi.shape), xi.dtype, dev)

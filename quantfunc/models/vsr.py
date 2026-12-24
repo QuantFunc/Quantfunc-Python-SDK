@@ -8,15 +8,25 @@ from __future__ import annotations
 
 import ctypes
 import inspect
+import io
 import json
+import logging
 import math
 import os
+import stat
 from collections.abc import Callable, Mapping, Sequence
 from functools import lru_cache
 from typing import Any
 
 from quantfunc.core import checkpoint as _ckpt
 from quantfunc.core import config as _cfg
+from quantfunc.core.memory import (
+    _close_open_session_before_unload,
+    _resolve_obj_device_id,
+    _validate_device_id,
+    validate_unload_bytes,
+    validate_unload_mode,
+)
 from quantfunc.core.registry import register_model
 from quantfunc.native import capi as _capi
 from quantfunc.native import errors as _errors
@@ -33,6 +43,7 @@ K_ATTN_CAP_FP16_COMPACT_SPARSE: int = _capi.QF_ATTN_CAP_FP16_COMPACT_SPARSE
 QF_VSR_STEP_FLAG_COND_IS_HOST: int = _capi.QF_VSR_STEP_FLAG_COND_IS_HOST
 QF_VSR_STEP_FLAG_RESET_CACHE: int = _capi.QF_VSR_STEP_FLAG_RESET_CACHE
 QF_VSR_STEP_FLAG_USE_NEG_COND: int = _capi.QF_VSR_STEP_FLAG_USE_NEG_COND
+QF_VSR_STEP_FLAG_FINAL_STREAM_CHUNK: int = _capi.QF_VSR_STEP_FLAG_FINAL_STREAM_CHUNK
 QF_VSR_STEP_FLAGS_KNOWN_MASK: int = _capi.QF_VSR_STEP_FLAGS_KNOWN_MASK
 
 QF_VAE_COND_FLAG_IS_HOST: int = _capi.QF_VAE_COND_FLAG_IS_HOST
@@ -60,6 +71,15 @@ MAX_VRAM_BUDGET_MB: int = _cfg.MAX_VRAM_BUDGET_MB
 MAX_SAFETENSORS_HEADER_BYTES: int = 1 << 27  # 128 MiB
 MAX_WAVELET_LEVELS: int = 8  # validation scalar upper bound only
 SEEDVR2_TXT_IN_DIM: int = 5120  # matches kSeedVR2TxtInDim in Engine seedvr2_config.h
+_ENV_SEEDVR2_POS_EMB_PATH: str = "QF_SEEDVR2_POS_EMB_PATH"
+_SEEDVR2_POS_EMB_MAX_BYTES: int = 1 << 23  # 8 MiB
+_SEEDVR2_POS_EMB_FILENAMES: tuple[str, ...] = ("pos_emb.safetensors", "pos_emb.pt")
+_SEEDVR2_POS_EMB_KEYS: tuple[str, ...] = (
+    "positive_conditioning",
+    "model.positive_conditioning",
+    "dit.positive_conditioning",
+    "pos_emb",
+)
 
 VALID_VSR_ARCHES: tuple[str, ...] = ("seedvr2", "relayvsr", "flashvsr")
 VALID_OFFLOAD_MODES: tuple[str, ...] = ("auto", "resident", "block_offload")
@@ -67,9 +87,9 @@ VALID_COLOR_MODES: tuple[str, ...] = ("none", "wavelet", "lab", "oklab", "adain"
 VALID_FLASH_MODES: tuple[str, ...] = ("tiny_long", "tiny", "full")
 VALID_LQ_PROJ_MODES: tuple[str, ...] = ("causal", "buffer")
 VALID_SEEDVR2_VARIANTS: tuple[str, ...] = ("auto", "3b", "7b")
-VALID_PARALLEL_STRATEGIES: tuple[str, ...] = ("auto", "stage_split", "cfg_parallel", "hybrid_cfg_sp")
+VALID_PARALLEL_STRATEGIES: tuple[str, ...] = ("auto",)
 
-# ABI v17 22-key CREATE_CONFIG_ALLOWLIST and 43-key SESSION_OPTIONS_ALLOWLIST from L0
+# ABI v17 22-key CREATE_CONFIG_ALLOWLIST and 44-key SESSION_OPTIONS_ALLOWLIST from L0
 VSR_CREATE_CONFIG_ALLOWLIST: frozenset[str] = _handle.CREATE_CONFIG_ALLOWLIST
 VSR_SESSION_OPTIONS_ALLOWLIST: frozenset[str] = _handle.SESSION_OPTIONS_ALLOWLIST
 REJECTED_LEGACY_OPTION_KEYS: frozenset[str] = _handle.REJECTED_LEGACY_OPTION_KEYS
@@ -226,13 +246,13 @@ def validate_vsr_create_config(cfg: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def validate_vsr_session_options(opts: Mapping[str, Any]) -> dict[str, Any]:
-    """Validate VSR session options against ABI v17 43-key allowlist and bounded subkeys."""
+    """Validate VSR session options against ABI v17 44-key allowlist and bounded subkeys."""
     out: dict[str, Any] = {}
     for k, v in opts.items():
         if k in REJECTED_LEGACY_OPTION_KEYS:
             raise ValueError(f"Legacy option key {k!r} is rejected")
         if k not in VSR_SESSION_OPTIONS_ALLOWLIST:
-            raise ValueError(f"Unknown session option {k!r} rejected by 43-key VSR_SESSION_OPTIONS_ALLOWLIST")
+            raise ValueError(f"Unknown session option {k!r} rejected by 44-key VSR_SESSION_OPTIONS_ALLOWLIST")
         if k == "vsr_lcsa":
             if not isinstance(v, Mapping):
                 raise ValueError("vsr_lcsa must be a mapping")
@@ -246,61 +266,99 @@ def validate_vsr_session_options(opts: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
+_VSR_PARALLEL_FIELDS: tuple[str, ...] = (
+    "devices",
+    "strategy",
+    "vae_strategy",
+    "transport",
+    "wire_dtype",
+    "balance_mode",
+    "timeout_ms",
+    "prefix_guard",
+    "vram_weights",
+)
+
+
+def _normalize_vsr_parallel_obj(
+    parallel_config: Any,
+    *,
+    sm_probe: Callable[[int], int | None] | None = None,
+    device_count_probe: Callable[[], int | None] | None = None,
+) -> _cfg.ParallelConfig | None:
+    """Validate multi-GPU configuration for VSR via ``ParallelConfig``, rejecting non-auto strategies & heterogeneous SMs."""
+    if parallel_config is None:
+        return None
+
+    if isinstance(parallel_config, _cfg.ParallelConfig):
+        par = parallel_config
+        if not par.devices:
+            raise ValueError("parallel_config.devices must be a non-empty sequence of device IDs")
+        raw_devices: Any = par.devices
+    else:
+        if isinstance(parallel_config, Mapping):
+            kw: dict[str, Any] = dict(parallel_config)
+        else:
+            kw = {field: getattr(parallel_config, field) for field in _VSR_PARALLEL_FIELDS if hasattr(parallel_config, field)}
+        if "devices" not in kw:
+            kw["devices"] = [0]
+        raw_devices = kw["devices"]
+        if isinstance(raw_devices, bool) or not isinstance(raw_devices, list | tuple | int | str):
+            raise ValueError("parallel_config.devices must be a non-empty sequence of device IDs")
+        if isinstance(raw_devices, list | tuple) and not raw_devices:
+            raise ValueError("parallel_config.devices must be a non-empty sequence of device IDs")
+        raw_strategy = kw.get("strategy", "auto")
+        if isinstance(raw_strategy, str) and raw_strategy.strip().lower() == "ulysses_sp":
+            raise ValueError(
+                "VSR_PAR_ULYSSES_UNSUP: strategy='ulysses_sp' is unsupported for VSR; use 'auto'"
+            )
+        try:
+            par = _cfg.normalize_parallel_config(kw)
+        except TypeError as exc:
+            raise ValueError(str(exc)) from exc
+        if par is None:
+            return None
+
+    if par.strategy == "ulysses_sp":
+        raise ValueError(
+            "VSR_PAR_ULYSSES_UNSUP: strategy='ulysses_sp' is unsupported for VSR; use 'auto'"
+        )
+    if par.strategy not in VALID_PARALLEL_STRATEGIES:
+        raise ValueError(
+            f"Unsupported VSR parallel strategy {par.strategy!r}; expected one of {VALID_PARALLEL_STRATEGIES}"
+        )
+    if not par.devices:
+        if isinstance(raw_devices, str) and raw_devices in ("auto", "auto_homogeneous"):
+            return None
+        raise ValueError("parallel_config.devices must be a non-empty sequence of device IDs")
+
+    if device_count_probe is not None:
+        n_avail = device_count_probe()
+        if n_avail is not None and max(par.devices) >= n_avail:
+            raise ValueError(f"Requested device {max(par.devices)} exceeds visible device count {n_avail}")
+
+    if len(par.devices) > 1 and sm_probe is not None:
+        sms = [sm_probe(d) for d in par.devices]
+        if any(s is not None for s in sms) and len({s for s in sms if s is not None}) > 1:
+            raise ValueError(
+                f"PAR_HETEROG_SM: heterogeneous GPU SM architectures across devices {list(par.devices)} ({sms}) are unsupported"
+            )
+
+    return par
+
+
 def normalize_vsr_parallel_config(
     parallel_config: Any,
     *,
     sm_probe: Callable[[int], int | None] | None = None,
     device_count_probe: Callable[[], int | None] | None = None,
 ) -> dict[str, Any] | None:
-    """Validate multi-GPU configuration for VSR, rejecting heterogeneous SMs and ulysses_sp."""
-    if parallel_config is None:
-        return None
-
-    if isinstance(parallel_config, Mapping):
-        raw_devices = parallel_config.get("devices", [0])
-        strategy = parallel_config.get("strategy", "auto")
-        vae_strategy = parallel_config.get("vae_strategy", "auto")
-    else:
-        raw_devices = getattr(parallel_config, "devices", [0])
-        strategy = getattr(parallel_config, "strategy", "auto")
-        vae_strategy = getattr(parallel_config, "vae_strategy", "auto")
-
-    if not isinstance(raw_devices, list | tuple) or not raw_devices:
-        raise ValueError("parallel_config.devices must be a non-empty sequence of device IDs")
-    devices: list[int] = []
-    for d in raw_devices:
-        if isinstance(d, bool) or not isinstance(d, int) or d < 0:
-            raise ValueError(f"Device ID must be a non-negative integer, got {d!r}")
-        if d in devices:
-            raise ValueError(f"Duplicate device ID {d} in parallel_config.devices")
-        devices.append(int(d))
-
-    if strategy == "ulysses_sp":
-        raise ValueError(
-            "VSR_PAR_ULYSSES_UNSUP: strategy='ulysses_sp' is unsupported for VSR in Phase 1; "
-            "use 'auto' or 'stage_split'"
-        )
-    if strategy not in VALID_PARALLEL_STRATEGIES:
-        raise ValueError(f"Unsupported VSR parallel strategy {strategy!r}; expected one of {VALID_PARALLEL_STRATEGIES}")
-
-    if device_count_probe is not None:
-        n_avail = device_count_probe()
-        if n_avail is not None and max(devices) >= n_avail:
-            raise ValueError(f"Requested device {max(devices)} exceeds visible device count {n_avail}")
-
-    if len(devices) > 1 and sm_probe is not None:
-        sms = [sm_probe(d) for d in devices]
-        if any(s is not None for s in sms) and len({s for s in sms if s is not None}) > 1:
-            raise ValueError(
-                f"PAR_HETEROG_SM: heterogeneous GPU SM architectures across devices {devices} ({sms}) are unsupported"
-            )
-
-    return {
-        "devices": devices,
-        "primary_device": devices[0],
-        "strategy": str(strategy),
-        "vae_strategy": str(vae_strategy),
-    }
+    """Validate multi-GPU configuration for VSR and return the strict 8-key engine wire dict (or ``None``)."""
+    par = _normalize_vsr_parallel_obj(
+        parallel_config,
+        sm_probe=sm_probe,
+        device_count_probe=device_count_probe,
+    )
+    return par.to_wire_dict(role="transformer") if par is not None else None
 
 
 def validate_tile_params(tile_size: Any, tile_overlap: Any, *, align_multiple: int, max_res: int) -> tuple[int, int]:
@@ -999,6 +1057,8 @@ def execute_native_vsr_step(
     arch: str = "seedvr2",
     reset_cache: bool = True,
     stream_chunk_index: int = 0,
+    total_stream_chunks: int | None = None,
+    is_final_stream_chunk: bool = False,
     tile_index: int = 0,
     topk_ratio: float = 0.0,
     kv_ratio: float = 0.0,
@@ -1176,6 +1236,15 @@ def execute_native_vsr_step(
     flags = QF_VSR_STEP_FLAG_RESET_CACHE if reset_cache else 0
     if step_cond.device.type == "cpu":
         flags |= QF_VSR_STEP_FLAG_COND_IS_HOST
+    eff_final_chunk = bool(is_final_stream_chunk) or (
+        total_stream_chunks is not None
+        and int(total_stream_chunks) > 0
+        and int(stream_chunk_index) == int(total_stream_chunks) - 1
+    )
+    if eff_final_chunk:
+        eff_ver = _loader.resolve_effective_engine_version(lib)
+        if eff_ver is not None and eff_ver >= (0, 0, 30):
+            flags |= QF_VSR_STEP_FLAG_FINAL_STREAM_CHUNK
     sp.vsr_flags = flags
     sp.topk_ratio = float(topk_ratio)
     sp.kv_ratio = float(kv_ratio)
@@ -1322,6 +1391,20 @@ def validate_vsr_safetensors_header(
     return shapes
 
 
+def normalize_vsr_optional_artifact_path(path: str | os.PathLike[str] | None) -> str | None:
+    """Normalize optional VSR artifact paths, mapping the ``'embedded'`` sentinel to ``None``."""
+    if path is None:
+        return None
+    if not isinstance(path, str | os.PathLike):
+        raise ValueError(f"Optional artifact path must be str, PathLike, or None, got {type(path).__name__}")
+    raw = os.fspath(path)
+    if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
+        raise ValueError(f"Invalid optional artifact path: {path!r}")
+    if raw.strip().lower() == "embedded":
+        return None
+    return raw
+
+
 class QuantFuncVsrTransformerBase:
     """L2 base class for QuantFunc SeedVR2, RelayVSR, and FlashVSR native wrappers."""
 
@@ -1356,14 +1439,14 @@ class QuantFuncVsrTransformerBase:
         if offload_mode not in VALID_OFFLOAD_MODES:
             raise ValueError(f"offload_mode must be one of {VALID_OFFLOAD_MODES}, got {offload_mode!r}")
         self.offload_mode = offload_mode
-        if isinstance(vram_budget_mb, bool) or not isinstance(vram_budget_mb, int) or not (0 <= vram_budget_mb <= MAX_VRAM_BUDGET_MB):
-            raise ValueError(f"vram_budget_mb must be an int in [0, {MAX_VRAM_BUDGET_MB}], got {vram_budget_mb!r}")
-        self.vram_budget_mb = int(vram_budget_mb)
-        self.parallel_config = normalize_vsr_parallel_config(
+        self.vram_budget_mb = _cfg._validate_vram_budget_mb(vram_budget_mb)
+        par_obj = _normalize_vsr_parallel_obj(
             parallel_config,
             sm_probe=sm_probe,
             device_count_probe=device_count_probe,
         )
+        self.parallel_config = par_obj.to_wire_dict(role="transformer") if par_obj is not None else None
+        self._parallel_obj = par_obj
         self._sm_probe = sm_probe
         self.license_path: str | None = os.fspath(license_path) if license_path is not None else None
         if auth is not None:
@@ -1373,6 +1456,8 @@ class QuantFuncVsrTransformerBase:
                         api_key=api_key if api_key is not None else (auth.api_key or None),
                         server_url=auth.server_url or None,
                         cache_dir=cache_dir if cache_dir is not None else (auth.cache_dir or None),
+                        plugin_promo_code=auth.plugin_promo_code or None,
+                        fallback_endpoints=auth.fallback_endpoints,
                         required=False,
                     )
                 else:
@@ -1398,7 +1483,8 @@ class QuantFuncVsrTransformerBase:
         if extra_create_config:
             create_cfg.update(extra_create_config)
         self.create_config = validate_vsr_create_config(create_cfg)
-        primary_dev = int(self.parallel_config["devices"][0]) if self.parallel_config else 0
+        primary_dev = int(par_obj.primary_device) if par_obj is not None else 0
+        self._primary_device: int = primary_dev
         self._lib_load_error: Exception | None = None
         if lib is None and _auto_load_lib:
             lib, self._lib_load_error = _loader.try_load_lib(device_id=primary_dev)
@@ -1432,6 +1518,12 @@ class QuantFuncVsrTransformerBase:
 
                     vae_cfg["latents_mean"] = list(_WAN21_LATENTS_MEAN)
                     vae_cfg["latents_std"] = list(_WAN21_LATENTS_STD)
+                if par_obj is not None:
+                    vae_par = par_obj.to_wire_dict(role="vae")
+                    if vae_par is not None:
+                        vae_cfg["parallel"] = vae_par
+                if self.license_path is not None:
+                    vae_cfg["license_path"] = self.license_path
                 self._vae_ctx = _handle.NativeVaeHandle.create(
                     self._lib,
                     weights_path=self.vae_path,
@@ -1443,15 +1535,114 @@ class QuantFuncVsrTransformerBase:
                 except (AttributeError, TypeError):
                     pass
 
+    def resident_vram_bytes(self) -> int:
+        total = 0
+        for ctx in (self._xfm_ctx, self._vae_ctx):
+            if ctx is not None and callable(getattr(ctx, "resident_vram_bytes", None)):
+                total += int(ctx.resident_vram_bytes() or 0)
+        return total
+
+    def unload_vram(
+        self,
+        bytes_requested: int | None = None,
+        *,
+        mode: str = "offload_to_ram",
+        device_id: int | None = None,
+    ) -> int:
+        """Offload or release GPU VRAM held by this VSR model's ``_xfm_ctx`` and ``_vae_ctx``."""
+        eff_mode = validate_unload_mode(mode)
+        req = validate_unload_bytes(bytes_requested)
+        eff_dev = _validate_device_id(device_id)
+
+        matched: list[tuple[str, Any]] = []
+        for attr in ("_xfm_ctx", "_vae_ctx"):
+            ctx = getattr(self, attr, None)
+            if ctx is None:
+                continue
+            if eff_dev is not None:
+                ctx_dev = _resolve_obj_device_id(ctx)
+                if ctx_dev is not None and ctx_dev != eff_dev:
+                    continue
+            matched.append((attr, ctx))
+        if not matched:
+            return 0
+
+        pending = False
+        for _attr, ctx in matched:
+            ref_fn = getattr(ctx, "reference_audio_pending", None)
+            if callable(ref_fn):
+                try:
+                    if bool(ref_fn()):
+                        pending = True
+                        break
+                except Exception:  # noqa: BLE001
+                    pending = True
+                    break
+
+        first_err: BaseException | None = None
+        if eff_mode == "release_all" and not pending:
+            before = 0
+            for _attr, ctx in matched:
+                res_fn = getattr(ctx, "resident_vram_bytes", None)
+                if callable(res_fn):
+                    try:
+                        before += max(0, int(res_fn() or 0))
+                    except Exception:  # noqa: BLE001
+                        pass
+            if eff_dev is None:
+                self.close()
+                return int(before)
+            for attr, ctx in matched:
+                setattr(self, attr, None)
+                destroy_fn = getattr(ctx, "destroy", None)
+                if callable(destroy_fn):
+                    try:
+                        destroy_fn()
+                    except BaseException as exc:  # noqa: BLE001
+                        if first_err is None:
+                            first_err = exc
+            if first_err is not None:
+                raise first_err
+            return int(before)
+
+        if eff_mode == "release_all" and pending:
+            logging.getLogger(__name__).warning(
+                "%s.unload_vram(mode='release_all'): skipping destroy because reference audio is pending; "
+                "downgrading to offload_to_ram.",
+                type(self).__name__,
+            )
+        eff_req = _capi.QF_UINT64_MAX if eff_mode == "release_all" else req
+        total_freed = 0
+        for _attr, ctx in matched:
+            try:
+                if not _close_open_session_before_unload(ctx):
+                    continue
+                ul_fn = getattr(ctx, "unload_vram", None)
+                if callable(ul_fn):
+                    total_freed += max(0, int(ul_fn(eff_req) or 0))
+            except BaseException as exc:  # noqa: BLE001
+                if first_err is None:
+                    first_err = exc
+        if first_err is not None:
+            raise first_err
+        return total_freed
+
     def close(self) -> None:
-        if self._vae_ctx is not None:
-            if callable(getattr(self._vae_ctx, "destroy", None)):
-                self._vae_ctx.destroy()
-            self._vae_ctx = None
-        if self._xfm_ctx is not None:
-            if callable(getattr(self._xfm_ctx, "destroy", None)):
-                self._xfm_ctx.destroy()
-            self._xfm_ctx = None
+        first_err: BaseException | None = None
+        for attr in ("_vae_ctx", "_xfm_ctx"):
+            ctx = getattr(self, attr, None)
+            if ctx is None:
+                continue
+            setattr(self, attr, None)
+            destroy_fn = getattr(ctx, "destroy", None)
+            if callable(destroy_fn):
+                try:
+                    destroy_fn()
+                except BaseException as exc:  # noqa: BLE001
+                    if first_err is None:
+                        first_err = exc
+        if first_err is not None:
+            raise first_err
 
     def __enter__(self) -> QuantFuncVsrTransformerBase:
         return self
@@ -1460,12 +1651,246 @@ class QuantFuncVsrTransformerBase:
         self.close()
 
 
+def _is_positive_cond_key(key: str) -> bool:
+    return key == "positive_conditioning" or key.endswith(".positive_conditioning")
+
+
+def _candidate_seedvr2_pos_emb_paths(dit_path: str) -> list[str]:
+    """Enumerate deduplicated candidate paths for external SeedVR2 ``pos_emb`` artifacts."""
+    raw_path = os.fspath(dit_path)
+    real_dir = os.path.dirname(os.path.realpath(raw_path))
+    abs_dir = os.path.dirname(os.path.abspath(raw_path))
+    cand_dirs: list[str] = []
+    seen_dirs: set[str] = set()
+    for base in (real_dir, os.path.join(real_dir, "text_embeddings"), abs_dir, os.path.join(abs_dir, "text_embeddings")):
+        norm = os.path.normpath(base)
+        if norm not in seen_dirs:
+            seen_dirs.add(norm)
+            cand_dirs.append(base)
+    out: list[str] = []
+    seen_files: set[str] = set()
+    for d in cand_dirs:
+        for fname in _SEEDVR2_POS_EMB_FILENAMES:
+            fp = os.path.join(d, fname)
+            norm_fp = os.path.normpath(fp)
+            if norm_fp not in seen_files:
+                seen_files.add(norm_fp)
+                out.append(fp)
+    return out
+
+
+def _extract_pos_emb_tensor(obj: Any, *, torch_mod: Any) -> Any:
+    if torch_mod.is_tensor(obj):
+        return obj
+    if isinstance(obj, Mapping):
+        for key in _SEEDVR2_POS_EMB_KEYS:
+            val = obj.get(key)
+            if val is not None and torch_mod.is_tensor(val):
+                return val
+        for key, val in obj.items():
+            if isinstance(key, str) and _is_positive_cond_key(key) and torch_mod.is_tensor(val):
+                return val
+        if len(obj) == 1:
+            sole = next(iter(obj.values()))
+            if torch_mod.is_tensor(sole):
+                return sole
+    if isinstance(obj, list | tuple) and len(obj) > 0 and torch_mod.is_tensor(obj[0]):
+        return obj[0]
+    raise ValueError("Could not locate positive_conditioning tensor in pos_emb file")
+
+
+def _path_in_allowed_real_roots(real_target: str, allowed_real_roots: Sequence[str] | None) -> bool:
+    if not allowed_real_roots:
+        return False
+    for raw_root in allowed_real_roots:
+        canon_root = os.path.realpath(raw_root)
+        try:
+            if os.path.commonpath([real_target, canon_root]) == canon_root:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _load_pos_emb_from_path_bounded(
+    path: str,
+    *,
+    expected_dim: int = SEEDVR2_TXT_IN_DIM,
+    max_bytes: int = _SEEDVR2_POS_EMB_MAX_BYTES,
+    follow_symlink: bool = False,
+    allowed_real_roots: Sequence[str] | None = None,
+    strict_errors: bool = False,
+) -> Any | None:
+    """Load and validate a SeedVR2 ``pos_emb`` tensor via a single bounded non-blocking fd."""
+    def _reject(msg: str, exc: BaseException | None = None) -> None:
+        if strict_errors:
+            if exc is not None:
+                raise ValueError(msg) from exc
+            raise ValueError(msg)
+        return None
+
+    open_path = path
+    if not follow_symlink:
+        if allowed_real_roots:
+            try:
+                real_target = os.path.realpath(path)
+            except OSError as exc:
+                return _reject(f"Failed to resolve SeedVR2 pos_emb path {path!r}: {exc}", exc)
+            if not _path_in_allowed_real_roots(real_target, allowed_real_roots):
+                return _reject(f"Refusing pos_emb escaping allowed roots: {path!r}")
+            open_path = real_target
+        elif os.path.islink(path):
+            return _reject(f"Refusing symlink pos_emb outside allowed roots: {path!r}")
+
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    if not follow_symlink:
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(open_path, flags)
+    except OSError as exc:
+        return _reject(f"Failed to open SeedVR2 pos_emb file {path!r}: {exc}", exc)
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return _reject(f"SeedVR2 pos_emb path must be a regular file: {path!r}")
+        if st.st_size <= 0 or st.st_size > max_bytes:
+            return _reject(
+                f"SeedVR2 pos_emb file size ({st.st_size} bytes) out of bounds (1..{max_bytes}): {path!r}"
+            )
+        chunks: list[bytes] = []
+        total = 0
+        limit = max_bytes + 1
+        while total < limit:
+            blk = os.read(fd, min(65536, limit - total))
+            if not blk:
+                break
+            chunks.append(blk)
+            total += len(blk)
+        raw = b"".join(chunks)
+    except OSError as exc:
+        return _reject(f"Failed to read SeedVR2 pos_emb file {path!r}: {exc}", exc)
+    finally:
+        os.close(fd)
+
+    if len(raw) <= 0 or len(raw) > max_bytes:
+        return _reject(
+            f"SeedVR2 pos_emb payload size ({len(raw)} bytes) out of bounds (1..{max_bytes}): {path!r}"
+        )
+
+    try:
+        import torch  # noqa: PLC0415
+
+        low_open = open_path.lower()
+        low_path = path.lower()
+        is_st = low_open.endswith(".safetensors") or low_path.endswith(".safetensors")
+        if not is_st and not (
+            low_open.endswith((".pt", ".pth", ".bin", ".ckpt"))
+            or low_path.endswith((".pt", ".pth", ".bin", ".ckpt"))
+        ):
+            is_st = _looks_like_safetensors_bytes(raw)
+        if is_st:
+            from safetensors.torch import load as _st_load  # noqa: PLC0415
+
+            obj = _st_load(raw)
+        else:
+            obj = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=True)
+        tensor = _extract_pos_emb_tensor(obj, torch_mod=torch)
+        validated = validate_seedvr2_context_emb(
+            tensor,
+            expected_dim=expected_dim,
+            batch_size=1,
+            torch_mod=torch,
+        )
+        return validated.detach().cpu().contiguous()
+    except ValueError as exc:
+        return _reject(f"Invalid SeedVR2 pos_emb file {path!r}: {exc}", exc)
+    except Exception as exc:  # noqa: BLE001
+        return _reject(f"Corrupt or unreadable SeedVR2 pos_emb file {path!r}: {exc}", exc)
+
+
+def _discover_seedvr2_pos_emb_with_source(
+    dit_path: str,
+    *,
+    pos_emb_path: str | os.PathLike[str] | None = None,
+    expected_dim: int = SEEDVR2_TXT_IN_DIM,
+) -> tuple[Any | None, str | None]:
+    if pos_emb_path is not None:
+        norm_explicit = normalize_vsr_optional_artifact_path(pos_emb_path)
+        if norm_explicit is None:
+            return None, None
+        tensor = _load_pos_emb_from_path_bounded(
+            norm_explicit,
+            expected_dim=expected_dim,
+            follow_symlink=True,
+            allowed_real_roots=None,
+            strict_errors=True,
+        )
+        return tensor, norm_explicit
+
+    env_path = os.environ.get(_ENV_SEEDVR2_POS_EMB_PATH, "").strip()
+    if env_path:
+        norm_env = normalize_vsr_optional_artifact_path(env_path)
+        if norm_env is None:
+            return None, None
+        tensor = _load_pos_emb_from_path_bounded(
+            norm_env,
+            expected_dim=expected_dim,
+            follow_symlink=True,
+            allowed_real_roots=None,
+            strict_errors=True,
+        )
+        return tensor, norm_env
+
+    raw_dit = os.fspath(dit_path)
+    allowed_roots = [
+        os.path.realpath(os.path.dirname(os.path.realpath(raw_dit))),
+        os.path.realpath(os.path.dirname(os.path.abspath(raw_dit))),
+    ]
+    for cand in _candidate_seedvr2_pos_emb_paths(raw_dit):
+        tensor = _load_pos_emb_from_path_bounded(
+            cand,
+            expected_dim=expected_dim,
+            follow_symlink=False,
+            allowed_real_roots=allowed_roots,
+            strict_errors=False,
+        )
+        if tensor is not None:
+            return tensor, cand
+    return None, None
+
+
+def discover_seedvr2_pos_emb(
+    dit_path: str,
+    *,
+    pos_emb_path: str | os.PathLike[str] | None = None,
+    expected_dim: int = SEEDVR2_TXT_IN_DIM,
+) -> Any | None:
+    """Discover and validate an external SeedVR2 ``pos_emb`` tensor (or return ``None``)."""
+    tensor, _ = _discover_seedvr2_pos_emb_with_source(
+        dit_path,
+        pos_emb_path=pos_emb_path,
+        expected_dim=expected_dim,
+    )
+    return tensor
+
+
+def _looks_like_safetensors_bytes(raw: bytes) -> bool:
+    if len(raw) < 10:
+        return False
+    hdr_len = int.from_bytes(raw[:8], "little")
+    if hdr_len < 2 or hdr_len > len(raw) - 8:
+        return False
+    return raw[8 : 8 + min(hdr_len, 64)].lstrip().startswith(b"{")
+
+
 @register_model(
     "seedvr2",
     pipeline_classes=("QuantFuncSeedVR2Pipeline",),
     transformer_classes=("QuantFuncSeedVR2Transformer",),
     file_hints=("*seedvr2*3b*", "*seedvr2*7b*", "*seedvr2*ema*", "*seedvr2*sharp*"),
     engine_arch="seedvr2",
+    supports_vae_path=True,
 )
 class QuantFuncSeedVR2Transformer(QuantFuncVsrTransformerBase):
     """L2 SeedVR2 (3B / 7B) transformer wrapper."""
@@ -1490,6 +1915,7 @@ class QuantFuncSeedVR2Transformer(QuantFuncVsrTransformerBase):
         sm_probe: Callable[[int], int | None] | None = None,
         device_count_probe: Callable[[], int | None] | None = None,
         _auto_load_lib: bool = True,
+        pos_emb_path: str | os.PathLike[str] | None = None,
     ) -> None:
         if variant not in VALID_SEEDVR2_VARIANTS:
             raise ValueError(f"SeedVR2 variant must be one of {VALID_SEEDVR2_VARIANTS}, got {variant!r}")
@@ -1500,7 +1926,18 @@ class QuantFuncSeedVR2Transformer(QuantFuncVsrTransformerBase):
             if ("7b" in lower and variant == "3b") or ("3b" in lower and variant == "7b"):
                 raise ValueError(f"SeedVR2 variant={variant!r} conflicts with filename {dit_path!r}")
             resolved = variant
-        validate_vsr_safetensors_header(dit_path, self.arch)
+        dit_shapes = validate_vsr_safetensors_header(dit_path, self.arch)
+        self._dit_header_populated: bool = bool(dit_shapes)
+        self.has_embedded_pos_cond: bool = any(_is_positive_cond_key(k) for k in dit_shapes)
+        _, _, vcfg = load_vsr_preset(self.arch)
+        expected_txt_dim = int(vcfg.get("txt_in_dim", SEEDVR2_TXT_IN_DIM))
+        default_ctx, resolved_pos_emb_path = _discover_seedvr2_pos_emb_with_source(
+            dit_path,
+            pos_emb_path=pos_emb_path,
+            expected_dim=expected_txt_dim,
+        )
+        self.pos_emb_path: str | None = resolved_pos_emb_path
+        self.default_context_emb: Any = default_ctx
         self.variant = resolved
         super().__init__(
             dit_path=dit_path,
@@ -1520,12 +1957,112 @@ class QuantFuncSeedVR2Transformer(QuantFuncVsrTransformerBase):
         )
 
 
+class QuantFuncVsrRuntime:
+    """L2 native engine runtime adapter encapsulating VSR library resolution, step execution, and color fix."""
+
+    def __init__(
+        self,
+        *,
+        transformer: QuantFuncVsrTransformerBase,
+        explicit_lib: Any = None,
+        auth: _cfg.AuthConfig | None = None,
+        skip_autoload: bool = False,
+    ) -> None:
+        self.transformer = transformer
+        self._auth = auth
+        eff_lib = explicit_lib if explicit_lib is not None else getattr(transformer, "_lib", None)
+        self._lib_load_error: Exception | None = getattr(transformer, "_lib_load_error", None)
+        if eff_lib is None and not skip_autoload:
+            eff_lib, self._lib_load_error = _loader.try_load_lib(device_id=self._resolve_dev_id())
+        self.lib = eff_lib
+        if self.lib is not None:
+            assert_vsr_engine_version(self.lib)
+
+    def _resolve_dev_id(self) -> int:
+        prim = getattr(self.transformer, "_primary_device", None)
+        if prim is not None and not isinstance(prim, bool) and isinstance(prim, int):
+            return int(prim)
+        par = getattr(self.transformer, "parallel_config", None)
+        if isinstance(par, Mapping) and par.get("devices"):
+            return int(par["devices"][0])
+        return 0
+
+    def ensure_lib(self) -> Any:
+        if self.lib is None:
+            dev_id = self._resolve_dev_id()
+            self.lib, load_exc = _loader.try_load_lib(device_id=dev_id)
+            err = load_exc or self._lib_load_error
+            if self.lib is None:
+                detail = f": {err}" if err is not None else ""
+                raise RuntimeError(f"QuantFunc native runtime (>= 0.0.28) or runner callback required{detail}") from err
+            _cfg.sync_native_auth_config(self.lib, self._auth, device_id=dev_id)
+        assert_vsr_engine_version(self.lib)
+        return self.lib
+
+    def run_native_vsr_tile(self, *, arch: str, **step_kw: Any) -> Any:
+        lib = self.ensure_lib()
+        if self.transformer._xfm_ctx is None:
+            raise RuntimeError(
+                f"QuantFunc VSR native transformer handle was not initialized for arch={arch!r}."
+            )
+        if arch == "flashvsr" and "vae_arch" not in step_kw:
+            step_kw = {**step_kw, "vae_arch": getattr(self.transformer, "vae_arch", None)}
+        return execute_native_vsr_step(
+            lib,
+            xfm_ctx=self.transformer._xfm_ctx,
+            vae_ctx=self.transformer._vae_ctx,
+            arch=arch,
+            sm_probe=getattr(self.transformer, "_sm_probe", None),
+            **step_kw,
+        )
+
+    def apply_color_fix(
+        self,
+        upscaled_f32: Any,
+        ref: Any,
+        *,
+        mode: str,
+        luminance_weight: float,
+        fidelity_blend: float,
+        wavelet_levels: int,
+        torch_mod: Any,
+    ) -> Any:
+        return apply_vsr_color_fix_streaming(
+            upscaled_f32,
+            ref,
+            mode=mode,
+            luminance_weight=luminance_weight,
+            fidelity_blend=fidelity_blend,
+            wavelet_levels=wavelet_levels,
+            lib=self.lib,
+            vae_ctx=self.transformer._vae_ctx,
+            xfm_ctx=self.transformer._xfm_ctx,
+            torch_mod=torch_mod,
+        )
+
+
+class _VsrNativeRuntimeCompatMixin:
+    """L2 compatibility mixin forwarding legacy ``_lib`` inspection to ``_runtime``."""
+
+    _runtime: QuantFuncVsrRuntime
+
+    @property
+    def _lib(self) -> Any:
+        return self._runtime.lib
+
+    @_lib.setter
+    def _lib(self, value: Any) -> None:
+        self._runtime.lib = value
+
+
+
 @register_model(
     "relayvsr",
     pipeline_classes=("QuantFuncRelayVSRPipeline",),
     transformer_classes=("QuantFuncRelayVSRTransformer",),
     file_hints=("*relayvsr*x2*", "*relayvsr*x4*", "*relay_vsr*"),
     engine_arch="relayvsr",
+    supports_vae_path=True,
 )
 class QuantFuncRelayVSRTransformer(QuantFuncVsrTransformerBase):
     """L2 RelayVSR (x2 / x4 sparse-keyframe) transformer wrapper."""
@@ -1582,14 +2119,13 @@ class QuantFuncRelayVSRTransformer(QuantFuncVsrTransformerBase):
             device_count_probe=device_count_probe,
             _auto_load_lib=_auto_load_lib,
         )
-
-
 @register_model(
     "flashvsr",
     pipeline_classes=("QuantFuncFlashVSRPipeline",),
     transformer_classes=("QuantFuncFlashVSRTransformer",),
     file_hints=("*flashvsr*", "*flash_vsr*"),
     engine_arch="flashvsr",
+    supports_vae_path=True,
 )
 class QuantFuncFlashVSRTransformer(QuantFuncVsrTransformerBase):
     """L2 FlashVSR / FlashVSR+ (1.3B streaming) transformer wrapper."""
@@ -1601,8 +2137,8 @@ class QuantFuncFlashVSRTransformer(QuantFuncVsrTransformerBase):
         *,
         dit_path: str,
         vae_path: str,
-        lq_proj_path: str | None = None,
-        prompt_emb_path: str | None = None,
+        lq_proj_path: str | os.PathLike[str] | None = None,
+        prompt_emb_path: str | os.PathLike[str] | None = None,
         mode: str = "tiny_long",
         lq_proj_mode: str = "causal",
         upscale_factor: int = 4,
@@ -1629,12 +2165,24 @@ class QuantFuncFlashVSRTransformer(QuantFuncVsrTransformerBase):
             raise ValueError(f"FlashVSR upscale_factor must be in {supported}, got {upscale_factor!r}")
         if mode == "full" and "tcdecoder" in os.path.basename(vae_path).lower():
             raise ValueError(f"FlashVSR mode='full' requires Wan VAE, cannot use TCDecoder {vae_path!r}")
-        validate_vsr_safetensors_header(dit_path, self.arch)
+        norm_lq_proj = normalize_vsr_optional_artifact_path(lq_proj_path)
+        norm_prompt_emb = normalize_vsr_optional_artifact_path(prompt_emb_path)
+        dit_shapes = validate_vsr_safetensors_header(dit_path, self.arch)
+        if (
+            norm_prompt_emb is None
+            and dit_shapes
+            and not any(k == "positive_conditioning" or k.endswith(".positive_conditioning") for k in dit_shapes)
+        ):
+            raise ValueError(
+                f"FlashVSR DiT checkpoint {os.path.basename(os.fspath(dit_path))!r} does not contain an "
+                "embedded 'positive_conditioning' tensor. Provide an external prompt embedding file "
+                "(e.g. posi_prompt.pth / posi_prompt_emb.pth) via prompt_emb_path=..."
+            )
         self.mode = mode
         self.lq_proj_mode = lq_proj_mode
         self.upscale_factor = int(upscale_factor)
-        self.lq_proj_path = str(lq_proj_path) if lq_proj_path is not None else None
-        self.prompt_emb_path = str(prompt_emb_path) if prompt_emb_path is not None else None
+        self.lq_proj_path = norm_lq_proj
+        self.prompt_emb_path = norm_prompt_emb
         extra: dict[str, Any] = {"upscale_factor": int(upscale_factor), "lq_proj_mode": lq_proj_mode}
         if self.lq_proj_path is not None:
             extra["aux_weights_path"] = self.lq_proj_path

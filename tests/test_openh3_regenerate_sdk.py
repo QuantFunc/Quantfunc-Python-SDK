@@ -1474,3 +1474,111 @@ def test_openh3_regen_cpu_latents_stage_to_cuda_and_prevent_k_rt_15(
     finally:
         xfm.close()
 
+
+def test_openh3_regen_parallel_to_wire_dict(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S03 (P/N/M): _normalize_regen_parallel & QuantFuncOpenH3RegeneratePipeline wire dict + license_path forwarding."""
+    from conftest import FakeQFLib
+
+    from quantfunc.core.config import ENGINE_PARALLEL_WIRE_KEYS, normalize_parallel_config
+
+    # S03-P (1): transformer & vae wire dicts strictly <= ENGINE_PARALLEL_WIRE_KEYS
+    par_in = {"devices": [0, 1], "strategy": "auto", "vae_strategy": "vae_batch"}
+    par_obj = normalize_parallel_config(par_in)
+    assert par_obj is not None
+    w_dit = ohr._normalize_regen_parallel(par_in, sm_probe=lambda _i: 89, role="transformer")
+    w_vae = ohr._normalize_regen_parallel(par_in, sm_probe=lambda _i: 89, role="vae")
+    assert w_dit == par_obj.to_wire_dict(role="transformer")
+    assert w_vae == par_obj.to_wire_dict(role="vae")
+    assert w_dit is not None and set(w_dit.keys()) <= set(ENGINE_PARALLEL_WIRE_KEYS)
+    assert w_vae is not None and set(w_vae.keys()) <= set(ENGINE_PARALLEL_WIRE_KEYS)
+    assert "vae_strategy" not in w_dit and "primary_device" not in w_dit
+
+    # S03-P (2): NativeUpscalerHandle.create receives role="vae" parallel + license_path
+    up_w = tmp_path / "h3_up.safetensors"
+    _write_safetensors_raw(up_w, {"conv.weight": ("F32", [1, 1], b"\x00" * 4)})
+    lic_p = tmp_path / "regen.lic"
+    lic_p.write_text("lic", encoding="utf-8")
+
+    class _RegenCapLib(FakeQFLib):
+        def __init__(self) -> None:
+            super().__init__(engine_version=(0, 0, 28))
+            for sym_name in (
+                "qf_xfm_set_sharp_branches",
+                "qf_xfm_set_step_roi",
+                "qf_default_upscaler_create_params",
+                "qf_upscaler_create",
+                "qf_default_upscaler_run_params",
+                "qf_upscaler_run",
+                "qf_upscaler_destroy",
+                "qf_upscaler_estimate_vram",
+                "qf_upscaler_unload_vram",
+                "qf_upscaler_resident_vram_bytes",
+            ):
+                setattr(self, sym_name, lambda *_a, **_kw: 0)
+
+    captured_up_cfgs: list[dict[str, Any]] = []
+
+    class _StopAfterUpscalerCreate(RuntimeError):
+        pass
+
+    def _cap_upscaler_create(_lib: Any, *, weights_path: Any, device_id: int, config_json: Any) -> Any:
+        captured_up_cfgs.append({"weights_path": str(weights_path), "device_id": device_id, "cfg": dict(config_json)})
+        raise _StopAfterUpscalerCreate("captured")
+
+    par_sp_vae = {"devices": [0, 1], "strategy": "auto", "vae_strategy": "vae_spatial_tile"}
+    par_sp_obj = normalize_parallel_config(par_sp_vae)
+    assert par_sp_obj is not None
+    pipe = ohr.QuantFuncOpenH3RegeneratePipeline(
+        transformer=SimpleNamespace(_handle=None, _lib=None, _auth=None, _device_id=0),
+        vae=SimpleNamespace(),
+        upscale_model_path=str(up_w),
+        parallel=par_sp_vae,
+        license_path=lic_p,
+        _lib=_RegenCapLib(),
+        _sm_probe=lambda _i: 89,
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(ohr._handle.NativeUpscalerHandle, "create", staticmethod(_cap_upscaler_create))
+        mp.setattr(ohr, "sync_native_auth_config", lambda *_a, **_kw: None)
+        with pytest.raises(_StopAfterUpscalerCreate):
+            pipe(torch.zeros((1, 24, 2, 16, 16)), audio_latents=torch.zeros((1, 124, 64)))
+    assert len(captured_up_cfgs) == 1
+    assert captured_up_cfgs[0]["cfg"]["parallel"] == par_sp_obj.to_wire_dict(role="vae")
+    assert set(captured_up_cfgs[0]["cfg"]["parallel"].keys()) <= set(ENGINE_PARALLEL_WIRE_KEYS)
+    assert captured_up_cfgs[0]["cfg"]["license_path"] == str(lic_p)
+
+    # S03-P (3) & S03-N: all declared strategies (plus pipeline_split alias) pass; bogus/rogue/heterog SM fail closed
+    for ok_strat in ohr.VALID_REGEN_PARALLEL_STRATEGIES:
+        devs = [0, 1, 2, 3] if ok_strat == "hybrid_cfg_sp" else [0, 1]
+        w_ok = ohr._normalize_regen_parallel({"devices": devs, "strategy": ok_strat}, sm_probe=lambda _i: 89)
+        assert w_ok is not None and w_ok["strategy"] == ok_strat
+    w_alias = ohr._normalize_regen_parallel({"devices": [0, 1], "strategy": "pipeline_split"}, sm_probe=lambda _i: 89)
+    assert w_alias is not None and w_alias["strategy"] == "stage_split"
+
+    with pytest.raises(ValueError):
+        ohr._normalize_regen_parallel({"devices": [0, 1], "rogue_key": 1}, sm_probe=lambda _i: 89)
+    with pytest.raises(ValueError, match="strategy"):
+        ohr._normalize_regen_parallel({"devices": [0, 1], "strategy": "bogus_strategy"}, sm_probe=lambda _i: 89)
+    with pytest.raises(RuntimeError, match="PAR_HETEROG_SM"):
+        ohr._normalize_regen_parallel(
+            {"devices": [0, 1], "strategy": "auto"},
+            sm_probe=lambda i: 89 if i == 0 else 86,
+        )
+
+    # S03-M: removing a strategy from VALID_REGEN_PARALLEL_STRATEGIES flips acceptance to ValueError -> RED!
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            ohr,
+            "VALID_REGEN_PARALLEL_STRATEGIES",
+            tuple(s for s in ohr.VALID_REGEN_PARALLEL_STRATEGIES if s != "cfg_parallel"),
+        )
+        with pytest.raises(ValueError, match="Unsupported parallel strategy"):
+            ohr._normalize_regen_parallel({"devices": [0, 1], "strategy": "cfg_parallel"}, sm_probe=lambda _i: 89)
+    w_restored = ohr._normalize_regen_parallel({"devices": [0, 1], "strategy": "cfg_parallel"}, sm_probe=lambda _i: 89)
+    assert w_restored is not None and w_restored["strategy"] == "cfg_parallel"
+    assert set(w_restored.keys()) == set(ENGINE_PARALLEL_WIRE_KEYS)
+
+

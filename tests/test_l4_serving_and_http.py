@@ -794,12 +794,18 @@ def test_finalize_pipeline_load_and_four_loaders_scheduler_defaults(tmp_path: Pa
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
                 p_loaded = loader("org/model", transformer=xfm, pipeline_cls=_FakeFlowPipe)
+            expected_mode = "lcm" if loader is load_minimax_h3_pipeline else "res_multistep"
             assert isinstance(p_loaded.scheduler, FlowMatchResMultistepScheduler)
             assert p_loaded.scheduler.shift == pytest.approx(2.5)
-            assert p_loaded.scheduler.sampler_mode == "res_multistep"
+            assert p_loaded.scheduler.sampler_mode == expected_mode
             assert "set_timesteps" in p_loaded.scheduler.__dict__
             if loader is load_ltx25_pipeline:
                 assert p_loaded.scheduler.config.stochastic_sampling is False
+            if loader is load_minimax_h3_pipeline:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    p_rm = loader("org/model", transformer=xfm, pipeline_cls=_FakeFlowPipe, scheduler="res_multistep")
+                assert p_rm.scheduler.sampler_mode == "res_multistep"
 
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
@@ -999,4 +1005,80 @@ def test_serving_pipeline_and_http_online_sampler_switching_and_rollback(
         assert res_plain["kwargs"]["prompt"] == "plain_sched"
     finally:
         srv_plain.close()
+
+
+def test_cli_serve_minimax_h3_defaults_lcm_and_respects_overrides(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S04 (P/N/M): qf serve defaults minimax_h3 to 'lcm', keeps explicit overrides & other arch defaults."""
+    import quantfunc.cli as cli
+    import quantfunc.pipelines.krea2 as krea2_pipe
+    import quantfunc.pipelines.minimax_h3 as h3_pipe
+    import quantfunc.pipelines.minimax_h3_image as h3_img_pipe
+
+    seen_loads: list[tuple[str, dict[str, Any]]] = []
+
+    def _fake_load(arch: str):
+        def _loader(*args: Any, **kw: Any) -> Any:
+            seen_loads.append((arch, dict(kw)))
+            return SimpleNamespace(
+                transformer=SimpleNamespace(
+                    _is_quantfunc_transformer=True,
+                    configure_lora_policy=lambda **_p: None,
+                ),
+                scheduler=SimpleNamespace(sampler_mode=kw.get("scheduler", "euler")),
+                close=lambda: None,
+            )
+
+        return _loader
+
+    orig_load_h3 = h3_pipe.load_minimax_h3_pipeline
+    monkeypatch.setattr(h3_pipe, "load_minimax_h3_pipeline", _fake_load("minimax_h3"))
+    monkeypatch.setattr(h3_img_pipe, "load_minimax_h3_image_pipeline", _fake_load("minimax_h3_image"))
+    monkeypatch.setattr(krea2_pipe, "load_krea2_pipeline", _fake_load("krea2"))
+
+    # S04-P: qf serve --model minimax_h3 defaults sampler="lcm" (cli.py:2261)
+    _, srv_h3 = cli._build_serving_pipeline_from_args(
+        cli.build_parser().parse_args(["serve", "--model", "minimax_h3", "--model-id", "MiniMaxAI/MiniMax-H3"])
+    )
+    srv_h3.close()
+    assert seen_loads[-1][0] == "minimax_h3"
+    assert seen_loads[-1][1]["scheduler"] == "lcm"
+
+    # S04-N: explicit --sampler res_multistep overrides; minimax_h3_image stays "euler"; krea2 stays "res_multistep"
+    _, srv_ov = cli._build_serving_pipeline_from_args(
+        cli.build_parser().parse_args(
+            ["serve", "--model", "minimax_h3", "--model-id", "MiniMaxAI/MiniMax-H3", "--sampler", "res_multistep"]
+        )
+    )
+    srv_ov.close()
+    assert seen_loads[-1][1]["scheduler"] == "res_multistep"
+
+    _, srv_h3i = cli._build_serving_pipeline_from_args(
+        cli.build_parser().parse_args(["serve", "--model", "minimax_h3_image", "--model-id", "MiniMaxAI/MiniMax-H3-Image"])
+    )
+    srv_h3i.close()
+    assert seen_loads[-1][1]["scheduler"] == "euler"
+
+    _, srv_krea = cli._build_serving_pipeline_from_args(
+        cli.build_parser().parse_args(["serve", "--model", "krea2", "--model-id", "krea/krea-2"])
+    )
+    srv_krea.close()
+    assert seen_loads[-1][1]["scheduler"] == "res_multistep"
+
+    # S04-M: verify effective H3 defaults are "lcm" and "standard" (not "two_stage_sharp" / "linear")
+    import inspect
+
+    assert inspect.signature(orig_load_h3).parameters["scheduler"].default == "lcm"
+    stages_default = h3_pipe.make_minimax_h3_two_stage_stages(total_steps=8, split_step=3, width=512, height=288)
+    stages_std = h3_pipe.make_minimax_h3_two_stage_stages(
+        total_steps=8, split_step=3, width=512, height=288, schedule="standard"
+    )
+    stages_sharp = h3_pipe.make_minimax_h3_two_stage_stages(
+        total_steps=8, split_step=3, width=512, height=288, schedule="two_stage_sharp"
+    )
+    assert [list(s.sigmas or ()) for s in stages_default] == [list(s.sigmas or ()) for s in stages_std]
+    assert [list(s.sigmas or ()) for s in stages_default] != [list(s.sigmas or ()) for s in stages_sharp]
+
 

@@ -685,3 +685,480 @@ def test_ideogram46_and_zimage_prompt_encoding_and_loader_auto_text_components(
     assert loaded_z.text_encoder is te_z and loaded_z.tokenizer is fake_tok_obj
     pipe_z.close()
 
+
+def test_zimage_pipeline_fp32_interstep_latents_and_precision(
+    fake_v027_lib: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S1/S2/S3: Z-Image keeps inter-step latents FP32 while cond/refs stay BF16, matches exact ODE math, and fails closed."""
+    from quantfunc.pipelines import zimage as zimg_mod
+
+    p_z = _write_mini_safetensors(tmp_path / "zimg_fp32.safetensors", _zimage_tensors())
+    x_z = QuantFuncZImageTransformer2DModel.from_pretrained(
+        p_z, lib=fake_v027_lib, api_key=_DUMMY_KEY, torch_dtype=torch.bfloat16
+    )
+
+    seen_calls: list[dict[str, Any]] = []
+
+    def _spy_const_v(hidden_states: torch.Tensor, **kw: Any) -> tuple[torch.Tensor]:
+        refs = kw.get("ref_latents")
+        seen_calls.append(
+            {
+                "x_dtype": hidden_states.dtype,
+                "ctx_dtype": kw["encoder_hidden_states"].dtype,
+                "ref_dtypes": [r.dtype for r in refs] if refs is not None else [],
+            }
+        )
+        return (torch.full_like(hidden_states, 1e-3, dtype=torch.bfloat16),)
+
+    monkeypatch.setattr(x_z, "forward", _spy_const_v)
+    vae = _FakeFluxVAE()
+    pos = torch.randn(1, 8, 2560, dtype=torch.bfloat16)
+    neg = torch.randn(1, 8, 2560, dtype=torch.bfloat16)
+    img_ref = torch.rand(1, 3, 64, 64, dtype=torch.float32)
+    sigs_8 = build_zimage_sigmas(num_steps=8, shift=ZIMAGE_DEFAULT_SHIFT)
+
+    try:
+        # S1/S2: euler & res_multistep exact ODE integration (x_0=1.0, v=1e-3, sum(dt)=-1.0 -> 0.999)
+        for sched_name in ("euler", "res_multistep", "keep"):
+            pipe = zimg_mod.load_zimage_pipeline(
+                transformer=x_z, vae=vae, attach_hooks=False, scheduler=sched_name
+            )
+            cb_dtypes: list[torch.dtype] = []
+            seen_calls.clear()
+            x0 = torch.ones((1, 16, 8, 8), dtype=torch.float32)
+            out = pipe(
+                prompt_embeds=pos,
+                negative_prompt_embeds=neg,
+                latents=x0,
+                image=img_ref,
+                width=64,
+                height=64,
+                sigmas=sigs_8,
+                guidance_scale=4.0,
+                output_type="latent",
+                callback_on_step_end=lambda _p, _i, _t, kw: cb_dtypes.append(kw["latents"].dtype),
+            )
+            assert out.images.dtype == torch.float32
+            assert cb_dtypes == [torch.float32] * 8
+            assert len(seen_calls) == 16  # 8 steps * CFG (cond + uncond)
+            assert all(c["x_dtype"] == torch.float32 for c in seen_calls)
+            assert all(c["ctx_dtype"] == torch.bfloat16 for c in seen_calls)
+            assert all(c["ref_dtypes"] == [torch.bfloat16] for c in seen_calls)
+            err = float((out.images - 0.999).abs().max().item())
+            assert err < 1e-5, f"scheduler={sched_name} err={err}"
+
+        # S1/S2: real diffusers.FlowMatchEulerDiscreteScheduler must NOT collapse FP32 latents to BF16 pred dtype
+        diffusers_mod = pytest.importorskip("diffusers")
+        pipe_df = zimg_mod.load_zimage_pipeline(
+            transformer=x_z, vae=vae, attach_hooks=False, scheduler="keep"
+        )
+        pipe_df.scheduler = diffusers_mod.FlowMatchEulerDiscreteScheduler()
+        cb_df: list[torch.dtype] = []
+        seen_calls.clear()
+        out_df = pipe_df(
+            prompt_embeds=pos,
+            ref_latents=[torch.randn((1, 16, 8, 8), dtype=torch.bfloat16)],
+            latents=torch.ones((1, 16, 8, 8), dtype=torch.float32),
+            width=64,
+            height=64,
+            sigmas=sigs_8,
+            guidance_scale=1.0,
+            output_type="latent",
+            callback_on_step_end=lambda _p, _i, _t, kw: cb_df.append(kw["latents"].dtype),
+        )
+        assert out_df.images.dtype == torch.float32
+        assert cb_df == [torch.float32] * 8
+        assert all(c["ref_dtypes"] == [torch.bfloat16] for c in seen_calls)
+        assert float((out_df.images - 0.999).abs().max().item()) < 1e-5
+
+        # S1: latents=None and BF16 latents both yield FP32 inter-step & output latents while keeping refs/embeds BF16
+        pipe_def = QuantFuncZImagePipeline(transformer=x_z, vae=vae)
+        for init_lat in (None, torch.ones((1, 16, 8, 8), dtype=torch.bfloat16)):
+            cb_dtypes = []
+            seen_calls.clear()
+            out_lat = pipe_def(
+                prompt_embeds=pos,
+                latents=init_lat,
+                image=img_ref,
+                width=64,
+                height=64,
+                sigmas=sigs_8,
+                guidance_scale=1.0,
+                output_type="latent",
+                callback_on_step_end=lambda _p, _i, _t, kw: cb_dtypes.append(kw["latents"].dtype),
+            )
+            assert out_lat.images.dtype == torch.float32
+            assert cb_dtypes == [torch.float32] * 8
+            assert all(c["ctx_dtype"] == torch.bfloat16 for c in seen_calls)
+            assert all(c["ref_dtypes"] == [torch.bfloat16] for c in seen_calls)
+
+        # S2: decode_zimage_latent passes exact (z / 0.3611) + 0.1159 to vae.decode
+        decoded_in: list[torch.Tensor] = []
+
+        class _SpyFluxVAE:
+            config = SimpleNamespace(scaling_factor=0.3611, shift_factor=0.1159)
+
+            def decode(self, z: torch.Tensor) -> SimpleNamespace:
+                decoded_in.append(z.detach().clone())
+                return SimpleNamespace(sample=torch.zeros((1, 3, 8, 8), dtype=z.dtype))
+
+        z_probe = torch.linspace(-1.0, 2.0, 16, dtype=torch.float32).reshape(1, 16, 1, 1)
+        decode_zimage_latent(_SpyFluxVAE(), z_probe)
+        assert len(decoded_in) == 1
+        assert torch.allclose(decoded_in[0], (z_probe / 0.3611) + 0.1159, atol=1e-6)
+
+        # S3: fail-closed on non-floating / bool / non-tensor latents, 3D latents, and invalid scheduler
+        for bad_lat in (
+            torch.zeros((1, 16, 8, 8), dtype=torch.int64),
+            torch.zeros((1, 16, 8, 8), dtype=torch.bool),
+            "bad",
+            [1.0],
+        ):
+            with pytest.raises(ValueError):
+                pipe_def(
+                    prompt_embeds=pos,
+                    latents=bad_lat,  # type: ignore[arg-type]
+                    width=64,
+                    height=64,
+                    num_inference_steps=2,
+                    output_type="latent",
+                )
+        with pytest.raises(ValueError, match="4D"):
+            pipe_def(
+                prompt_embeds=pos,
+                latents=torch.zeros((16, 8, 8), dtype=torch.float32),
+                width=64,
+                height=64,
+                num_inference_steps=2,
+                output_type="latent",
+            )
+        with pytest.raises(ValueError, match="scheduler"):
+            zimg_mod.load_zimage_pipeline(transformer=x_z, attach_hooks=False, scheduler="bad")
+    finally:
+        x_z.close()
+
+
+def test_ideogram46_pipeline_fp32_interstep_latents_and_precision(
+    fake_v027_lib: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S4: Ideogram 4.6 keeps inter-step latents FP32, cond/refs BF16, matches exact ODE math, and rejects int latents."""
+    p_ideo = _write_mini_safetensors(tmp_path / "ideo_fp32.safetensors", _ideo46_tensors())
+    x_ideo = QuantFuncIdeogram46Transformer2DModel.from_pretrained(
+        p_ideo, lib=fake_v027_lib, api_key=_DUMMY_KEY, torch_dtype=torch.bfloat16
+    )
+
+    seen_calls: list[dict[str, Any]] = []
+
+    def _spy_const_v(hidden_states: torch.Tensor, **kw: Any) -> tuple[torch.Tensor]:
+        refs = kw.get("ref_latents")
+        seen_calls.append(
+            {
+                "x_dtype": hidden_states.dtype,
+                "ctx_dtype": kw["encoder_hidden_states"].dtype,
+                "ref_dtypes": [r.dtype for r in refs] if refs is not None else [],
+            }
+        )
+        return (torch.full_like(hidden_states, 1e-3, dtype=torch.bfloat16),)
+
+    monkeypatch.setattr(x_ideo, "forward", _spy_const_v)
+    pipe = QuantFuncIdeogram46Pipeline(transformer=x_ideo, vae=_FakeFlux2VAE())
+    pos = torch.randn(1, 8, 53248, dtype=torch.bfloat16)
+    img_ref = torch.rand(1, 3, 64, 64, dtype=torch.float32)
+    sigs_8 = [1.0 - i / 8.0 for i in range(9)]
+
+    try:
+        for init_lat in (
+            None,
+            torch.ones((1, 128, 4, 4), dtype=torch.bfloat16),
+            torch.ones((1, 128, 4, 4), dtype=torch.float32),
+        ):
+            cb_dtypes: list[torch.dtype] = []
+            seen_calls.clear()
+            out = pipe(
+                prompt_embeds=pos,
+                latents=init_lat,
+                image=img_ref,
+                width=64,
+                height=64,
+                sigmas=sigs_8,
+                output_type="latent",
+                callback_on_step_end=lambda _p, _i, _t, kw: cb_dtypes.append(kw["latents"].dtype),
+            )
+            assert out.images.dtype == torch.float32
+            assert cb_dtypes == [torch.float32] * 8
+            assert all(c["x_dtype"] == torch.float32 for c in seen_calls)
+            assert all(c["ctx_dtype"] == torch.bfloat16 for c in seen_calls)
+            assert all(c["ref_dtypes"] == [torch.bfloat16] for c in seen_calls)
+            if init_lat is not None:
+                assert float((out.images - 0.999).abs().max().item()) < 1e-5
+
+        diffusers_mod = pytest.importorskip("diffusers")
+        pipe_df = QuantFuncIdeogram46Pipeline(
+            transformer=x_ideo, vae=_FakeFlux2VAE(), scheduler=diffusers_mod.FlowMatchEulerDiscreteScheduler()
+        )
+        cb_df: list[torch.dtype] = []
+        out_df = pipe_df(
+            prompt_embeds=pos,
+            latents=torch.ones((1, 128, 4, 4), dtype=torch.float32),
+            width=64,
+            height=64,
+            sigmas=sigs_8,
+            output_type="latent",
+            callback_on_step_end=lambda _p, _i, _t, kw: cb_df.append(kw["latents"].dtype),
+        )
+        assert out_df.images.dtype == torch.float32
+        assert cb_df == [torch.float32] * 8
+        assert float((out_df.images - 0.999).abs().max().item()) < 1e-5
+
+        for bad_lat in (
+            torch.zeros((1, 128, 4, 4), dtype=torch.int64),
+            torch.zeros((1, 128, 4, 4), dtype=torch.bool),
+            "bad",
+            [1.0],
+        ):
+            with pytest.raises(ValueError):
+                pipe(
+                    prompt_embeds=pos,
+                    latents=bad_lat,  # type: ignore[arg-type]
+                    width=64,
+                    height=64,
+                    num_inference_steps=2,
+                    output_type="latent",
+                )
+    finally:
+        pipe.close()
+
+
+def test_load_optional_vae_single_file_16ch_vs_4ch_and_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """load_optional_vae infers pure topology overrides without polluting SD3/SD/SDXL/dir/Flux2 loads."""
+    import inspect
+    import json
+    import os
+    import sys
+
+    from quantfunc.core import checkpoint as ckpt_mod
+    from quantfunc.pipelines import _common as common_mod
+    from quantfunc.pipelines import zimage as zimage_pipe
+    from quantfunc.pipelines._common import _single_file_vae_config_kwargs, load_optional_vae
+
+    def _write_hdr(path: Path, entries: dict[str, Any]) -> Path:
+        hdr_map = {k: {"dtype": "BF16", "shape": shp, "data_offsets": [0, 0]} for k, shp in entries.items()}
+        raw = json.dumps(hdr_map).encode("utf-8")
+        path.write_bytes(len(raw).to_bytes(8, "little") + raw)
+        return path
+
+    calls: list[tuple[str, str, dict[str, Any]]] = []
+
+    class _FakeKL:
+        @classmethod
+        def from_single_file(cls, path: str, **kw: Any) -> Any:
+            calls.append(("kl_single", path, dict(kw)))
+            return ("kl_single", kw)
+
+        @classmethod
+        def from_pretrained(cls, path: str, **kw: Any) -> Any:
+            calls.append(("kl_dir", path, dict(kw)))
+            return ("kl_dir", kw)
+
+    class _FakeKLFlux2:
+        @classmethod
+        def from_single_file(cls, path: str, **kw: Any) -> Any:
+            calls.append(("f2_single", path, dict(kw)))
+            return ("f2_single", kw)
+
+        @classmethod
+        def from_pretrained(cls, path: str, **kw: Any) -> Any:
+            calls.append(("f2_dir", path, dict(kw)))
+            return ("f2_dir", kw)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "diffusers",
+        SimpleNamespace(AutoencoderKL=_FakeKL, AutoencoderKLFlux2=_FakeKLFlux2),
+    )
+
+    flux1_overrides = {"scaling_factor": 0.3611, "shift_factor": 0.1159, "sample_size": 1024}
+
+    # 1. Bare load_optional_vae(16-ch without quant_conv) infers ONLY pure topology (NO implicit 0.3611/0.1159/1024!)
+    ae16 = _write_hdr(tmp_path / "ae.safetensors", {"encoder.conv_out.weight": [32, 512, 3, 3]})
+    load_optional_vae(ae16, torch_dtype=torch.bfloat16, prefer_flux2=False, label="Generic 16ch VAE")
+    assert calls[-1] == (
+        "kl_single",
+        str(ae16),
+        {
+            "torch_dtype": torch.bfloat16,
+            "latent_channels": 16,
+            "use_quant_conv": False,
+            "use_post_quant_conv": False,
+        },
+    )
+
+    # 2. Explicit single_file_config_overrides merges on 16-ch without quant_conv (explicit wins on conflict)
+    load_optional_vae(
+        ae16,
+        torch_dtype=torch.bfloat16,
+        prefer_flux2=False,
+        single_file_config_overrides={**flux1_overrides, "sample_size": 512},
+    )
+    assert calls[-1] == (
+        "kl_single",
+        str(ae16),
+        {
+            "torch_dtype": torch.bfloat16,
+            "latent_channels": 16,
+            "use_quant_conv": False,
+            "use_post_quant_conv": False,
+            "scaling_factor": 0.3611,
+            "shift_factor": 0.1159,
+            "sample_size": 512,
+        },
+    )
+
+    # 3. zimage.load_zimage_pipeline explicitly forwards FLUX.1/Z-Image overrides for single-file 16-ch ae.safetensors
+    zimage_pipe.load_zimage_pipeline(
+        None,
+        transformer=SimpleNamespace(),
+        vae_path=ae16,
+        text_encoder=SimpleNamespace(),
+        tokenizer=SimpleNamespace(),
+        torch_dtype=torch.bfloat16,
+        attach_hooks=False,
+        scheduler="keep",
+    )
+    assert calls[-1] == (
+        "kl_single",
+        str(ae16),
+        {
+            "torch_dtype": torch.bfloat16,
+            "latent_channels": 16,
+            "use_quant_conv": False,
+            "use_post_quant_conv": False,
+            "scaling_factor": 0.3611,
+            "shift_factor": 0.1159,
+            "sample_size": 1024,
+        },
+    )
+
+    # 4. Prefixed 16-ch single-file VAEs without quant_conv (first_stage_model. and vae.) — full dict assertions
+    for fname, key in (
+        ("ae_pfx.safetensors", "first_stage_model.encoder.conv_out.weight"),
+        ("ae_vae_pfx.safetensors", "vae.encoder.conv_out.weight"),
+    ):
+        fp = _write_hdr(tmp_path / fname, {key: [32, 512, 3, 3]})
+        load_optional_vae(fp, torch_dtype=None, prefer_flux2=False)
+        assert calls[-1] == (
+            "kl_single",
+            str(fp),
+            {"latent_channels": 16, "use_quant_conv": False, "use_post_quant_conv": False},
+        )
+
+    # 5. 16-ch WITH quant_conv.weight OR post_quant_conv.weight-only keeps quant_conv enabled & ignores flux1 overrides
+    ae16_qc = _write_hdr(
+        tmp_path / "ae_16ch_with_quant_conv.safetensors",
+        {"encoder.conv_out.weight": [32, 512, 3, 3], "quant_conv.weight": [32, 32, 1, 1]},
+    )
+    load_optional_vae(ae16_qc, torch_dtype=torch.float16, prefer_flux2=False, single_file_config_overrides=flux1_overrides)
+    assert calls[-1] == ("kl_single", str(ae16_qc), {"torch_dtype": torch.float16, "latent_channels": 16})
+
+    ae16_pqc = _write_hdr(
+        tmp_path / "ae_16ch_post_quant_only.safetensors",
+        {"vae.encoder.conv_out.weight": [32, 512, 3, 3], "vae.post_quant_conv.weight": [16, 16, 1, 1]},
+    )
+    load_optional_vae(ae16_pqc, torch_dtype=torch.float16, prefer_flux2=False, single_file_config_overrides=flux1_overrides)
+    assert calls[-1] == ("kl_single", str(ae16_pqc), {"torch_dtype": torch.float16, "latent_channels": 16})
+
+    # 6. 4-ch SD/SDXL & 32-ch single-file VAEs -> ZERO extra overrides even if single_file_config_overrides is supplied
+    ae4 = _write_hdr(tmp_path / "sdxl_vae.safetensors", {"encoder.conv_out.weight": [8, 512, 3, 3]})
+    load_optional_vae(ae4, torch_dtype=torch.float16, prefer_flux2=False, single_file_config_overrides=flux1_overrides)
+    assert calls[-1] == ("kl_single", str(ae4), {"torch_dtype": torch.float16})
+    ae32 = _write_hdr(tmp_path / "vae32.safetensors", {"encoder.conv_out.weight": [64, 512, 3, 3]})
+    load_optional_vae(ae32, torch_dtype=torch.bfloat16, prefer_flux2=False, single_file_config_overrides=flux1_overrides)
+    assert calls[-1] == ("kl_single", str(ae32), {"torch_dtype": torch.bfloat16})
+
+    # 7. Malformed shapes & empty {} header -> {}
+    for idx, bad_shape in enumerate(
+        ([], [32, 512], [33, 512, 3, 3], [0, 512, 3, 3], [-32, 512, 3, 3], [True, 512, 3, 3], [32.0, 512, 3, 3])
+    ):
+        bp = _write_hdr(tmp_path / f"bad_shp_{idx}.safetensors", {"encoder.conv_out.weight": bad_shape})
+        assert _single_file_vae_config_kwargs(bp) == {}, bad_shape
+    empty_st = _write_hdr(tmp_path / "empty.safetensors", {})
+    assert _single_file_vae_config_kwargs(empty_st) == {}
+
+    # 8. Non-safetensors single file, corrupt safetensors, and OSError/PermissionError -> {}
+    ae_pt = tmp_path / "vae.pt"
+    ae_pt.write_bytes(b"pt")
+    load_optional_vae(ae_pt, torch_dtype=None, prefer_flux2=False)
+    assert calls[-1] == ("kl_single", str(ae_pt), {})
+    ae_bad = tmp_path / "bad.safetensors"
+    ae_bad.write_bytes(b"bad")
+    load_optional_vae(ae_bad, torch_dtype=None, prefer_flux2=False)
+    assert calls[-1] == ("kl_single", str(ae_bad), {})
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            ckpt_mod,
+            "sniff_safetensors_header",
+            lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("denied")),
+        )
+        assert _single_file_vae_config_kwargs(ae16) == {}
+
+    # 9. Extensionless HF Hub blob & symlink ae.safetensors -> blobs/<sha256> both sniff cleanly
+    blobs_dir = tmp_path / "blobs"
+    blobs_dir.mkdir()
+    extless_blob = _write_hdr(blobs_dir / "a1b2c3d4e5f6", {"encoder.conv_out.weight": [32, 512, 3, 3]})
+    load_optional_vae(extless_blob, torch_dtype=torch.bfloat16, prefer_flux2=False)
+    assert calls[-1] == (
+        "kl_single",
+        str(extless_blob),
+        {
+            "torch_dtype": torch.bfloat16,
+            "latent_channels": 16,
+            "use_quant_conv": False,
+            "use_post_quant_conv": False,
+        },
+    )
+    snap_link = tmp_path / "ae_link.safetensors"
+    os.symlink(extless_blob, snap_link)
+    load_optional_vae(snap_link, torch_dtype=torch.bfloat16, prefer_flux2=False)
+    assert calls[-1] == (
+        "kl_single",
+        str(snap_link),
+        {
+            "torch_dtype": torch.bfloat16,
+            "latent_channels": 16,
+            "use_quant_conv": False,
+            "use_post_quant_conv": False,
+        },
+    )
+
+    # 10. prefer_flux2=True with AutoencoderKLFlux2 present & directory load -> untouched
+    load_optional_vae(ae16, torch_dtype=torch.bfloat16, prefer_flux2=True, single_file_config_overrides=flux1_overrides)
+    assert calls[-1] == ("f2_single", str(ae16), {"torch_dtype": torch.bfloat16})
+    vae_dir = tmp_path / "vae_dir"
+    vae_dir.mkdir()
+    load_optional_vae(vae_dir, torch_dtype=torch.bfloat16, prefer_flux2=False, single_file_config_overrides=flux1_overrides)
+    assert calls[-1] == ("kl_dir", str(vae_dir), {"torch_dtype": torch.bfloat16})
+
+    # 11. Missing path -> FileNotFoundError
+    with pytest.raises(FileNotFoundError):
+        load_optional_vae(tmp_path / "nonexistent.safetensors", torch_dtype=None, prefer_flux2=False)
+
+    # 12. Real source mutation probes
+    fn_src = inspect.getsource(_single_file_vae_config_kwargs)
+    mut_ns: dict[str, Any] = dict(common_mod.__dict__)
+    # (a) Emptying helper drops latent_channels=16 on 16-ch ae.safetensors
+    exec(compile("def _single_file_vae_config_kwargs(vp):\n    return {}\n", "<mut_empty>", "exec"), mut_ns)
+    assert mut_ns["_single_file_vae_config_kwargs"](ae16) == {}
+    assert _single_file_vae_config_kwargs(ae16)["latent_channels"] == 16
+    # (b) Removing latent_ch == 16 guard mis-injects latent_channels=16 on 4-ch SD/SDXL VAE
+    guard = "if latent_ch != _SINGLE_FILE_16CH_LATENTS:"
+    assert fn_src.count(guard) == 1
+    mut_src = fn_src.replace(guard, "if False:", 1)
+    exec(compile(mut_src, "<mut_no_ch16>", "exec"), mut_ns)
+    assert mut_ns["_single_file_vae_config_kwargs"](ae4)["latent_channels"] == 16
+    assert _single_file_vae_config_kwargs(ae4) == {}
+
+
+

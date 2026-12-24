@@ -1,14 +1,13 @@
 """L4 high-level QuantFunc Open-H3-Regenerate (2K / -IC / Native 4K) SDK Pipeline.
 
 Implements ABI v17 bindings (#64..#73), exact HF-verified sigma schedules skipping timeSnrShift,
-100T & 516T Sharp split-routing, strict ``lms_curve.bin`` binary security checks (reject_symlinks=True),
+multi-resolution Sharp split-routing, strict ``lms_curve.bin`` binary security checks (reject_symlinks=True),
 ``silence_audio_124f.safetensors`` temporal framing, native 4K (3840x2160 odd H_lat=135) tiling,
 and multi-GPU parallel support.
 """
 
 from __future__ import annotations
 
-import ctypes
 import json
 import math
 import os
@@ -22,10 +21,23 @@ import torch
 
 from quantfunc.core.checkpoint import is_reparse_point as _is_reparse_point
 from quantfunc.core.checkpoint import sniff_safetensors_header
-from quantfunc.core.config import AuthConfig, resolve_auth, sync_native_auth_config
+from quantfunc.core.config import (
+    AuthConfig,
+    ParallelConfig,
+    normalize_parallel_config,
+    resolve_auth,
+)
+from quantfunc.models import openh3_sharp as _openh3_sharp_mod
+from quantfunc.models.openh3_sharp import (
+    MIN_OPENH3_REGEN_ENGINE_VERSION,
+    QuantFuncOpenH3SharpRuntime,
+    _OpenH3NativeRuntimeCompatMixin,
+    assert_openh3_regen_engine_version,
+    bind_openh3_regen_capi,
+    make_step_roi,
+)
 from quantfunc.native import capi as _capi
-from quantfunc.native import handle as _handle
-from quantfunc.native import loader as _loader
+from quantfunc.native._facade import install_facade
 from quantfunc.native.capi import (
     QF_DTYPE_BF16,
     QF_DTYPE_FP16,
@@ -41,8 +53,8 @@ from quantfunc.native.capi import (
     QFUpscalerRunParams as QFUpscalerRunParams,
 )
 from quantfunc.pipelines._common import _callable_accepts_kwarg, resolve_pipeline_execution_device
+from quantfunc.pipelines.base_pipeline import BaseQuantFuncPipeline
 
-MIN_OPENH3_REGEN_ENGINE_VERSION: tuple[int, int, int] = _handle.MIN_ENGINE_VERSION_FOR_V028_FEATURES
 _CUDA_STREAM_LEGACY: int = 1
 
 QF_ENHANCE_CURVE_OPENH3_REGEN: int = _capi.QF_ENHANCE_CURVE_OPENH3_REGEN
@@ -85,23 +97,7 @@ _PATCH_SIZE: int = 2
 _DEFAULT_SILENCE_FRAMES: int = 124
 
 
-# ── ABI v17 ctypes Structs (#64..#73) imported from quantfunc.native.capi ─────
-
-
-def bind_openh3_regen_capi(lib: Any) -> bool:
-    """Bind ABI v17 #64..#73 symbols via L0 loader."""
-    return _loader.bind_optional_openh3_regen(lib)
-
-
-def assert_openh3_regen_engine_version(lib: Any) -> None:
-    """Fail-closed unless effective engine version >= 0.0.28 and binds #64..#73 symbols."""
-    eff_ver = _loader.resolve_effective_engine_version(lib)
-    if eff_ver is None or eff_ver < MIN_OPENH3_REGEN_ENGINE_VERSION:
-        ver_desc = _loader.describe_engine_version(lib, eff_ver)
-        min_str = ".".join(str(x) for x in MIN_OPENH3_REGEN_ENGINE_VERSION)
-        raise RuntimeError(f"Open-H3-Regenerate requires QuantFunc Engine >= {min_str}, found {ver_desc}.")
-    if not bind_openh3_regen_capi(lib):
-        raise RuntimeError("QuantFunc Engine library is missing Open-H3-Regenerate ABI v17 symbols (#64..#73).")
+# ── ABI v17 Structs (#64..#73) delegated to L2 quantfunc.models.openh3_sharp ──
 
 
 # ── Domain Helpers ────────────────────────────────────────────────────────────
@@ -122,7 +118,7 @@ def build_openh3_regen_sigmas(variant: str, refine_steps: int) -> tuple[float, .
 
 
 def inspect_sharp_branches(path: str | os.PathLike[str]) -> dict[str, Any]:
-    """Detect 100T ``sharp_curve_branches`` vs 516T ``minimax_h3_lms_v1.0_r64`` split-routing."""
+    """Inspect a sharpness enhancement checkpoint and classify its routing mode."""
     p = os.fspath(path)
     if not os.path.lexists(p):
         raise FileNotFoundError(f"Sharp checkpoint does not exist: {p!r}")
@@ -263,36 +259,63 @@ def compute_latent_padding_4k(out_w_px: int, out_h_px: int) -> dict[str, int]:
     }
 
 
-def _normalize_regen_parallel(
-    parallel: Mapping[str, Any] | None = None,
+def _normalize_regen_parallel_obj(
+    parallel: ParallelConfig | Mapping[str, Any] | None = None,
     *,
-    devices: Sequence[int] | None = None,
+    devices: int | Sequence[int] | str | None = None,
+    gpu_devices: int | Sequence[int] | str | None = None,
     sm_probe: Callable[[int], int | None] | None = None,
-) -> dict[str, Any] | None:
-    merged: dict[str, Any] = dict(parallel) if parallel is not None else {}
-    if devices is not None:
-        merged["devices"] = list(devices)
-    if not merged:
+) -> ParallelConfig | None:
+    if parallel is None and devices is None and gpu_devices is None:
         return None
-    devs = [int(d) for d in (merged.get("devices") or [])]
-    if len(devs) != len(set(devs)) or any(d < 0 for d in devs):
-        raise ValueError(f"Invalid GPU device list {devs!r}")
-    strategy = str(merged.get("strategy", "auto")).strip().lower()
-    if strategy not in VALID_REGEN_PARALLEL_STRATEGIES:
-        raise ValueError(f"Unsupported parallel strategy {strategy!r}; expected {VALID_REGEN_PARALLEL_STRATEGIES}")
-    if len(devs) <= 1:
+    if isinstance(parallel, Mapping) and not parallel and devices is None and gpu_devices is None:
         return None
-    if sm_probe is not None:
-        sms = [sm_probe(d) for d in devs]
+    try:
+        par = normalize_parallel_config(parallel, devices=devices, gpu_devices=gpu_devices)
+    except TypeError as exc:
+        raise ValueError(str(exc)) from exc
+    if par is None:
+        return None
+    if par.strategy not in VALID_REGEN_PARALLEL_STRATEGIES:
+        raise ValueError(f"Unsupported parallel strategy {par.strategy!r}; expected {VALID_REGEN_PARALLEL_STRATEGIES}")
+    if par.is_distributed and sm_probe is not None:
+        sms = [sm_probe(d) for d in par.devices]
         valid = [s for s in sms if s is not None]
         if valid and len(set(valid)) > 1:
             raise RuntimeError(f"PAR_HETEROG_SM: heterogeneous SM architectures detected: {sms!r}")
-    merged["devices"] = devs
-    merged["strategy"] = strategy
-    return merged
+    return par
 
 
-class QuantFuncOpenH3RegeneratePipeline:
+def _normalize_regen_parallel(
+    parallel: ParallelConfig | Mapping[str, Any] | None = None,
+    *,
+    devices: int | Sequence[int] | str | None = None,
+    gpu_devices: int | Sequence[int] | str | None = None,
+    sm_probe: Callable[[int], int | None] | None = None,
+    role: str = "transformer",
+) -> dict[str, Any] | None:
+    par = _normalize_regen_parallel_obj(parallel, devices=devices, gpu_devices=gpu_devices, sm_probe=sm_probe)
+    return par.to_wire_dict(role=role) if par is not None else None
+
+
+def _end_transformer_session(xfm: Any) -> None:
+    if xfm is None:
+        return
+    end_if_open = getattr(xfm, "end_session_if_open", None)
+    if callable(end_if_open):
+        end_if_open()
+        return
+    end_session = getattr(xfm, "end_session", None)
+    if callable(end_session):
+        end_session()
+        return
+    handle = getattr(xfm, "_handle", None)
+    h_end = getattr(handle, "end_session_if_open", None)
+    if callable(h_end):
+        h_end()
+
+
+class QuantFuncOpenH3RegeneratePipeline(_OpenH3NativeRuntimeCompatMixin, BaseQuantFuncPipeline):
     """High-level L4 SDK pipeline for Open-H3-Regenerate-2K, -IC, and Native 4K."""
 
     def __init__(
@@ -307,7 +330,8 @@ class QuantFuncOpenH3RegeneratePipeline:
         silence_audio_path: str | None = None,
         prompt_embeds: torch.Tensor | None = None,
         parallel: Mapping[str, Any] | None = None,
-        devices: Sequence[int] | None = None,
+        devices: int | Sequence[int] | str | None = None,
+        gpu_devices: int | Sequence[int] | str | None = None,
         license_path: str | os.PathLike[str] | None = None,
         auth: AuthConfig | str | None = None,
         _runner: Callable[..., dict[str, Any]] | None = None,
@@ -327,7 +351,10 @@ class QuantFuncOpenH3RegeneratePipeline:
             validate_sharp_curve_bin(sharp_curve_path)
         self.silence_audio_path = silence_audio_path
         self.prompt_embeds = prompt_embeds
-        self.parallel = _normalize_regen_parallel(parallel, devices=devices, sm_probe=_sm_probe)
+        self._parallel_obj = _normalize_regen_parallel_obj(
+            parallel, devices=devices, gpu_devices=gpu_devices, sm_probe=_sm_probe
+        )
+        self.parallel = self._parallel_obj.to_wire_dict(role="transformer") if self._parallel_obj is not None else None
         self.license_path = os.fspath(license_path) if license_path is not None else None
         if auth is None:
             self._auth: AuthConfig | None = getattr(transformer, "_auth", None)
@@ -338,19 +365,17 @@ class QuantFuncOpenH3RegeneratePipeline:
         else:
             raise TypeError(f"auth must be AuthConfig, str, or None, got {type(auth).__name__}")
         self._runner = _runner
-        eff_lib = (
-            _lib
-            if _lib is not None
-            else (
-                getattr(getattr(transformer, "_handle", None), "lib", None)
-                or getattr(transformer, "_lib", None)
-            )
+        dev_id = (
+            int(self._parallel_obj.primary_device)
+            if self._parallel_obj is not None
+            else (int(self.parallel["devices"][0]) if self.parallel else 0)
         )
-        self._lib_load_error: Exception | None = getattr(transformer, "_lib_load_error", None)
-        if eff_lib is None and _runner is None:
-            dev_id = int(self.parallel["devices"][0]) if self.parallel else 0
-            eff_lib, self._lib_load_error = _loader.try_load_lib(device_id=dev_id)
-        self._lib = eff_lib
+        self._runtime = QuantFuncOpenH3SharpRuntime(
+            transformer=transformer,
+            explicit_lib=_lib,
+            dev_id=dev_id,
+            skip_autoload=(_runner is not None),
+        )
 
     def _encode_video_frames(self, video_frames: torch.Tensor) -> torch.Tensor:
         if not torch.is_tensor(video_frames) or video_frames.ndim not in (4, 5):
@@ -456,7 +481,8 @@ class QuantFuncOpenH3RegeneratePipeline:
         if aud is None:
             aud = load_silence_audio_124f(self.silence_audio_path, target_frames=_DEFAULT_SILENCE_FRAMES)
 
-        eff_par = _normalize_regen_parallel(parallel, devices=devices, sm_probe=_sm_probe) or self.parallel
+        eff_par_obj = _normalize_regen_parallel_obj(parallel, devices=devices, sm_probe=_sm_probe) or self._parallel_obj
+        eff_par = eff_par_obj.to_wire_dict(role="transformer") if eff_par_obj is not None else self.parallel
         roi_calls: list[Any] = []
         xfm_ptr = None
         if self.transformer is not None:
@@ -465,22 +491,7 @@ class QuantFuncOpenH3RegeneratePipeline:
                 xfm_ptr = getattr(getattr(self.transformer, "_handle", None), "xfm", None)
 
         def _set_roi(roi: QFStepRoi | None) -> None:
-            handle = getattr(self.transformer, "_handle", None) if self.transformer is not None else None
-            if (
-                handle is not None
-                and callable(getattr(handle, "set_step_roi", None))
-                and (roi is not None or getattr(handle, "xfm", None) is not None)
-                and callable(getattr(getattr(handle, "lib", None), "qf_xfm_set_step_roi", None))
-            ):
-                handle.set_step_roi(roi)
-            elif self._lib is not None and xfm_ptr is not None:
-                fn = getattr(self._lib, "qf_xfm_set_step_roi", None)
-                if callable(fn):
-                    rc = fn(xfm_ptr, ctypes.byref(roi) if roi is not None else None)
-                    if rc != 0:
-                        raise RuntimeError(
-                            f"qf_xfm_set_step_roi failed with status {rc}{_loader.last_error_detail(self._lib)}"
-                        )
+            self._runtime.set_step_roi(self.transformer, xfm_ptr, roi)
             roi_calls.append(roi)
 
         meta = {
@@ -515,21 +526,12 @@ class QuantFuncOpenH3RegeneratePipeline:
                     set_roi_fn=_set_roi,
                 )
             else:
-                if self._lib is None and self.transformer is not None:
-                    self._lib = (
-                        getattr(getattr(self.transformer, "_handle", None), "lib", None)
-                        or getattr(self.transformer, "_lib", None)
-                    )
-                if self._lib is None:
-                    dev_id = int(eff_par["devices"][0]) if eff_par else 0
-                    self._lib, load_exc = _loader.try_load_lib(device_id=dev_id)
-                    err = load_exc or self._lib_load_error
-                    if self._lib is None:
-                        detail = f" ({err})" if err is not None else ""
-                        raise RuntimeError(
-                            f"QuantFunc Engine (>= 0.0.28) native handle is required for Open-H3-Regenerate{detail}"
-                        ) from err
-                assert_openh3_regen_engine_version(self._lib)
+                dev_id_init = (
+                    int(eff_par_obj.primary_device)
+                    if eff_par_obj is not None
+                    else (int(eff_par["devices"][0]) if eff_par else 0)
+                )
+                self._runtime.ensure_lib(transformer=self.transformer, dev_id=dev_id_init)
                 if self.transformer is None or self.vae is None:
                     raise RuntimeError(
                         "Open-H3-Regenerate native execution requires bound transformer and vae instances."
@@ -539,27 +541,13 @@ class QuantFuncOpenH3RegeneratePipeline:
                         "Open-H3-Regenerate native execution requires upscale_model_path (.safetensors)."
                     )
                 if self.sharp_model_path is not None:
-                    handle = getattr(self.transformer, "_handle", None) if self.transformer is not None else None
-                    if handle is not None and callable(getattr(handle, "set_sharp_branches", None)):
-                        handle.set_sharp_branches(
-                            self.sharp_model_path,
-                            self.sharp_curve_path,
-                            float(sharp_strength),
-                        )
-                    elif xfm_ptr is not None:
-                        rc_sharp = int(
-                            self._lib.qf_xfm_set_sharp_branches(
-                                xfm_ptr,
-                                os.fsencode(self.sharp_model_path),
-                                os.fsencode(self.sharp_curve_path) if self.sharp_curve_path else None,
-                                ctypes.c_float(float(sharp_strength)),
-                            )
-                        )
-                        if rc_sharp != 0:
-                            raise RuntimeError(
-                                f"qf_xfm_set_sharp_branches failed with status {rc_sharp}"
-                                f"{_loader.last_error_detail(self._lib)}"
-                            )
+                    self._runtime.set_sharp_branches(
+                        self.transformer,
+                        xfm_ptr,
+                        sharp_model_path=self.sharp_model_path,
+                        sharp_curve_path=self.sharp_curve_path,
+                        sharp_strength=float(sharp_strength),
+                    )
 
                 b, c, t, in_h, in_w = (int(v) for v in latents.shape)
                 lat_h = int(geom["lat_h"])
@@ -573,10 +561,7 @@ class QuantFuncOpenH3RegeneratePipeline:
                 if (
                     exec_dev.type == "cpu"
                     and torch.cuda.is_available()
-                    and (
-                        isinstance(self._lib, ctypes.CDLL)
-                        or bool(getattr(self._lib, "_qf_requires_device_ptrs", False))
-                    )
+                    and self._runtime.requires_device_ptrs()
                 ):
                     raw_dev_id = (
                         int(eff_par["devices"][0])
@@ -605,59 +590,22 @@ class QuantFuncOpenH3RegeneratePipeline:
                     dev_id = int(raw_id) if raw_id is not None and int(raw_id) >= 0 else 0
                     stage_dev = latents.device
 
-                up_cfg: dict[str, Any] = {"offload_mode": "auto"}
-                if eff_par is not None:
-                    up_cfg["parallel"] = eff_par
-                elif self.parallel is not None:
-                    up_cfg["parallel"] = self.parallel
-                sync_native_auth_config(self._lib, self._auth, device_id=dev_id)
-                up_handle = _handle.NativeUpscalerHandle.create(
-                    self._lib,
+                up_par = eff_par_obj.to_wire_dict(role="vae") if eff_par_obj is not None else eff_par
+                up_lat = self._runtime.run_native_upscaler(
+                    latents,
                     weights_path=self.upscale_model_path,
                     device_id=dev_id,
-                    config_json=up_cfg,
+                    stage_dev=stage_dev,
+                    lat_h=lat_h,
+                    lat_w=lat_w,
+                    sharpness=int(sharpness),
+                    tile_mode=tile_mode,
+                    latent_tile_size=int(latent_tile_size),
+                    latent_tile_overlap=int(latent_tile_overlap),
+                    up_par=up_par,
+                    license_path=self.license_path,
+                    auth=self._auth,
                 )
-                try:
-                    lat_in_c = (
-                        latents if latents.device == stage_dev else latents.to(device=stage_dev)
-                    ).contiguous()
-                    dt_map = {torch.float32: QF_DTYPE_FP32, torch.float16: QF_DTYPE_FP16, torch.bfloat16: QF_DTYPE_BF16}
-                    if lat_in_c.dtype not in dt_map:
-                        lat_in_c = lat_in_c.float()
-                    qf_dt = dt_map[lat_in_c.dtype]
-                    up_lat = torch.empty((b, c, t, lat_h, lat_w), dtype=lat_in_c.dtype, device=stage_dev)
-                    rp = up_handle.new_run_params()
-                    rp.latent_in = int(lat_in_c.data_ptr())
-                    rp.latent_in_bytes = int(lat_in_c.numel() * lat_in_c.element_size())
-                    rp.latent_out = int(up_lat.data_ptr())
-                    rp.latent_out_capacity = int(up_lat.numel() * up_lat.element_size())
-                    rp.in_dims = (ctypes.c_int32 * 5)(b, c, t, in_h, in_w)
-                    rp.target_latent_t = t
-                    rp.target_latent_h = lat_h
-                    rp.target_latent_w = lat_w
-                    rp.scale_override = 0.0
-                    rp.in_dtype = int(qf_dt)
-                    rp.out_dtype = int(qf_dt)
-                    rp.sharpness = int(sharpness)
-                    rp.tile_h = int(latent_tile_size) if tile_mode != "auto" else 0
-                    rp.tile_w = int(latent_tile_size) if tile_mode != "auto" else 0
-                    rp.tile_overlap = int(latent_tile_overlap) if tile_mode != "auto" else 0
-                    rp.chunk_t = 0
-                    flags = 0
-                    if not lat_in_c.is_cuda:
-                        flags |= QF_UPSCALER_FLAG_INPUT_IS_HOST
-                    if not up_lat.is_cuda:
-                        flags |= QF_UPSCALER_FLAG_OUTPUT_IS_HOST
-                    rp.flags = int(flags)
-                    if lat_in_c.is_cuda and torch.cuda.is_available():
-                        raw_stream = int(torch.cuda.current_stream(lat_in_c.device).cuda_stream)
-                        rp.producer_stream = raw_stream if raw_stream != 0 else _CUDA_STREAM_LEGACY
-                    else:
-                        rp.producer_stream = 0
-                    rp.options_json = None
-                    up_handle.run(rp)
-                finally:
-                    up_handle.destroy()
 
                 pad_h, pad_w = int(geom["pad_h"]), int(geom["pad_w"])
                 cur_lat = (
@@ -675,17 +623,7 @@ class QuantFuncOpenH3RegeneratePipeline:
                         device="cpu",
                     ).to(device=cur_lat.device)
                     cur_lat = ((1.0 - s0) * cur_lat.float() + s0 * noise).to(dtype=cur_lat.dtype).contiguous()
-                roi = QFStepRoi(
-                    struct_size=ctypes.sizeof(QFStepRoi),
-                    target_patch_y0=0,
-                    target_patch_x0=0,
-                    target_full_ph=int(geom["full_ph"]),
-                    target_full_pw=int(geom["full_pw"]),
-                    ref_patch_y0=-1,
-                    ref_patch_x0=-1,
-                    ref_patch_h=0,
-                    ref_patch_w=0,
-                )
+                roi = make_step_roi(full_ph=int(geom["full_ph"]), full_pw=int(geom["full_pw"]))
                 _set_roi(roi)
                 eff_prompt = prompt_embeds if prompt_embeds is not None else self.prompt_embeds
                 if eff_prompt is None:
@@ -704,17 +642,28 @@ class QuantFuncOpenH3RegeneratePipeline:
                 else:
                     eff_prompt = eff_prompt.to(device=cur_lat.device, dtype=cur_lat.dtype)
                 accepts_data_dir = _callable_accepts_kwarg(self.transformer, "data_direction")
-                for s_cur, s_next in zip(sigmas[:-1], sigmas[1:], strict=True):
-                    step_kw: dict[str, Any] = {
-                        "encoder_hidden_states": eff_prompt,
-                        "timestep": float(s_cur),
-                        "return_dict": False,
-                    }
-                    if accepts_data_dir:
-                        step_kw["data_direction"] = False
-                    step_out = self.transformer(cur_lat, **step_kw)
-                    vel = step_out[0] if isinstance(step_out, tuple) else getattr(step_out, "sample", step_out)
-                    cur_lat = cur_lat + (float(s_next) - float(s_cur)) * vel
+                loop_err: BaseException | None = None
+                try:
+                    for s_cur, s_next in zip(sigmas[:-1], sigmas[1:], strict=True):
+                        step_kw: dict[str, Any] = {
+                            "encoder_hidden_states": eff_prompt,
+                            "timestep": float(s_cur),
+                            "return_dict": False,
+                        }
+                        if accepts_data_dir:
+                            step_kw["data_direction"] = False
+                        step_out = self.transformer(cur_lat, **step_kw)
+                        vel = step_out[0] if isinstance(step_out, tuple) else getattr(step_out, "sample", step_out)
+                        cur_lat = cur_lat + (float(s_next) - float(s_cur)) * vel
+                except BaseException as exc:
+                    loop_err = exc
+                    raise
+                finally:
+                    try:
+                        _end_transformer_session(self.transformer)
+                    except BaseException:
+                        if loop_err is None:
+                            raise
                 regen_lat = cur_lat[:, :, :, :lat_h, :lat_w].contiguous()
                 from quantfunc.pipelines.minimax_h3 import _decode_h3_latent_to_01
 
@@ -746,12 +695,13 @@ def load_openh3_regenerate_pipeline(
     silence_audio_path: str | os.PathLike[str] | None = None,
     prompt_embeds: torch.Tensor | None = None,
     parallel: Mapping[str, Any] | None = None,
-    devices: Sequence[int] | None = None,
+    devices: int | Sequence[int] | str | None = None,
     license_path: str | os.PathLike[str] | None = None,
     auth: AuthConfig | str | None = None,
     _runner: Callable[..., dict[str, Any]] | None = None,
     _lib: Any = None,
     _sm_probe: Callable[[int], int | None] | None = None,
+    gpu_devices: int | Sequence[int] | str | None = None,
 ) -> QuantFuncOpenH3RegeneratePipeline:
     """Factory creating ``QuantFuncOpenH3RegeneratePipeline`` reusing H3 transformer/VAE."""
     return QuantFuncOpenH3RegeneratePipeline(
@@ -765,9 +715,20 @@ def load_openh3_regenerate_pipeline(
         prompt_embeds=prompt_embeds,
         parallel=parallel,
         devices=devices,
+        gpu_devices=gpu_devices,
         license_path=license_path,
         auth=auth,
         _runner=_runner,
         _lib=_lib,
         _sm_probe=_sm_probe,
     )
+
+
+install_facade(
+    __name__,
+    {
+        "sync_native_auth_config": _openh3_sharp_mod,
+        "_handle": _openh3_sharp_mod,
+        "_loader": _openh3_sharp_mod,
+    },
+)

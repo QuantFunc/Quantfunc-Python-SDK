@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import ctypes
+from quantfunc.core.tensor_bytes import tensor_cpu_bytes_view
 import inspect
 import logging
 import math
@@ -15,8 +15,10 @@ from typing import Any
 import torch
 
 from quantfunc.core.cond_select import ConditionKeepPlan, ConditionSelectConfig
+from quantfunc.core.config import ParallelConfig
 from quantfunc.core.session import StagedSchedule
 from quantfunc.core.sol import SolConfig
+from quantfunc.sampling.policy import is_stochastic_scheduler
 from quantfunc.enhance import (
     FaceRefineConfig,
     RegionRefineConfig,
@@ -28,11 +30,13 @@ from quantfunc.models.moss_image import (
     _validate_ref_latents_method,
     _validate_rope_options,
 )
+from quantfunc.pipelines.base_pipeline import BaseQuantFuncPipeline
 from quantfunc.pipelines._common import (
     _callable_accepts_kwarg,
     apply_loader_accel_options,
     apply_loader_cond_select_options,
     apply_loader_refine_options,
+    resolve_pipeline_parallel_args,
     apply_optional_face_refine,
     attach_pipeline_face_refine,
     finalize_pipeline_load,
@@ -89,6 +93,9 @@ _TRANSFORMER_LOAD_KWARGS: frozenset[str] = frozenset(
         "local_files_only",
         "subfolder",
         "filename",
+        "weight_bit_mode",
+        "prefix_2x",
+        "cuda_graph_mode",
     }
 )
 
@@ -382,12 +389,12 @@ def _tensor_to_pil_list(images: torch.Tensor) -> list[Any]:
             hwc = hwc.expand(h, w, 3).contiguous()
         elif c != 3:
             raise ValueError(f"Expected 1 or 3 image channels for PIL output, got {c}")
-        raw = ctypes.string_at(hwc.data_ptr(), hwc.numel())
+        raw = tensor_cpu_bytes_view(hwc)
         out.append(Image.frombytes("RGB", (w, h), raw))
     return out
 
 
-class QuantFuncMOSSImagePipeline:
+class QuantFuncMOSSImagePipeline(BaseQuantFuncPipeline):
     """Native MOSS-Image T2I & edit pipeline backed by ``QuantFuncMOSSImageTransformer2DModel``."""
 
     def __init__(
@@ -704,7 +711,7 @@ class QuantFuncMOSSImagePipeline:
                 latents=latents,
                 prompt_embeds=prompt_embeds,
             )
-            exec_dtype = latents.dtype if torch.is_tensor(latents) else t_dtype
+            exec_dtype = t_dtype
 
             # Normalize / encode reference images when supplied.
             image_list: list[Any] = []
@@ -756,12 +763,14 @@ class QuantFuncMOSSImagePipeline:
                 gen = generator[0] if isinstance(generator, Sequence) else generator
                 gen_dev = gen.device if isinstance(gen, torch.Generator) else exec_dev
                 sample_latents = torch.randn(noise_shape, generator=gen, device=gen_dev, dtype=torch.float32).to(
-                    device=exec_dev, dtype=exec_dtype
+                    device=exec_dev, dtype=torch.float32
                 )
             else:
                 if not torch.is_tensor(latents) or latents.ndim != 4:
                     raise ValueError(f"MOSS-Image latents must be 4D [B, C, H, W], got {type(latents).__name__}")
-                sample_latents = latents.to(device=exec_dev, dtype=exec_dtype)
+                if not latents.is_floating_point():
+                    raise ValueError(f"MOSS-Image latents must be floating-point, got {latents.dtype}")
+                sample_latents = latents.to(device=exec_dev, dtype=torch.float32)
 
             eff_refs: list[torch.Tensor] | None = None
             if ref_latents is not None:
@@ -813,17 +822,22 @@ class QuantFuncMOSSImagePipeline:
             ctrl_lat = concat_latent_image if concat_latent_image is not None else control_latents
             sched = self._prepare_scheduler(eff_sigmas, exec_dev)
             timesteps = getattr(sched, "timesteps", None)
+            if callable(getattr(self.transformer, "set_bound_scheduler", None)):
+                self.transformer.set_bound_scheduler(sched)
             if (
                 getattr(self.transformer, "_staged_schedule", None) is None
                 and getattr(getattr(self.transformer, "_session_tracker", None), "explicit_session", None) is None
                 and callable(getattr(self.transformer, "set_staged_schedule", None))
             ):
+                is_stoch, stoch_reason = is_stochastic_scheduler(sched)
                 self.transformer.set_staged_schedule(
                     StagedSchedule(
                         sigmas=tuple(eff_sigmas),
                         num_steps=len(eff_sigmas) - 1,
                         guidance_scale=cfg_scale,
                         do_cfg=do_cfg,
+                        is_stochastic_sampler=is_stoch,
+                        stochastic_reason=stoch_reason,
                     )
                 )
 
@@ -841,10 +855,11 @@ class QuantFuncMOSSImagePipeline:
                     if batch > 1 and t_model.numel() == 1:
                         t_model = t_model.reshape(1).expand(batch)
 
+                    model_latents = sample_latents.to(dtype=exec_dtype)
                     if do_cfg and neg_embeds is not None:
                         with self.transformer.cache_context("cond"):
                             pred_cond = self.transformer(
-                                sample_latents,
+                                model_latents,
                                 encoder_hidden_states=pos_embeds,
                                 timestep=t_model,
                                 rope_options=rope_options,
@@ -857,7 +872,7 @@ class QuantFuncMOSSImagePipeline:
                             )[0]
                         with self.transformer.cache_context("uncond"):
                             pred_uncond = self.transformer(
-                                sample_latents,
+                                model_latents,
                                 encoder_hidden_states=neg_embeds,
                                 timestep=t_model,
                                 rope_options=rope_options,
@@ -871,7 +886,7 @@ class QuantFuncMOSSImagePipeline:
                         pred = pred_uncond + cfg_scale * (pred_cond - pred_uncond)
                     else:
                         pred = self.transformer(
-                            sample_latents,
+                            model_latents,
                             encoder_hidden_states=pos_embeds,
                             timestep=t_model,
                             rope_options=rope_options,
@@ -883,7 +898,7 @@ class QuantFuncMOSSImagePipeline:
                             **cond_select_kw,
                         )[0]
 
-                    sample_latents = sched.step(pred, t_sched, sample_latents, return_dict=False)[0]
+                    sample_latents = sched.step(pred.float(), t_sched, sample_latents, return_dict=False)[0]
                     if callback_on_step_end is not None:
                         callback_on_step_end(self, step_idx, t_sched, {"latents": sample_latents})
 
@@ -1173,11 +1188,15 @@ def load_moss_image_pipeline(
     refine_steps: int | None = None,
     refine_step_pct: float | None = None,
     refine_step_anchor: str | None = None,
+    parallel: ParallelConfig | Mapping[str, Any] | None = None,
+    devices: int | Sequence[int] | str | None = None,
+    license_path: str | os.PathLike[str] | None = None,
     transformer: QuantFuncMOSSImageTransformer2DModel | None = None,
     vae: Any | None = None,
     text_encoder: Any | None = None,
     tokenizer: Any | None = None,
     pipeline_cls: Any | None = None,
+    gpu_devices: int | Sequence[int] | str | None = None,
     **kwargs: Any,
 ) -> Any:
     """Load a MOSS-Image pipeline backed by ``QuantFuncMOSSImageTransformer2DModel``."""
@@ -1205,6 +1224,7 @@ def load_moss_image_pipeline(
             f"Unsupported MOSS-Image scheduler {scheduler!r}; expected one of {_VALID_MOSS_SCHEDULERS}"
         )
 
+    eff_parallel, eff_devices = resolve_pipeline_parallel_args(parallel, devices, gpu_devices)
     xfm_kwargs = {k: kwargs.pop(k) for k in list(kwargs) if k in _TRANSFORMER_LOAD_KWARGS}
     if transformer is None:
         src_path = transformer_path or model_id_or_path
@@ -1225,6 +1245,10 @@ def load_moss_image_pipeline(
             refine_steps=refine_steps,
             refine_step_pct=refine_step_pct,
             refine_step_anchor=refine_step_anchor,
+            parallel=eff_parallel,
+            devices=eff_devices,
+            gpu_devices=None,
+            license_path=license_path,
             **xfm_kwargs,
         )
     else:

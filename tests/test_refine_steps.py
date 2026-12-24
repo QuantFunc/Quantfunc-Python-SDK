@@ -19,6 +19,7 @@ import quantfunc.cli as cli
 import quantfunc.core as qf_core
 from quantfunc.core.config import (
     MAX_REFINE_STEPS,
+    REFINE_STEP_ANCHORS,
     refine_steps_to_pct,
     validate_refine_options,
 )
@@ -265,9 +266,10 @@ def test_validate_refine_options_steps_and_conflict_matrix() -> None:
     with pytest.raises(TypeError, match="refine_algo"):
         validate_refine_options(refine_steps=1, refine_algo="int8convrot")  # type: ignore[call-arg]
 
-    # Native wire options_json must NEVER accept raw "refine_steps" (ABI v17 43-key allowlist preserved)
-    with pytest.raises(InvalidArgError, match="refine_steps"):
+    # Native wire options_json gates raw integer "refine_steps" on >= 0.0.30 (48-key frozen ABI)
+    with pytest.raises(UnsupportedError, match=r"0\.0\.30"):
         qf_handle.validate_session_options({"refine_steps": 1}, engine_version=(0, 0, 29))
+    assert qf_handle.validate_session_options({"refine_steps": 1}, engine_version=(0, 0, 30)) is not None
 
 
 def test_refine_steps_session_begin_options_json_flux2_and_moss(
@@ -302,7 +304,7 @@ def test_refine_steps_session_begin_options_json_flux2_and_moss(
                 assert "refine_steps" not in opts
                 assert sess["num_steps"] == total_steps
                 assert opts["refine_step_pct"] == pytest.approx(refine_steps_to_pct(k, total_steps))
-                assert opts["refine_algo"] == "int8convrot"
+                assert "refine_algo" not in opts
                 assert opts["refine_step_anchor"] == "auto"
                 assert _engine_step_count_from_pct(opts["refine_step_pct"], sess["num_steps"]) == min(k, total_steps)
 
@@ -314,7 +316,7 @@ def test_refine_steps_session_begin_options_json_flux2_and_moss(
                 assert "refine_steps" not in opts_m
                 assert sess_m["num_steps"] == total_steps
                 assert opts_m["refine_step_pct"] == pytest.approx(refine_steps_to_pct(k, total_steps))
-                assert opts_m["refine_algo"] == "int8convrot"
+                assert "refine_algo" not in opts_m
                 assert opts_m["refine_step_anchor"] == "first"
                 assert _engine_step_count_from_pct(opts_m["refine_step_pct"], sess_m["num_steps"]) == min(
                     k, total_steps
@@ -354,7 +356,7 @@ def test_refine_steps_session_begin_options_json_flux2_and_moss(
         sess_4 = lib29.sessions[-1]
         assert sess_4["num_steps"] == 4
         assert sess_4["options"]["refine_step_pct"] == pytest.approx(12.5)
-        assert sess_4["options"]["refine_algo"] == "int8convrot"
+        assert "refine_algo" not in sess_4["options"]
         assert sess_4["options"]["refine_step_anchor"] == "last"
         assert _engine_step_count_from_pct(sess_4["options"]["refine_step_pct"], 4) == 1
 
@@ -597,7 +599,7 @@ def test_moss_pipeline_call_refine_steps_end_to_end_and_restore(tmp_path: Path) 
             sess1 = lib29.sessions[-1]
             assert sess1["num_steps"] == 4
             assert sess1["options"]["refine_step_pct"] == pytest.approx(12.5)
-            assert sess1["options"]["refine_algo"] == "int8convrot"
+            assert "refine_algo" not in sess1["options"]
             assert sess1["options"]["refine_step_anchor"] == "first"
             assert "refine_steps" not in sess1["options"]
             assert pipe.transformer._snapshot_refine_state() == (None, None, None)
@@ -962,3 +964,140 @@ def test_two_stage_builders_keep_default_no_refine_overrides() -> None:
     ltx_stages = make_ltx25_two_stage_stages(upscaler=InterpolateLatentUpscaler(scale_by=2.0))
     assert ltx_stages[0].transformer_overrides is None
     assert ltx_stages[1].transformer_overrides == {"quality_enhance": True}
+
+
+def test_ends_anchor_v030_gate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """UT-A2-09 / UT-A2-10 / UT-A2-M4: 'ends' gated on >=0.0.30, H3/H3-Image engine default refine, CLI choice."""
+    assert "ends" in REFINE_STEP_ANCHORS
+    assert "ends" in qf_handle.VALID_REFINE_STEP_ANCHORS
+    assert validate_refine_options(refine_steps=2, refine_step_anchor="ends") == {
+        "refine_steps": 2,
+        "refine_step_anchor": "ends",
+    }
+    parser = cli.build_parser()
+    for subcmd in ("render", "serve"):
+        ns = parser.parse_args(
+            [
+                subcmd,
+                "--model",
+                "minimax_h3",
+                "--model-id",
+                "dummy/model",
+                "--refine-step-anchor",
+                "ends",
+            ]
+        )
+        assert ns.refine_step_anchor == "ends"
+
+    assert QuantFuncMiniMaxH3Transformer3DModel._ENGINE_HAS_DEFAULT_REFINE is True
+    assert QuantFuncMiniMaxH3ImageTransformer2DModel._ENGINE_HAS_DEFAULT_REFINE is False
+
+    h3_ckpt = _write_mini_safetensors(
+        tmp_path / "minimax-h3-ref-gate.safetensors",
+        {"transformer_blocks.0.attn.to_q.weight": ("BF16", [1, 2])},
+    )
+    moss_ckpt = _make_moss_ckpt(tmp_path / "moss-ends-gate.safetensors")
+    flux_ckpt = _make_flux2_ckpt(tmp_path / "flux2-ends-gate.safetensors")
+    lib30 = FakeQFLib(engine_version=(0, 0, 30))
+    lib29 = FakeQFLib(engine_version=(0, 0, 29))
+    lib27 = FakeQFLib(engine_version=(0, 0, 27))
+
+    monkeypatch.delenv("QF_REFINE_STEP_PCT", raising=False)
+    m_h3 = QuantFuncMiniMaxH3Transformer3DModel.from_pretrained(h3_ckpt, lib=lib30, torch_dtype=torch.float32)
+    m_moss = QuantFuncMOSSImageTransformer2DModel.from_pretrained(
+        moss_ckpt, lib=lib30, api_key=_DUMMY_KEY, torch_dtype=torch.float32
+    )
+    m_flux = QuantFuncFlux2Transformer2DModel.from_pretrained(
+        flux_ckpt, lib=lib30, api_key=_DUMMY_KEY, torch_dtype=torch.bfloat16
+    )
+    try:
+        # H3 default omits refine_* so Engine 0.0.30 applies its default policy
+        opts_h3_def = m_h3._build_base_session_options(total_steps=6)
+        assert "refine_step_pct" not in opts_h3_def
+        assert "refine_algo" not in opts_h3_def
+        assert "refine_step_anchor" not in opts_h3_def
+
+        # H3 explicit refine_steps=0 emits native integer 0 on >=0.0.30, 0.0 on 0.0.28..0.0.29, and nothing on 0.0.27
+        m_h3.set_refine_options(refine_steps=0)
+        opts_h3_zero = m_h3._build_base_session_options(total_steps=6)
+        assert opts_h3_zero["refine_steps"] == 0
+        assert "refine_step_pct" not in opts_h3_zero
+        assert "refine_algo" not in opts_h3_zero
+        assert "refine_step_anchor" not in opts_h3_zero
+        with monkeypatch.context() as mp:
+            mp.setattr(m_h3, "_lib", lib27)
+            opts_h3_zero_27 = m_h3._build_base_session_options(total_steps=6)
+            assert "refine_step_pct" not in opts_h3_zero_27
+            assert "refine_steps" not in opts_h3_zero_27
+
+        # Explicit refine_steps=0 with anchor='ends' on 0.0.29 does not emit 'ends' and still suppresses
+        m_h3.set_refine_options(refine_steps=0, refine_step_anchor="ends")
+        with monkeypatch.context() as mp:
+            mp.setattr(m_h3, "_lib", lib29)
+            opts_h3_zero_ends_29 = m_h3._build_base_session_options(total_steps=6)
+            assert opts_h3_zero_ends_29["refine_step_pct"] == pytest.approx(0.0)
+            assert "refine_step_anchor" not in opts_h3_zero_ends_29
+
+        # P0 #3: On Engine >= 0.0.30, explicit refine_steps=0 unconditionally emits {"refine_steps": 0}
+        # even when _ENGINE_HAS_DEFAULT_REFINE is False and QF_REFINE_STEP_PCT is unset
+        m_h3.set_refine_options(refine_steps=0)
+        with monkeypatch.context() as mp:
+            mp.setattr(m_h3, "_ENGINE_HAS_DEFAULT_REFINE", False)
+            mp.setattr(m_h3, "_cached_engine_default_refine", None, raising=False)
+            opts_h3_v30_no_def = m_h3._build_base_session_options(total_steps=6)
+            assert opts_h3_v30_no_def["refine_steps"] == 0
+            assert "refine_step_pct" not in opts_h3_v30_no_def
+
+        m_flux.set_refine_options(refine_steps=0)
+        opts_flux_v30_zero = m_flux._build_base_session_options(total_steps=6)
+        assert opts_flux_v30_zero["refine_steps"] == 0
+        assert "refine_step_pct" not in opts_flux_v30_zero
+        m_flux.set_refine_options(refine_steps=None)
+        opts_flux_v30_none = m_flux._build_base_session_options(total_steps=6)
+        assert "refine_steps" not in opts_flux_v30_none
+        assert "refine_step_pct" not in opts_flux_v30_none
+
+        # Legacy 0.0.29 Mutation UT-A2-M4: clearing _ENGINE_HAS_DEFAULT_REFINE drops legacy 0.0 suppression -> RED
+        m_h3.set_refine_options(refine_steps=0)
+        with monkeypatch.context() as mp:
+            mp.setattr(m_h3, "_lib", lib29)
+            mp.setattr(m_h3, "_ENGINE_HAS_DEFAULT_REFINE", False)
+            mp.setattr(m_h3, "_cached_engine_default_refine", None, raising=False)
+            mut_h3_opts_29 = m_h3._build_base_session_options(total_steps=6)
+            with pytest.raises(AssertionError):
+                assert mut_h3_opts_29.get("refine_step_pct") == pytest.approx(0.0)
+
+        # Positive 0.0.30: 'ends' accepted across native integer refine_steps mode, anchor-only, and MOSS default_pair without refine_algo
+        m_h3.set_refine_options(refine_steps=2, refine_step_anchor="ends")
+        opts_h3_ends = m_h3._build_base_session_options(total_steps=6)
+        assert opts_h3_ends["refine_steps"] == 2
+        assert "refine_step_pct" not in opts_h3_ends
+        assert opts_h3_ends["refine_step_anchor"] == "ends"
+        assert "refine_algo" not in opts_h3_ends
+
+        m_flux.set_refine_options(refine_step_anchor="ends")
+        opts_flux_ends = m_flux._build_base_session_options(total_steps=6)
+        assert opts_flux_ends["refine_step_anchor"] == "ends"
+        assert "refine_step_pct" not in opts_flux_ends
+        assert "refine_algo" not in opts_flux_ends
+
+        m_moss.set_refine_options(refine_step_anchor="ends")
+        opts_moss_ends = m_moss._build_base_session_options(total_steps=6)
+        assert opts_moss_ends["refine_step_pct"] == pytest.approx(5.0)
+        assert opts_moss_ends["refine_step_anchor"] == "ends"
+        assert "refine_algo" not in opts_moss_ends
+
+        # Negative 0.0.29 & 0.0.27: 'ends' fails closed with UnsupportedError requiring >= 0.0.30
+        for model_obj in (m_h3, m_flux, m_moss):
+            for old_lib in (lib29, lib27):
+                with monkeypatch.context() as mp:
+                    mp.setattr(model_obj, "_lib", old_lib)
+                    with pytest.raises(UnsupportedError, match=r"0\.0\.30"):
+                        model_obj._build_base_session_options(total_steps=6)
+    finally:
+        m_h3.close()
+        m_moss.close()
+        m_flux.close()

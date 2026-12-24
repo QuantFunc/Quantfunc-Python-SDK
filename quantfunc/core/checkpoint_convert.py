@@ -24,6 +24,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -225,7 +226,76 @@ FAMILY_SPECS: dict[str, dict[str, tuple[re.Pattern[str], ...]]] = {
     for fam, spec in _CONVERT_SPECS["family_specs"].items()
 }
 
-_ROT_CACHE: dict[tuple[int, str], Any] = {}
+_ROT_CACHE_MAX_ENTRIES: int = 32
+_ROT_CACHE_LOCK = threading.Lock()
+_ROT_CACHE: OrderedDict[tuple[int, str], Any] = OrderedDict()
+_ROT_CACHE_CLEANER_REGISTERED: bool = False
+
+
+def _canonical_rot_device_key(device: Any, torch_mod: Any) -> str:
+    dev = torch_mod.device(device)
+    if getattr(dev, "type", None) == "cuda":
+        idx = getattr(dev, "index", None)
+        if idx is None:
+            cuda_mod = getattr(torch_mod, "cuda", None)
+            if (
+                cuda_mod is not None
+                and callable(getattr(cuda_mod, "is_available", None))
+                and cuda_mod.is_available()
+            ):
+                cur_fn = getattr(cuda_mod, "current_device", None)
+                idx = int(cur_fn()) if callable(cur_fn) else 0
+            else:
+                idx = 0
+        return f"cuda:{int(idx)}"
+    return str(dev)
+
+
+def _matches_cuda_device_token(dev_str: str, device_id: int) -> bool:
+    tok = str(dev_str).strip().lower()
+    return tok == f"cuda:{device_id}" or (device_id == 0 and tok == "cuda")
+
+
+def clear_rot_cache(device_id: int | None = None, *, cuda_only: bool = False) -> int:
+    """Clear cached ConvRot basis tensors with exact device-token matching."""
+    if device_id is not None and (
+        isinstance(device_id, bool)
+        or not isinstance(device_id, int)
+        or not (0 <= device_id <= 0x7FFFFFFF)
+    ):
+        raise ValueError(f"device_id must be a non-negative int32, got {device_id!r}")
+    removed = 0
+    with _ROT_CACHE_LOCK:
+        for key in list(_ROT_CACHE.keys()):
+            dev_tok = str(key[1]).strip().lower()
+            if device_id is not None:
+                drop = _matches_cuda_device_token(dev_tok, device_id)
+            elif cuda_only:
+                drop = dev_tok == "cuda" or dev_tok.startswith("cuda:")
+            else:
+                drop = True
+            if drop:
+                _ROT_CACHE.pop(key, None)
+                removed += 1
+    return removed
+
+
+def _ensure_rot_cache_cleaner_registered() -> None:
+    global _ROT_CACHE_CLEANER_REGISTERED
+    if _ROT_CACHE_CLEANER_REGISTERED:
+        return
+    try:
+        from quantfunc.core import memory as _qf_memory  # noqa: PLC0415
+    except ImportError:
+        return
+    _qf_memory.register_vram_cache_cleaner(
+        "checkpoint_convert",
+        lambda mode, dev_id: clear_rot_cache(
+            device_id=dev_id,
+            cuda_only=(dev_id is None and mode != "release_all"),
+        ),
+    )
+    _ROT_CACHE_CLEANER_REGISTERED = True
 
 
 # ---------------------------------------------------------------------------
@@ -2261,11 +2331,13 @@ def build_convrot_basis(size: int, device: Any = "cpu") -> Any:
         raise UnsupportedFormatError(
             f"unsupported ConvRot basis size {size!r} (expected power of 4 in {sorted(VALID_CONVROT_GROUPSIZES)})"
         )
-    dev_str = str(device)
+    dev_str = _canonical_rot_device_key(device, torch)
     cache_key = (size, dev_str)
-    cached = _ROT_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
+    with _ROT_CACHE_LOCK:
+        cached = _ROT_CACHE.get(cache_key)
+        if cached is not None:
+            _ROT_CACHE.move_to_end(cache_key)
+            return cached
     rot4 = torch.tensor(H4_ROWS, dtype=torch.float32, device=device)
     rot_matrix = rot4
     cur = 4
@@ -2273,7 +2345,15 @@ def build_convrot_basis(size: int, device: Any = "cpu") -> Any:
         rot_matrix = torch.kron(rot_matrix, rot4)
         cur *= 4
     rot_norm = rot_matrix / math.sqrt(size)
-    _ROT_CACHE[cache_key] = rot_norm
+    with _ROT_CACHE_LOCK:
+        existing = _ROT_CACHE.get(cache_key)
+        if existing is not None:
+            _ROT_CACHE.move_to_end(cache_key)
+            return existing
+        _ROT_CACHE[cache_key] = rot_norm
+        while len(_ROT_CACHE) > _ROT_CACHE_MAX_ENTRIES:
+            _ROT_CACHE.popitem(last=False)
+    _ensure_rot_cache_cleaner_registered()
     return rot_norm
 
 

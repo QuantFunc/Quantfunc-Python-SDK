@@ -1074,6 +1074,8 @@ def test_cli_render_local_weights_flags_and_negative_errors(
         == 0
     )
     assert stage_calls[-1]["cas_strength"] is None
+    assert stage_calls[-1]["schedule"] == "standard"
+    assert load_calls[-1]["scheduler"] == "lcm"
     meta_h3 = _inspect_mp4_with_pyav(h3_out)
     assert meta_h3["audio"] == {"codec": "aac", "sample_rate": 32000, "channels": 2}
 
@@ -1628,7 +1630,9 @@ def test_h3_examples_cli_flags_and_default_lcm() -> None:
     assert a_edit_lora.steps == 6 and a_edit_lora.guidance_scale == pytest.approx(1.0)
 
     q_trans = _load_example("qwen_image21_transparent.py")
-    assert q_trans.parse_args(["--transformer", "t.safetensors"]).steps == 25
+    a_trans = q_trans.parse_args(["--transformer", "t.safetensors"])
+    assert a_trans.steps == 4 and a_trans.guidance_scale == pytest.approx(1.0)
+    assert a_trans.attention_backend == "auto"
 
 
 def test_cli_render_refs_speedup_and_split_step(
@@ -1651,14 +1655,14 @@ def test_cli_render_refs_speedup_and_split_step(
     Image.new("RGB", (64, 64), (0, 255, 0)).save(img_b)
     Image.new("RGB", (64, 64), (0, 0, 255)).save(img_last)
 
-    # (a) render --refs-speedup rejected eagerly on krea2 and ltx25 (rc=1, loader never called)
+    # (a) render --refs-speedup rejected eagerly on krea2 and wan (rc=1, loader never called)
     loader_calls: list[tuple[str, dict[str, Any]]] = []
     monkeypatch.setattr(
         cli,
         "_load_cli_pipeline",
         lambda arch, **kw: (loader_calls.append((arch, dict(kw))), None)[1],
     )
-    for bad_model in ("krea2", "ltx25"):
+    for bad_model in ("krea2", "wan"):
         rc = cli.main(
             ["render", "--model", bad_model, "--model-id", "dummy", "--prompt", "test", "--refs-speedup"]
         )
@@ -1666,8 +1670,8 @@ def test_cli_render_refs_speedup_and_split_step(
         assert "--refs-speedup is only supported for" in capsys.readouterr().err
         assert loader_calls == []
 
-    # (b) serve --refs-speedup rejected eagerly on krea2/ltx25 and forwarded on all 4 supported models
-    for bad_model in ("krea2", "ltx25"):
+    # (b) serve --refs-speedup rejected eagerly on krea2/wan and forwarded on supported models
+    for bad_model in ("krea2", "wan"):
         rc = cli.main(["serve", "--model", bad_model, "--model-id", "dummy", "--refs-speedup"])
         assert rc == 1
         assert "--refs-speedup is only supported for" in capsys.readouterr().err
@@ -2062,3 +2066,63 @@ def test_cli_refs_speedup_direct_loader_and_helper_branches(monkeypatch: pytest.
     # (4) _validate_cli_model_options non-bool refs_speedup rejection
     with pytest.raises(ValueError, match="--refs-speedup must be bool"):
         cli._validate_cli_model_options("minimax_h3", refs_speedup=1)  # type: ignore[arg-type]
+
+
+def test_cli_h3_two_stage_non_flex_steps_schedule_none(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Package 5 CR fix: minimax_h3 --two-stage --steps 12 passes schedule=None (vs --steps 6 -> 'standard', --two-stage-sharp -> 'two_stage_sharp')."""
+    from PIL import Image
+
+    from quantfunc.pipelines import minimax_h3 as h3_pipe_mod
+    from quantfunc.sampling import runner as runner_mod
+
+    captured_stage_kw: list[dict[str, Any]] = []
+    pil_frames = [Image.new("RGB", (64, 48), color=(40, 80, 120)) for _ in range(4)]
+
+    class _StubH3Pipe:
+        def __init__(self) -> None:
+            self.transformer = SimpleNamespace(_is_quantfunc_transformer=True)
+            self.audio_vae = None
+
+    monkeypatch.setattr(h3_pipe_mod, "load_minimax_h3_pipeline", lambda *a, **kw: _StubH3Pipe())
+
+    def _capture_stages(**kw: Any) -> list[Any]:
+        captured_stage_kw.append(dict(kw))
+        return [runner_mod.StageSpec(name="stage1")]
+
+    monkeypatch.setattr(h3_pipe_mod, "make_minimax_h3_two_stage_stages", _capture_stages)
+    monkeypatch.setattr(
+        runner_mod.MultiStageRunner,
+        "run",
+        lambda self, pipe, **kw: SimpleNamespace(frames=[pil_frames]),
+    )
+
+    for tag, extra_flags, expected_schedule in (
+        ("nonflex12", ["--two-stage", "--steps", "12"], None),
+        ("flex6", ["--two-stage", "--steps", "6"], "standard"),
+        ("sharp6", ["--two-stage-sharp", "--steps", "6"], "two_stage_sharp"),
+    ):
+        out_mp4 = tmp_path / f"h3_sched_{tag}.mp4"
+        rc = cli.main(
+            [
+                "render",
+                "--model",
+                "minimax_h3",
+                "--model-id",
+                "MiniMaxAI/MiniMax-H3",
+                "--prompt",
+                "schedule test",
+                "--resolution",
+                "320p",
+                "--num-frames",
+                "4",
+                *extra_flags,
+                "--output",
+                str(out_mp4),
+            ]
+        )
+        assert rc == 0
+        assert captured_stage_kw[-1]["schedule"] is expected_schedule if expected_schedule is None else captured_stage_kw[-1]["schedule"] == expected_schedule
+

@@ -654,9 +654,14 @@ def test_h3_two_stage_defaults_neural_cas_audio_and_explicit_reject(
     assert (fl_stages[1].width, fl_stages[1].height) == (1344, 768)
     assert fl_stages[0].num_frames == 124 and fl_stages[1].num_frames == 124
     assert fl_stages[0].num_inference_steps == 3 and fl_stages[1].num_inference_steps == 5
-    expected_full = build_h3_flex_sigmas(8, schedule="two_stage_sharp", shift=12.0)
+    expected_full = build_h3_flex_sigmas(8, schedule="standard", shift=12.0)
     assert list(fl_stages[0].sigmas or ()) == pytest.approx(expected_full[:4])
     assert list(fl_stages[1].sigmas or ()) == pytest.approx(expected_full[3:])
+
+    # Explicit schedule="two_stage_sharp" still works as documented
+    sharp_stages = make_minimax_h3_two_stage_stages(variant="fl2va", schedule="two_stage_sharp")
+    expected_sharp = build_h3_flex_sigmas(8, schedule="two_stage_sharp", shift=12.0)
+    assert list(sharp_stages[0].sigmas or ()) == pytest.approx(expected_sharp[:4])
 
     ref_stages = make_minimax_h3_two_stage_stages(variant="ref2va")
     assert (ref_stages[0].width, ref_stages[0].height) == (672, 384)
@@ -1496,4 +1501,44 @@ def test_h3_upscaler_v028_3d_native_handle_routing(tmp_path: Path, monkeypatch: 
     assert h3_up_mod.DEFAULT_H3_3D_UPSCALER_FILENAME == "minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors"
     assert h3_up_mod.DEFAULT_H3_UPSCALER_SUBFOLDER == h3_up_mod.DEFAULT_H3_3D_UPSCALER_SUBFOLDER
     assert h3_up_mod.DEFAULT_H3_UPSCALER_FILENAME == h3_up_mod.DEFAULT_H3_3D_UPSCALER_FILENAME
+
+
+def test_ltx25_effective_quality_ratio_always_one(tmp_path: Path) -> None:
+    """LTX-2.5 distilled keeps cat_keep_ratio=1.0 for both quality_enhance=False and True (ComfyUI parity)."""
+    from quantfunc.models.ltx25 import QuantFuncLTX25Transformer3DModel
+
+    ckpt = tmp_path / "ltx_qr.safetensors"
+    hdr = json.dumps({"t.weight": {"dtype": "F32", "shape": [2, 2], "data_offsets": [0, 16]}}).encode("utf-8")
+    ckpt.write_bytes(len(hdr).to_bytes(8, "little") + hdr + (b"\x00" * 16))
+    cfg = {
+        "in_channels": 128,
+        "audio_in_channels": 128,
+        "audio_mel_bins": 16,
+        "cross_attention_dim": 64,
+        "audio_cross_attention_dim": 64,
+        "spatial_compression": 32,
+        "temporal_compression": 8,
+    }
+    fake_handle = SimpleNamespace(
+        lib=None,
+        xfm=None,
+        device_id=0,
+        is_closed=lambda: False,
+        end_session_if_open=lambda: (False, True),
+        reference_audio_pending=lambda: False,
+        destroy=lambda: None,
+        close=lambda: None,
+    )
+    xfm = QuantFuncLTX25Transformer3DModel.from_pretrained(ckpt, config=cfg, handle=fake_handle)
+    try:
+        for qe in (False, True):
+            xfm.set_quality_enhance(qe)
+            assert xfm._effective_quality_ratio() == 1.0
+            assert xfm._effective_quality_ratio(has_refs=False, batch=1, single_cond_group=True) == 1.0
+            assert xfm._effective_quality_ratio(has_refs=True, batch=2, single_cond_group=False) == 1.0
+            opts = xfm._build_base_session_options()
+            assert opts["cat_keep_ratio"] == 1.0
+    finally:
+        xfm.close()
+
 

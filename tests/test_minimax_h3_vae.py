@@ -2112,8 +2112,16 @@ for mod in BLOCKED:
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
 
 
-def test_phase2_load_minimax_h3_pipeline_vae_wiring(tmp_path: Path) -> None:
+def test_phase2_load_minimax_h3_pipeline_vae_wiring(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from quantfunc.models import minimax_h3_vae
     from quantfunc.pipelines.minimax_h3 import load_minimax_h3_pipeline
+
+    def _no_native_lib(**_kw: Any) -> Any:
+        raise FileNotFoundError("isolated pure-CPU wiring test")
+
+    monkeypatch.setattr(minimax_h3_vae, "load_lib", _no_native_lib)
 
     sol_ckpt, _ = _build_synthetic_vae_checkpoint(
         tmp_path / "pipe_sol_int8.safetensors",

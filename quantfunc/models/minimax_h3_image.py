@@ -18,6 +18,7 @@ from quantfunc.core.cond_select import ConditionKeepPlan, ConditionSelectConfig
 from quantfunc.core.cond_select_providers import compute_condition_masks_parallel
 from quantfunc.core.registry import register_model
 from quantfunc.models.base import (
+    _CFG_B2_BATCH,
     QuantFuncBaseTransformer,
     Transformer2DModelOutput,
     _build_vlm_text_keep_plan,
@@ -242,12 +243,16 @@ def _ref_cache_identity(t: torch.Tensor) -> tuple[Any, ...]:
     pipeline_classes=("MiniMaxH3ImagePipeline",),
     transformer_classes=("MiniMaxH3ImageTransformer2DModel", "MiniMaxH3ImageTransformer3DModel"),
     engine_arch="minimax_h3_image",
+    supports_vae_path=True,
+    supports_refs_speedup=True,
 )
 class QuantFuncMiniMaxH3ImageTransformer2DModel(QuantFuncBaseTransformer):
     """Drop-in MiniMax-H3-Image PDD 2D/5D transformer backed by the QuantFunc PC Engine."""
 
     model_arch: str = "minimax_h3_image"
     _supports_condition_select: bool = True
+    _supports_stage_split_odd_world: bool = True
+    _ENGINE_HAS_DEFAULT_REFINE: bool = False
 
     def __init__(
         self,
@@ -491,11 +496,13 @@ class QuantFuncMiniMaxH3ImageTransformer2DModel(QuantFuncBaseTransformer):
 
         if pixel_tasks and eff_cfg is not None and eff_cfg.enabled:
             computed = compute_condition_masks_parallel(pixel_tasks, config=eff_cfg)
-            for pos, ent in zip(pixel_indices, computed.entries, strict=True):
-                validated[pos]["keep_mask_b64"] = ent.keep_mask_b64
-                if is_auto:
-                    validated[pos]["_auto_keep_mask"] = True
-                vlm_masks[pos] = ent.vlm_keep_mask
+            guarded = self._apply_auto_bind_plan_guards(computed, is_auto=is_auto)
+            if guarded is not None:
+                for pos, ent in zip(pixel_indices, guarded.entries, strict=True):
+                    validated[pos]["keep_mask_b64"] = ent.keep_mask_b64
+                    if is_auto:
+                        validated[pos]["_auto_keep_mask"] = True
+                    vlm_masks[pos] = ent.vlm_keep_mask
 
         eff_sched: dict[str, Any] | None = None
         if any("keep_mask_b64" in r for r in validated):
@@ -572,20 +579,25 @@ class QuantFuncMiniMaxH3ImageTransformer2DModel(QuantFuncBaseTransformer):
         self._bound_sample_sigmas = None
         self._bound_cond_sig = None
 
-    def _end_session_if_open(self) -> tuple[bool, bool]:
+    def _end_session_if_open(self, *, preserve_cursor: bool = False) -> tuple[bool, bool]:
         for k in [k for k in self._image_cond_device_cache if len(k) >= 2 and k[1] == "explicit"]:
             self._image_cond_device_cache.pop(k, None)
-        return super()._end_session_if_open()
+        return super()._end_session_if_open(preserve_cursor=preserve_cursor)
 
     def close(self) -> None:
-        self._image_cond_device_cache.clear()
         super().close()
 
-    def unload_vram(self, bytes_requested: int | None = None) -> int:
+    def _clear_subclass_vram_caches(self) -> None:
         self._image_cond_device_cache.clear()
-        if bytes_requested is None:
-            return super().unload_vram()
-        return super().unload_vram(bytes_requested)
+
+    def unload_vram(
+        self,
+        bytes_requested: int | None = None,
+        *,
+        mode: str = "offload_to_ram",
+        nonblocking: bool = False,
+    ) -> int:
+        return super().unload_vram(bytes_requested, mode=mode, nonblocking=nonblocking)
 
     def to(self, *args: Any, **kwargs: Any) -> QuantFuncMiniMaxH3ImageTransformer2DModel:
         target_dev, _ = _parse_to_args(*args, **kwargs)
@@ -700,7 +712,8 @@ class QuantFuncMiniMaxH3ImageTransformer2DModel(QuantFuncBaseTransformer):
         batch: int = 1,
     ) -> Any:
         """Create an explicit Tier-3 SamplingSession, enforcing H3-Image ``sample_sigmas`` & image refs."""
-        if int(batch) != 1:
+        eff_batch = int(batch)
+        if eff_batch != 1 and not (eff_batch == _CFG_B2_BATCH and self.supports_cfg_parallel()):
             raise ValueError(f"MiniMax-H3-Image sampling_session only supports batch=1, got {batch}")
 
         merged_opts = dict(options) if options is not None else {}
@@ -881,9 +894,10 @@ class QuantFuncMiniMaxH3ImageTransformer2DModel(QuantFuncBaseTransformer):
         _, ph, pw = self._patch_sizes()
         spatial_scale = self._spatial_scale()
 
-        if int(hidden_states.shape[0]) != 1:
+        batch = int(hidden_states.shape[0])
+        if batch != 1 and not (batch == _CFG_B2_BATCH and self.supports_cfg_parallel()):
             raise ValueError(
-                f"MiniMax-H3-Image only supports batch size 1, got batch={int(hidden_states.shape[0])}"
+                f"MiniMax-H3-Image only supports batch size 1, got batch={batch}"
             )
         if int(hidden_states.shape[1]) != in_ch:
             raise ValueError(
@@ -905,25 +919,32 @@ class QuantFuncMiniMaxH3ImageTransformer2DModel(QuantFuncBaseTransformer):
         if orig_h <= 0 or orig_w <= 0:
             raise ValueError(f"MiniMax-H3-Image latent spatial dims must be positive, got {(orig_h, orig_w)}")
 
+        allowed_cb = (1, batch) if batch > 1 else (1,)
         if (
             encoder_hidden_states.ndim != _RANK_3D
-            or int(encoder_hidden_states.shape[0]) != 1
+            or int(encoder_hidden_states.shape[0]) not in allowed_cb
             or int(encoder_hidden_states.shape[1]) <= 0
             or int(encoder_hidden_states.shape[2]) != text_dim
         ):
             raise ValueError(
                 f"MiniMax-H3-Image encoder_hidden_states shape {tuple(encoder_hidden_states.shape)} "
-                f"must be [1, S>=1, {text_dim}]"
+                f"must be [{allowed_cb}, S>=1, {text_dim}]"
             )
 
-        t_val = self._extract_scalar_timestep(timestep)
         eff_data_dir = self._data_direction if data_direction is None else bool(data_direction)
-        engine_sigma = (1.0 - t_val) if eff_data_dir else t_val
-        if not math.isfinite(engine_sigma) or engine_sigma < 0.0:
-            raise ValueError(
-                f"MiniMax-H3-Image derived sigma={engine_sigma!r} from t={t_val!r} "
-                f"(data_direction={eff_data_dir}) is invalid"
-            )
+        if batch == 1:
+            t_vals = [self._extract_scalar_timestep(timestep)]
+        else:
+            t_vals = self._extract_batch_sigmas(timestep, batch)
+        engine_sigmas: list[float] = []
+        for t_val in t_vals:
+            eng_sig = (1.0 - t_val) if eff_data_dir else t_val
+            if not math.isfinite(eng_sig) or eng_sig < 0.0:
+                raise ValueError(
+                    f"MiniMax-H3-Image derived sigma={eng_sig!r} from t={t_val!r} "
+                    f"(data_direction={eff_data_dir}) is invalid"
+                )
+            engine_sigmas.append(eng_sig)
 
         eff_sample_sigmas = self._resolve_sample_sigmas(sample_sigmas)
         fwd_cfg, fwd_is_auto = self._resolve_effective_condition_select(condition_select)
@@ -1015,24 +1036,7 @@ class QuantFuncMiniMaxH3ImageTransformer2DModel(QuantFuncBaseTransformer):
             if (encoder_hidden_states.dtype == act_dtype and encoder_hidden_states.device == dev)
             else encoder_hidden_states.to(device=dev, dtype=act_dtype)
         ).contiguous()
-        vo = self._ensure_scratch("h3_img_out_padded", tuple(x_in.shape), x_in.dtype, dev)
-
-        opts = self._build_base_session_options(
-            has_refs=bool(cond_list),
-            batch=1,
-            single_cond_group=True,
-            sigmas=eff_sample_sigmas,
-        )
-        if eff_sample_sigmas is not None:
-            opts["sample_sigmas"] = list(eff_sample_sigmas)
-        if cond_list:
-            opts["av_conds"] = cond_list
-        if vision_ranges:
-            opts["text_vision_row_ranges"] = [list(r) for r in vision_ranges]
-        if eff_tkp is not None:
-            opts["text_keep_plan"] = dict(eff_tkp)
-        if eff_cps is not None:
-            opts["cond_select_schedule"] = dict(eff_cps)
+        vo = torch.empty_like(x_in)
 
         geom_key = (
             pad_lat_h,
@@ -1041,36 +1045,111 @@ class QuantFuncMiniMaxH3ImageTransformer2DModel(QuantFuncBaseTransformer):
             sigmas_tuple,
         )
         stream_ptr = self._producer_stream_ptr(x_in)
-        cond_qf_dtype = _torch_dtype_to_qf(ctx_in.dtype)
 
         def _after_begin() -> None:
             self._bound_sample_sigmas = sigmas_tuple
             has_any_cond = bool(cond_list or vision_ranges or eff_tkp is not None or eff_cps is not None)
             self._bound_cond_sig = cond_sig if has_any_cond else None
 
-        with self._step_error_cleanup():
-            step_idx, total_steps, ctx_key = self._ensure_session_step(
+        b2_dispatched = False
+        if self._can_attempt_cfg_parallel_b2(batch=batch, sigmas=engine_sigmas):
+            sig0 = engine_sigmas[0]
+            c0, c1 = self._slice_b2_cfg_contexts(ctx_in)
+            idx1 = 1 if int(encoder_hidden_states.shape[0]) > 1 else 0
+            fp0 = self._context_fingerprint(encoder_hidden_states, 0)
+            fp1 = self._context_fingerprint(encoder_hidden_states, idx1)
+            opts_b2 = self._build_base_session_options(
+                has_refs=bool(cond_list),
+                batch=batch,
+                single_cond_group=False,
+                sigmas=eff_sample_sigmas,
+            )
+            if eff_sample_sigmas is not None:
+                opts_b2["sample_sigmas"] = list(eff_sample_sigmas)
+            if cond_list:
+                opts_b2["av_conds"] = cond_list
+            if vision_ranges:
+                opts_b2["text_vision_row_ranges"] = [list(r) for r in vision_ranges]
+            if eff_tkp is not None:
+                opts_b2["text_keep_plan"] = dict(eff_tkp)
+            if eff_cps is not None:
+                opts_b2["cond_select_schedule"] = dict(eff_cps)
+
+            def _exec_h3img_b2(step_idx: int, total_steps: int, ctx_key: int, packed_ctx: torch.Tensor) -> None:
+                self._run_step(
+                    latent_in=x_in,
+                    velocity_out=vo,
+                    sigma=sig0,
+                    step_index=step_idx,
+                    total_steps=total_steps,
+                    context=packed_ctx,
+                    cfg_context_key=ctx_key,
+                    producer_stream=stream_ptr,
+                )
+
+            b2_dispatched = self._run_cfg_parallel_b2(
+                c0=c0,
+                c1=c1,
+                sig0_id=fp0,
+                sig1_id=fp1,
+                sigma=sig0,
+                opts=opts_b2,
+                geometry_key=geom_key,
                 width=pixel_w,
                 height=pixel_h,
-                sigma=engine_sigma,
-                max_context_dims=self._max_context_dims_for(ctx_in),
-                cond_dtype=cond_qf_dtype,
-                options=opts,
-                geometry_key=geom_key,
-                ctx_identity_factory=lambda: self._context_fingerprint(encoder_hidden_states, 0),
                 producer_stream=stream_ptr,
+                prepare_and_run=_exec_h3img_b2,
                 after_begin=_after_begin,
             )
-            self._run_step(
-                latent_in=x_in,
-                velocity_out=vo,
-                sigma=engine_sigma,
-                step_index=step_idx,
-                total_steps=total_steps,
-                context=ctx_in,
-                cfg_context_key=ctx_key,
-                producer_stream=stream_ptr,
-            )
+
+        if not b2_dispatched:
+            cb_h3img = int(ctx_in.shape[0])
+            for i in range(batch):
+                xi = x_in[i : i + 1].contiguous()
+                oi = self._ensure_scratch("h3_img_out_padded", tuple(xi.shape), xi.dtype, dev)
+                src_idx = i if cb_h3img > 1 else 0
+                ci = ctx_in[src_idx : src_idx + 1].contiguous()
+                sig_i = engine_sigmas[i]
+                opts = self._build_base_session_options(
+                    has_refs=bool(cond_list),
+                    batch=batch,
+                    single_cond_group=(batch == 1),
+                    sigmas=eff_sample_sigmas,
+                )
+                if eff_sample_sigmas is not None:
+                    opts["sample_sigmas"] = list(eff_sample_sigmas)
+                if cond_list:
+                    opts["av_conds"] = cond_list
+                if vision_ranges:
+                    opts["text_vision_row_ranges"] = [list(r) for r in vision_ranges]
+                if eff_tkp is not None:
+                    opts["text_keep_plan"] = dict(eff_tkp)
+                if eff_cps is not None:
+                    opts["cond_select_schedule"] = dict(eff_cps)
+                with self._step_error_cleanup():
+                    step_idx, total_steps, ctx_key = self._ensure_session_step(
+                        width=pixel_w,
+                        height=pixel_h,
+                        sigma=sig_i,
+                        max_context_dims=self._max_context_dims_for(ci),
+                        cond_dtype=_torch_dtype_to_qf(ci.dtype),
+                        options=opts,
+                        geometry_key=geom_key,
+                        ctx_identity_factory=lambda idx=src_idx: self._context_fingerprint(encoder_hidden_states, idx),
+                        producer_stream=stream_ptr,
+                        after_begin=_after_begin,
+                    )
+                    self._run_step(
+                        latent_in=xi,
+                        velocity_out=oi,
+                        sigma=sig_i,
+                        step_index=step_idx,
+                        total_steps=total_steps,
+                        context=ci,
+                        cfg_context_key=ctx_key,
+                        producer_stream=stream_ptr,
+                    )
+                vo[i : i + 1] = oi
 
         out_5d = _crop_spatial_padding(vo, orig_h, orig_w)
         out_5d = _apply_velocity_direction(out_5d, data_direction=eff_data_dir)

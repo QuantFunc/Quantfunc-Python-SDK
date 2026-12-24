@@ -8,6 +8,7 @@ import torch
 
 from quantfunc.core.registry import register_model
 from quantfunc.models.base import (
+    _CFG_B2_BATCH,
     QuantFuncBaseTransformer,
     Transformer2DModelOutput,
     _torch_dtype_to_qf,
@@ -218,9 +219,16 @@ class QuantFuncKrea2Transformer2DModel(QuantFuncBaseTransformer):
                 return hidden_states.contiguous(), False, None, h_in, w_in, False
             if ch == unpatched_ch:
                 if h_in % patch != 0 or w_in % patch != 0:
+                    px_mult = vae_scale * patch
+                    px_h = h_in * vae_scale
+                    px_w = w_in * vae_scale
+                    rec_h = max(px_mult, (px_h // px_mult) * px_mult)
+                    rec_w = max(px_mult, (px_w // px_mult) * px_mult)
                     raise ValueError(
-                        f"Krea-2 unpatched 4D latent spatial dims ({h_in}, {w_in}) "
-                        f"must be divisible by patch_size={patch}"
+                        f"Krea-2 unpatched 4D latent spatial dims (H={h_in}, W={w_in}) "
+                        f"must be divisible by patch_size={patch} "
+                        f"(pixel width and height divisible by {px_mult}; "
+                        f"got pixel {px_w}x{px_h}; try {rec_w}x{rec_h})"
                     )
                 return hidden_states.contiguous(), False, None, h_in // patch, w_in // patch, True
             raise ValueError(
@@ -235,7 +243,7 @@ class QuantFuncKrea2Transformer2DModel(QuantFuncBaseTransformer):
         encoder_hidden_states: torch.Tensor | None,
         encoder_attention_mask: torch.Tensor | None,
         batch: int,
-    ) -> torch.Tensor:
+    ) -> list[torch.Tensor] | torch.Tensor:
         if encoder_hidden_states is None:
             raise ValueError("Krea-2 requires encoder_hidden_states")
         num_layers, text_dim = self._text_geometry()
@@ -263,6 +271,34 @@ class QuantFuncKrea2Transformer2DModel(QuantFuncBaseTransformer):
             raise ValueError(
                 f"Krea-2 context batch {int(ctx.shape[0])} does not match latent batch {batch}"
             )
+        if (
+            encoder_attention_mask is not None
+            and batch == _CFG_B2_BATCH
+            and self.supports_cfg_parallel()
+            and self._parallel_rank_pin is None
+            and self._engine_supports_cfg_context_pairs()
+        ):
+            if not torch.is_tensor(encoder_attention_mask):
+                raise ValueError(
+                    f"Krea-2 encoder_attention_mask must be a Tensor, got {type(encoder_attention_mask).__name__}"
+                )
+            seq_len_c = int(ctx.shape[1])
+            mask_b = encoder_attention_mask.to(dtype=torch.bool)
+            if mask_b.ndim != _POS_AXES_2D or tuple(mask_b.shape) != (batch, seq_len_c):
+                raise ValueError(
+                    f"Krea-2 encoder_attention_mask shape {tuple(encoder_attention_mask.shape)} "
+                    f"must match (batch={batch}, seq_len={seq_len_c})"
+                )
+            counts = [int(c) for c in mask_b.sum(dim=1).cpu().tolist()]
+            if any(c == 0 for c in counts):
+                raise ValueError("Krea-2 encoder_attention_mask has zero valid tokens (all-zero mask)")
+            mask_dev = mask_b.to(device=ctx.device) if any(c != seq_len_c for c in counts) else None
+            return [
+                ctx[idx_b : idx_b + 1]
+                if counts[idx_b] == seq_len_c
+                else ctx[idx_b][mask_dev[idx_b]].unsqueeze(0)
+                for idx_b in range(batch)
+            ]
         return _compress_middle_padded_context(ctx, encoder_attention_mask)
 
     def forward(
@@ -308,12 +344,23 @@ class QuantFuncKrea2Transformer2DModel(QuantFuncBaseTransformer):
             width=width,
         )
         batch = int(x4d.shape[0])
-        ctx = self._prepare_context(encoder_hidden_states, encoder_attention_mask, batch)
+        ctx_or_rows = self._prepare_context(encoder_hidden_states, encoder_attention_mask, batch)
         sigmas = self._extract_batch_sigmas(timestep, batch)
 
         act_dtype = self.dtype if self.dtype in (torch.float16, torch.bfloat16, torch.float32) else orig_dtype
         x_in = x4d if x4d.dtype == act_dtype else x4d.to(dtype=act_dtype)
-        ctx_in = ctx if (ctx.dtype == act_dtype and ctx.device == dev) else ctx.to(device=dev, dtype=act_dtype)
+        if isinstance(ctx_or_rows, list):
+            ctx_rows = [
+                (c if (c.dtype == act_dtype and c.device == dev) else c.to(device=dev, dtype=act_dtype)).contiguous()
+                for c in ctx_or_rows
+            ]
+        else:
+            ctx_t = (
+                ctx_or_rows
+                if (ctx_or_rows.dtype == act_dtype and ctx_or_rows.device == dev)
+                else ctx_or_rows.to(device=dev, dtype=act_dtype)
+            )
+            ctx_rows = [ctx_t[idx_b : idx_b + 1].contiguous() for idx_b in range(batch)]
 
         patch = self._patch_size()
         vae_scale = self._spatial_scale()
@@ -321,15 +368,55 @@ class QuantFuncKrea2Transformer2DModel(QuantFuncBaseTransformer):
         pixel_w = (int(x_in.shape[3]) * vae_scale) if is_unpatched else (grid_w * patch * vae_scale)
 
         out4d = torch.empty_like(x_in)
-        geom_key = (tuple(int(d) for d in x_in.shape[1:]), int(ctx_in.shape[2]))
+        geom_key = (tuple(int(d) for d in x_in.shape[1:]), int(ctx_rows[0].shape[2]))
         stream_ptr = self._producer_stream_ptr(x_in)
-        cond_qf_dtype = _torch_dtype_to_qf(ctx_in.dtype)
+        cond_qf_dtype = _torch_dtype_to_qf(ctx_rows[0].dtype)
 
-        for i in range(batch):
+        b2_dispatched = False
+        if self._can_attempt_cfg_parallel_b2(batch=batch, sigmas=sigmas):
+            sig0 = float(sigmas[0])
+            c0 = ctx_rows[0]
+            c1 = ctx_rows[1]
+            fp0 = self._context_fingerprint((encoder_hidden_states, encoder_attention_mask), 0)
+            fp1 = self._context_fingerprint((encoder_hidden_states, encoder_attention_mask), 1)
+            opts = self._build_base_session_options(
+                has_refs=False,
+                batch=batch,
+                single_cond_group=False,
+            )
+
+            def _exec_krea2_b2(step_idx: int, total_steps: int, ctx_key: int, packed_ctx: torch.Tensor) -> None:
+                self._run_step(
+                    latent_in=x_in.contiguous(),
+                    velocity_out=out4d,
+                    sigma=sig0,
+                    step_index=step_idx,
+                    total_steps=total_steps,
+                    context=packed_ctx,
+                    cfg_context_key=ctx_key,
+                    producer_stream=stream_ptr,
+                )
+
+            b2_dispatched = self._run_cfg_parallel_b2(
+                c0=c0,
+                c1=c1,
+                sig0_id=fp0,
+                sig1_id=fp1,
+                sigma=sig0,
+                opts=opts,
+                geometry_key=geom_key,
+                width=pixel_w,
+                height=pixel_h,
+                producer_stream=stream_ptr,
+                prepare_and_run=_exec_krea2_b2,
+            )
+
+        if not b2_dispatched:
+          for i in range(batch):
             with self._step_error_cleanup():
                 xi = x_in[i : i + 1].contiguous()
                 oi = self._ensure_scratch("krea2_out", tuple(xi.shape), xi.dtype, dev)
-                ci = ctx_in[i : i + 1].contiguous()
+                ci = ctx_rows[i]
                 sig_i = sigmas[i]
                 opts = self._build_base_session_options(
                     has_refs=False,

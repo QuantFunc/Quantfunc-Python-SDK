@@ -52,9 +52,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--num-frames", type=int, default=121)
     parser.add_argument("--stage1-steps", type=int, default=None, help="Stage-1 steps (defaults to 8 with --distilled, else 20).")
     parser.add_argument("--stage2-steps", type=int, default=3)
-    parser.add_argument("--distilled", action="store_true", help="Use distilled 8-step LTX-2.5 Stage-1 sigmas and CFG=1.0.")
+    parser.add_argument(
+        "--distilled",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Use distilled 8-step LTX-2.5 Stage-1 sigmas and CFG=1.0 (auto-detected from --transformer filename when omitted).",
+    )
     parser.add_argument("--block-cache", type=float, default=0.05)
-    parser.add_argument("--step-cache", type=float, default=0.12)
+    parser.add_argument("--step-cache", type=float, default=0.0)
     parser.add_argument(
         "--sol-profile",
         choices=("off", "balanced", "quality", "fast"),
@@ -75,6 +80,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--output", default="ltx25_two_stage.mp4")
 
     args = parser.parse_args(list(argv) if argv is not None else None)
+    if args.distilled is None:
+        args.distilled = "distilled" in os.path.basename(args.transformer).lower()
+    else:
+        args.distilled = bool(args.distilled)
     if args.sol_tau is not None:
         warnings.warn(
             "--sol-tau is deprecated; use --sol-profile instead.",

@@ -14,6 +14,7 @@ from typing import Any
 import torch
 
 from quantfunc.core.cond_select import ConditionKeepPlan, ConditionSelectConfig
+from quantfunc.core.config import ParallelConfig
 from quantfunc.core.sol import SolConfig
 from quantfunc.enhance import (
     FaceRefineConfig,
@@ -25,15 +26,15 @@ from quantfunc.models.flux2 import (
     QuantFuncFlux2Transformer2DModel,
     load_flux2_preset_doc,
 )
+from quantfunc.pipelines.base_pipeline import BaseQuantFuncPipeline
 from quantfunc.pipelines._common import (
     _callable_accepts_kwarg,
     apply_loader_accel_options,
     apply_loader_cond_select_options,
     apply_loader_refine_options,
+    resolve_pipeline_parallel_args,
     apply_optional_face_refine,
     attach_pipeline_face_refine,
-    close_pipeline_components,
-    encode_prompt_with_text_encoder,
     finalize_pipeline_load,
     infer_module_device_dtype,
     invoke_pipeline_face_refine,
@@ -68,6 +69,16 @@ FLUX2_DEFAULT_STEPS: int = int(_SAMPLING["steps"])
 FLUX2_DEV_DEFAULT_STEPS: int = int(_SAMPLING["dev_steps"])
 FLUX2_DEFAULT_GUIDANCE: float = float(_PRESET_DOC["default_guidance"])
 FLUX2_DEFAULT_GUIDANCE_SCALE: float = 1.0
+FLUX2_DEFAULT_MAX_SEQUENCE_LENGTH: int = int(_PRESET_DOC.get("target_text_len", 512))
+# Authoritative hidden_states_layers from diffusers 0.37.1:
+# - Flux2KleinPipeline._get_qwen3_prompt_embeds (pipeline_flux2_klein.py:215, 629)
+# - Flux2Pipeline._get_mistral_3_small_prompt_embeds (pipeline_flux2.py:312, 578)
+FLUX2_QWEN3_HIDDEN_LAYERS: tuple[int, ...] = (9, 18, 27)
+FLUX2_MISTRAL3_HIDDEN_LAYERS: tuple[int, ...] = (10, 20, 30)
+_FLUX2_MISTRAL3_SYSTEM_MESSAGE: str = (
+    "You are an AI that reasons about image descriptions. You give structured responses "
+    "focusing on object relationships, object\nattribution and actions without speculation."
+)
 
 _VALID_SCHEDULERS: tuple[str, ...] = ("euler", "res_multistep", "keep")
 _VALID_OUTPUT_TYPES: tuple[str, ...] = ("pil", "pt", "latent", "np")
@@ -89,6 +100,9 @@ _TRANSFORMER_LOAD_KWARGS: frozenset[str] = frozenset(
         "filename",
         "api_key",
         "server_url",
+        "weight_bit_mode",
+        "prefix_2x",
+        "cuda_graph_mode",
     }
 )
 
@@ -378,7 +392,410 @@ def build_flux2_refine_backend(
 _build_refine_backend = build_flux2_refine_backend
 
 
-class QuantFuncFlux2Pipeline:
+def _get_cfg_value(obj: Any, key: str) -> Any:
+    if obj is None:
+        return None
+    if isinstance(obj, Mapping):
+        return obj.get(key)
+    return getattr(obj, key, None)
+
+
+def _as_positive_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return None
+    return int(value)
+
+
+def _resolve_flux2_expected_context_dim(transformer: Any) -> int | None:
+    dim = _as_positive_int(getattr(transformer, "context_in_dim", None))
+    if dim is not None:
+        return dim
+    cfg = getattr(transformer, "config", None)
+    for key in ("context_in_dim", "joint_attention_dim"):
+        dim = _as_positive_int(_get_cfg_value(cfg, key))
+        if dim is not None:
+            return dim
+    return None
+
+
+def _resolve_text_encoder_hidden_size(text_encoder: Any) -> int | None:
+    info = getattr(text_encoder, "info", None)
+    dim = _as_positive_int(getattr(info, "hidden_size", None))
+    if dim is not None:
+        return dim
+    cfg = getattr(text_encoder, "config", None)
+    dim = _as_positive_int(_get_cfg_value(cfg, "hidden_size"))
+    if dim is not None:
+        return dim
+    dim = _as_positive_int(_get_cfg_value(_get_cfg_value(cfg, "text_config"), "hidden_size"))
+    if dim is not None:
+        return dim
+    return _as_positive_int(getattr(text_encoder, "hidden_size", None))
+
+
+def _is_mistral3_text_encoder(text_encoder: Any) -> bool:
+    info = getattr(text_encoder, "info", None)
+    info_arch = str(getattr(info, "arch", "") or "").lower()
+    if info_arch.startswith(("mistral", "pixtral")):
+        return True
+    cfg = getattr(text_encoder, "config", None)
+    for candidate_cfg in (cfg, _get_cfg_value(cfg, "text_config")):
+        model_type = str(_get_cfg_value(candidate_cfg, "model_type") or "").lower()
+        if "mistral" in model_type or "pixtral" in model_type:
+            return True
+        archs = _get_cfg_value(candidate_cfg, "architectures")
+        if isinstance(archs, Sequence) and not isinstance(archs, str | bytes):
+            if any("mistral" in str(a).lower() or "pixtral" in str(a).lower() for a in archs):
+                return True
+    cls_name = type(text_encoder).__name__.lower()
+    return "mistral" in cls_name or "pixtral" in cls_name
+
+
+def _select_flux2_hidden_layers(
+    text_encoder: Any,
+    explicit_layers: Sequence[int] | None,
+) -> tuple[int, ...]:
+    if explicit_layers is not None:
+        if isinstance(explicit_layers, str | bytes | bytearray) or not isinstance(explicit_layers, Sequence):
+            raise ValueError("FLUX.2 text_encoder_out_layers must be a non-empty sequence of non-negative ints")
+        layers = tuple(explicit_layers)
+        if not layers or any(isinstance(i, bool) or not isinstance(i, int) or i < 0 for i in layers):
+            raise ValueError(f"FLUX.2 text_encoder_out_layers must contain non-negative ints, got {explicit_layers!r}")
+        return layers
+    if _is_mistral3_text_encoder(text_encoder):
+        return FLUX2_MISTRAL3_HIDDEN_LAYERS
+    return FLUX2_QWEN3_HIDDEN_LAYERS
+
+
+def _tokenize_flux2_prompts(
+    tokenizer: Any,
+    texts: list[str],
+    *,
+    is_mistral3: bool,
+    max_sequence_length: int,
+) -> Any:
+    base_texts = [t.replace("[IMG]", "") for t in texts] if is_mistral3 else list(texts)
+    apply_chat = getattr(tokenizer, "apply_chat_template", None)
+    has_template = not (hasattr(tokenizer, "chat_template") and tokenizer.chat_template is None)
+    formatted = base_texts
+    if callable(apply_chat) and has_template:
+        if is_mistral3:
+            messages_batch = [
+                [
+                    {"role": "system", "content": [{"type": "text", "text": _FLUX2_MISTRAL3_SYSTEM_MESSAGE}]},
+                    {"role": "user", "content": [{"type": "text", "text": ct}]},
+                ]
+                for ct in base_texts
+            ]
+            try:
+                return apply_chat(
+                    messages_batch,
+                    add_generation_prompt=False,
+                    tokenize=True,
+                    return_dict=True,
+                    return_tensors="pt",
+                    padding="max_length",
+                    truncation=True,
+                    max_length=max_sequence_length,
+                )
+            except (TypeError, ValueError):
+                str_messages_batch = [
+                    [
+                        {"role": "system", "content": _FLUX2_MISTRAL3_SYSTEM_MESSAGE},
+                        {"role": "user", "content": ct},
+                    ]
+                    for ct in base_texts
+                ]
+                try:
+                    formatted = [
+                        apply_chat(msgs, tokenize=False, add_generation_prompt=False)
+                        for msgs in str_messages_batch
+                    ]
+                except (TypeError, ValueError):
+                    formatted = base_texts
+        else:
+            formatted = []
+            for t in base_texts:
+                messages = [{"role": "user", "content": t}]
+                try:
+                    formatted.append(
+                        apply_chat(
+                            messages,
+                            tokenize=False,
+                            add_generation_prompt=True,
+                            enable_thinking=False,
+                        )
+                    )
+                except (TypeError, ValueError):
+                    try:
+                        formatted.append(
+                            apply_chat(
+                                messages,
+                                tokenize=False,
+                                add_generation_prompt=True,
+                            )
+                        )
+                    except (TypeError, ValueError):
+                        formatted.append(t)
+
+    try:
+        return tokenizer(
+            formatted,
+            padding="max_length",
+            truncation=True,
+            max_length=max_sequence_length,
+            return_tensors="pt",
+        )
+    except TypeError:
+        try:
+            return tokenizer(formatted, padding=True, return_tensors="pt")
+        except TypeError:
+            return tokenizer(formatted)
+
+
+def _extract_flux2_token_tensors(tokens: Any) -> tuple[torch.Tensor, torch.Tensor | None]:
+    if isinstance(tokens, Mapping):
+        input_ids = tokens.get("input_ids")
+        attn_mask = tokens.get("attention_mask")
+    elif torch.is_tensor(tokens):
+        input_ids = tokens
+        attn_mask = None
+    else:
+        raise RuntimeError(f"Unsupported FLUX.2 tokenizer output type: {type(tokens).__name__}")
+    if input_ids is None:
+        raise RuntimeError("FLUX.2 tokenizer output missing 'input_ids'")
+    return input_ids, attn_mask
+
+
+def _extract_flux2_layer_slices(hidden_states: Any, layers: tuple[int, ...]) -> tuple[Any, ...]:
+    if torch.is_tensor(hidden_states) and hidden_states.ndim == 4:
+        total_layers = int(hidden_states.shape[1])
+        bad = [idx for idx in layers if idx < 0 or idx >= total_layers]
+        if bad:
+            raise ValueError(
+                f"FLUX.2 text_encoder returned {total_layers} hidden state layer(s), "
+                f"cannot extract required layer index(es) {bad} from {layers}"
+            )
+        return tuple(hidden_states[:, idx] for idx in layers)
+    if isinstance(hidden_states, Sequence) and not isinstance(hidden_states, str | bytes):
+        total_layers = len(hidden_states)
+        bad = [idx for idx in layers if idx < 0 or idx >= total_layers]
+        if bad:
+            raise ValueError(
+                f"FLUX.2 text_encoder returned {total_layers} hidden state layer(s), "
+                f"cannot extract required layer index(es) {bad} from {layers}"
+            )
+        return tuple(hidden_states[idx] for idx in layers)
+    raise ValueError(
+        f"FLUX.2 text_encoder hidden_states must be a sequence or 4D tensor, got {type(hidden_states).__name__}"
+    )
+
+
+def _write_flux2_layer_slices(
+    selected: tuple[Any, ...],
+    layers: tuple[int, ...],
+    *,
+    expected_dim: int | None,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    norm_slices: list[torch.Tensor] = []
+    for idx, state in zip(layers, selected, strict=True):
+        if not torch.is_tensor(state):
+            raise ValueError(f"FLUX.2 text_encoder hidden_states[{idx}] must be a Tensor, got {type(state).__name__}")
+        if state.ndim == 2:
+            state = state.unsqueeze(0)
+        if state.ndim != 3:
+            raise ValueError(
+                f"FLUX.2 text_encoder hidden_states[{idx}] must be 3D [B, L, H], got {tuple(state.shape)}"
+            )
+        norm_slices.append(state)
+    base_b, base_l = int(norm_slices[0].shape[0]), int(norm_slices[0].shape[1])
+    total_h = 0
+    for idx, state in zip(layers, norm_slices, strict=True):
+        if int(state.shape[0]) != base_b or int(state.shape[1]) != base_l:
+            raise ValueError(
+                f"FLUX.2 text_encoder hidden_states[{idx}] shape {tuple(state.shape)} "
+                f"incompatible with ({base_b}, {base_l}, *)"
+            )
+        total_h += int(state.shape[-1])
+    if expected_dim is not None and total_h != expected_dim:
+        raise ValueError(
+            f"FLUX.2 concatenated hidden states from layers {layers} produced dim {total_h}, "
+            f"expected context_in_dim={expected_dim}"
+        )
+    out = torch.empty((base_b, base_l, total_h), device=device, dtype=dtype)
+    offset = 0
+    for state in norm_slices:
+        width = int(state.shape[-1])
+        out[:, :, offset : offset + width].copy_(state)
+        offset += width
+    del norm_slices, selected
+    return out
+
+
+def _encode_flux2_prompt_with_text_encoder(
+    tokenizer: Any,
+    text_encoder: Any,
+    prompt: str | Sequence[str],
+    *,
+    device: torch.device,
+    dtype: torch.dtype,
+    expected_dim: int | None = None,
+    max_sequence_length: int = FLUX2_DEFAULT_MAX_SEQUENCE_LENGTH,
+    text_encoder_out_layers: Sequence[int] | None = None,
+) -> torch.Tensor:
+    if tokenizer is None or text_encoder is None:
+        raise ValueError(
+            "FLUX.2 prompt encoding requires precomputed `prompt_embeds` or loaded `tokenizer` and `text_encoder`."
+        )
+    texts = [prompt] if isinstance(prompt, str) else list(prompt)
+    if not texts or any(not isinstance(t, str) for t in texts):
+        raise ValueError(f"FLUX.2 prompt must be str or Sequence[str], got {prompt!r}")
+    if isinstance(max_sequence_length, bool) or not isinstance(max_sequence_length, int) or max_sequence_length <= 0:
+        raise ValueError(f"FLUX.2 max_sequence_length must be a positive int, got {max_sequence_length!r}")
+
+    layers = _select_flux2_hidden_layers(text_encoder, text_encoder_out_layers)
+    is_mistral3 = _is_mistral3_text_encoder(text_encoder)
+    tokens = _tokenize_flux2_prompts(
+        tokenizer,
+        texts,
+        is_mistral3=is_mistral3,
+        max_sequence_length=max_sequence_length,
+    )
+    input_ids, attn_mask = _extract_flux2_token_tensors(tokens)
+    del tokens
+
+    clip_info = getattr(text_encoder, "info", None)
+    clip_hidden_size = _as_positive_int(getattr(clip_info, "hidden_size", None))
+    is_fast_clip = (
+        callable(getattr(text_encoder, "encode", None))
+        and clip_hidden_size is not None
+        and not callable(getattr(text_encoder, "forward", None))
+    )
+    if is_fast_clip:
+        assert clip_hidden_size is not None
+        use_taps = text_encoder_out_layers is not None or (
+            expected_dim is not None and expected_dim == len(layers) * clip_hidden_size
+        )
+        if use_taps:
+            clip_num_layers = _as_positive_int(getattr(clip_info, "num_layers", None))
+            if clip_num_layers is not None and max(layers) > clip_num_layers:
+                raise ValueError(
+                    f"FLUX.2 FastClipEncoder has {clip_num_layers} layer(s), "
+                    f"cannot extract required tap_layers={layers}"
+                )
+            with torch.no_grad():
+                stacked = text_encoder.encode(
+                    input_ids=input_ids,
+                    attention_mask=attn_mask,
+                    tap_layers=layers,
+                )
+            if isinstance(stacked, tuple):
+                stacked = stacked[0]
+            if not torch.is_tensor(stacked) or stacked.ndim != 4 or int(stacked.shape[1]) != len(layers):
+                raise ValueError(
+                    f"FLUX.2 FastClipEncoder tap_layers={layers} returned invalid shape "
+                    f"{tuple(stacked.shape) if torch.is_tensor(stacked) else type(stacked).__name__}"
+                )
+            b_sz, n_taps, seq_len, h_dim = (int(d) for d in stacked.shape)
+            embeds = stacked.to(device=device, dtype=dtype).permute(0, 2, 1, 3).reshape(b_sz, seq_len, n_taps * h_dim)
+        else:
+            with torch.no_grad():
+                raw_out = text_encoder.encode(input_ids=input_ids, attention_mask=attn_mask)
+            embeds = raw_out[0] if isinstance(raw_out, tuple) else raw_out
+            if not torch.is_tensor(embeds):
+                raise RuntimeError(f"FLUX.2 FastClipEncoder returned non-tensor output: {type(embeds).__name__}")
+            if embeds.ndim == 2:
+                embeds = embeds.unsqueeze(0)
+            embeds = embeds.to(device=device, dtype=dtype)
+        if expected_dim is not None and int(embeds.shape[-1]) != expected_dim:
+            raise ValueError(
+                f"FLUX.2 text_encoder output dim {int(embeds.shape[-1])} != expected context_in_dim={expected_dim} "
+                f"(layers {layers})"
+            )
+        return embeds
+
+    te_dev, _ = infer_module_device_dtype(text_encoder)
+    call_kw: dict[str, Any] = {
+        "input_ids": input_ids.to(te_dev) if torch.is_tensor(input_ids) and te_dev is not None else input_ids
+    }
+    if attn_mask is not None and _callable_accepts_kwarg(text_encoder, "attention_mask"):
+        call_kw["attention_mask"] = (
+            attn_mask.to(te_dev) if torch.is_tensor(attn_mask) and te_dev is not None else attn_mask
+        )
+    del input_ids, attn_mask
+
+    h_dim_hint = _resolve_text_encoder_hidden_size(text_encoder)
+    want_multi_layer = text_encoder_out_layers is not None or (
+        expected_dim is not None and h_dim_hint is not None and expected_dim == len(layers) * h_dim_hint
+    )
+    need_hidden_states = want_multi_layer or h_dim_hint is None or (
+        expected_dim is not None and h_dim_hint != expected_dim
+    )
+    if need_hidden_states and _callable_accepts_kwarg(text_encoder, "output_hidden_states"):
+        call_kw["output_hidden_states"] = True
+    if _callable_accepts_kwarg(text_encoder, "use_cache"):
+        call_kw["use_cache"] = False
+
+    with torch.no_grad():
+        enc_out = text_encoder(**call_kw)
+    del call_kw
+
+    hs = getattr(enc_out, "hidden_states", None)
+    if hs is not None and (
+        (isinstance(hs, Sequence) and not isinstance(hs, str | bytes) and len(hs) > 0)
+        or (torch.is_tensor(hs) and hs.ndim == 4)
+    ):
+        hs_last_dim = int(hs.shape[-1]) if torch.is_tensor(hs) else (
+            int(hs[-1].shape[-1]) if torch.is_tensor(hs[-1]) and hs[-1].ndim >= 1 else None
+        )
+        if want_multi_layer or (
+            expected_dim is not None and hs_last_dim is not None and expected_dim == len(layers) * hs_last_dim
+        ):
+            selected = _extract_flux2_layer_slices(hs, layers)
+            del hs, enc_out
+            return _write_flux2_layer_slices(
+                selected,
+                layers,
+                expected_dim=expected_dim,
+                device=device,
+                dtype=dtype,
+            )
+
+    if want_multi_layer:
+        del hs, enc_out
+        raise ValueError(
+            f"FLUX.2 text_encoder must return `hidden_states` containing layers {layers} "
+            f"(expected concatenated context_in_dim={expected_dim}, single hidden_size={h_dim_hint})"
+        )
+
+    if hasattr(enc_out, "last_hidden_state") and enc_out.last_hidden_state is not None:
+        embeds = enc_out.last_hidden_state
+    elif hs is not None and isinstance(hs, Sequence) and not isinstance(hs, str | bytes) and len(hs) > 0:
+        embeds = hs[-1]
+    elif isinstance(enc_out, tuple) and enc_out:
+        embeds = enc_out[0]
+    else:
+        embeds = enc_out
+    del hs, enc_out
+
+    if not torch.is_tensor(embeds):
+        raise RuntimeError(f"FLUX.2 text_encoder returned non-tensor output: {type(embeds).__name__}")
+    if embeds.ndim == 2:
+        embeds = embeds.unsqueeze(0)
+    embeds = embeds.to(device=device, dtype=dtype)
+    if expected_dim is not None and int(embeds.shape[-1]) != expected_dim:
+        raise ValueError(
+            f"FLUX.2 text_encoder output dim {int(embeds.shape[-1])} != expected context_in_dim={expected_dim}; "
+            f"FLUX.2 requires concatenating 3 intermediate hidden layers {layers}"
+        )
+    return embeds
+
+
+
+
+class QuantFuncFlux2Pipeline(BaseQuantFuncPipeline):
     """Native FLUX.2 (Klein 4B/9B & Dev 32B) T2I & multi-reference edit pipeline."""
 
     def __init__(
@@ -421,9 +838,6 @@ class QuantFuncFlux2Pipeline:
                 comp.to(*args, **kwargs)
         return self
 
-    def close(self) -> None:
-        close_pipeline_components(self.transformer, self.vae)
-
     def _prepare_scheduler(self, sigmas: list[float], device: torch.device) -> Any:
         sched = self.scheduler
         num_steps = len(sigmas) - 1
@@ -455,14 +869,18 @@ class QuantFuncFlux2Pipeline:
         *,
         device: torch.device,
         dtype: torch.dtype,
+        max_sequence_length: int = FLUX2_DEFAULT_MAX_SEQUENCE_LENGTH,
+        text_encoder_out_layers: Sequence[int] | None = None,
     ) -> torch.Tensor:
-        return encode_prompt_with_text_encoder(
+        return _encode_flux2_prompt_with_text_encoder(
             self.tokenizer,
             self.text_encoder,
             prompt,
             device=device,
             dtype=dtype,
-            label="FLUX.2",
+            expected_dim=_resolve_flux2_expected_context_dim(self.transformer),
+            max_sequence_length=max_sequence_length,
+            text_encoder_out_layers=text_encoder_out_layers,
         )
 
     def _build_refine_backend(
@@ -539,6 +957,8 @@ class QuantFuncFlux2Pipeline:
         face_refine: FaceRefineConfig | RegionRefineConfig | None = None,
         region_track: RegionTrackBundle | Mapping[str, Any] | None = None,
         ref_images: Any = None,
+        max_sequence_length: int | None = None,
+        text_encoder_out_layers: Sequence[int] | None = None,
     ) -> Any:
         if not isinstance(output_type, str) or output_type not in _VALID_OUTPUT_TYPES:
             raise ValueError(
@@ -592,14 +1012,26 @@ class QuantFuncFlux2Pipeline:
                 latents=latents,
                 prompt_embeds=prompt_embeds,
             )
-            exec_dtype = latents.dtype if torch.is_tensor(latents) else t_dtype
+            exec_dtype = t_dtype
+
+            if max_sequence_length is None:
+                raw_target_len = getattr(self.transformer, "target_text_len", FLUX2_DEFAULT_MAX_SEQUENCE_LENGTH)
+                eff_max_seq_len = int(raw_target_len) if raw_target_len else FLUX2_DEFAULT_MAX_SEQUENCE_LENGTH
+            else:
+                eff_max_seq_len = max_sequence_length
 
             if prompt_embeds is not None:
                 pos_embeds = prompt_embeds.unsqueeze(0) if prompt_embeds.ndim == 2 else prompt_embeds
                 pos_embeds = pos_embeds.to(device=exec_dev, dtype=exec_dtype)
             else:
                 assert prompt is not None
-                pos_embeds = self._encode_prompt(prompt, device=exec_dev, dtype=exec_dtype)
+                pos_embeds = self._encode_prompt(
+                    prompt,
+                    device=exec_dev,
+                    dtype=exec_dtype,
+                    max_sequence_length=eff_max_seq_len,
+                    text_encoder_out_layers=text_encoder_out_layers,
+                )
 
             do_cfg = float(guidance_scale) > 1.0 and (
                 negative_prompt_embeds is not None
@@ -615,7 +1047,13 @@ class QuantFuncFlux2Pipeline:
                     )
                     neg_embeds = neg_embeds.to(device=exec_dev, dtype=exec_dtype)
                 elif negative_prompt is not None:
-                    neg_embeds = self._encode_prompt(negative_prompt, device=exec_dev, dtype=exec_dtype)
+                    neg_embeds = self._encode_prompt(
+                        negative_prompt,
+                        device=exec_dev,
+                        dtype=exec_dtype,
+                        max_sequence_length=eff_max_seq_len,
+                        text_encoder_out_layers=text_encoder_out_layers,
+                    )
 
             batch = int(pos_embeds.shape[0])
             lat_h = height // scale
@@ -629,11 +1067,13 @@ class QuantFuncFlux2Pipeline:
                     generator=gen,
                     device=gen_dev,
                     dtype=torch.float32,
-                ).to(device=exec_dev, dtype=exec_dtype)
+                ).to(device=exec_dev, dtype=torch.float32)
             else:
                 if not torch.is_tensor(latents) or latents.ndim != 4:
                     raise ValueError(f"FLUX.2 latents must be 4D [B, C, H, W], got {type(latents).__name__}")
-                sample_latents = latents.to(device=exec_dev, dtype=exec_dtype)
+                if not latents.is_floating_point():
+                    raise ValueError(f"FLUX.2 latents must be floating-point, got {latents.dtype}")
+                sample_latents = latents.to(device=exec_dev, dtype=torch.float32)
 
             image_list: list[Any] = []
             if image is not None:
@@ -739,7 +1179,7 @@ class QuantFuncFlux2Pipeline:
                             **common_kw,
                         )[0]
 
-                    sample_latents = sched.step(pred, t_sched, sample_latents, return_dict=False)[0]
+                    sample_latents = sched.step(pred.float(), t_sched, sample_latents, return_dict=False)[0]
                     if callback_on_step_end is not None:
                         callback_on_step_end(self, step_idx, t_sched, {"latents": sample_latents})
 
@@ -802,11 +1242,15 @@ def load_flux2_pipeline(
     refine_steps: int | None = None,
     refine_step_pct: float | None = None,
     refine_step_anchor: str | None = None,
+    parallel: ParallelConfig | Mapping[str, Any] | None = None,
+    devices: int | Sequence[int] | str | None = None,
+    license_path: str | os.PathLike[str] | None = None,
     transformer: QuantFuncFlux2Transformer2DModel | None = None,
     vae: Any | None = None,
     text_encoder: Any | None = None,
     tokenizer: Any | None = None,
     pipeline_cls: Any | None = None,
+    gpu_devices: int | Sequence[int] | str | None = None,
     **kwargs: Any,
 ) -> Any:
     """Load a FLUX.2 pipeline backed by ``QuantFuncFlux2Transformer2DModel``."""
@@ -834,6 +1278,7 @@ def load_flux2_pipeline(
             f"Unsupported FLUX.2 scheduler {scheduler!r}; expected one of {_VALID_SCHEDULERS}"
         )
 
+    eff_parallel, eff_devices = resolve_pipeline_parallel_args(parallel, devices, gpu_devices)
     xfm_kwargs = {k: kwargs.pop(k) for k in list(kwargs) if k in _TRANSFORMER_LOAD_KWARGS}
     if transformer is None:
         src_path = transformer_path or model_id_or_path
@@ -852,6 +1297,10 @@ def load_flux2_pipeline(
             refine_steps=refine_steps,
             refine_step_pct=refine_step_pct,
             refine_step_anchor=refine_step_anchor,
+            parallel=eff_parallel,
+            devices=eff_devices,
+            gpu_devices=None,
+            license_path=license_path,
             **xfm_kwargs,
         )
     else:

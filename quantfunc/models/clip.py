@@ -2,16 +2,25 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import json
+import logging
 import os
+import re
+import sys
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 from os import PathLike
 from typing import Any
 
+from quantfunc.core.checkpoint import is_sealed_quantfunc_stub, sniff_safetensors_header
 from quantfunc.core.config import sync_native_auth_config
+from quantfunc.core.memory import validate_unload_bytes, validate_unload_mode
 from quantfunc.native import capi, errors, handle, loader
+
+_logger = logging.getLogger(__name__)
 
 CLIP_ATTN_BACKENDS: dict[str, int] = {
     "auto": capi.QF_CLIP_ATTN_AUTO,
@@ -65,9 +74,42 @@ CLIP_WEIGHT_FMT_NAMES: dict[int, str] = {
     capi.QF_CLIP_FMT_NVFP4: "nvfp4",
     capi.QF_CLIP_FMT_INT8_CONVROT: "int8_convrot",
     capi.QF_CLIP_FMT_A8W4: "a8w4",
+    capi.QF_CLIP_FMT_MIXED: "mixed",
+    capi.QF_CLIP_FMT_CONVROT_W4A8: "convrot_w4a8",
+    capi.QF_CLIP_FMT_SYM_INT4: "sym_int4",
+    capi.QF_CLIP_FMT_FP8: "fp8",
+    capi.QF_CLIP_FMT_DENSE: "dense",
+}
+
+CLIP_NVFP4_EXEC_MODES: dict[str, int] = {
+    "auto": 0,
+    "fp4": 0,
+    "mxfp8": capi.QF_CLIP_CFG_FLAG_NVFP4_MXFP8_EXEC,
+    "w4a16": capi.QF_CLIP_CFG_FLAG_NVFP4_W4A16_EXEC,
+    "respect_full_prec_mm": capi.QF_CLIP_CFG_FLAG_RESPECT_FULL_PREC_MM,
 }
 
 _MAX_CONFIG_JSON_BYTES: int = 1 << 20
+_MAX_ST_HEADER_BYTES: int = 1 << 26
+_DEFAULT_CLIP_ATTN_BACKEND: str = "int8"
+_SM89_ARCH_CODE: int = 89
+_INT8_ATTN_MAX_HEAD_DIM: int = 128
+_INT8_UNSUPPORTED_ARCH_IDS: frozenset[int] = frozenset(
+    {
+        capi.QF_CLIP_ARCH_GEMMA3,
+        capi.QF_CLIP_ARCH_GEMMA4,
+        capi.QF_CLIP_ARCH_UMT5,
+    }
+)
+_INT8_UNSUPPORTED_ARCH_NAMES: frozenset[str] = frozenset({"gemma3", "gemma4", "umt5"})
+_VISION_KEY_PREFIXES: tuple[str, ...] = (
+    "visual.",
+    "model.visual.",
+    "vision_model.",
+    "model.vision_model.",
+    "vision_tower.",
+    "model.vision_tower.",
+)
 _MAX_DEEPSTACK_LEVELS: int = 3
 _MAX_MROPE_AXES: int = 3
 
@@ -117,6 +159,175 @@ def _normalize_attn_backend(value: str) -> int:
             f"Unsupported attention_backend={value!r}; expected one of {tuple(CLIP_ATTN_BACKENDS)}"
         )
     return CLIP_ATTN_BACKENDS[key]
+
+
+def _resolve_device_sm_arch(lib: Any, device_id: int) -> int:
+    if lib is not None:
+        for fn_name in ("qf_query_device_caps", "qf_device_query_caps"):
+            qfn = getattr(lib, fn_name, None)
+            if callable(qfn):
+                caps = capi.QFDeviceCaps()
+                ctypes.memset(ctypes.byref(caps), 0, ctypes.sizeof(caps))
+                caps.struct_size = ctypes.sizeof(capi.QFDeviceCaps)
+                try:
+                    st = int(qfn(int(device_id), ctypes.byref(caps)))
+                except Exception:  # noqa: BLE001
+                    st = -1
+                if st == capi.QF_OK and int(caps.arch_code) > 0:
+                    return int(caps.arch_code)
+    try:
+        import torch  # noqa: PLC0415
+
+        if torch.cuda.is_available():
+            major, minor = torch.cuda.get_device_capability(int(device_id))
+            return int(major) * 10 + int(minor)
+    except Exception:  # noqa: BLE001
+        pass
+    return 0
+
+
+_UNSUP_INT8_DIAG_RE = re.compile(
+    r"(?:^|QF:|[^A-Z0-9_])(TE_ATTN_D|TE_ATTN_BIAS)(?:$|[^A-Z0-9_])"
+)
+
+
+def _is_unsupported_int8_attn_diag(status: int, detail: str) -> bool:
+    return int(status) == capi.QF_ERR_UNSUPPORTED and bool(
+        _UNSUP_INT8_DIAG_RE.search(str(detail or ""))
+    )
+
+
+def _inspect_clip_header_for_attn(weights_path: str | None) -> dict[str, Any]:
+    if not weights_path:
+        return {}
+    try:
+        hdr = sniff_safetensors_header(
+            weights_path,
+            max_header_bytes=_MAX_ST_HEADER_BYTES,
+            validate_offsets=False,
+        )
+    except (OSError, ValueError, TypeError):
+        return {}
+    if not isinstance(hdr, dict):
+        return {}
+    meta = hdr.get("__metadata__") if isinstance(hdr.get("__metadata__"), dict) else None
+    tensors = {k: v for k, v in hdr.items() if k != "__metadata__"}
+    if is_sealed_quantfunc_stub(meta, tensors):
+        return {"is_sealed": True}
+    is_umt5 = "shared.weight" in hdr and (
+        "encoder.block.0.layer.0.SelfAttention.relative_attention_bias.weight" in hdr
+        or "encoder.block.23.layer.1.DenseReluDense.wi_1.weight" in hdr
+    )
+    is_gemma = (
+        "model.layers.0.post_feedforward_layernorm.weight" in hdr
+        or "model.language_model.layers.0.post_feedforward_layernorm.weight" in hdr
+        or any(k.endswith(".layer_scalar") for k in hdr if isinstance(k, str))
+    )
+    max_qk_norm_dim = 0
+    for k, meta_val in hdr.items():
+        if not isinstance(k, str) or not k.endswith(".self_attn.q_norm.weight"):
+            continue
+        if k.startswith(_VISION_KEY_PREFIXES) or ".vision_tower." in k or ".vision_model." in k or ".visual." in k:
+            continue
+        shape = meta_val.get("shape") if isinstance(meta_val, dict) else None
+        if isinstance(shape, list) and shape and isinstance(shape[0], int) and not isinstance(shape[0], bool):
+            if shape[0] > max_qk_norm_dim:
+                max_qk_norm_dim = shape[0]
+    return {
+        "is_sealed": False,
+        "is_umt5": is_umt5,
+        "is_gemma": is_gemma,
+        "max_qk_norm_dim": max_qk_norm_dim,
+    }
+
+
+def _parse_config_json_dict(config_json: str | dict[str, Any] | None) -> dict[str, Any] | None:
+    if isinstance(config_json, dict):
+        return config_json
+    if isinstance(config_json, str):
+        try:
+            obj = json.loads(config_json)
+        except (ValueError, TypeError, RecursionError):
+            return None
+        return obj if isinstance(obj, dict) else None
+    return None
+
+
+def _resolve_effective_clip_attn_backend(
+    attention_backend: str,
+    *,
+    arch: str = "auto",
+    weights_path: str | None = None,
+    config_json: str | dict[str, Any] | None = None,
+    device_id: int = 0,
+    lib: Any = None,
+    info: ClipInfo | None = None,
+) -> str:
+    _normalize_attn_backend(attention_backend)
+    norm_backend = str(attention_backend).strip().lower()
+    if norm_backend != "int8":
+        return norm_backend
+
+    arch_key = str(arch or "auto").strip().lower()
+    arch_hint_id = CLIP_ARCH_MAP.get(arch_key, capi.QF_CLIP_ARCH_UNKNOWN)
+    info_arch_id = int(info.arch_id) if info is not None else capi.QF_CLIP_ARCH_UNKNOWN
+    info_head_dim = int(info.head_dim) if info is not None else 0
+
+    downgrade_reason: str | None = None
+    if (
+        arch_key in _INT8_UNSUPPORTED_ARCH_NAMES
+        or arch_hint_id in _INT8_UNSUPPORTED_ARCH_IDS
+        or info_arch_id in _INT8_UNSUPPORTED_ARCH_IDS
+    ):
+        downgrade_reason = f"architecture {arch_key}/{info.arch if info is not None else arch_hint_id}"
+    elif info_head_dim > _INT8_ATTN_MAX_HEAD_DIM:
+        downgrade_reason = f"head_dim={info_head_dim} > {_INT8_ATTN_MAX_HEAD_DIM}"
+
+    if downgrade_reason is None:
+        cfg_obj = _parse_config_json_dict(config_json)
+        if cfg_obj is not None:
+            text_cfg = cfg_obj.get("text_config")
+            cfg_dicts = (cfg_obj, text_cfg) if isinstance(text_cfg, dict) else (cfg_obj,)
+            for sub_cfg in cfg_dicts:
+                model_type = str(sub_cfg.get("model_type") or "").strip().lower()
+                if any(tok in model_type for tok in ("gemma3", "gemma4", "umt5")):
+                    downgrade_reason = f"model_type={model_type!r}"
+                    break
+                for dim_key in ("head_dim", "global_head_dim"):
+                    raw_d = sub_cfg.get(dim_key)
+                    if isinstance(raw_d, int) and not isinstance(raw_d, bool) and raw_d > _INT8_ATTN_MAX_HEAD_DIM:
+                        downgrade_reason = f"{dim_key}={raw_d} > {_INT8_ATTN_MAX_HEAD_DIM}"
+                        break
+                if downgrade_reason is not None:
+                    break
+
+    if downgrade_reason is None and weights_path and lib is not None:
+        try:
+            probed = handle.probe_checkpoint_capabilities(lib, weights_path)
+        except Exception:  # noqa: BLE001
+            probed = None
+        if isinstance(probed, dict):
+            default_clip = str(probed.get("default_clip_attn_backend") or "").strip().lower()
+            if default_clip == "auto":
+                downgrade_reason = "engine #95 capability reports default_clip_attn_backend='auto'"
+
+    hdr_info = _inspect_clip_header_for_attn(weights_path) if downgrade_reason is None else {}
+    if downgrade_reason is None and hdr_info and not hdr_info.get("is_sealed"):
+        if hdr_info.get("is_gemma"):
+            downgrade_reason = "Gemma checkpoint structure"
+        elif hdr_info.get("is_umt5"):
+            downgrade_reason = "UMT5 checkpoint structure"
+        elif int(hdr_info.get("max_qk_norm_dim") or 0) > _INT8_ATTN_MAX_HEAD_DIM:
+            downgrade_reason = f"q_norm head_dim={hdr_info['max_qk_norm_dim']} > {_INT8_ATTN_MAX_HEAD_DIM}"
+
+    _ = device_id
+    if downgrade_reason is not None:
+        _logger.info(
+            "FastClipEncoder: downgrading attention_backend 'int8' -> 'auto' (%s)",
+            downgrade_reason,
+        )
+        return "auto"
+    return "int8"
 
 
 def _normalize_sparse_mode(value: str) -> int:
@@ -186,6 +397,19 @@ def _validate_weights_path(weights_path: str | PathLike[str]) -> str:
     return raw_path
 
 
+def _normalize_nvfp4_exec_mode(value: str) -> int:
+    if not isinstance(value, str):
+        raise ValueError(
+            f"Unsupported nvfp4_exec_mode={value!r}; expected one of {tuple(sorted(CLIP_NVFP4_EXEC_MODES))}"
+        )
+    key = value.strip().lower()
+    if key not in CLIP_NVFP4_EXEC_MODES:
+        raise ValueError(
+            f"Unsupported nvfp4_exec_mode={value!r}; expected one of {tuple(sorted(CLIP_NVFP4_EXEC_MODES))}"
+        )
+    return CLIP_NVFP4_EXEC_MODES[key]
+
+
 def _build_clip_config(
     *,
     device_id: int,
@@ -195,12 +419,17 @@ def _build_clip_config(
     graph_mode: str | bool | int,
     arch: str,
     respect_full_prec_mm: bool,
+    nvfp4_exec_mode: str = "auto",
     config_json: str | dict[str, Any] | None,
 ) -> tuple[capi.QFClipConfig, bytes | None]:
     if isinstance(device_id, bool) or int(device_id) < 0:
         raise ValueError(f"device_id must be >= 0, got {device_id!r}")
     if isinstance(vram_budget_mb, bool) or int(vram_budget_mb) < 0:
         raise ValueError(f"vram_budget_mb must be >= 0, got {vram_budget_mb!r}")
+    if not isinstance(respect_full_prec_mm, bool):
+        raise ValueError(f"respect_full_prec_mm must be bool, got {respect_full_prec_mm!r}")
+    exec_flags = _normalize_nvfp4_exec_mode(nvfp4_exec_mode)
+    cfg_flags = exec_flags | (capi.QF_CLIP_CFG_FLAG_RESPECT_FULL_PREC_MM if respect_full_prec_mm else 0)
     cfg_bytes = _encode_config_json(config_json)
     cfg = capi.QFClipConfig(
         struct_size=ctypes.sizeof(capi.QFClipConfig),
@@ -210,7 +439,7 @@ def _build_clip_config(
         vram_budget_mb=int(vram_budget_mb),
         graph_mode=_normalize_graph_mode(graph_mode),
         arch_hint=_normalize_arch_hint(arch),
-        flags=capi.QF_CLIP_CFG_FLAG_RESPECT_FULL_PREC_MM if respect_full_prec_mm else 0,
+        flags=cfg_flags,
         config_json_utf8=cfg_bytes,
     )
     return cfg, cfg_bytes
@@ -286,14 +515,58 @@ def _compute_effective_seq_len(
     seq_len: int,
     truncate_right_pad: bool,
 ) -> int:
+    _allow, eff_len = _resolve_right_pad_truncation(
+        attention_mask_host,
+        None,
+        batch_size,
+        seq_len,
+        truncate_right_pad,
+    )
+    return eff_len
+
+
+def _resolve_right_pad_truncation(
+    attention_mask_host: Any,
+    visual_pos_mask_host: Any,
+    batch_size: int,
+    seq_len: int,
+    truncate_right_pad: bool,
+) -> tuple[bool, int]:
+    """Return ``(enable_flag, s_eff)`` with strict left-pad / contiguous-prefix / VLM-tail safety."""
     if not truncate_right_pad or attention_mask_host is None:
-        return seq_len
+        return False, seq_len
+    if batch_size == 1:
+        m1d = attention_mask_host[0] != 0
+        nz = m1d.nonzero(as_tuple=False)
+        if int(nz.numel()) == 0:
+            if visual_pos_mask_host is not None and int((visual_pos_mask_host[0] != 0).sum().item()) > 0:
+                return False, seq_len
+            return True, 1
+        s_valid_end = int(nz[-1].item()) + 1
+        is_left_padded = bool(m1d[0].item() == 0)
+        if is_left_padded or int((m1d[:s_valid_end] == 0).sum().item()) > 0:
+            return False, seq_len
+        if visual_pos_mask_host is not None:
+            vis_nz = (visual_pos_mask_host[0] != 0).nonzero(as_tuple=False)
+            if int(vis_nz.numel()) > 0:
+                max_vis_idx = int(vis_nz[-1].item())
+                if not (s_valid_end > max_vis_idx):
+                    return False, seq_len
+        return True, s_valid_end
     valid_cols = (attention_mask_host != 0).any(dim=0)
     nz = valid_cols.nonzero(as_tuple=False)
     if int(nz.numel()) == 0:
-        return 1
-    _ = batch_size
-    return int(nz[-1].item()) + 1
+        if visual_pos_mask_host is not None and int((visual_pos_mask_host != 0).sum().item()) > 0:
+            return False, seq_len
+        return True, 1
+    s_valid_end = int(nz[-1].item()) + 1
+    if bool((attention_mask_host[:, 0] == 0).all().item()):
+        return False, seq_len
+    if visual_pos_mask_host is not None:
+        vis_cols = (visual_pos_mask_host != 0).any(dim=0).nonzero(as_tuple=False)
+        if int(vis_cols.numel()) > 0 and not (s_valid_end > int(vis_cols[-1].item())):
+            return False, seq_len
+    return True, s_valid_end
 
 
 class FastClipEncoder:
@@ -304,13 +577,14 @@ class FastClipEncoder:
         weights_path: str | PathLike[str],
         *,
         device_id: int = 0,
-        attention_backend: str = "auto",
+        attention_backend: str = _DEFAULT_CLIP_ATTN_BACKEND,
         sparse_attn: str = "off",
         offload_mode: str = "auto",
         vram_budget_mb: int = 0,
         graph_mode: str | bool = "auto",
         arch: str = "auto",
         respect_full_prec_mm: bool = False,
+        nvfp4_exec_mode: str = "auto",
         unload_after_encode: bool | None = None,
         config_json: str | dict[str, Any] | None = None,
         lib: Any = None,
@@ -321,41 +595,78 @@ class FastClipEncoder:
                 f"Unsupported offload_mode={offload_mode!r}; expected one of {tuple(sorted(CLIP_OFFLOAD_MODES))}"
             )
         norm_path = _validate_weights_path(weights_path)
-
         self._lib = _resolve_clip_lib(lib)
-        self._weights_path = norm_path
-        self._device_id = int(device_id)
-        self._attn_mode = _normalize_attn_backend(attention_backend)
-        self._sparse_mode = _normalize_sparse_mode(sparse_attn)
-        self._graph_mode = _normalize_graph_mode(graph_mode)
-        self._vram_budget_mb = int(vram_budget_mb)
-        self._offload_mode = offload_key
-        self._unload_after_encode = bool(unload_after_encode) if unload_after_encode is not None else (offload_key == "unload")
-        self._handle: ctypes.c_void_p | None = None
-
+        eff_attn_backend = _resolve_effective_clip_attn_backend(
+            attention_backend,
+            arch=arch,
+            weights_path=norm_path,
+            config_json=config_json,
+            device_id=device_id,
+            lib=self._lib,
+        )
         cfg, cfg_bytes = _build_clip_config(
             device_id=device_id,
-            attention_backend=attention_backend,
+            attention_backend=eff_attn_backend,
             sparse_attn=sparse_attn,
             vram_budget_mb=vram_budget_mb,
             graph_mode=graph_mode,
             arch=arch,
             respect_full_prec_mm=respect_full_prec_mm,
+            nvfp4_exec_mode=nvfp4_exec_mode,
             config_json=config_json,
         )
+
+        self._weights_path = norm_path
+        self._device_id = int(device_id)
+        self._attn_mode = _normalize_attn_backend(eff_attn_backend)
+        self._sparse_mode = _normalize_sparse_mode(sparse_attn)
+        self._graph_mode = _normalize_graph_mode(graph_mode)
+        self._vram_budget_mb = int(vram_budget_mb)
+        self._offload_mode = offload_key
+        self._unload_after_encode = bool(unload_after_encode) if unload_after_encode is not None else (offload_key == "unload")
+        self._lock = threading.RLock()
+        self._clip_handle: handle.NativeClipHandle | None = None
+        self._raw_handle: ctypes.c_void_p | None = None
+
         _keepalive = cfg_bytes
         sync_native_auth_config(self._lib, device_id=self._device_id)
         handle._refresh_cache_dir_best_effort(config_json=cfg.config_json_utf8)
         out_handle = ctypes.c_void_p()
         w_bytes = self._weights_path.encode("utf-8")
         st = self._lib.qf_clip_create(w_bytes, ctypes.byref(cfg), ctypes.byref(out_handle))
-        errors.raise_for_status(st, context="qf_clip_create", detail=loader.last_err(self._lib))
+        detail = loader.last_err(self._lib) if st != capi.QF_OK else ""
+        if eff_attn_backend == "int8" and _is_unsupported_int8_attn_diag(st, detail):
+            _logger.info(
+                "FastClipEncoder: qf_clip_create rejected 'int8' (%s); retrying once with 'auto'",
+                detail,
+            )
+            eff_attn_backend = "auto"
+            cfg.attn_mode = capi.QF_CLIP_ATTN_AUTO
+            self._attn_mode = capi.QF_CLIP_ATTN_AUTO
+            out_handle = ctypes.c_void_p()
+            st = self._lib.qf_clip_create(w_bytes, ctypes.byref(cfg), ctypes.byref(out_handle))
+            detail = loader.last_err(self._lib) if st != capi.QF_OK else ""
+        errors.raise_for_status(st, context="qf_clip_create", detail=detail)
         if not out_handle or not out_handle.value:
             raise errors.InternalEngineError("qf_clip_create succeeded with null handle")
-        self._handle = out_handle
+        clip_hdl = handle.NativeClipHandle(self._lib, out_handle, device_id=self._device_id)
+        self._clip_handle = clip_hdl
+        self._lock = clip_hdl._lock
         try:
             self._info = self.get_info()
-        except Exception:
+            if self._attn_mode == capi.QF_CLIP_ATTN_INT8:
+                post_backend = _resolve_effective_clip_attn_backend(
+                    "int8",
+                    arch=arch,
+                    weights_path=None,
+                    config_json=config_json,
+                    device_id=self._device_id,
+                    lib=self._lib,
+                    info=self._info,
+                )
+                if post_backend != "int8" and callable(getattr(self._lib, "qf_clip_set_runtime_options", None)):
+                    self.set_runtime_options(attention_backend=post_backend)
+        except BaseException:
             self.close()
             raise
 
@@ -365,26 +676,36 @@ class FastClipEncoder:
         weights_path: str | PathLike[str],
         *,
         device_id: int = 0,
-        attention_backend: str = "auto",
+        attention_backend: str = _DEFAULT_CLIP_ATTN_BACKEND,
         sparse_attn: str = "off",
         vram_budget_mb: int = 0,
         graph_mode: str | bool = "auto",
         arch: str = "auto",
         respect_full_prec_mm: bool = False,
+        nvfp4_exec_mode: str = "auto",
         config_json: str | dict[str, Any] | None = None,
         lib: Any = None,
     ) -> ClipInfo:
         """Probe safetensors metadata header-only via ``qf_clip_probe`` (#86)."""
         norm_path = _validate_weights_path(weights_path)
         target = _resolve_clip_lib(lib)
+        eff_attn_backend = _resolve_effective_clip_attn_backend(
+            attention_backend,
+            arch=arch,
+            weights_path=norm_path,
+            config_json=config_json,
+            device_id=device_id,
+            lib=target,
+        )
         cfg, cfg_bytes = _build_clip_config(
             device_id=device_id,
-            attention_backend=attention_backend,
+            attention_backend=eff_attn_backend,
             sparse_attn=sparse_attn,
             vram_budget_mb=vram_budget_mb,
             graph_mode=graph_mode,
             arch=arch,
             respect_full_prec_mm=respect_full_prec_mm,
+            nvfp4_exec_mode=nvfp4_exec_mode,
             config_json=config_json,
         )
         _keepalive = cfg_bytes
@@ -393,7 +714,16 @@ class FastClipEncoder:
         c_info = capi.QFClipInfo(struct_size=ctypes.sizeof(capi.QFClipInfo))
         w_bytes = norm_path.encode("utf-8")
         st = target.qf_clip_probe(w_bytes, ctypes.byref(cfg), ctypes.byref(c_info))
-        errors.raise_for_status(st, context="qf_clip_probe", detail=loader.last_err(target))
+        detail = loader.last_err(target) if st != capi.QF_OK else ""
+        if eff_attn_backend == "int8" and _is_unsupported_int8_attn_diag(st, detail):
+            _logger.info(
+                "FastClipEncoder: qf_clip_probe rejected 'int8' (%s); retrying once with 'auto'",
+                detail,
+            )
+            cfg.attn_mode = capi.QF_CLIP_ATTN_AUTO
+            st = target.qf_clip_probe(w_bytes, ctypes.byref(cfg), ctypes.byref(c_info))
+            detail = loader.last_err(target) if st != capi.QF_OK else ""
+        errors.raise_for_status(st, context="qf_clip_probe", detail=detail)
         return _info_from_cstruct(c_info)
 
     @classmethod
@@ -414,8 +744,29 @@ class FastClipEncoder:
         return self._device_id
 
     @property
+    def _handle(self) -> ctypes.c_void_p | None:
+        ch = self.__dict__.get("_clip_handle")
+        if ch is not None:
+            return ch.clip
+        return self.__dict__.get("_raw_handle")
+
+    @_handle.setter
+    def _handle(self, value: ctypes.c_void_p | None) -> None:
+        self.__dict__["_raw_handle"] = value
+        ch = self.__dict__.get("_clip_handle")
+        if ch is not None:
+            ch.clip = value
+
+    @property
     def is_closed(self) -> bool:
         return self._handle is None
+
+    def _handle_lock(self) -> Any:
+        ch = self.__dict__.get("_clip_handle")
+        if ch is not None:
+            return ch._lock
+        lock = getattr(self, "_lock", None)
+        return lock if lock is not None else contextlib.nullcontext()
 
     def _require_open_handle(self) -> ctypes.c_void_p:
         if self._handle is None:
@@ -424,12 +775,21 @@ class FastClipEncoder:
 
     def get_info(self) -> ClipInfo:
         """Refresh and return live checkpoint/architecture metadata (#89)."""
-        hdl = self._require_open_handle()
-        c_info = capi.QFClipInfo(struct_size=ctypes.sizeof(capi.QFClipInfo))
-        st = self._lib.qf_clip_get_info(hdl, ctypes.byref(c_info))
-        errors.raise_for_status(st, context="qf_clip_get_info", detail=loader.last_err(self._lib))
-        self._info = _info_from_cstruct(c_info)
-        return self._info
+        ch = self.__dict__.get("_clip_handle")
+        enqueued = False
+        with self._handle_lock():
+            hdl = ch._begin_native_call_locked() if ch is not None else self._require_open_handle()
+        try:
+            c_info = capi.QFClipInfo(struct_size=ctypes.sizeof(capi.QFClipInfo))
+            st = self._lib.qf_clip_get_info(hdl, ctypes.byref(c_info))
+            errors.raise_for_status(st, context="qf_clip_get_info", detail=loader.last_err(self._lib))
+            self._info = _info_from_cstruct(c_info)
+            return self._info
+        finally:
+            if ch is not None:
+                with self._handle_lock():
+                    enqueued = ch._end_native_call_locked()
+                ch._post_release_dekker_drain(enqueued)
 
     def set_runtime_options(
         self,
@@ -440,52 +800,143 @@ class FastClipEncoder:
         vram_budget_mb: int | None = None,
     ) -> None:
         """Update live attention/sparse/graph/budget settings via #91."""
-        hdl = self._require_open_handle()
-        attn = self._attn_mode if attention_backend is None else _normalize_attn_backend(attention_backend)
-        sparse = self._sparse_mode if sparse_attn is None else _normalize_sparse_mode(sparse_attn)
-        graph = self._graph_mode if graph_mode is None else _normalize_graph_mode(graph_mode)
-        if vram_budget_mb is None:
-            budget = self._vram_budget_mb
-        else:
-            if isinstance(vram_budget_mb, bool) or int(vram_budget_mb) < 0:
-                raise ValueError(f"vram_budget_mb must be >= 0, got {vram_budget_mb!r}")
-            budget = int(vram_budget_mb)
-        st = self._lib.qf_clip_set_runtime_options(hdl, attn, sparse, graph, budget)
-        errors.raise_for_status(st, context="qf_clip_set_runtime_options", detail=loader.last_err(self._lib))
-        self._attn_mode = attn
-        self._sparse_mode = sparse
-        self._graph_mode = graph
-        self._vram_budget_mb = budget
+        ch = self.__dict__.get("_clip_handle")
+        enqueued = False
+        with self._handle_lock():
+            self._require_open_handle()
+            if attention_backend is None:
+                attn = self._attn_mode
+            else:
+                eff_backend = _resolve_effective_clip_attn_backend(
+                    attention_backend,
+                    info=getattr(self, "_info", None),
+                    device_id=self._device_id,
+                    lib=self._lib,
+                )
+                attn = _normalize_attn_backend(eff_backend)
+            sparse = self._sparse_mode if sparse_attn is None else _normalize_sparse_mode(sparse_attn)
+            graph = self._graph_mode if graph_mode is None else _normalize_graph_mode(graph_mode)
+            if vram_budget_mb is None:
+                budget = self._vram_budget_mb
+            else:
+                if isinstance(vram_budget_mb, bool) or int(vram_budget_mb) < 0:
+                    raise ValueError(f"vram_budget_mb must be >= 0, got {vram_budget_mb!r}")
+                budget = int(vram_budget_mb)
+            hdl = ch._begin_native_call_locked() if ch is not None else self._require_open_handle()
+        try:
+            st = self._lib.qf_clip_set_runtime_options(hdl, attn, sparse, graph, budget)
+            errors.raise_for_status(st, context="qf_clip_set_runtime_options", detail=loader.last_err(self._lib))
+            with self._handle_lock():
+                self._attn_mode = attn
+                self._sparse_mode = sparse
+                self._graph_mode = graph
+                self._vram_budget_mb = budget
+        finally:
+            if ch is not None:
+                with self._handle_lock():
+                    enqueued = ch._end_native_call_locked()
+                ch._post_release_dekker_drain(enqueued)
 
-    def unload_vram(self) -> int:
+    def reference_audio_pending(self) -> bool:
+        return False
+
+    def unload_vram(
+        self,
+        bytes_requested: int | None = None,
+        *,
+        mode: str = "offload_to_ram",
+    ) -> int:
         """Release resident layer weights from device memory and return freed bytes (#92)."""
-        hdl = self._require_open_handle()
-        freed = ctypes.c_uint64(0)
-        st = self._lib.qf_clip_unload_vram(hdl, ctypes.byref(freed))
-        errors.raise_for_status(st, context="qf_clip_unload_vram", detail=loader.last_err(self._lib))
-        return int(freed.value)
+        eff_mode = validate_unload_mode(mode)
+        req = validate_unload_bytes(bytes_requested)
+        ch = self.__dict__.get("_clip_handle")
+        if eff_mode == "release_all":
+            with self._handle_lock():
+                if self._handle is None:
+                    return 0
+            try:
+                before = self.resident_vram_bytes()
+            except Exception:  # noqa: BLE001
+                before = 0
+            self.close()
+            return int(before)
+        enqueued = False
+        freed_val = 0
+        with self._handle_lock():
+            if self._handle is None:
+                return 0
+            if req == 0:
+                return 0
+            hdl = ch._begin_native_call_locked() if ch is not None else self._require_open_handle()
+        try:
+            freed = ctypes.c_uint64(0)
+            st = self._lib.qf_clip_unload_vram(hdl, ctypes.byref(freed))
+            errors.raise_for_status(
+                st, context="qf_clip_unload_vram", detail=loader.last_err(self._lib)
+            )
+            freed_val = int(freed.value)
+        finally:
+            if ch is not None:
+                with self._handle_lock():
+                    enqueued = ch._end_native_call_locked()
+                ch._post_release_dekker_drain(enqueued)
+        return freed_val
 
     def resident_vram_bytes(self) -> int:
         """Query currently resident device bytes (#93)."""
-        hdl = self._require_open_handle()
-        resident = ctypes.c_uint64(0)
-        st = self._lib.qf_clip_resident_vram_bytes(hdl, ctypes.byref(resident))
-        errors.raise_for_status(st, context="qf_clip_resident_vram_bytes", detail=loader.last_err(self._lib))
-        return int(resident.value)
+        ch = self._clip_handle
+        enqueued = False
+        res_val = 0
+        with self._handle_lock():
+            hdl = self._require_open_handle()
+            if ch is not None:
+                ch._begin_native_call_locked()
+        try:
+            resident = ctypes.c_uint64(0)
+            st = self._lib.qf_clip_resident_vram_bytes(hdl, ctypes.byref(resident))
+            errors.raise_for_status(
+                st, context="qf_clip_resident_vram_bytes", detail=loader.last_err(self._lib)
+            )
+            res_val = int(resident.value)
+        finally:
+            if ch is not None:
+                with self._handle_lock():
+                    enqueued = ch._end_native_call_locked()
+                ch._post_release_dekker_drain(enqueued)
+        return res_val
 
     def stats(self) -> dict[str, Any]:
         """Query encoder runtime telemetry JSON via two-pass #94 size probe."""
-        hdl = self._require_open_handle()
-        req_len = ctypes.c_size_t(0)
-        st = self._lib.qf_clip_get_stats(hdl, None, 0, ctypes.byref(req_len))
-        errors.raise_for_status(st, context="qf_clip_get_stats", detail=loader.last_err(self._lib))
-        buf_cap = max(1, int(req_len.value))
-        buf = ctypes.create_string_buffer(buf_cap)
-        written = ctypes.c_size_t(0)
-        st = self._lib.qf_clip_get_stats(hdl, ctypes.cast(buf, ctypes.c_void_p), buf_cap, ctypes.byref(written))
-        errors.raise_for_status(st, context="qf_clip_get_stats", detail=loader.last_err(self._lib))
-        text = buf.value.decode("utf-8")
-        return json.loads(text) if text else {}
+        ch = self._clip_handle
+        enqueued = False
+        parsed_stats: dict[str, Any] = {}
+        with self._handle_lock():
+            hdl = self._require_open_handle()
+            if ch is not None:
+                ch._begin_native_call_locked()
+        try:
+            req_len = ctypes.c_size_t(0)
+            st = self._lib.qf_clip_get_stats(hdl, None, 0, ctypes.byref(req_len))
+            errors.raise_for_status(
+                st, context="qf_clip_get_stats", detail=loader.last_err(self._lib)
+            )
+            buf_cap = max(1, int(req_len.value))
+            buf = ctypes.create_string_buffer(buf_cap)
+            written = ctypes.c_size_t(0)
+            st = self._lib.qf_clip_get_stats(
+                hdl, ctypes.cast(buf, ctypes.c_void_p), buf_cap, ctypes.byref(written)
+            )
+            errors.raise_for_status(
+                st, context="qf_clip_get_stats", detail=loader.last_err(self._lib)
+            )
+            text = buf.value.decode("utf-8")
+            parsed_stats = json.loads(text) if text else {}
+        finally:
+            if ch is not None:
+                with self._handle_lock():
+                    enqueued = ch._end_native_call_locked()
+                ch._post_release_dekker_drain(enqueued)
+        return parsed_stats
 
     def _prepare_taps(self, torch_mod: Any, tap_layers: int | str | Sequence[int] | None) -> tuple[Any, int, int, int, bool, bool]:
         """Return ``(tap_tensor, num_taps, single_int_pre_norm, num_stages, all_stack, squeeze_stage)``."""
@@ -651,7 +1102,13 @@ class FastClipEncoder:
         tap_t, num_taps, single_pre_norm, num_stages, output_all_stack, squeeze_stage = self._prepare_taps(
             torch_mod, tap_layers
         )
-        s_eff = _compute_effective_seq_len(attn_mask_t, batch_size, seq_len, bool(truncate_right_pad))
+        eff_truncate, s_eff = _resolve_right_pad_truncation(
+            attn_mask_t,
+            vis_mask_t,
+            batch_size,
+            seq_len,
+            bool(truncate_right_pad),
+        )
 
         out_device = self._resolve_output_device(torch_mod)
         act_dt = _act_torch_dtype(torch_mod, self._info.act_dtype_id)
@@ -688,7 +1145,7 @@ class FastClipEncoder:
             flags |= capi.QF_CLIP_FLAG_HAS_MROPE_3D
         if output_all_stack:
             flags |= capi.QF_CLIP_FLAG_OUTPUT_ALL_STACK
-        if truncate_right_pad:
+        if eff_truncate:
             flags |= capi.QF_CLIP_FLAG_TRUNCATE_RIGHT_PAD
 
         if out_device.type == "cuda":
@@ -741,12 +1198,70 @@ class FastClipEncoder:
             ds_ptr_arr,
             tap_t,
         )
-        st = self._lib.qf_clip_encode(hdl, ctypes.byref(params))
-        errors.raise_for_status(st, context="qf_clip_encode", detail=loader.last_err(self._lib))
-
         should_unload = self._unload_after_encode if unload_after_encode is None else bool(unload_after_encode)
-        if should_unload:
-            self.unload_vram()
+        enc_exc: BaseException | None = None
+        ch = self.__dict__.get("_clip_handle")
+        enqueued = False
+        with self._handle_lock():
+            hdl = ch._begin_native_call_locked() if ch is not None else self._require_open_handle()
+            cur_attn = self._attn_mode
+            cur_sparse = self._sparse_mode
+            cur_graph = self._graph_mode
+            cur_budget = self._vram_budget_mb
+        try:
+            st = self._lib.qf_clip_encode(hdl, ctypes.byref(params))
+            detail = loader.last_err(self._lib) if st != capi.QF_OK else ""
+            if (
+                cur_attn == capi.QF_CLIP_ATTN_INT8
+                and _is_unsupported_int8_attn_diag(st, detail)
+                and callable(getattr(self._lib, "qf_clip_set_runtime_options", None))
+            ):
+                st_opt = int(
+                    self._lib.qf_clip_set_runtime_options(
+                        hdl,
+                        capi.QF_CLIP_ATTN_AUTO,
+                        cur_sparse,
+                        cur_graph,
+                        cur_budget,
+                    )
+                )
+                if st_opt == capi.QF_OK:
+                    _logger.info(
+                        "FastClipEncoder: qf_clip_encode rejected 'int8' (%s); downgrading to 'auto' and retrying once",
+                        detail,
+                    )
+                    with self._handle_lock():
+                        self._attn_mode = capi.QF_CLIP_ATTN_AUTO
+                    st = self._lib.qf_clip_encode(hdl, ctypes.byref(params))
+                    detail = loader.last_err(self._lib) if st != capi.QF_OK else ""
+            errors.raise_for_status(st, context="qf_clip_encode", detail=detail)
+        except BaseException as exc:
+            enc_exc = exc
+            raise
+        finally:
+            if ch is not None:
+                with self._handle_lock():
+                    enqueued = ch._end_native_call_locked()
+                ch._post_release_dekker_drain(enqueued)
+            is_oom = False
+            if enc_exc is not None:
+                if isinstance(enc_exc, errors.OutOfMemoryError):
+                    is_oom = True
+                else:
+                    cuda_oom_cls = getattr(getattr(torch_mod, "cuda", None), "OutOfMemoryError", None)
+                    if cuda_oom_cls is not None and isinstance(enc_exc, cuda_oom_cls):
+                        is_oom = True
+            if (should_unload or is_oom) and self._handle is not None:
+                try:
+                    self.unload_vram()
+                except Exception as ul_exc:  # noqa: BLE001
+                    if enc_exc is not None:
+                        _logger.warning(
+                            "FastClipEncoder.encode: unload_vram failed during error cleanup: %s",
+                            ul_exc,
+                        )
+                    else:
+                        raise
 
         hidden_res = out_hidden.squeeze(1) if squeeze_stage else out_hidden
         return (hidden_res, out_pooled) if out_pooled is not None else hidden_res
@@ -754,15 +1269,51 @@ class FastClipEncoder:
     def __call__(self, input_ids: Any = None, **kwargs: Any) -> Any:
         return self.encode(input_ids, **kwargs)
 
+    def _destroy_for_shutdown(self) -> None:
+        ch = self.__dict__.get("_clip_handle")
+        if ch is not None:
+            ch.destroy_nonblocking()
+            return
+        lock = getattr(self, "_lock", None)
+        acquired = False
+        if lock is not None:
+            acquired = lock.acquire(blocking=False)
+            if not acquired:
+                return
+        try:
+            try:
+                self.close()
+            except Exception:  # noqa: BLE001
+                pass
+        finally:
+            if acquired and lock is not None:
+                lock.release()
+
     def close(self) -> None:
         """Destroy native CLIP encoder handle idempotently (#88)."""
-        hdl = self._handle
-        if hdl is None:
+        ch = self.__dict__.get("_clip_handle")
+        if ch is not None:
+            try:
+                ch.destroy()
+            finally:
+                handle.discard_live_handle(self)
             return
-        self._handle = None
-        destroy_fn = getattr(self._lib, "qf_clip_destroy", None)
-        if callable(destroy_fn):
-            destroy_fn(hdl)
+        destroyed = False
+        hdl: Any = None
+        destroy_fn: Any = None
+        try:
+            with self._handle_lock():
+                hdl = self._handle
+                if hdl is None:
+                    return
+                self._handle = None
+                destroyed = True
+                destroy_fn = getattr(self._lib, "qf_clip_destroy", None)
+            if callable(destroy_fn):
+                destroy_fn(hdl)
+        finally:
+            if destroyed:
+                handle.discard_live_handle(self)
 
     def __enter__(self) -> FastClipEncoder:
         return self
@@ -772,8 +1323,13 @@ class FastClipEncoder:
 
     def __del__(self) -> None:
         try:
-            self.close()
-        except Exception:
+            sys_mod = globals().get("sys")
+            if sys_mod is None or sys_mod.is_finalizing():
+                return
+            ch = getattr(self, "_clip_handle", None)
+            if ch is not None:
+                ch.destroy_nonblocking()
+        except Exception:  # noqa: BLE001
             pass
 
 
@@ -781,13 +1337,14 @@ def load_fast_clip(
     weights_path: str | PathLike[str],
     *,
     device_id: int = 0,
-    attention_backend: str = "auto",
+    attention_backend: str = _DEFAULT_CLIP_ATTN_BACKEND,
     sparse_attn: str = "off",
     offload_mode: str = "auto",
     vram_budget_mb: int = 0,
     graph_mode: str | bool = "auto",
     arch: str = "auto",
     respect_full_prec_mm: bool = False,
+    nvfp4_exec_mode: str = "auto",
     unload_after_encode: bool | None = None,
     config_json: str | dict[str, Any] | None = None,
     lib: Any = None,
@@ -803,6 +1360,7 @@ def load_fast_clip(
         graph_mode=graph_mode,
         arch=arch,
         respect_full_prec_mm=respect_full_prec_mm,
+        nvfp4_exec_mode=nvfp4_exec_mode,
         unload_after_encode=unload_after_encode,
         config_json=config_json,
         lib=lib,
@@ -813,6 +1371,7 @@ __all__ = [
     "CLIP_ARCH_MAP",
     "CLIP_ATTN_BACKENDS",
     "CLIP_GRAPH_MODES",
+    "CLIP_NVFP4_EXEC_MODES",
     "CLIP_OFFLOAD_MODES",
     "CLIP_SPARSE_MODES",
     "CLIP_WEIGHT_FMT_NAMES",

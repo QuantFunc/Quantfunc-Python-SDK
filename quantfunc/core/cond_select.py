@@ -12,7 +12,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, runtime_checkable
 
-NATIVE_MB_ALGO_VERSION: int = 1
+NATIVE_MB_ALGO_VERSION: int = 2
 NATIVE_AUDIO_ALGO_VERSION: int = 1
 
 DEFAULT_REFS_SPEEDUP_TAU_M: float = 5.0

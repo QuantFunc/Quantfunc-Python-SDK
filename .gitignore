@@ -37,3 +37,6 @@ ENV/
 *.ckpt
 *.bin
 *.gguf
+
+# Local tool state
+.serena/

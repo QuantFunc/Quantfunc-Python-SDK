@@ -68,6 +68,9 @@ _ALIAS_MAP: dict[str, str] = {
     "stepcache": "step_cache",
 }
 _ALLOWED_KEYS: frozenset[str] = _CANONICAL_FIELDS | frozenset(_ALIAS_MAP.keys())
+RUNTIME_OVERRIDE_HTTP_KEYS: frozenset[str] = (
+    _CANONICAL_FIELDS | frozenset(_ALIAS_MAP.keys())
+) - {"sampler"}
 
 
 def _validate_cache_threshold(value: Any, field_name: str) -> float:
@@ -296,5 +299,6 @@ class RuntimeOverrides:
 __all__ = [
     "UNSET",
     "VALID_SAMPLERS",
+    "RUNTIME_OVERRIDE_HTTP_KEYS",
     "RuntimeOverrides",
 ]

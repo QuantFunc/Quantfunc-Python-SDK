@@ -6,6 +6,9 @@ without hardcoding any architecture names.
 
 from __future__ import annotations
 
+import contextlib
+import copy
+import errno
 import fnmatch
 import json
 import math
@@ -13,12 +16,32 @@ import os
 import re
 import stat
 import struct
-from collections.abc import Callable, Mapping, Sequence
+import threading
+from collections import OrderedDict
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from quantfunc.native.handle import probe_checkpoint_capabilities
+from quantfunc.native.installer import _canon_cache_path, _stat4
+
+_SAFE_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._-]{8,64}$")
+_VALID_SEALED_VERS: frozenset[str] = frozenset({"1", "2", "2.1", "2.2", "v1", "v2", "v2.1", "v2.2"})
+_PACKED_LOWBIT_DTYPES: frozenset[str] = frozenset({"U8", "I8", "I32", "U32"})
+_LORA_PREFIX_MARKERS: tuple[str, ...] = ("lora_unet_", "lora_te", "lora_transformer_", "diffusion_model.")
+
 _MAX_ST_HEADER_BYTES = 512 * 1024 * 1024
+_MAX_ST_TOTAL_TENSOR_BYTES = 64 * 1024 * 1024
+_ST_HEADER_CACHE_MAX_ENTRIES: int = 64
+_ST_HEADER_CACHE_MAX_TOTAL_BYTES: int = 64 * 1024 * 1024
+_ST_HEADER_CACHE_MAX_ENTRY_BYTES: int = 8 * 1024 * 1024
+_ST_HEADER_CACHE: OrderedDict[
+    tuple[str, int, int, int, int],
+    tuple[dict[str, Any], int, int, bool, int],
+] = OrderedDict()
+_ST_HEADER_CACHE_CUR_BYTES: int = 0
+_ST_HEADER_CACHE_LOCK = threading.Lock()
 _ST_HEADER_LEN_BYTES = struct.calcsize("<Q")
 _SAFETENSORS_DTYPE_BYTES: dict[str, int] = {
     "BOOL": 1,
@@ -61,6 +84,110 @@ def is_reparse_point(st_res: os.stat_result) -> bool:
     return bool(getattr(st_res, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
 
 
+def _clone_json_value(val: Any) -> Any:
+    t = type(val)
+    if t is dict:
+        return {k: _clone_json_value(v) for k, v in val.items()}
+    if t is list:
+        return [_clone_json_value(v) for v in val]
+    if t is str or t is int or t is float or t is bool or val is None:
+        return val
+    return copy.deepcopy(val)
+
+
+def _clone_safetensors_header(hdr: dict[str, Any]) -> dict[str, Any]:
+    return _clone_json_value(hdr)
+
+
+def clear_safetensors_header_cache() -> None:
+    """Clear the process-local stat-keyed safetensors header cache and reset byte accounting."""
+    global _ST_HEADER_CACHE_CUR_BYTES
+    with _ST_HEADER_CACHE_LOCK:
+        _ST_HEADER_CACHE.clear()
+        _ST_HEADER_CACHE_CUR_BYTES = 0
+
+
+def _make_st_header_cache_key(
+    path: str | os.PathLike[str],
+    st: os.stat_result,
+) -> tuple[str, int, int, int, int] | None:
+    if st.st_ino == 0:
+        return None
+    return (_canon_cache_path(path), *_stat4(st))
+
+
+def _get_cached_st_header(
+    key: tuple[str, int, int, int, int],
+) -> tuple[dict[str, Any], int, int, bool, int] | None:
+    with _ST_HEADER_CACHE_LOCK:
+        entry = _ST_HEADER_CACHE.get(key)
+        if entry is None:
+            return None
+        _ST_HEADER_CACHE.move_to_end(key)
+        tpl, data_base, data_size, offsets_validated, raw_hdr_len = entry
+    return (_clone_safetensors_header(tpl), data_base, data_size, offsets_validated, raw_hdr_len)
+
+
+def _put_cached_st_header(
+    key: tuple[str, int, int, int, int],
+    parsed: dict[str, Any],
+    data_base: int,
+    data_size: int,
+    *,
+    offsets_validated: bool,
+    raw_hdr_len: int,
+) -> None:
+    global _ST_HEADER_CACHE_CUR_BYTES
+    if raw_hdr_len <= 0 or raw_hdr_len > _ST_HEADER_CACHE_MAX_ENTRY_BYTES:
+        return
+    tpl = _clone_safetensors_header(parsed)
+    with _ST_HEADER_CACHE_LOCK:
+        old = _ST_HEADER_CACHE.pop(key, None)
+        if old is not None:
+            _ST_HEADER_CACHE_CUR_BYTES -= old[4]
+            if old[3] and not offsets_validated:
+                offsets_validated = True
+        while _ST_HEADER_CACHE and (
+            len(_ST_HEADER_CACHE) >= _ST_HEADER_CACHE_MAX_ENTRIES
+            or _ST_HEADER_CACHE_CUR_BYTES + raw_hdr_len > _ST_HEADER_CACHE_MAX_TOTAL_BYTES
+        ):
+            _, evicted = _ST_HEADER_CACHE.popitem(last=False)
+            _ST_HEADER_CACHE_CUR_BYTES -= evicted[4]
+        _ST_HEADER_CACHE[key] = (tpl, data_base, data_size, bool(offsets_validated), raw_hdr_len)
+        _ST_HEADER_CACHE_CUR_BYTES += raw_hdr_len
+
+
+def _upgrade_cached_st_header_offsets(key: tuple[str, int, int, int, int]) -> None:
+    with _ST_HEADER_CACHE_LOCK:
+        entry = _ST_HEADER_CACHE.get(key)
+        if entry is not None and not entry[3]:
+            _ST_HEADER_CACHE[key] = (entry[0], entry[1], entry[2], True, entry[4])
+
+
+def _stat_key_for_read(
+    p: str,
+    *,
+    follow_symlinks: bool,
+) -> tuple[str, int, int, int, int] | None:
+    if not follow_symlinks:
+        lst = os.lstat(p)
+        if stat.S_ISLNK(lst.st_mode) or is_reparse_point(lst):
+            try:
+                os.stat(p)
+            except FileNotFoundError:
+                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), p) from None
+            except OSError:
+                pass
+            raise ValueError(f"Safetensors path must not be a symlink: {p!r}")
+        if not stat.S_ISREG(lst.st_mode):
+            raise ValueError(f"Safetensors path is not a regular file: {p!r}")
+        return _make_st_header_cache_key(p, lst)
+    st = os.stat(p)
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Safetensors path is not a regular file: {p!r}")
+    return _make_st_header_cache_key(p, st)
+
+
 @dataclass(frozen=True)
 class PresetMetadata:
     """Data-driven model preset metadata loaded from ``presets/<arch>/preset.json``."""
@@ -93,9 +220,7 @@ class PresetMetadata:
     min_engine_version: str | None = None
 
     @classmethod
-    def from_file(cls, path: str | os.PathLike[str]) -> PresetMetadata:
-        with open(os.fspath(path), encoding="utf-8") as fh:
-            raw = json.load(fh)
+    def _from_mapping(cls, raw: Any, path: str | os.PathLike[str]) -> PresetMetadata:
         if not isinstance(raw, dict) or not raw.get("arch"):
             raise ValueError(f"Invalid preset.json at {path!r}: missing 'arch'")
         fg = raw.get("frame_grid")
@@ -157,6 +282,12 @@ class PresetMetadata:
             ref_patch_size=int(rps_raw),
             min_engine_version=min_engine_version,
         )
+
+    @classmethod
+    def from_file(cls, path: str | os.PathLike[str]) -> PresetMetadata:
+        with open(os.fspath(path), encoding="utf-8") as fh:
+            raw = json.load(fh)
+        return cls._from_mapping(raw, path)
 
     @classmethod
     def from_arch(cls, arch: str) -> PresetMetadata:
@@ -230,18 +361,51 @@ def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"Non-standard JSON constant {token!r} in safetensors header")
 
 
-def _open_regular_safetensors(p: str) -> tuple[Any, int]:
-    """Safely open a regular ``.safetensors`` file without blocking on FIFOs and return ``(fh, size)``."""
-    st = os.stat(p)
-    if not stat.S_ISREG(st.st_mode):
-        raise ValueError(f"Safetensors path is not a regular file: {p!r}")
+def _open_regular_safetensors(p: str, *, follow_symlinks: bool = True) -> tuple[Any, int]:
+    """Atomically open a regular ``.safetensors`` file without blocking on FIFOs.
 
-    open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
-    fd = os.open(p, open_flags)
+    By default ``follow_symlinks=True`` so standard HuggingFace Hub cache layouts
+    (``snapshots/<rev>/*.safetensors -> ../../blobs/<sha256>``) and user symlinked
+    checkpoints resolve cleanly while ``fstat(fd)`` still enforces ``S_ISREG`` on the
+    single opened descriptor. Pass ``follow_symlinks=False`` to enforce ``O_NOFOLLOW``.
+    """
+    o_nofollow = 0 if follow_symlinks else getattr(os, "O_NOFOLLOW", 0)
+    lst: os.stat_result | None = None
+    if not follow_symlinks and not o_nofollow:
+        lst = os.lstat(p)
+        if stat.S_ISLNK(lst.st_mode) or is_reparse_point(lst):
+            try:
+                os.stat(p)
+            except FileNotFoundError:
+                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), p) from None
+            except OSError:
+                pass
+            raise ValueError(f"Safetensors path must not be a symlink: {p!r}")
+        if not stat.S_ISREG(lst.st_mode):
+            raise ValueError(f"Safetensors path is not a regular file: {p!r}")
+
+    open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0) | o_nofollow
+    try:
+        fd = os.open(p, open_flags)
+    except IsADirectoryError as exc:
+        raise ValueError(f"Safetensors path is not a regular file: {p!r}") from exc
+    except OSError as exc:
+        if o_nofollow and exc.errno in (errno.ELOOP, getattr(errno, "EMLINK", -1)):
+            try:
+                os.stat(p)
+            except FileNotFoundError:
+                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), p) from exc
+            except OSError:
+                pass
+            raise ValueError(f"Safetensors path must not be a symlink: {p!r}") from exc
+        raise
+
     try:
         fst = os.fstat(fd)
         if not stat.S_ISREG(fst.st_mode):
             raise ValueError(f"Safetensors path is not a regular file: {p!r}")
+        if lst is not None and (fst.st_dev, fst.st_ino) != (lst.st_dev, lst.st_ino):
+            raise ValueError(f"Anti-TOCTOU mismatch opening safetensors path: {p!r}")
     except BaseException:
         os.close(fd)
         raise
@@ -529,31 +693,133 @@ def _validate_safetensors_offsets(parsed: Mapping[str, Any], data_size: int, pat
         prev_end = end
 
 
-def sniff_safetensors_header_with_slices(
+def _read_tensor_bytes_from_open_fh(
+    fh: Any,
+    parsed: Mapping[str, Any],
+    data_base: int,
+    data_size: int,
+    p: str,
+    tensor_keys: Sequence[str],
+    *,
+    max_tensor_bytes: int = 16 * 1024 * 1024,
+    max_total_bytes: int = _MAX_ST_TOTAL_TENSOR_BYTES,
+) -> dict[str, bytes]:
+    keys_uniq: list[str] = []
+    seen: set[str] = set()
+    for key in tensor_keys:
+        if key not in seen:
+            seen.add(key)
+            keys_uniq.append(key)
+    if not keys_uniq:
+        return {}
+    out: dict[str, bytes] = {}
+    total_bytes = 0
+    for key in keys_uniq:
+        if key == "__metadata__" or key not in parsed:
+            raise ValueError(f"Missing requested tensor {key!r} in {p!r}")
+        entry = parsed[key]
+        if not isinstance(entry, dict):
+            raise ValueError(f"Invalid tensor entry {key!r} in {p!r}")
+        offsets = entry.get("data_offsets")
+        if (
+            not isinstance(offsets, list)
+            or len(offsets) != 2
+            or type(offsets[0]) is not int
+            or type(offsets[1]) is not int
+        ):
+            raise ValueError(f"Invalid data_offsets for tensor {key!r} in {p!r}")
+        start, end = offsets
+        length = end - start
+        if start < 0 or end < start or end > data_size:
+            raise ValueError(f"Out-of-bounds offsets [{start}, {end}] for tensor {key!r} in {p!r}")
+        if length <= 0 or length > max_tensor_bytes:
+            raise ValueError(
+                f"Invalid tensor {key!r} byte size {length} in {p!r} (max {max_tensor_bytes})"
+            )
+        total_bytes += length
+        if total_bytes > max_total_bytes:
+            raise ValueError(
+                f"Cumulative requested tensor payload ({total_bytes} bytes) exceeds limit "
+                f"({max_total_bytes} bytes) in {p!r}"
+            )
+        fh.seek(data_base + start)
+        buf = fh.read(length)
+        if len(buf) != length:
+            raise ValueError(f"Truncated payload for tensor {key!r} in {p!r}")
+        out[key] = buf
+    return out
+
+
+@contextlib.contextmanager
+def open_safetensors_header_with_slices(
     path: str | os.PathLike[str],
     slice_predicate: Callable[[str], bool] | None = None,
     *,
     max_header_bytes: int = _MAX_ST_HEADER_BYTES,
     max_slice_bytes: int = 64 * 1024,
+    max_total_slice_bytes: int = _MAX_ST_TOTAL_TENSOR_BYTES,
     validate_offsets: bool = True,
-) -> tuple[dict[str, Any], dict[str, bytes]]:
-    """Read a ``.safetensors`` JSON header and selected small ``U8`` slices from one open FD."""
+    follow_symlinks: bool = True,
+) -> Iterator[tuple[dict[str, Any], dict[str, bytes], Callable[..., dict[str, bytes]]]]:
+    """Open a regular safetensors file once (single FD, optional ``O_NOFOLLOW``) and yield ``(header, slices, read_tensors)``.
+
+    The yielded ``read_tensors(tensor_keys, *, max_tensor_bytes=..., max_total_bytes=...)`` callable
+    reads validated tensor byte payloads from the exact same open FD, eliminating double-open TOCTOU.
+    """
     p = os.fspath(path)
-    fh, file_size = _open_regular_safetensors(p)
+    pre_key = _stat_key_for_read(p, follow_symlinks=follow_symlinks)
+    fh, file_size = _open_regular_safetensors(p, follow_symlinks=follow_symlinks)
     with fh:
-        raw_hdr, data_base, data_size = _read_header_from_fh(
-            fh, file_size, p, max_header_bytes=max_header_bytes
+        fst_pre = os.fstat(fh.fileno())
+        fst_pre_s4 = _stat4(fst_pre)
+        cached = (
+            _get_cached_st_header(pre_key)
+            if pre_key is not None and pre_key[1:] == fst_pre_s4
+            else None
         )
-        try:
-            parsed = json.loads(raw_hdr.decode("utf-8"), parse_constant=_reject_json_constant)
-        except (UnicodeDecodeError, ValueError, RecursionError) as exc:
-            raise ValueError(f"Malformed safetensors header JSON in {p!r}: {exc}") from exc
-        if not isinstance(parsed, dict):
-            raise ValueError(f"Safetensors header in {p!r} is not a JSON object")
-        if validate_offsets:
-            _validate_safetensors_offsets(parsed, data_size, p)
+        if cached is not None:
+            parsed, data_base, data_size, offsets_validated, raw_hdr_len = cached
+            if raw_hdr_len == 0 or raw_hdr_len > max_header_bytes:
+                raise ValueError(f"Implausible safetensors header length {raw_hdr_len} in {p!r}")
+            if data_base > file_size:
+                raise ValueError(
+                    f"Truncated safetensors header payload in {p!r} "
+                    f"(declared {raw_hdr_len} bytes, file size {file_size})"
+                )
+            if validate_offsets and not offsets_validated:
+                _validate_safetensors_offsets(parsed, data_size, p)
+                assert pre_key is not None
+                _upgrade_cached_st_header_offsets(pre_key)
+        else:
+            raw_hdr, data_base, data_size = _read_header_from_fh(
+                fh, file_size, p, max_header_bytes=max_header_bytes
+            )
+            fst_post = os.fstat(fh.fileno())
+            try:
+                parsed = json.loads(raw_hdr.decode("utf-8"), parse_constant=_reject_json_constant)
+            except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+                raise ValueError(f"Malformed safetensors header JSON in {p!r}: {exc}") from exc
+            if not isinstance(parsed, dict):
+                raise ValueError(f"Safetensors header in {p!r} is not a JSON object")
+            if validate_offsets:
+                _validate_safetensors_offsets(parsed, data_size, p)
+            if (
+                fst_pre.st_ino != 0
+                and fst_pre_s4 == _stat4(fst_post)
+                and (pre_key is None or pre_key[1:] == fst_pre_s4)
+            ):
+                store_key = (_canon_cache_path(p), *fst_pre_s4)
+                _put_cached_st_header(
+                    store_key,
+                    parsed,
+                    data_base,
+                    data_size,
+                    offsets_validated=validate_offsets,
+                    raw_hdr_len=len(raw_hdr),
+                )
 
         slices: dict[str, bytes] = {}
+        total_slice_bytes = 0
         if slice_predicate is not None:
             for key, entry in parsed.items():
                 if key == "__metadata__" or not slice_predicate(key):
@@ -587,12 +853,83 @@ def sniff_safetensors_header_with_slices(
                     raise ValueError(
                         f"Invalid slice {key!r} byte size {length} in {p!r} (max {max_slice_bytes})"
                     )
+                total_slice_bytes += length
+                if total_slice_bytes > max_total_slice_bytes:
+                    raise ValueError(
+                        f"Cumulative slice payload ({total_slice_bytes} bytes) exceeds limit "
+                        f"({max_total_slice_bytes} bytes) in {p!r}"
+                    )
                 fh.seek(data_base + start)
                 buf = fh.read(length)
                 if len(buf) != length:
                     raise ValueError(f"Truncated slice payload for {key!r} in {p!r}")
                 slices[key] = buf
-    return parsed, slices
+
+        def _read_tensors(
+            tensor_keys: Sequence[str],
+            *,
+            max_tensor_bytes: int = 16 * 1024 * 1024,
+            max_total_bytes: int = _MAX_ST_TOTAL_TENSOR_BYTES,
+        ) -> dict[str, bytes]:
+            return _read_tensor_bytes_from_open_fh(
+                fh,
+                parsed,
+                data_base,
+                data_size,
+                p,
+                tensor_keys,
+                max_tensor_bytes=max_tensor_bytes,
+                max_total_bytes=max_total_bytes,
+            )
+
+        yield parsed, slices, _read_tensors
+
+
+def sniff_safetensors_header_with_slices(
+    path: str | os.PathLike[str],
+    slice_predicate: Callable[[str], bool] | None = None,
+    *,
+    max_header_bytes: int = _MAX_ST_HEADER_BYTES,
+    max_slice_bytes: int = 64 * 1024,
+    validate_offsets: bool = True,
+    follow_symlinks: bool = True,
+) -> tuple[dict[str, Any], dict[str, bytes]]:
+    """Read a ``.safetensors`` JSON header and selected small ``U8`` slices from one open FD."""
+    with open_safetensors_header_with_slices(
+        path,
+        slice_predicate=slice_predicate,
+        max_header_bytes=max_header_bytes,
+        max_slice_bytes=max_slice_bytes,
+        validate_offsets=validate_offsets,
+        follow_symlinks=follow_symlinks,
+    ) as (parsed, slices, _read_tensors):
+        return parsed, slices
+
+
+def read_safetensors_tensor_bytes(
+    path: str | os.PathLike[str],
+    tensor_keys: Sequence[str],
+    *,
+    max_header_bytes: int = _MAX_ST_HEADER_BYTES,
+    max_tensor_bytes: int = 16 * 1024 * 1024,
+    max_total_bytes: int = _MAX_ST_TOTAL_TENSOR_BYTES,
+    validate_offsets: bool = True,
+    follow_symlinks: bool = True,
+) -> dict[str, bytes]:
+    """Read selected raw tensor byte payloads from one open FD with offset & cumulative bounds checks."""
+    if not tensor_keys:
+        return {}
+    with open_safetensors_header_with_slices(
+        path,
+        max_header_bytes=max_header_bytes,
+        validate_offsets=validate_offsets,
+        follow_symlinks=follow_symlinks,
+    ) as (_parsed, _slices, read_tensors):
+        return read_tensors(
+            tensor_keys,
+            max_tensor_bytes=max_tensor_bytes,
+            max_total_bytes=max_total_bytes,
+        )
 
 
 def sniff_safetensors_header(
@@ -600,13 +937,32 @@ def sniff_safetensors_header(
     *,
     max_header_bytes: int = _MAX_ST_HEADER_BYTES,
     validate_offsets: bool = False,
+    follow_symlinks: bool = True,
 ) -> dict[str, Any]:
     """Read only the JSON header of a ``.safetensors`` file without touching tensor bytes."""
+    p = os.fspath(path)
+    pre_key = _stat_key_for_read(p, follow_symlinks=follow_symlinks)
+    if pre_key is not None:
+        cached = _get_cached_st_header(pre_key)
+        if cached is not None:
+            parsed, data_base, data_size, offsets_validated, raw_hdr_len = cached
+            if raw_hdr_len == 0 or raw_hdr_len > max_header_bytes:
+                raise ValueError(f"Implausible safetensors header length {raw_hdr_len} in {p!r}")
+            if data_base > pre_key[3]:
+                raise ValueError(
+                    f"Truncated safetensors header payload in {p!r} "
+                    f"(declared {raw_hdr_len} bytes, file size {pre_key[3]})"
+                )
+            if validate_offsets and not offsets_validated:
+                _validate_safetensors_offsets(parsed, data_size, p)
+                _upgrade_cached_st_header_offsets(pre_key)
+            return parsed
     parsed, _ = sniff_safetensors_header_with_slices(
-        path,
+        p,
         None,
         max_header_bytes=max_header_bytes,
         validate_offsets=validate_offsets,
+        follow_symlinks=follow_symlinks,
     )
     return parsed
 
@@ -872,11 +1228,219 @@ def resolve_transformer_config(
     )
 
 
+def is_sealed_quantfunc_stub(
+    meta: Mapping[str, Any] | None,
+    tensors: Mapping[str, Any],
+) -> bool:
+    """Anti-spoof detector for Layer-1 sealed checkpoints (2-key opaque slab or managed-KV packed integer).
+
+    Rejects:
+    - GPTQ/AWQ checkpoints carrying ``.qzeros`` / ``.g_idx`` tensors;
+    - plaintext ``qf_key_schema`` in safetensors metadata;
+    - malformed ``__qf_opaque_slab__`` descriptors;
+    - unquantized dense floating-point checkpoints carrying a spoofed ``quantfunc_metadata_kv='1'``.
+    """
+    if not tensors:
+        return False
+    if any(isinstance(k, str) and k.endswith((".qzeros", ".g_idx")) for k in tensors):
+        raise ValueError("unsupported GPTQ/AWQ checkpoint (.qzeros/.g_idx tensors are not supported)")
+    if isinstance(meta, Mapping) and "qf_key_schema" in meta:
+        raise ValueError("Invalid plaintext checkpoint metadata header")
+
+    has_valid_meta_seal = False
+    if isinstance(meta, Mapping):
+        kv_flag = str(meta.get("quantfunc_metadata_kv", "")).strip()
+        sealed_ver = str(meta.get("qf_sealed", "")).strip().lower()
+        if kv_flag == "1":
+            mid = str(meta.get("quantfunc_model_id", "")).strip()
+            if not _SAFE_MODEL_ID_RE.fullmatch(mid):
+                raise ValueError(f"sealed checkpoint has invalid or empty quantfunc_model_id={mid!r}")
+            has_valid_meta_seal = True
+        elif sealed_ver:
+            if sealed_ver not in _VALID_SEALED_VERS:
+                raise ValueError(f"unsupported qf_sealed version: {sealed_ver!r}")
+            has_valid_meta_seal = True
+
+    slab = tensors.get("__qf_opaque_slab__")
+    if isinstance(slab, Mapping):
+        slab_dt = str(slab.get("dtype", "")).upper()
+        offs = slab.get("data_offsets")
+        if (
+            slab_dt not in ("U8", "I8")
+            or not isinstance(offs, list | tuple)
+            or len(offs) != 2
+            or isinstance(offs[0], bool)
+            or isinstance(offs[1], bool)
+            or not isinstance(offs[0], int)
+            or not isinstance(offs[1], int)
+            or offs[0] < 0
+            or offs[1] <= offs[0]
+            or len(tensors) > 4
+        ):
+            raise ValueError("malformed __qf_opaque_slab__ stub tensor descriptor")
+        return True
+
+    if not has_valid_meta_seal:
+        return False
+
+    has_packed_lowbit = any(
+        isinstance(desc, Mapping) and str(desc.get("dtype", "")).upper() in _PACKED_LOWBIT_DTYPES
+        for desc in tensors.values()
+    )
+    if not has_packed_lowbit:
+        raise ValueError(
+            "unquantized/dense floating-point checkpoint with spoofed quantfunc_metadata_kv='1' rejected"
+        )
+    return True
+
+
+def _canonical_family_token(name: str) -> str:
+    """Purely syntactic model-agnostic family normalizer (strips non-alphanumeric separators)."""
+    return re.sub(r"[^a-z0-9]", "", str(name or "").strip().lower())
+
+
+def probe_or_verify_sealed_family_header(
+    weights_path: str | os.PathLike[str],
+    expected_family: str,
+    *,
+    lib: Any = None,
+    expected_component_kind: str = "dit",
+    accepted_family_aliases: Sequence[str] = (),
+    validate_offsets: bool = False,
+) -> dict[str, Any]:
+    """Three-tier checkpoint header verification (Tier 1 #95 -> Tier 2 anti-spoof stub -> Tier 3 plaintext).
+
+    Returns a dictionary containing:
+    - ``tier``: ``1`` (#95), ``2`` (sealed stub fallback), or ``3`` (plaintext header).
+    - ``is_sealed``: bool
+    - ``capabilities``: parsed #95 JSON dict when Tier 1 succeeded, else ``None``.
+    - ``metadata``: parsed ``__metadata__`` mapping.
+    - ``tensors``: tensor descriptors mapping (excluding ``__metadata__``).
+    """
+    path_str = os.fspath(weights_path)
+    st = os.stat(path_str)
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Checkpoint path is not a regular file: {path_str!r}")
+    with open(path_str, "rb") as fh:
+        prefix8 = fh.read(8)
+    if len(prefix8) < 8:
+        raise ValueError(f"Safetensors checkpoint is truncated (<8 bytes): {path_str!r}")
+    if prefix8[:4] == b"GGUF":
+        raise ValueError(f"Unsupported GGUF checkpoint format: {path_str!r}")
+    hdr_len = int(struct.unpack("<Q", prefix8)[0])
+    data_base = 8 + hdr_len
+    data_size = max(0, int(st.st_size) - data_base)
+
+    hdr, _slices = sniff_safetensors_header_with_slices(path_str, validate_offsets=validate_offsets)
+    meta = hdr.get("__metadata__")
+    meta_map: Mapping[str, Any] = meta if isinstance(meta, Mapping) else {}
+    tensors = {k: v for k, v in hdr.items() if k != "__metadata__"}
+    if not tensors:
+        raise ValueError(f"Safetensors checkpoint contains no tensors: {path_str!r}")
+
+    # Always run anti-spoof validation on safetensors header first
+    sealed = is_sealed_quantfunc_stub(meta_map, tensors)
+
+    # Track 3 v2.2 §4.1.1: for sealed stubs, strictly verify all tensor data_offsets fit inside
+    # physical payload bounds [0, data_size] (and __qf_opaque_slab__ is non-empty) so truncated/OOB
+    # stubs ALWAYS fail closed in both Tier 1 and Tier 2 without breaking legacy Tier-3 header-only tests.
+    if sealed:
+        for tname, tdesc in tensors.items():
+            if not isinstance(tdesc, Mapping):
+                raise ValueError(f"Sealed checkpoint {os.path.basename(path_str)!r} has malformed descriptor for {tname!r}")
+            offs = tdesc.get("data_offsets")
+            if (
+                not isinstance(offs, list | tuple)
+                or len(offs) != 2
+                or isinstance(offs[0], bool)
+                or isinstance(offs[1], bool)
+                or not isinstance(offs[0], int)
+                or not isinstance(offs[1], int)
+            ):
+                raise ValueError(
+                    f"Sealed checkpoint {os.path.basename(path_str)!r} has invalid data_offsets for {tname!r}: {offs!r}"
+                )
+            start_off, end_off = int(offs[0]), int(offs[1])
+            if start_off < 0 or end_off < start_off or end_off > data_size:
+                raise ValueError(
+                    f"Sealed checkpoint {os.path.basename(path_str)!r} tensor {tname!r} data_offsets "
+                    f"[{start_off}, {end_off}] out of payload bounds [0, {data_size}]"
+                )
+            if tname == "__qf_opaque_slab__" and end_off <= start_off:
+                raise ValueError(
+                    f"Sealed checkpoint {os.path.basename(path_str)!r} has empty __qf_opaque_slab__"
+                )
+
+    # Reject plaintext LoRA adapter passed to a base transformer slot
+    if not sealed and any(
+        isinstance(k, str) and (".lora_A" in k or ".lora_B" in k or ".lora_up." in k or ".lora_down." in k)
+        for k in tensors
+    ):
+        raise ValueError(f"LoRA adapter checkpoint cannot be loaded as a base model: {path_str!r}")
+
+    allowed_fams = {_canonical_family_token(expected_family)} | {
+        _canonical_family_token(a) for a in accepted_family_aliases if a
+    }
+
+    # Tier 1: live engine >= 0.0.30 exporting #95 qf_probe_checkpoint_capabilities_json
+    if lib is not None:
+        caps = probe_checkpoint_capabilities(lib, path_str, hint_arch=expected_family)
+        if caps is not None:
+            comp = str(caps.get("component_kind", "")).strip().lower()
+            if expected_component_kind and comp != expected_component_kind:
+                raise ValueError(
+                    f"Checkpoint {os.path.basename(path_str)!r} has component_kind={comp!r}, "
+                    f"expected {expected_component_kind!r}"
+                )
+            probed_fam = _canonical_family_token(str(caps.get("family", "")))
+            if expected_family and (not probed_fam or probed_fam == "unknown" or probed_fam not in allowed_fams):
+                raise ValueError(
+                    f"Checkpoint {os.path.basename(path_str)!r} family={probed_fam!r} "
+                    f"does not match expected {expected_family!r}"
+                )
+            return {
+                "tier": 1,
+                "is_sealed": bool(caps.get("is_sealed_envelope", sealed)),
+                "capabilities": caps,
+                "metadata": meta_map,
+                "tensors": tensors,
+                "data_base": data_base,
+                "data_size": data_size,
+            }
+
+    # Tier 2: #95 unavailable (mock or < 0.0.30) and anti-spoof sealed stub proven
+    if sealed:
+        return {
+            "tier": 2,
+            "is_sealed": True,
+            "capabilities": None,
+            "metadata": meta_map,
+            "tensors": tensors,
+            "data_base": data_base,
+            "data_size": data_size,
+        }
+
+    # Tier 3: plaintext checkpoint
+    return {
+        "tier": 3,
+        "is_sealed": False,
+        "capabilities": None,
+        "metadata": meta_map,
+        "tensors": tensors,
+        "data_base": data_base,
+        "data_size": data_size,
+    }
+
+
 __all__ = [
     "PresetMetadata",
     "is_reparse_point",
+    "is_sealed_quantfunc_stub",
+    "probe_or_verify_sealed_family_header",
     "name_matches_hints",
     "safetensors_header_has_key_markers",
+    "open_safetensors_header_with_slices",
+    "read_safetensors_tensor_bytes",
     "sniff_safetensors_header",
     "sniff_safetensors_header_with_slices",
     "bundled_presets_root",

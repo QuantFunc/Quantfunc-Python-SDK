@@ -2,28 +2,47 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import operator
 import os
 import re
 import secrets
+import stat
 import threading
-from collections.abc import Mapping, Sequence
+from collections import OrderedDict
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from ._gpu_combos import (
+    PARALLEL_MAX_WORLD,
+    _INT32_MAX,
+    _validate_raw_int_sequence,
+    resolve_gpu_devices_spec,
+)
 from quantfunc.native.handle import (
+    _BUNDLED_DEFAULT_CONFIG_PATH,
+    _ENV_FALLBACK_ENDPOINTS,
     CREATE_CONFIG_ALLOWLIST,
     DEFAULT_REFINE_ALGO,
     VALID_KEEP_HOST_BACKUP_POLICIES,
     VALID_REFINE_ALGOS,
     VALID_REFINE_STEP_ANCHORS,
+    VALID_WEIGHT_BIT_MODES,
+    _normalize_fallback_endpoints,
     _normalize_plugin_promo_code,
+    _resolve_fallback_endpoints,
     configure_native_auth,
     probe_multigpu_entitlement,
 )
-from quantfunc.native.installer import validate_https_url
+from quantfunc.native.installer import (
+    _canon_cache_path,
+    _open_regular_ro_nonblock,
+    _stat4,
+    validate_https_url,
+)
 
 DEFAULT_TIMESTEP_SCALE: float = 1000.0
 DEFAULT_MAX_CONTEXT_SEQ: int = 4096
@@ -47,9 +66,8 @@ PRODUCER_STREAM_MODES: tuple[str, ...] = ("sync", "torch_current")
 MAX_VRAM_BUDGET_MB: int = (1 << 44) - 1  # floor(UINT64_MAX / 1 MiB)
 MAX_CACHE_THRESH: float = 100.0
 MAX_REFINE_STEPS: int = 64
-REFINE_STEP_ANCHORS: tuple[str, ...] = ("auto", "first", "last")
+REFINE_STEP_ANCHORS: tuple[str, ...] = ("auto", "first", "last", "ends")
 
-PARALLEL_MAX_WORLD: int = 8
 PARALLEL_MIN_TIMEOUT_MS: int = 1000
 PARALLEL_MAX_TIMEOUT_MS: int = 86_400_000
 PARALLEL_DEFAULT_TIMEOUT_MS: int = 120_000
@@ -59,7 +77,18 @@ PARALLEL_VAE_STRATEGIES: tuple[str, ...] = ("auto", "vae_spatial_tile", "vae_tem
 PARALLEL_TRANSPORTS: tuple[str, ...] = ("auto", "p2p", "host_staging", "nccl")
 PARALLEL_WIRE_DTYPES: tuple[str, ...] = ("auto", "native", "int8_g64")
 PARALLEL_BALANCE_MODES: tuple[str, ...] = ("auto", "static", "dynamic_ema")
-_INT32_MAX: int = (1 << 31) - 1
+ENGINE_PARALLEL_WIRE_KEYS: frozenset[str] = frozenset(
+    {
+        "devices",
+        "strategy",
+        "transport",
+        "wire_dtype",
+        "balance_mode",
+        "timeout_ms",
+        "prefix_guard",
+        "vram_weights",
+    }
+)
 _ENV_LICENSE_PATH = "QF_LICENSE_PATH"
 
 _API_KEY_RE = re.compile(r"qf_[0-9a-f]{64}")
@@ -149,6 +178,15 @@ def _validate_finite_range(value: Any, name: str, lo: float, hi: float, *, stric
     return out
 
 
+def _validate_vram_budget_mb(vram_budget_mb: Any) -> int:
+    """Validate non-bool integer ``vram_budget_mb`` in ``[0, MAX_VRAM_BUDGET_MB]``."""
+    if isinstance(vram_budget_mb, bool) or not isinstance(vram_budget_mb, int):
+        raise ValueError(f"vram_budget_mb must be an integer, got {vram_budget_mb!r}")
+    if not 0 <= vram_budget_mb <= MAX_VRAM_BUDGET_MB:
+        raise ValueError(f"vram_budget_mb must be in [0, {MAX_VRAM_BUDGET_MB}], got {vram_budget_mb!r}")
+    return int(vram_budget_mb)
+
+
 def validate_runtime_memory_options(
     *,
     pinned_memory: bool = False,
@@ -162,12 +200,27 @@ def validate_runtime_memory_options(
     if not isinstance(pinned_memory, bool):
         raise ValueError(f"pinned_memory must be bool, got {pinned_memory!r}")
 
-    if isinstance(vram_budget_mb, bool) or not isinstance(vram_budget_mb, int):
-        raise ValueError(f"vram_budget_mb must be an integer, got {vram_budget_mb!r}")
-    if not 0 <= vram_budget_mb <= MAX_VRAM_BUDGET_MB:
-        raise ValueError(f"vram_budget_mb must be in [0, {MAX_VRAM_BUDGET_MB}], got {vram_budget_mb!r}")
-
+    vram_budget_mb = _validate_vram_budget_mb(vram_budget_mb)
     return pinned_memory, offload_mode, vram_budget_mb
+
+
+def resolve_vram_budget_mb(vram_budget_bytes: int | None, vram_budget_mb: int) -> int:
+    """Resolve optional ``vram_budget_bytes`` / ``vram_budget_mb`` pair into validated MiB."""
+    vram_budget_mb = _validate_vram_budget_mb(vram_budget_mb)
+    if vram_budget_bytes is not None:
+        if isinstance(vram_budget_bytes, bool) or not isinstance(vram_budget_bytes, int) or vram_budget_bytes <= 0:
+            raise ValueError(f"vram_budget_bytes must be a positive int, got {vram_budget_bytes!r}")
+        if vram_budget_mb > 0:
+            raise ValueError(
+                "Cannot pass both 'vram_budget_bytes' and nonzero 'vram_budget_mb'"
+            )
+        eff_mb = max(1, int(vram_budget_bytes) >> 20)
+        if eff_mb > MAX_VRAM_BUDGET_MB:
+            raise ValueError(
+                f"vram_budget_bytes ({vram_budget_bytes}) exceeds MAX_VRAM_BUDGET_MB ({MAX_VRAM_BUDGET_MB})"
+            )
+        return eff_mb
+    return vram_budget_mb
 
 
 @dataclass(frozen=True)
@@ -257,25 +310,7 @@ def validate_refine_options(
     return opts
 
 
-def _normalize_parallel_devices(raw: Sequence[int] | None) -> tuple[int, ...]:
-    if raw is None:
-        return ()
-    if isinstance(raw, str | bytes | bytearray) or not isinstance(raw, Sequence):
-        raise ValueError(f"devices must be a sequence of integers, got {type(raw).__name__}")
-    if len(raw) > PARALLEL_MAX_WORLD:
-        raise ValueError(f"devices length must be <= {PARALLEL_MAX_WORLD}, got {len(raw)}")
-    out: list[int] = []
-    seen: set[int] = set()
-    for dev in raw:
-        if isinstance(dev, bool) or not isinstance(dev, int):
-            raise ValueError(f"device index must be an int (not bool), got {dev!r}")
-        if dev < 0 or dev > _INT32_MAX:
-            raise ValueError(f"device index out of int32 range: {dev}")
-        if dev in seen:
-            raise ValueError(f"duplicate device index {dev}")
-        seen.add(dev)
-        out.append(int(dev))
-    return tuple(out)
+_normalize_parallel_devices = _validate_raw_int_sequence
 
 
 def _normalize_parallel_strategy(value: Any, *, world_size: int) -> str:
@@ -373,6 +408,48 @@ class ParallelConfig:
             raise ValueError(f"prefix_guard must be bool, got {self.prefix_guard!r}")
         object.__setattr__(self, "vram_weights", _normalize_vram_weights(self.vram_weights, world_size=len(devs)))
 
+    @classmethod
+    def from_gpu_combo(
+        cls,
+        combo: int | Sequence[int] | str | None,
+        *,
+        gpu_probe: Callable[[], Sequence[Any]] | None = None,
+        allow_fallback: bool = False,
+        strategy: str = "auto",
+        vae_strategy: str = "auto",
+        transport: str = "auto",
+        wire_dtype: str = "auto",
+        balance_mode: str = "auto",
+        timeout_ms: int = PARALLEL_DEFAULT_TIMEOUT_MS,
+        prefix_guard: bool = True,
+        vram_weights: Sequence[float] = (),
+    ) -> ParallelConfig:
+        """Build a validated ``ParallelConfig`` from a GPU combo label, index CSV, int, sequence, or auto.
+
+        When ``gpu_probe`` is ``None`` and no GPUs are visible (e.g. CPU-only CI with
+        ``CUDA_VISIBLE_DEVICES=""``), numeric index specs (``"0,1"``, ``1``, ``[0, 1]``)
+        still parse syntactically while canonical combo labels fail closed unless
+        ``allow_fallback=True``. Whenever a non-empty inventory exists (live or via
+        ``gpu_probe``), bounds and homogeneity are strictly enforced.
+        """
+        devs = resolve_gpu_devices_spec(
+            combo,
+            gpu_probe=gpu_probe,
+            allow_fallback=allow_fallback,
+            validate_inventory=True,
+        )
+        return cls(
+            devices=devs,
+            strategy=strategy,
+            vae_strategy=vae_strategy,
+            transport=transport,
+            wire_dtype=wire_dtype,
+            balance_mode=balance_mode,
+            timeout_ms=timeout_ms,
+            prefix_guard=prefix_guard,
+            vram_weights=tuple(vram_weights),
+        )
+
     @property
     def is_distributed(self) -> bool:
         return len(self.devices) > 1
@@ -407,20 +484,36 @@ class ParallelConfig:
 def normalize_parallel_config(
     parallel: ParallelConfig | Mapping[str, Any] | None = None,
     *,
-    devices: Sequence[int] | None = None,
+    devices: int | Sequence[int] | str | None = None,
     parallel_config: ParallelConfig | Mapping[str, Any] | None = None,
     strategy: str | None = None,
     wire_dtype: str | None = None,
+    gpu_devices: int | Sequence[int] | str | None = None,
+    gpu_probe: Callable[[], Sequence[Any]] | None = None,
 ) -> ParallelConfig | None:
-    """Coerce ``ParallelConfig``, mapping, or ``devices`` sequence into a validated ``ParallelConfig``."""
+    """Coerce ``ParallelConfig``, mapping, ``devices``, or ``gpu_devices`` into a validated ``ParallelConfig``."""
     src = parallel if parallel is not None else parallel_config
-    if src is None and devices is None and strategy is None and wire_dtype is None:
+    if gpu_devices is not None and (devices is not None or parallel is not None or parallel_config is not None):
+        raise ValueError("Pass at most one of 'gpu_devices' or 'devices'/'parallel', not both")
+    if src is None and devices is None and gpu_devices is None and strategy is None and wire_dtype is None:
         return None
+    eff_raw_devices: int | Sequence[int] | str | None = gpu_devices if gpu_devices is not None else devices
+    validate_inv = True
     if isinstance(src, ParallelConfig):
-        if devices is None and strategy is None and wire_dtype is None:
+        if eff_raw_devices is None and strategy is None and wire_dtype is None:
             return src
+        resolved_devs = (
+            resolve_gpu_devices_spec(
+                eff_raw_devices,
+                gpu_probe=gpu_probe,
+                allow_fallback=False,
+                validate_inventory=validate_inv,
+            )
+            if eff_raw_devices is not None
+            else src.devices
+        )
         return ParallelConfig(
-            devices=tuple(devices) if devices is not None else src.devices,
+            devices=resolved_devs,
             strategy=strategy if strategy is not None else src.strategy,
             vae_strategy=src.vae_strategy,
             transport=src.transport,
@@ -434,16 +527,48 @@ def normalize_parallel_config(
         if not isinstance(src, Mapping):
             raise TypeError(f"parallel must be ParallelConfig, mapping, or None, got {type(src).__name__}")
         kw = dict(src)
-        if devices is not None:
-            kw["devices"] = tuple(devices)
+        if eff_raw_devices is not None:
+            kw["devices"] = resolve_gpu_devices_spec(
+                eff_raw_devices,
+                gpu_probe=gpu_probe,
+                allow_fallback=False,
+                validate_inventory=validate_inv,
+            )
+        elif "devices" in kw and kw["devices"] is not None:
+            raw_kw_devs = kw["devices"]
+            kw["devices"] = resolve_gpu_devices_spec(
+                raw_kw_devs,
+                gpu_probe=gpu_probe,
+                allow_fallback=False,
+                validate_inventory=True,
+            )
         if strategy is not None:
             kw["strategy"] = strategy
         if wire_dtype is not None:
             kw["wire_dtype"] = wire_dtype
+        if (
+            kw.get("devices") in (None, ())
+            and set(kw.keys()) <= {"devices"}
+            and strategy is None
+            and wire_dtype is None
+        ):
+            return None
         return ParallelConfig(**kw)
+    resolved_only = (
+        resolve_gpu_devices_spec(
+            eff_raw_devices,
+            gpu_probe=gpu_probe,
+            allow_fallback=False,
+            validate_inventory=validate_inv,
+        )
+        if eff_raw_devices is not None
+        else None
+    )
+    if resolved_only == () and strategy is None and wire_dtype is None:
+        return None
     kw_only: dict[str, Any] = {}
-    if devices is not None:
-        kw_only["devices"] = tuple(devices)
+    if resolved_only is not None:
+        kw_only["devices"] = resolved_only
     if strategy is not None:
         kw_only["strategy"] = strategy
     if wire_dtype is not None:
@@ -472,6 +597,7 @@ class EngineConfig:
     producer_stream_mode: str = "torch_current"
     parallel: ParallelConfig | Mapping[str, Any] | None = None
     license_path: str | os.PathLike[str] | None = None
+    weight_bit_mode: str = "auto"
 
     def __post_init__(self) -> None:
         if not isinstance(self.model_arch, str) or not self.model_arch.strip():
@@ -525,8 +651,19 @@ class EngineConfig:
             if not isinstance(raw_lic, str) or not raw_lic.strip() or "\x00" in raw_lic:
                 raise ValueError(f"license_path must be a non-empty string without NUL bytes, got {self.license_path!r}")
 
+        if not isinstance(self.weight_bit_mode, str):
+            raise ValueError(
+                f"weight_bit_mode must be one of {sorted(VALID_WEIGHT_BIT_MODES)}, got {self.weight_bit_mode!r}"
+            )
+        wbm_norm = self.weight_bit_mode.strip().lower()
+        if wbm_norm not in VALID_WEIGHT_BIT_MODES:
+            raise ValueError(
+                f"weight_bit_mode must be one of {sorted(VALID_WEIGHT_BIT_MODES)}, got {self.weight_bit_mode!r}"
+            )
+        self.weight_bit_mode = wbm_norm
+
     def to_create_dict(self) -> dict[str, Any]:
-        """Serialize strictly to the 22-key C-API create ``config_json`` dictionary."""
+        """Serialize strictly to the 23-key C-API create ``config_json`` dictionary."""
         raw: dict[str, Any] = {
             "model_arch": self.model_arch,
             "attention_backend": self.attention_backend,
@@ -556,6 +693,8 @@ class EngineConfig:
                 raw["parallel"] = wire_parallel
         if self.license_path:
             raw["license_path"] = os.fspath(self.license_path)
+        if self.weight_bit_mode and self.weight_bit_mode != "auto":
+            raw["weight_bit_mode"] = self.weight_bit_mode
         return {k: v for k, v in raw.items() if k in CREATE_CONFIG_ALLOWLIST}
 
 
@@ -595,23 +734,69 @@ class AuthConfig:
     cache_dir: str = ""
     source: str = "none"
     plugin_promo_code: str = ""
+    fallback_endpoints: tuple[str, ...] = ()
 
     def __repr__(self) -> str:
         safe_promo = _normalize_plugin_promo_code(self.plugin_promo_code)
         return (
             f"AuthConfig(api_key={redact_api_key(self.api_key)!r}, "
             f"server_url={self.server_url!r}, cache_dir={self.cache_dir!r}, "
-            f"source={self.source!r}, plugin_promo_code={safe_promo!r})"
+            f"source={self.source!r}, plugin_promo_code={safe_promo!r}, "
+            f"fallback_endpoints={self.fallback_endpoints!r})"
         )
 
 
+_CONFIG_JSON_CACHE_MAX_ENTRIES: int = 32
+_MAX_CONFIG_JSON_CACHE_BYTES: int = 1024 * 1024
+_CONFIG_JSON_CACHE: OrderedDict[tuple[str, int, int, int, int], dict[str, Any]] = OrderedDict()
+_CONFIG_JSON_CACHE_LOCK = threading.Lock()
+
+
+def clear_config_json_cache() -> None:
+    """Clear the process-local stat-keyed config.json cache."""
+    with _CONFIG_JSON_CACHE_LOCK:
+        _CONFIG_JSON_CACHE.clear()
+
+
 def _read_config_json(path: str) -> dict[str, Any]:
-    if not os.path.exists(path):
+    try:
+        st_pre = os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
         return {}
-    with open(path, encoding="utf-8") as fh:
-        data = json.load(fh)
+    pre_s4 = _stat4(st_pre)
+    canon_path = _canon_cache_path(path)
+    if (
+        stat.S_ISREG(st_pre.st_mode)
+        and st_pre.st_ino != 0
+        and st_pre.st_size <= _MAX_CONFIG_JSON_CACHE_BYTES
+    ):
+        pre_key = (canon_path, *pre_s4)
+        with _CONFIG_JSON_CACHE_LOCK:
+            cached = _CONFIG_JSON_CACHE.get(pre_key)
+            if cached is not None:
+                _CONFIG_JSON_CACHE.move_to_end(pre_key)
+                return copy.deepcopy(cached)
+    fh, fst_pre = _open_regular_ro_nonblock(path, nofollow=False)
+    with fh:
+        raw = fh.read()
+        fst_post = os.fstat(fh.fileno())
+    data = json.loads(raw.decode("utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"Config file {path!r} must contain a JSON object")
+    fst_pre_s4 = _stat4(fst_pre)
+    if (
+        fst_pre.st_ino != 0
+        and fst_pre.st_size <= _MAX_CONFIG_JSON_CACHE_BYTES
+        and pre_s4 == fst_pre_s4 == _stat4(fst_post)
+        and len(raw) == fst_pre.st_size
+    ):
+        store_key = (canon_path, *fst_pre_s4)
+        stored = copy.deepcopy(data)
+        with _CONFIG_JSON_CACHE_LOCK:
+            _CONFIG_JSON_CACHE[store_key] = stored
+            _CONFIG_JSON_CACHE.move_to_end(store_key)
+            while len(_CONFIG_JSON_CACHE) > _CONFIG_JSON_CACHE_MAX_ENTRIES:
+                _CONFIG_JSON_CACHE.popitem(last=False)
     return data
 
 
@@ -622,6 +807,7 @@ def resolve_auth(
     cache_dir: str | os.PathLike[str] | None = None,
     keyfile: str | os.PathLike[str] | None = None,
     plugin_promo_code: str | None = None,
+    fallback_endpoints: Sequence[str] | None = None,
     required: bool = False,
     require_key: bool = False,
 ) -> AuthConfig:
@@ -671,12 +857,27 @@ def resolve_auth(
 
     resolved_promo = _normalize_plugin_promo_code(plugin_promo_code) or (get_plugin_code() or "")
 
+    bundled_cfg: dict[str, Any] = {}
+    if (
+        fallback_endpoints is None
+        and _ENV_FALLBACK_ENDPOINTS not in os.environ
+        and "fallback_endpoints" not in file_cfg
+        and os.path.isfile(_BUNDLED_DEFAULT_CONFIG_PATH)
+    ):
+        bundled_cfg = _read_config_json(_BUNDLED_DEFAULT_CONFIG_PATH)
+    resolved_fallbacks = _resolve_fallback_endpoints(
+        fallback_endpoints,
+        user_cfg=file_cfg,
+        bundled_cfg=bundled_cfg,
+    )
+
     return AuthConfig(
         api_key=resolved_key,
         server_url=resolved_url,
         cache_dir=resolved_cache,
         source=source,
         plugin_promo_code=resolved_promo,
+        fallback_endpoints=resolved_fallbacks,
     )
 
 
@@ -784,12 +985,19 @@ def sync_native_auth_config(
     auth_cfg: AuthConfig | None = None,
     *,
     device_id: int = 0,
+    fallback_endpoints: Sequence[str] | None = None,
 ) -> AuthConfig:
     """Resolve (when ``auth_cfg`` is None) and forward auth settings into the native library."""
     if auth_cfg is None:
-        eff_auth = resolve_auth(required=False)
+        eff_auth = resolve_auth(required=False, fallback_endpoints=fallback_endpoints)
+        eff_fallbacks = eff_auth.fallback_endpoints
     elif isinstance(auth_cfg, AuthConfig):
         eff_auth = auth_cfg
+        eff_fallbacks = (
+            _normalize_fallback_endpoints(fallback_endpoints, source="explicit")
+            if fallback_endpoints is not None
+            else _normalize_fallback_endpoints(eff_auth.fallback_endpoints, source="AuthConfig.fallback_endpoints")
+        )
     else:
         raise TypeError(f"auth_cfg must be AuthConfig or None, got {type(auth_cfg).__name__}")
 
@@ -804,6 +1012,7 @@ def sync_native_auth_config(
         cache_dir=eff_cache,
         device_id=device_id,
         plugin_promo_code=eff_promo,
+        fallback_endpoints=eff_fallbacks,
     )
     return eff_auth
 
@@ -848,10 +1057,12 @@ __all__ = [
     "PARALLEL_TRANSPORTS",
     "PARALLEL_WIRE_DTYPES",
     "PARALLEL_BALANCE_MODES",
+    "ENGINE_PARALLEL_WIRE_KEYS",
     "default_config_path",
     "default_cache_dir",
     "normalize_attention_backend",
     "validate_runtime_memory_options",
+    "resolve_vram_budget_mb",
     "refine_steps_to_pct",
     "validate_refine_options",
     "normalize_parallel_config",

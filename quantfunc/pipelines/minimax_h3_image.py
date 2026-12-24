@@ -2,20 +2,24 @@
 
 from __future__ import annotations
 
-import ctypes
+from quantfunc.core.tensor_bytes import tensor_cpu_bytes_view
 import dataclasses
+import importlib
 import logging
 import math
 import os
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal
 
 import torch
 
+from quantfunc.core.checkpoint import sniff_safetensors_header
 from quantfunc.core.cond_select import ConditionKeepPlan, ConditionSelectConfig
 from quantfunc.core.cond_select_providers import resolve_mask_provider, submit_condition_masks
+from quantfunc.core.config import ParallelConfig
 from quantfunc.enhance import (
     FaceRefineConfig,
     RegionRefineConfig,
@@ -23,13 +27,16 @@ from quantfunc.enhance import (
     SdkRefineBackend,
 )
 from quantfunc.models.minimax_h3_image import QuantFuncMiniMaxH3ImageTransformer2DModel
+from quantfunc.core._pipe_hooks import detach_session_hooks
 from quantfunc.pipelines._common import (
     _callable_accepts_kwarg,
     align_size,
     apply_loader_cond_select_options,
     apply_loader_refine_options,
+    resolve_pipeline_parallel_args,
     apply_optional_face_refine,
     attach_pipeline_face_refine,
+    close_pipeline_components,
     finalize_pipeline_load,
     infer_module_device_dtype,
     invoke_pipeline_face_refine,
@@ -40,7 +47,12 @@ from quantfunc.pipelines._common import (
     validate_loader_refine_options,
 )
 from quantfunc.pipelines.minimax_h3 import (
+    _attach_pipeline_close_ownership,
     _decode_h3_latent_to_01,
+    _DiffusersFastClipAdapter,
+    _load_h3_fast_clip_adapter,
+    _resolve_h3_text_encoder_device_id,
+    _validate_h3_text_encoder_args,
     _validate_h3_vae_args,
     build_h3_vlm_text_keep_plan,
     encode_h3_image_latent,
@@ -54,6 +66,205 @@ _DEFAULT_IMAGENET_MEAN: tuple[float, float, float] = (0.485, 0.456, 0.406)
 _DEFAULT_IMAGENET_STD: tuple[float, float, float] = (0.229, 0.224, 0.225)
 _VALID_OUTPUT_TYPES: tuple[str, ...] = ("pil", "pt", "latent", "np")
 _VALID_H3_IMAGE_SCHEDULERS: tuple[str, ...] = ("euler", "res_multistep", "keep")
+_MAX_SAFETENSORS_HEADER_BYTES: int = 64 * 1024 * 1024
+
+
+class _EmbeddedJsonTokenizer:
+    """Minimal tokenizer wrapper built from an embedded safetensors ``*_tokenizer_json`` string."""
+
+    def __init__(self, tokenizer_obj: Any) -> None:
+        self._tokenizer = tokenizer_obj
+        pad_id: int | None = None
+        padding_cfg = getattr(tokenizer_obj, "padding", None)
+        if isinstance(padding_cfg, Mapping):
+            cand = padding_cfg.get("pad_id")
+            if isinstance(cand, int) and not isinstance(cand, bool) and cand >= 0:
+                pad_id = int(cand)
+        if pad_id is None:
+            token_to_id = getattr(tokenizer_obj, "token_to_id", None)
+            if callable(token_to_id):
+                for tok in ("<|endoftext|>", "<pad>", "</s>"):
+                    cand = token_to_id(tok)
+                    if isinstance(cand, int) and not isinstance(cand, bool) and cand >= 0:
+                        pad_id = int(cand)
+                        break
+        self.pad_token_id: int = 0 if pad_id is None else pad_id
+
+        raw_max_len = getattr(tokenizer_obj, "model_max_length", None)
+        if raw_max_len is None:
+            trunc_cfg = getattr(tokenizer_obj, "truncation", None)
+            if isinstance(trunc_cfg, Mapping):
+                raw_max_len = trunc_cfg.get("max_length")
+        if isinstance(raw_max_len, int) and not isinstance(raw_max_len, bool) and raw_max_len > 0:
+            self.model_max_length: int | None = int(raw_max_len)
+        else:
+            self.model_max_length = None
+
+    def __call__(
+        self,
+        text: str | Sequence[str],
+        *,
+        return_tensors: str | None = "pt",
+        padding: bool | str = False,
+        truncation: bool | str = False,
+        max_length: int | None = None,
+        **_unused: Any,
+    ) -> dict[str, Any]:
+        if return_tensors not in (None, "pt"):
+            raise ValueError(f"Unsupported return_tensors={return_tensors!r}; expected None or 'pt'.")
+
+        if isinstance(padding, bool):
+            pad_mode = "longest" if padding else "do_not_pad"
+        elif isinstance(padding, str) and padding.strip().lower() in ("longest", "max_length", "do_not_pad"):
+            pad_mode = padding.strip().lower()
+        else:
+            raise ValueError(
+                f"Unsupported padding={padding!r}; expected bool, 'longest', 'max_length', or 'do_not_pad'."
+            )
+
+        if isinstance(truncation, bool):
+            do_truncate = truncation
+        elif isinstance(truncation, str):
+            norm_trunc = truncation.strip().lower()
+            if norm_trunc in ("longest_first", "only_first", "only_second"):
+                do_truncate = True
+            elif norm_trunc == "do_not_truncate":
+                do_truncate = False
+            else:
+                raise ValueError(
+                    f"Unsupported truncation={truncation!r}; expected bool, 'longest_first', 'only_first', "
+                    "'only_second', or 'do_not_truncate'."
+                )
+        else:
+            raise ValueError(f"Unsupported truncation={truncation!r}; expected bool or valid strategy string.")
+
+        if max_length is not None and (isinstance(max_length, bool) or not isinstance(max_length, int) or max_length <= 0):
+            raise ValueError(f"max_length must be a positive integer or None, got {max_length!r}.")
+
+        eff_max_length = max_length if max_length is not None else self.model_max_length
+        if pad_mode == "max_length" and eff_max_length is None:
+            raise ValueError("padding='max_length' requires a positive max_length or tokenizer model_max_length.")
+
+        if isinstance(text, str):
+            texts = [text]
+        elif isinstance(text, bytes | bytearray) or text is None or not isinstance(text, Sequence):
+            raise ValueError(f"text must be a str or non-empty sequence of str, got {type(text).__name__}.")
+        else:
+            texts = list(text)
+            if not texts:
+                raise ValueError("text sequence must not be empty.")
+            for idx, item in enumerate(texts):
+                if not isinstance(item, str):
+                    raise ValueError(f"text[{idx}] must be str, got {type(item).__name__}.")
+
+        ids_batch: list[list[int]] = []
+        mask_batch: list[list[int]] = []
+        for item in texts:
+            enc = self._tokenizer.encode(item)
+            ids = [int(x) for x in enc.ids]
+            raw_mask = getattr(enc, "attention_mask", None)
+            if raw_mask is not None:
+                mask = [int(x) for x in raw_mask]
+                if len(mask) != len(ids):
+                    raise ValueError(
+                        f"Tokenizer returned mismatched attention_mask length {len(mask)} for {len(ids)} tokens."
+                    )
+            else:
+                mask = [1] * len(ids)
+            if not ids:
+                ids = [self.pad_token_id]
+                mask = [1]
+            if do_truncate and eff_max_length is not None and len(ids) > eff_max_length:
+                ids = ids[:eff_max_length]
+                mask = mask[:eff_max_length]
+            ids_batch.append(ids)
+            mask_batch.append(mask)
+
+        if pad_mode == "longest":
+            target_len = max(len(row) for row in ids_batch)
+        elif pad_mode == "max_length":
+            target_len = int(eff_max_length)  # type: ignore[arg-type]
+        else:
+            target_len = 0
+
+        if target_len > 0:
+            for row, mask in zip(ids_batch, mask_batch, strict=True):
+                pad_n = target_len - len(row)
+                if pad_n > 0:
+                    row.extend([self.pad_token_id] * pad_n)
+                    mask.extend([0] * pad_n)
+
+        if return_tensors == "pt":
+            return {
+                "input_ids": torch.tensor(ids_batch, dtype=torch.long),
+                "attention_mask": torch.tensor(mask_batch, dtype=torch.long),
+            }
+        return {"input_ids": ids_batch, "attention_mask": mask_batch}
+
+
+def _try_load_dir_tokenizer(base_dir: Path) -> Any | None:
+    if not base_dir.is_dir():
+        return None
+    if (base_dir / "tokenizer").is_dir():
+        cand = base_dir / "tokenizer"
+    elif (base_dir / "tokenizer_config.json").is_file() or (base_dir / "tokenizer.json").is_file():
+        cand = base_dir
+    else:
+        return None
+    try:
+        transformers_mod = importlib.import_module("transformers")
+        return transformers_mod.AutoTokenizer.from_pretrained(str(cand))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _try_load_embedded_safetensors_tokenizer(weights_path: Path) -> Any | None:
+    if not weights_path.is_file():
+        return None
+    try:
+        header = sniff_safetensors_header(
+            weights_path,
+            max_header_bytes=_MAX_SAFETENSORS_HEADER_BYTES,
+            validate_offsets=False,
+        )
+        if not isinstance(header, dict):
+            return None
+        meta = header.get("__metadata__")
+        if not isinstance(meta, dict):
+            return None
+        tokenizers_mod = importlib.import_module("tokenizers")
+        for key in sorted(meta):
+            if key.endswith("_tokenizer_json") and isinstance(meta[key], str) and meta[key].strip():
+                try:
+                    tok_obj = tokenizers_mod.Tokenizer.from_str(meta[key])
+                    return _EmbeddedJsonTokenizer(tok_obj)
+                except Exception:  # noqa: BLE001
+                    continue
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
+def _resolve_h3_image_tokenizer(
+    model_id_or_path: str | os.PathLike[str],
+    text_encoder_path: str | os.PathLike[str],
+) -> Any | None:
+    raw_model = os.fspath(model_id_or_path)
+    raw_te = os.fspath(text_encoder_path)
+    if not isinstance(raw_model, str) or "\x00" in raw_model:
+        raise ValueError("model_id_or_path must be a string without NUL bytes")
+    if not isinstance(raw_te, str) or "\x00" in raw_te:
+        raise ValueError("text_encoder_path must be a string without NUL bytes")
+    model_dir = Path(os.path.expanduser(raw_model))
+    tok = _try_load_dir_tokenizer(model_dir)
+    if tok is not None:
+        return tok
+    te_path = Path(os.path.expanduser(raw_te))
+    te_parent = te_path if te_path.is_dir() else te_path.parent
+    tok = _try_load_dir_tokenizer(te_parent)
+    if tok is not None:
+        return tok
+    return _try_load_embedded_safetensors_tokenizer(te_path)
 
 
 def build_h3_image_sigmas(
@@ -80,7 +291,28 @@ def build_h3_image_sigmas(
     return build_linear_sigmas(num_steps, shift=1.0)
 
 
-def _resolve_h3_image_cond_select(transformer: Any) -> ConditionSelectConfig | None:
+def _normalize_h3_image_cond_select_override(
+    override: ConditionSelectConfig | Mapping[str, Any] | None,
+) -> ConditionSelectConfig | None:
+    if override is None:
+        return None
+    if isinstance(override, ConditionSelectConfig):
+        return override
+    if isinstance(override, Mapping):
+        return ConditionSelectConfig.from_dict(override)
+    raise TypeError(
+        "MiniMax-H3-Image condition_select must be ConditionSelectConfig, Mapping, or None, "
+        f"got {type(override).__name__}."
+    )
+
+
+def _resolve_h3_image_cond_select(
+    transformer: Any,
+    override: ConditionSelectConfig | Mapping[str, Any] | None = None,
+) -> ConditionSelectConfig | None:
+    norm = _normalize_h3_image_cond_select_override(override)
+    if norm is not None:
+        return norm
     eff_fn = getattr(transformer, "effective_condition_select", None)
     if callable(eff_fn):
         return eff_fn()
@@ -155,7 +387,7 @@ def _tensor_01_to_pil_list(pixels_4d: torch.Tensor) -> list[Any]:
     h_px, w_px = int(cpu_u8.shape[1]), int(cpu_u8.shape[2])
     for idx in range(int(cpu_u8.shape[0])):
         frame = cpu_u8[idx].contiguous()
-        raw = ctypes.string_at(frame.data_ptr(), int(frame.numel()))
+        raw = tensor_cpu_bytes_view(frame)
         images.append(Image.frombytes("RGB", (w_px, h_px), raw))
     return images
 
@@ -195,6 +427,7 @@ class QuantFuncMiniMaxH3ImagePipeline:
         text_encoder: Any | None = None,
         tokenizer: Any | None = None,
         image_processor: Any | None = None,
+        _owned_components: Sequence[Any] = (),
     ) -> None:
         self.transformer = transformer
         self.vae = vae
@@ -206,6 +439,8 @@ class QuantFuncMiniMaxH3ImagePipeline:
         self.text_encoder = text_encoder
         self.tokenizer = tokenizer
         self.image_processor = image_processor
+        self._owned_components: tuple[Any, ...] = tuple(c for c in _owned_components if c is not None)
+        self._closed: bool = False
         self.components: dict[str, Any] = {
             "transformer": self.transformer,
             "vae": self.vae,
@@ -214,6 +449,30 @@ class QuantFuncMiniMaxH3ImagePipeline:
             "tokenizer": self.tokenizer,
             "image_processor": self.image_processor,
         }
+
+    def close(self) -> None:
+        """Idempotently close pipeline-owned native components without touching caller-supplied objects."""
+        if self._closed:
+            return
+        self._closed = True
+        first_err: BaseException | None = None
+        try:
+            detach_session_hooks(self)
+        except BaseException as exc:  # noqa: BLE001
+            first_err = exc
+        try:
+            close_pipeline_components(*self._owned_components)
+        except BaseException as exc:  # noqa: BLE001
+            if first_err is None:
+                first_err = exc
+        if first_err is not None:
+            raise first_err
+
+    def __enter__(self) -> QuantFuncMiniMaxH3ImagePipeline:
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        self.close()
 
     def _spatial_scale(self) -> int:
         preset = getattr(self.transformer, "_preset", None)
@@ -256,23 +515,36 @@ class QuantFuncMiniMaxH3ImagePipeline:
         except TypeError:
             tokenized = self.tokenizer(text, return_tensors="pt")
 
+        is_host_te = isinstance(self.text_encoder, _DiffusersFastClipAdapter) or bool(
+            getattr(self.text_encoder, "_accepts_host_tokens", False)
+        )
         tags: Any = None
         if isinstance(tokenized, dict) or hasattr(tokenized, "get"):
             tags = tokenized.get("text_token_tags", tokenized.get("token_tags"))
-            te_dev = _resolve_module_device(self.text_encoder, device)
-            tok_kwargs = {
-                k: (v.to(device=te_dev) if torch.is_tensor(v) else v)
-                for k, v in tokenized.items()
-                if k not in ("text_token_tags", "token_tags")
-            }
+            if is_host_te:
+                tok_kwargs = {
+                    k: v
+                    for k, v in tokenized.items()
+                    if k not in ("text_token_tags", "token_tags")
+                }
+            else:
+                te_dev = _resolve_module_device(self.text_encoder, device)
+                tok_kwargs = {
+                    k: (v.to(device=te_dev) if torch.is_tensor(v) else v)
+                    for k, v in tokenized.items()
+                    if k not in ("text_token_tags", "token_tags")
+                }
             with torch.no_grad():
                 try:
                     te_out = self.text_encoder(**tok_kwargs)
                 except TypeError:
                     te_out = self.text_encoder(tok_kwargs["input_ids"])
         else:
-            te_dev = _resolve_module_device(self.text_encoder, device)
-            arg = tokenized.to(device=te_dev) if torch.is_tensor(tokenized) else tokenized
+            if is_host_te:
+                arg = tokenized
+            else:
+                te_dev = _resolve_module_device(self.text_encoder, device)
+                arg = tokenized.to(device=te_dev) if torch.is_tensor(tokenized) else tokenized
             with torch.no_grad():
                 te_out = self.text_encoder(arg)
 
@@ -349,6 +621,7 @@ class QuantFuncMiniMaxH3ImagePipeline:
         target_height: int,
         device: torch.device,
         dtype: torch.dtype,
+        condition_select: ConditionSelectConfig | Mapping[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         self._last_ref_keep_plan: ConditionKeepPlan | None = None
         if image is None:
@@ -370,7 +643,9 @@ class QuantFuncMiniMaxH3ImagePipeline:
         ref_mult_h = spatial_scale * ph
         in_ch = self.transformer._video_in_channels()
 
-        cp_cfg: ConditionSelectConfig | None = _resolve_h3_image_cond_select(self.transformer)
+        cp_cfg: ConditionSelectConfig | None = _resolve_h3_image_cond_select(
+            self.transformer, override=condition_select
+        )
         select_active = cp_cfg is not None and bool(cp_cfg.enabled)
 
         refs: list[dict[str, Any]] = []
@@ -571,6 +846,7 @@ class QuantFuncMiniMaxH3ImagePipeline:
         prompt_embeds: torch.Tensor | None = None,
         negative_prompt_embeds: torch.Tensor | None = None,
         text_token_tags: Any = None,
+        condition_select: ConditionSelectConfig | Mapping[str, Any] | None = None,
         generator: torch.Generator | None = None,
         latents: torch.Tensor | None = None,
         output_type: Literal["pil", "pt", "latent", "np"] = "pil",
@@ -580,6 +856,8 @@ class QuantFuncMiniMaxH3ImagePipeline:
         ref_images: Any = None,
     ) -> Any:
         """Run MiniMax-H3-Image denoising and optional single-frame VAE decode."""
+        norm_per_call_cs = _normalize_h3_image_cond_select_override(condition_select)
+        cp_cfg = _resolve_h3_image_cond_select(self.transformer, override=norm_per_call_cs)
         if not isinstance(output_type, str) or output_type not in _VALID_OUTPUT_TYPES:
             raise ValueError(
                 f"MiniMax-H3-Image output_type must be one of {_VALID_OUTPUT_TYPES}, got {output_type!r}."
@@ -633,6 +911,7 @@ class QuantFuncMiniMaxH3ImagePipeline:
             target_height=h_px,
             device=exec_dev,
             dtype=model_dt,
+            condition_select=norm_per_call_cs,
         )
 
         if latents is None:
@@ -661,10 +940,9 @@ class QuantFuncMiniMaxH3ImagePipeline:
 
         try:
             self.transformer.set_sample_sigmas(full_sigmas)
+            cs_override: ConditionSelectConfig | None = norm_per_call_cs
             if ref_conds or eff_tags is not None:
-                cp_cfg = _resolve_h3_image_cond_select(self.transformer)
                 tkp: dict[str, Any] | None = None
-                cs_override: ConditionSelectConfig | None = None
                 if cp_cfg is not None and cp_cfg.enabled and cp_cfg.select_vlm_vision:
                     if do_cfg and uncond_embeds is not None:
                         logger.warning(
@@ -684,21 +962,26 @@ class QuantFuncMiniMaxH3ImagePipeline:
                     condition_select=cs_override,
                 )
 
+            xfm_step_kw: dict[str, Any] = {
+                "sample_sigmas": full_sigmas,
+                "return_dict": True,
+            }
+            if cs_override is not None or _callable_accepts_kwarg(self.transformer, "condition_select"):
+                xfm_step_kw["condition_select"] = cs_override
+
             for t in timesteps:
                 v_cond = self.transformer(
                     latents_5d,
                     encoder_hidden_states=cond_embeds,
                     timestep=t,
-                    sample_sigmas=full_sigmas,
-                    return_dict=True,
+                    **xfm_step_kw,
                 ).sample
                 if do_cfg and uncond_embeds is not None:
                     v_uncond = self.transformer(
                         latents_5d,
                         encoder_hidden_states=uncond_embeds,
                         timestep=t,
-                        sample_sigmas=full_sigmas,
-                        return_dict=True,
+                        **xfm_step_kw,
                     ).sample
                     noise_pred = v_uncond + eff_cfg * (v_cond - v_uncond)
                 else:
@@ -902,10 +1185,18 @@ def load_minimax_h3_image_pipeline(
     vae_path: str | os.PathLike[str] | None = None,
     vae_dtype: torch.dtype | str | None = None,
     vae_attention_mode: str = "auto",
+    vae_sparse_attention: str | bool = "auto",
     vae_pinned_memory: bool = False,
     vae_offload_mode: str = "auto",
     vae_vram_budget_mb: int = 0,
     vae_lazy: bool = True,
+    text_encoder_path: str | os.PathLike[str] | None = None,
+    text_encoder_attention_backend: str = "int8",
+    text_encoder_sparse_attn: str = "off",
+    text_encoder_offload_mode: str = "auto",
+    text_encoder_vram_budget_mb: int = 0,
+    text_encoder_unload_after_encode: bool | None = None,
+    text_encoder_nvfp4_exec_mode: str = "auto",
     torch_dtype: torch.dtype | None = None,
     attention_backend: str = "auto",
     offload_mode: str | None = None,
@@ -916,7 +1207,14 @@ def load_minimax_h3_image_pipeline(
     refine_steps: int | None = None,
     refine_step_pct: float | None = None,
     refine_step_anchor: str | None = None,
+    parallel: ParallelConfig | Mapping[str, Any] | None = None,
+    devices: int | Sequence[int] | str | None = None,
+    license_path: str | os.PathLike[str] | None = None,
+    weight_bit_mode: str = "auto",
+    prefix_2x: str | None = None,
+    cuda_graph_mode: str | None = None,
     pipeline_cls: Any | None = None,
+    gpu_devices: int | Sequence[int] | str | None = None,
     **kwargs: Any,
 ) -> QuantFuncMiniMaxH3ImagePipeline | Any:
     """Load a MiniMax-H3-Image pipeline with a QuantFunc transformer and optional QuantFunc VAE."""
@@ -936,6 +1234,34 @@ def load_minimax_h3_image_pipeline(
             f"expected one of {_VALID_H3_IMAGE_SCHEDULERS}"
         )
     _validate_h3_vae_args(kwargs.get("vae"), vae_path)
+    from quantfunc.models.minimax_h3_vae import _validate_attention_and_sparse
+
+    vae_attention_mode, vae_sparse_attention = _validate_attention_and_sparse(
+        vae_attention_mode, vae_sparse_attention
+    )
+    _validate_h3_text_encoder_args(
+        kwargs.get("text_encoder"),
+        text_encoder_path,
+        text_encoder_attention_backend=text_encoder_attention_backend,
+        text_encoder_sparse_attn=text_encoder_sparse_attn,
+        text_encoder_offload_mode=text_encoder_offload_mode,
+        text_encoder_vram_budget_mb=text_encoder_vram_budget_mb,
+        text_encoder_unload_after_encode=text_encoder_unload_after_encode,
+        text_encoder_nvfp4_exec_mode=text_encoder_nvfp4_exec_mode,
+        loader_name="load_minimax_h3_image_pipeline()",
+    )
+    eff_parallel, eff_devices = resolve_pipeline_parallel_args(parallel, devices, gpu_devices)
+    if text_encoder_path is not None:
+        raw_model_id = os.fspath(model_id_or_path)
+        if not isinstance(raw_model_id, str) or "\x00" in raw_model_id:
+            raise ValueError("model_id_or_path must be a string without NUL bytes")
+        _resolve_h3_text_encoder_device_id(
+            device_id=kwargs.get("device_id"),
+            devices=eff_devices,
+            parallel=eff_parallel,
+            gpu_devices=None,
+            transformer=kwargs.get("transformer"),
+        )
 
     pipe_kwargs: dict[str, Any] = dict(kwargs)
     transformer = pipe_kwargs.pop("transformer", None)
@@ -949,6 +1275,7 @@ def load_minimax_h3_image_pipeline(
         if key in pipe_kwargs:
             xfm_extra[key] = pipe_kwargs.pop(key)
 
+    created_text_encoder: Any = None
     created_transformer: Any = None
     created_vae: Any = None
     try:
@@ -962,6 +1289,12 @@ def load_minimax_h3_image_pipeline(
                 refine_steps=refine_steps,
                 refine_step_pct=refine_step_pct,
                 refine_step_anchor=refine_step_anchor,
+                parallel=eff_parallel,
+                devices=eff_devices,
+                license_path=license_path,
+                weight_bit_mode=weight_bit_mode,
+                prefix_2x=prefix_2x,
+                cuda_graph_mode=cuda_graph_mode,
                 **xfm_extra,
             )
             created_transformer = transformer
@@ -983,19 +1316,46 @@ def load_minimax_h3_image_pipeline(
 
             eff_vae_dtype = vae_dtype if vae_dtype is not None else torch_dtype
             exec_dev = resolve_pipeline_execution_device(transformer)
-            vae_dev = exec_dev if exec_dev.type == "cuda" else None
+            vae_dev = exec_dev
             vae = QuantFuncMiniMaxH3VideoVAE.from_pretrained(
                 vae_path,
                 torch_dtype=eff_vae_dtype,
                 device=vae_dev,
                 attention_mode=vae_attention_mode,
+                sparse_attention=vae_sparse_attention,
                 pinned_memory=vae_pinned_memory,
                 offload_mode=vae_offload_mode,
                 vram_budget_mb=vae_vram_budget_mb,
                 lazy=vae_lazy,
+                parallel=eff_parallel,
+                devices=eff_devices,
+                license_path=license_path,
             )
             created_vae = vae
 
+        if text_encoder_path is not None:
+            te_device_id = _resolve_h3_text_encoder_device_id(
+                device_id=xfm_extra.get("device_id"),
+                devices=eff_devices,
+                parallel=eff_parallel,
+                gpu_devices=None,
+                transformer=transformer,
+            )
+            created_text_encoder = _load_h3_fast_clip_adapter(
+                text_encoder_path,
+                device_id=te_device_id,
+                attention_backend=text_encoder_attention_backend,
+                sparse_attn=text_encoder_sparse_attn,
+                offload_mode=text_encoder_offload_mode,
+                vram_budget_mb=text_encoder_vram_budget_mb,
+                unload_after_encode=text_encoder_unload_after_encode,
+                nvfp4_exec_mode=text_encoder_nvfp4_exec_mode,
+            )
+            text_encoder = created_text_encoder
+            if pipeline_cls is None and tokenizer is None:
+                tokenizer = _resolve_h3_image_tokenizer(model_id_or_path, text_encoder_path)
+
+        owned_components = (created_text_encoder, created_vae, created_transformer)
         if pipeline_cls is not None:
             if vae is not None:
                 pipe_kwargs["vae"] = vae
@@ -1023,6 +1383,7 @@ def load_minimax_h3_image_pipeline(
                 text_encoder=text_encoder,
                 tokenizer=tokenizer,
                 image_processor=image_processor,
+                _owned_components=owned_components,
             )
 
         pipe = finalize_pipeline_load(
@@ -1038,9 +1399,10 @@ def load_minimax_h3_image_pipeline(
                 is_video=False,
                 label="MiniMaxH3ImagePipeline",
             )
+            pipe = _attach_pipeline_close_ownership(pipe, owned_components)
         return pipe
     except BaseException:
-        for obj in (created_vae, created_transformer):
+        for obj in (created_text_encoder, created_vae, created_transformer):
             if obj is not None and callable(getattr(obj, "close", None)):
                 try:
                     obj.close()

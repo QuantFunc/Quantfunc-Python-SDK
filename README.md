@@ -39,7 +39,7 @@
 
 ## Highlights
 
-Drop-in `L0 -> L4` native C++/CUDA runtime for `torch` & `diffusers` (`py3-none-any`), powered by **Engine `0.0.29`** across **SM75 / SM86 / SM89 / SM120** (Linux & Windows, CUDA 12/13) — **1–3 lines of code** for **40 models across 18 families (13 diffusion families · 27 models + 5 native VSR/4K architectures · 13 models), plus 13/13 native FastVAE and 12 FastCLIP text encoders (7 native architectures)**.
+Drop-in `L0 -> L4` native C++/CUDA runtime for `torch` & `diffusers` (`py3-none-any`), powered by **Engine `0.0.30`** across **SM75 / SM86 / SM89 / SM120** (Linux & Windows, CUDA 12/13) — **1–3 lines of code** for **40 models across 18 families (13 diffusion families · 27 models + 5 native VSR/4K architectures · 13 models), plus 13/13 native FastVAE and 12 FastCLIP text encoders (7 native architectures)**.
 
 | Capability | Headline Verified Numbers (4-SM Real Silicon) | Key Takeaway |
 |---|---|---|
@@ -60,7 +60,7 @@ Drop-in `L0 -> L4` native C++/CUDA runtime for `torch` & `diffusers` (`py3-none-
 
 ## Install & Update
 
-> **Zero background auto-pull:** `import quantfunc`, `load_lib()`, and `from_pretrained()` never download binaries in the background (`auto_install=False` by default). Explicitly install or update verified Engine `0.0.29` from **Cloudflare R2 (`https://releases.quantfunc.com/engine`)**.
+> **Zero background auto-pull:** `import quantfunc`, `load_lib()`, and `from_pretrained()` never download binaries in the background (`auto_install=False` by default). Explicitly install or update verified Engine `0.0.30` from **Cloudflare R2 (`https://releases.quantfunc.com/engine`)**.
 
 ### First-Time Install
 
@@ -68,7 +68,7 @@ Drop-in `L0 -> L4` native C++/CUDA runtime for `torch` & `diffusers` (`py3-none-
 pip install "quantfunc[all] @ git+https://github.com/QuantFunc/Quantfunc-Python-SDK.git"
 # Targeted optional extras: [diffusers], [transformers], [hf], [modelscope], [video], [serve], [vae-fast]
 
-# Explicitly install cryptographically verified Engine 0.0.29 (add --mirror cn for CN mirror preference)
+# Explicitly install cryptographically verified Engine 0.0.30 (add --mirror cn for CN mirror preference)
 quantfunc update
 
 # Inspect environment, engine status & anonymous Device ID (matches https://www.quantfunc.com/account)
@@ -89,7 +89,7 @@ quantfunc update --engine-only --mirror cn
 quantfunc update --engine-only --version 0.0.28
 ```
 
-**Signed R2 Manifests, Cache Paths & Offline Deployment:** **Live now (`v0.0.29`):** signed single-file manifest verified offline against pinned release public keys, dual-floor anti-downgrade, strong-`ETag` HTTP Range resume (`206 Partial Content`), and whole-file SHA-256 verification before installing exclusively into a user-writable cache (never `site-packages`). **Coming soon (next release):** hardware-backed Windows Authenticode code signing co-verified by **Google Cloud & SSL.com** (`MYNDEER LLC` + RFC 3161 timestamp), automatically enforced via native Win32 `WinVerifyTrust` (zero external shell subprocesses) once flipped on in the signed release manifest — zero client update required:
+**Signed R2 Manifests, Cache Paths & Offline Deployment:** **Live now (`v0.0.30`):** signed single-file manifest verified offline against pinned release public keys, dual-floor anti-downgrade, strong-`ETag` HTTP Range resume (`206 Partial Content`), and whole-file SHA-256 verification before installing exclusively into a user-writable cache (never `site-packages`). **Coming soon (next release):** hardware-backed Windows Authenticode code signing co-verified by **Google Cloud & SSL.com** (`MYNDEER LLC` + RFC 3161 timestamp), automatically enforced via native Win32 `WinVerifyTrust` (zero external shell subprocesses) once flipped on in the signed release manifest — zero client update required:
 - **Linux:** `~/.cache/quantfunc/engine/` (or `$XDG_CACHE_HOME/quantfunc/engine/`) · **Windows:** `%LOCALAPPDATA%\quantfunc\engine\`
 - **Mirrors, Rollback & Air-Gapped:** Use `--source auto|r2|cn` (retired `github`/`modelscope` engine sources fail closed; `[modelscope]` extra remains available for optional model weights), `--version X.Y.Z` (signed R2 rollback), `--base-url <https://...>` (add `--allow-private-mirror` / `QF_ALLOW_PRIVATE_MIRROR=1` for intranet HTTPS mirrors), `QF_ENGINE_OFFLINE_MANIFEST=1` (strict zero-egress offline mode), `QF_ENGINE_DIR=<dir>`, or `QF_NATIVE_SO_PATH=<path>`. (`QF_AUTO_UPDATE=0` is kept as a deprecated compatibility no-op.)
 - **Install / Runtime Deps / Update Guides & AI Agent Skills:** Full human guide [`docs/RUNTIME_DEPS_INSTALL.md`](docs/RUNTIME_DEPS_INSTALL.md) · Install Skill [`skills/quantfunc_install/SKILL.md`](skills/quantfunc_install/SKILL.md) · Update Skill [`skills/quantfunc_update/SKILL.md`](skills/quantfunc_update/SKILL.md)
@@ -594,7 +594,7 @@ from quantfunc import (
 )
 
 transformer = QuantFuncLTX25Transformer3DModel.from_pretrained(
-    "/path/to/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors",
+    "/path/to/ltx-2.5-22b-distilled-quantfunc-int4.safetensors",
     torch_dtype=torch.bfloat16,
 )
 pipe = LTX2Pipeline.from_pretrained("Lightricks/LTX-2.5", transformer=transformer, torch_dtype=torch.bfloat16)
@@ -695,12 +695,24 @@ out = server.generate("ocean waves at sunset", overrides={"loras": [{"name": "st
     <tr>
       <td align="left"><b>Manual engine install / update</b></td>
       <td align="left">Explicit CLI only (HTTPS + SHA-256)</td>
-      <td align="left">Zero silent downloads on <code>import quantfunc</code>, <code>load_lib()</code>, or <code>from_pretrained()</code>; run <code>quantfunc update</code> explicitly to fetch binaries from Cloudflare R2 (<code>https://releases.quantfunc.com/engine</code>) — <b>live now (<code>v0.0.29</code>)</b>: signed single-file manifest verified offline against pinned release public keys + dual-floor anti-downgrade + strong-<code>ETag</code> HTTP Range resume (<code>206 Partial Content</code>) + whole-file SHA-256; <b>coming soon (next release)</b>: hardware-backed <b>Google Cloud &amp; SSL.com</b> Windows <code>MYNDEER LLC</code> Authenticode + RFC 3161 timestamp, automatically enforced via native Win32 <code>WinVerifyTrust</code> once flipped on in the signed release manifest (zero client update required); <code>QF_ENGINE_OFFLINE_MANIFEST=1</code> for strict air-gap; <code>QF_AUTO_UPDATE=0</code> retained as deprecated no-op; override with <code>QF_NATIVE_SO_PATH</code>.</td>
+      <td align="left">Zero silent downloads on <code>import quantfunc</code>, <code>load_lib()</code>, or <code>from_pretrained()</code>; run <code>quantfunc update</code> explicitly to fetch binaries from Cloudflare R2 (<code>https://releases.quantfunc.com/engine</code>) — <b>live now (<code>v0.0.30</code>)</b>: signed single-file manifest verified offline against pinned release public keys + dual-floor anti-downgrade + strong-<code>ETag</code> HTTP Range resume (<code>206 Partial Content</code>) + whole-file SHA-256; <b>coming soon (next release)</b>: hardware-backed <b>Google Cloud &amp; SSL.com</b> Windows <code>MYNDEER LLC</code> Authenticode + RFC 3161 timestamp, automatically enforced via native Win32 <code>WinVerifyTrust</code> once flipped on in the signed release manifest (zero client update required); <code>QF_ENGINE_OFFLINE_MANIFEST=1</code> for strict air-gap; <code>QF_AUTO_UPDATE=0</code> retained as deprecated no-op; override with <code>QF_NATIVE_SO_PATH</code>.</td>
     </tr>
   </tbody>
 </table>
 
 Full network policy: [`docs/NETWORK.md`](docs/NETWORK.md) · Install & runtime deps: [`docs/RUNTIME_DEPS_INSTALL.md`](docs/RUNTIME_DEPS_INSTALL.md) · Third-party notices: [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) · SDK source: **Apache-2.0** ([`LICENSE`](LICENSE)) · Native engine: [QuantFunc Terms](https://www.quantfunc.com/terms) · [Privacy](https://www.quantfunc.com/privacy) · [Account Portal](https://www.quantfunc.com/account) · Security: [`SECURITY.md`](SECURITY.md) · Agent skills: [`quantfunc`](skills/quantfunc/SKILL.md) · [`quantfunc_install`](skills/quantfunc_install/SKILL.md) · [`quantfunc_update`](skills/quantfunc_update/SKILL.md)
+
+### Network Endpoints & Regional Fallback
+
+Default endpoints are transparently declared in the plaintext JSON file [`quantfunc/config.default.json`](quantfunc/config.default.json) (`server_url` and `fallback_endpoints`) — never hidden in Python code:
+
+- **Primary endpoint (`server_url`):** `https://service.quantfunc.com` (Cloudflare global edge).
+- **Optional regional fallback (`fallback_endpoints`):** `["https://service.quantfunc.cn"]`, pointing to the exact same **AWS US server** with identical TLS certificate pinning and cryptographic signature verification. It is queried **only** when Cloudflare is unreachable (e.g., Mainland China or restricted networks), and **only** during explicit authenticated flows.
+- **How to disable or override** (strict precedence: explicit argument > env var > user `config.json` > `quantfunc/config.default.json` > `()`):
+  - Set `"fallback_endpoints": []` in `~/.config/quantfunc/config.json` (or remove the entry in `quantfunc/config.default.json`). Once present in your `config.json`, even `[]` immediately takes effect and never falls back to the bundled default; `quantfunc auth set-key` / `clear-key` preserve your setting and comments.
+  - Or set the environment variable `QF_FALLBACK_ENDPOINTS=""` (also accepts `"[]"`, `"none"`, a JSON array, or comma-separated `https://` URLs).
+
+**说明（中文）：** 默认网络端点明文声明于 [`quantfunc/config.default.json`](quantfunc/config.default.json)：主节点 `server_url` 走 Cloudflare 全球边缘；`fallback_endpoints`（`https://service.quantfunc.cn`）仅为 Cloudflare 不可达地区（如中国大陆）准备的区域中继，回源至同一 **AWS 美国服务器** 并执行同等 TLS 证书钉扎与加密签名校验。如不需要，请在 `~/.config/quantfunc/config.json` 中设置 `"fallback_endpoints": []`（或移除默认文件条目），或设置环境变量 `QF_FALLBACK_ENDPOINTS=""`（支持 `"[]"` / `"none"` / JSON 数组 / 逗号分隔 `https://` URL）即可彻底关闭。
 
 ### Third-Party Model Licenses & Non-Affiliation Notice
 
@@ -717,6 +729,10 @@ Full network policy: [`docs/NETWORK.md`](docs/NETWORK.md) · Install & runtime d
 ## Recent Updates
 
 Full bilingual release history: [`CHANGELOG.md`](CHANGELOG.md).
+
+### SDK 0.1.12 · Engine 0.0.30
+
+- **Multi-GPU Variable-Length CFG Parallelism, Multi-GPU VAE Tiling & Pipeline Defaults (`0.1.12`):** Unlocked `B=2` `cfg_context_pairs` (`SESSION_OPTIONS_ALLOWLIST=44`) and dual-branch context identity tracking across all 13 DiT families (all 3 video families and all 10 image models, with automatic fallback for older engines); forwarded `parallel`, `devices`, and `license_path` cleanly across all 10 image loaders and video VAE paths (`LTX-2.5` / `Wan 2.2` / `VSR` / `PS-SR` / `OpenH3-Regenerate`) while disallowing unsupported `ulysses_sp`/`stage_split` on `VSR` and `PS-SR`; updated `MiniMax-H3` defaults (`schedule="standard"` and `scheduler="lcm"` for `load_minimax_h3_pipeline`, `quantfunc serve`, and `quantfunc render`) alongside Engine `0.0.30` multi-GPU transformer and low-VRAM VAE improvements (`QF_SDK_EXPECTED_ENGINE_VERSION = "0.0.30"`).
 
 ### SDK 0.1.11 · Engine 0.0.29
 

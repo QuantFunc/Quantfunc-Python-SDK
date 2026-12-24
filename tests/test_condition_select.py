@@ -229,7 +229,7 @@ def _make_translating_video(num_frames: int = 5, h: int = 128, w: int = 128) -> 
 
 
 def test_codec_and_rescale() -> None:
-    assert NATIVE_MB_ALGO_VERSION == 1
+    assert NATIVE_MB_ALGO_VERSION == 2
 
     # 1. Exact LSB-first byte packing & non-aligned lengths
     bits8 = [True, False, True, False, False, False, False, True]  # 0b10000101 = 0x85
@@ -529,7 +529,7 @@ def test_providers() -> None:
 
 
 def test_handle_and_lora(tmp_path: Path, fake_qf_lib: FakeQFLib) -> None:
-    assert len(SESSION_OPTIONS_ALLOWLIST) == 43
+    assert len(SESSION_OPTIONS_ALLOWLIST) == 48
     assert T16_COND_SELECT_SESSION_KEYS == frozenset(
         {"text_keep_plan", "step_ref_keep_masks", "cond_select_schedule"}
     )
@@ -900,15 +900,17 @@ def test_models_and_parallel(tmp_path: Path, fake_qf_lib: FakeQFLib) -> None:
         ctx_b2 = torch.randn(2, 10, 64)
         ref_a = torch.randn(2, 16, 4, 4)
         ref_b = torch.randn(1, 16, 4, 4)
-        qi(
-            x_b2,
-            encoder_hidden_states=ctx_b2,
-            timestep=0.5,
-            ref_latents=[ref_a, ref_b],
-            ref_pixels=[fg_img, None],
-        )
+        with pytest.warns(UserWarning, match="Exact Prefix Cache"):
+            qi(
+                x_b2,
+                encoder_hidden_states=ctx_b2,
+                timestep=0.5,
+                ref_latents=[ref_a, ref_b],
+                ref_pixels=[fg_img, None],
+            )
         qi_opts = fake_qf_lib.sessions[-1]["options"]
-        assert qi_opts["cond_select_schedule"] == {"mode": "prefix_sparse_tail_full", "dense_tail_steps": 2}
+        # Track 3 v2.2: Qwen-Image-2.1 locks cond_select_schedule=None to preserve Exact Prefix Cache
+        assert "cond_select_schedule" not in qi_opts
         assert len(qi_opts["step_ref_keep_masks"]) == 2
         assert qi_opts["step_ref_keep_masks"][0]["orig_tokens"] == 16
         assert qi_opts["step_ref_keep_masks"][1] is None
@@ -988,19 +990,20 @@ def test_models_and_parallel(tmp_path: Path, fake_qf_lib: FakeQFLib) -> None:
     ltx_cfg = {
         "in_channels": 128,
         "audio_in_channels": 128,
-        "audio_num_mel_bins": 16,
-        "caption_channels": 64,
-        "audio_caption_channels": 64,
+        "audio_latent_channels": 8,
+        "audio_mel_bins": 16,
+        "cross_attention_dim": 64,
+        "audio_cross_attention_dim": 64,
         "spatial_compression": 32,
         "temporal_compression": 8,
+        "default_fps": 24.0,
     }
     ltx_h = QFEngineHandle.create(fake_qf_lib, weights_path="ltx25.st", create_cfg={"model_arch": "ltx25"})
     ltx = QuantFuncLTX25Transformer3DModel(handle=ltx_h, config=ltx_cfg, lib=fake_qf_lib)
     try:
-        with pytest.raises(UnsupportedError):
-            ltx.set_condition_select(ConditionSelectConfig(enabled=True))
-        with pytest.raises(UnsupportedError):
-            ltx.set_condition_keep_plan(ConditionKeepPlan())
+        # LTX-2.5 v0.0.30 supports condition selection & keep plans, while still refusing text_keep_plan
+        assert ltx.set_condition_select(ConditionSelectConfig(enabled=True)) is not None
+        ltx.set_condition_keep_plan(ConditionKeepPlan())
         with pytest.raises(ValueError, match="text_keep_plan"):
             ltx(
                 torch.randn(1, 128, 1, 4, 4),
@@ -1348,23 +1351,27 @@ def test_non_5_plus_17n_video_frames_and_rgba_inputs(fake_qf_lib: FakeQFLib) -> 
     finally:
         h3.close()
 
-    # 3. 4-channel RGBA image & video inputs match 3-channel RGB bit-for-bit (ignoring alpha)
+    # 3. 4-channel RGBA: opaque constant alpha matches RGB bit-for-bit; gradient alpha is consistent across BHWC/BCHW/u8
     rgb_f = _make_textured_quadrant_image(128, 128, noise_amp=0.6) / 255.0  # [128, 128, 3] in [0, 1]
+    alpha_opaque = np.ones((128, 128, 1), dtype=np.float32)
+    rgba_opaque_bhwc = np.concatenate([rgb_f, alpha_opaque], axis=-1)[None, ...]
+    ent_rgb = mb_provider.compute_entry(rgb_f[None, ...], cond_index=0, orig_grid=(1, 4, 4), config=cfg)
+    ent_rgba_opaque = mb_provider.compute_entry(rgba_opaque_bhwc, cond_index=0, orig_grid=(1, 4, 4), config=cfg)
+    assert ent_rgba_opaque.keep_mask == ent_rgb.keep_mask
+
     alpha = np.linspace(0.0, 1.0, 128 * 128, dtype=np.float32).reshape(128, 128, 1)
     rgba_bhwc = np.concatenate([rgb_f, alpha], axis=-1)[None, ...]  # ComfyUI [1, 128, 128, 4]
     rgba_bchw = np.transpose(rgba_bhwc, (0, 3, 1, 2))  # [1, 4, 128, 128]
     rgba_u8 = (rgba_bhwc * 255.0).round().astype(np.uint8)
 
-    ent_rgb = mb_provider.compute_entry(rgb_f[None, ...], cond_index=0, orig_grid=(1, 4, 4), config=cfg)
     ent_rgba_bhwc = mb_provider.compute_entry(rgba_bhwc, cond_index=0, orig_grid=(1, 4, 4), config=cfg)
     ent_rgba_bchw = mb_provider.compute_entry(rgba_bchw, cond_index=0, orig_grid=(1, 4, 4), config=cfg)
     ent_rgba_u8 = mb_provider.compute_entry(rgba_u8, cond_index=0, orig_grid=(1, 4, 4), config=cfg)
-    assert ent_rgba_bhwc.keep_mask == ent_rgb.keep_mask
-    assert ent_rgba_bchw.keep_mask == ent_rgb.keep_mask
-    assert ent_rgba_u8.keep_mask == ent_rgb.keep_mask
+    assert ent_rgba_bchw.keep_mask == ent_rgba_bhwc.keep_mask
+    assert ent_rgba_u8.keep_mask == ent_rgba_bhwc.keep_mask
 
     vid_rgb = _make_translating_video(5, 128, 128)  # [5, 128, 128, 3]
-    vid_rgba = np.concatenate([vid_rgb, np.full((5, 128, 128, 1), 127.0, dtype=np.float32)], axis=-1)
+    vid_rgba = np.concatenate([vid_rgb, np.full((5, 128, 128, 1), 255.0, dtype=np.float32)], axis=-1)
     ent_v_rgb = mb_provider.compute_entry(vid_rgb, cond_index=0, orig_grid=(2, 4, 4), config=cfg, is_video=True)
     ent_v_rgba = mb_provider.compute_entry(vid_rgba, cond_index=0, orig_grid=(2, 4, 4), config=cfg, is_video=True)
     assert ent_v_rgba.keep_mask == ent_v_rgb.keep_mask
@@ -2262,7 +2269,8 @@ def test_step_ref_select_options_cache_hit_invalidation_and_gc(
         assert call_counter["n"] == 1
         qi_opts = fake_qf_lib.sessions[-1]["options"]
         assert qi_opts["step_ref_keep_masks"][0]["orig_tokens"] == 16
-        assert qi_opts["cond_select_schedule"] == {"mode": "prefix_sparse_tail_full", "dense_tail_steps": 1}
+        # Track 3 v2.2: Qwen-Image-2.1 locks cond_select_schedule=None to preserve Exact Prefix Cache
+        assert "cond_select_schedule" not in qi_opts
 
         # ── 3. Special Tensor bypasses (meta, sparse, inference_mode, nested, Tensor subclass) ──
         class _CustomSubTensor(torch.Tensor):
@@ -3395,7 +3403,7 @@ def test_refs_speedup_schedule_and_config_builder() -> None:
 
 def test_refs_speedup_four_models_e2e_and_noop(tmp_path: Path) -> None:
     """U05, U06, U07: 4 models refs_speedup=True E2E, H3-Image sampling_session & VLM, Engine 0.0.25 text-only/off, latent-only."""
-    fg_img = _make_textured_quadrant_image(128, 128)
+    fg_img = _make_textured_quadrant_image(320, 320)
     dummy_ckpt = _write_safetensors(tmp_path / "dummy.safetensors", {"w": ([2], "F32", b"\x00" * 8)})
 
     # ── U05: Active refs_speedup=True on all 4 models (Engine 0.0.26) ──
@@ -3415,15 +3423,15 @@ def test_refs_speedup_four_models_e2e_and_noop(tmp_path: Path) -> None:
     try:
         assert h3.refs_speedup and h3img.refs_speedup and qi.refs_speedup and moss.refs_speedup
 
-        # (1) MiniMax-H3 with ref pixels -> keep_mask_b64 + adaptive fallback prefix/2
-        h3.set_av_conditions(refs=[{"kind": "image", "latent": torch.randn(1, 24, 1, 8, 8), "pixels": fg_img}])
+        # (1) MiniMax-H3 with ref pixels (>256x256 & >64 tokens non-exempt) -> keep_mask_b64 + adaptive fallback prefix/2
+        h3.set_av_conditions(refs=[{"kind": "image", "latent": torch.randn(1, 24, 1, 20, 20), "pixels": fg_img}])
         h3(torch.randn(1, 24, 2, 8, 8), audio_hidden_states=torch.randn(1, 16, 2, 4), encoder_hidden_states=torch.randn(1, 8, 64), timestep=0.5)
         h3_opts = lib26.sessions[-1]["options"]
         assert "keep_mask_b64" in h3_opts["av_conds"][0]
         assert h3_opts["cond_select_schedule"] == {"mode": "prefix_sparse_tail_full", "dense_tail_steps": 2}
 
         # (2) MiniMax-H3-Image with set_image_conditions + explicit sampling_session()
-        ref1 = torch.randn(1, 24, 1, 8, 8)
+        ref1 = torch.randn(1, 24, 1, 20, 20)
         img_lat = torch.randn(1, 24, 1, 8, 8)
         txt_img = torch.randn(1, 20, 64)
         h3img.set_image_conditions(refs=[{"kind": "image", "latent": ref1, "pixels": fg_img}])
@@ -3437,7 +3445,7 @@ def test_refs_speedup_four_models_e2e_and_noop(tmp_path: Path) -> None:
         # (3) MiniMax-H3-Image.forward(..., image_refs=..., text_token_tags=..., condition_select=...) VLM override
         h3img.reset_request_state()
         tags = [1, 1] + [0] * 8 + [1, 1] + [0] * 8
-        solid_px = np.full((128, 128, 3), 120.0, dtype=np.float32)
+        solid_px = np.full((320, 320, 3), 120.0, dtype=np.float32)
         h3img(
             img_lat,
             encoder_hidden_states=txt_img,
@@ -3471,32 +3479,33 @@ def test_refs_speedup_four_models_e2e_and_noop(tmp_path: Path) -> None:
             torch.randn(1, 16, 4, 4),
             encoder_hidden_states=torch.randn(1, 10, 64),
             timestep=0.5,
-            ref_latents=[torch.randn(1, 16, 4, 4)],
+            ref_latents=[torch.randn(1, 16, 10, 10)],
             ref_pixels=[fg_img],
         )
         qi_opts = lib26.sessions[-1]["options"]
-        assert qi_opts["step_ref_keep_masks"][0]["orig_tokens"] == 16
-        assert qi_opts["cond_select_schedule"] == {"mode": "static", "dense_tail_steps": 0}
+        assert qi_opts["step_ref_keep_masks"][0]["orig_tokens"] == 100
+        # Track 3 v2.2: Qwen-Image-2.1 locks cond_select_schedule=None to preserve Exact Prefix Cache
+        assert "cond_select_schedule" not in qi_opts
         qi.reset_request_state()
         qi.set_ref_pixels([fg_img])
         qi(
             torch.randn(1, 16, 4, 4),
             encoder_hidden_states=torch.randn(1, 10, 64),
             timestep=0.5,
-            ref_latents=[torch.randn(1, 16, 4, 4)],
+            ref_latents=[torch.randn(1, 16, 10, 10)],
         )
-        assert lib26.sessions[-1]["options"]["step_ref_keep_masks"][0]["orig_tokens"] == 16
+        assert lib26.sessions[-1]["options"]["step_ref_keep_masks"][0]["orig_tokens"] == 100
 
         # (5) MOSS-Image with ref_pixels
         moss(
             torch.randn(1, 128, 4, 4),
             encoder_hidden_states=torch.randn(1, 8, 64),
             timestep=0.5,
-            ref_latents=[torch.randn(1, 128, 4, 4)],
+            ref_latents=[torch.randn(1, 128, 10, 10)],
             ref_pixels=[fg_img],
         )
         moss_opts = lib26.sessions[-1]["options"]
-        assert moss_opts["step_ref_keep_masks"][0]["orig_tokens"] == 16
+        assert moss_opts["step_ref_keep_masks"][0]["orig_tokens"] == 100
         assert moss_opts["cond_select_schedule"] == {"mode": "static", "dense_tail_steps": 0}
 
         # ── U07: Latent-only refs (no pixels) gracefully degrade without masks or errors ──
@@ -3602,31 +3611,41 @@ def test_refs_speedup_validation_and_unsupported_models(tmp_path: Path, monkeypa
             )
     assert create_calls == 0
 
-    # Krea2 & LTX25 refs_speedup=True rejected eagerly with UnsupportedError (zero handle leaks)
-    for cls, cfg in (
-        (QuantFuncKrea2Transformer2DModel, _make_krea_cfg()),
-        (QuantFuncLTX25Transformer3DModel, _make_ltx_cfg()),
-    ):
-        with pytest.raises(UnsupportedError, match="refs_speedup"):
-            cls.from_pretrained(dummy_ckpt, config=cfg, lib=lib, refs_speedup=True)
+    # Krea2 refs_speedup=True rejected eagerly with UnsupportedError (zero handle leaks)
+    with pytest.raises(UnsupportedError, match="refs_speedup"):
+        QuantFuncKrea2Transformer2DModel.from_pretrained(
+            dummy_ckpt, config=_make_krea_cfg(), lib=lib, refs_speedup=True
+        )
     assert create_calls == 0
 
-    # Krea2 & LTX25 refs_speedup=False succeeds, then set_refs_speedup(True) -> UnsupportedError, non-bool -> ValueError
-    for cls, cfg in (
-        (QuantFuncKrea2Transformer2DModel, _make_krea_cfg()),
-        (QuantFuncLTX25Transformer3DModel, _make_ltx_cfg()),
-    ):
-        m = cls.from_pretrained(dummy_ckpt, config=cfg, lib=lib, torch_dtype=torch.float32, refs_speedup=False)
-        try:
-            assert m.refs_speedup is False
-            assert m.set_refs_speedup(False) is False
-            with pytest.raises(UnsupportedError, match="refs_speedup"):
-                m.set_refs_speedup(True)
-            for bad in (1, 0, "true", None):
-                with pytest.raises(ValueError, match="refs_speedup must be bool"):
-                    m.set_refs_speedup(bad)  # type: ignore[arg-type]
-        finally:
-            m.close()
+    # Krea2 refs_speedup=False succeeds, then set_refs_speedup(True) -> UnsupportedError, non-bool -> ValueError
+    m_krea = QuantFuncKrea2Transformer2DModel.from_pretrained(
+        dummy_ckpt, config=_make_krea_cfg(), lib=lib, torch_dtype=torch.float32, refs_speedup=False
+    )
+    try:
+        assert m_krea.refs_speedup is False
+        assert m_krea.set_refs_speedup(False) is False
+        with pytest.raises(UnsupportedError, match="refs_speedup"):
+            m_krea.set_refs_speedup(True)
+        for bad in (1, 0, "true", None):
+            with pytest.raises(ValueError, match="refs_speedup must be bool"):
+                m_krea.set_refs_speedup(bad)  # type: ignore[arg-type]
+    finally:
+        m_krea.close()
+
+    # LTX25 v0.0.30 accepts refs_speedup=True & set_refs_speedup(True), and rejects non-bool with ValueError
+    m_ltx = QuantFuncLTX25Transformer3DModel.from_pretrained(
+        dummy_ckpt, config=_make_ltx_cfg(), lib=lib, torch_dtype=torch.float32, refs_speedup=True
+    )
+    try:
+        assert m_ltx.refs_speedup is True
+        assert m_ltx.set_refs_speedup(False) is False
+        assert m_ltx.set_refs_speedup(True) is True
+        for bad in (1, 0, "true", None):
+            with pytest.raises(ValueError, match="refs_speedup must be bool"):
+                m_ltx.set_refs_speedup(bad)  # type: ignore[arg-type]
+    finally:
+        m_ltx.close()
 
 
 def test_refs_speedup_lifecycle_and_ref_pixels_validation(tmp_path: Path) -> None:
@@ -3686,7 +3705,7 @@ def test_refs_speedup_strict_precedence_and_restore(tmp_path: Path) -> None:
     """U09: Strict zero-merge precedence across all 5 entry points, restore via set_condition_select(None), and H3 CFG branch forwarding."""
     from quantfunc.pipelines.serving import ServingPipeline
 
-    fg_img = _make_textured_quadrant_image(128, 128)
+    fg_img = _make_textured_quadrant_image(320, 320)
     dummy_ckpt = _write_safetensors(tmp_path / "dummy.safetensors", {"w": ([2], "F32", b"\x00" * 8)})
     lib = FakeQFLib(engine_version=(0, 0, 26))
 
@@ -3728,7 +3747,7 @@ def test_refs_speedup_strict_precedence_and_restore(tmp_path: Path) -> None:
         dummy_ckpt, config=_make_qi21_cfg(), lib=lib, torch_dtype=torch.float32, refs_speedup=True
     )
     try:
-        ref_h3 = torch.randn(1, 24, 1, 8, 8)
+        ref_h3 = torch.randn(1, 24, 1, 20, 20)
         vid_1 = torch.randn(1, 24, 2, 8, 8)
         aud_1 = torch.randn(1, 16, 2, 4)
         txt_1 = torch.randn(1, 8, 64)
@@ -3758,8 +3777,8 @@ def test_refs_speedup_strict_precedence_and_restore(tmp_path: Path) -> None:
         )
         h3(vid_1, audio_hidden_states=aud_1, encoder_hidden_states=txt_1, timestep=0.5)
         assert lib.sessions[-1]["options"]["cond_select_schedule"] == {"mode": "static", "dense_tail_steps": 0}
-        bits_custom = unpack_keep_mask_b64(lib.sessions[-1]["options"]["av_conds"][0]["keep_mask_b64"], 16)
-        assert sum(bits_custom) == 8  # target_drop_ratio=0.5 on 16 tokens -> 8 kept
+        bits_custom = unpack_keep_mask_b64(lib.sessions[-1]["options"]["av_conds"][0]["keep_mask_b64"], 100)
+        assert sum(bits_custom) == 50  # target_drop_ratio=0.5 on 100 tokens -> 50 kept
 
         # (c) ZERO-MERGE (H3): bind under refs_speedup=True, then switch to explicit condition_select(enabled=True) -> auto masks MUST NOT bleed
         h3.reset_request_state()
@@ -3821,17 +3840,17 @@ def test_refs_speedup_strict_precedence_and_restore(tmp_path: Path) -> None:
         h3(vid_b2, audio_hidden_states=aud_b2, encoder_hidden_states=txt_b2, timestep=0.5, av_conditions=[branch0, branch1], condition_select=custom_cs)
         cfg_opts = lib.sessions[-1]["options"]
         assert cfg_opts["cond_select_schedule"] == {"mode": "static", "dense_tail_steps": 0}
-        assert sum(unpack_keep_mask_b64(cfg_opts["av_conds"][0]["keep_mask_b64"], 16)) == 8
+        assert sum(unpack_keep_mask_b64(cfg_opts["av_conds"][0]["keep_mask_b64"], 100)) == 50
 
         # Entry 4 & 5: Qwen forward(..., condition_select=...) & ServingPipeline overrides
         x_q = torch.randn(1, 16, 4, 4)
         c_q = torch.randn(1, 10, 64)
-        r_q = torch.randn(1, 16, 4, 4)
+        r_q = torch.randn(1, 16, 10, 10)
         qi(x_q, encoder_hidden_states=c_q, timestep=0.5, ref_latents=[r_q], ref_pixels=[fg_img], condition_select={"enabled": False})
         assert "step_ref_keep_masks" not in lib.sessions[-1]["options"]
         qi.end_session_if_open()
         qi(x_q, encoder_hidden_states=c_q, timestep=0.5, ref_latents=[r_q], ref_pixels=[fg_img], condition_select=custom_cs)
-        assert sum(unpack_keep_mask_b64(lib.sessions[-1]["options"]["step_ref_keep_masks"][0]["keep_mask_b64"], 16)) == 8
+        assert sum(unpack_keep_mask_b64(lib.sessions[-1]["options"]["step_ref_keep_masks"][0]["keep_mask_b64"], 100)) == 50
 
         class _QiPipe:
             def __init__(self, transformer: Any) -> None:
@@ -3859,14 +3878,14 @@ def test_h3_refs_speedup_adaptive_schedule_paths(tmp_path: Path) -> None:
     """U10 & U11: MiniMax-H3 deferred adaptive schedule across all step/stage sources + audio protection."""
     from quantfunc.core.session import SamplingSession, StagedSchedule
 
-    fg_img = _make_textured_quadrant_image(128, 128)
+    fg_img = _make_textured_quadrant_image(320, 320)
     dummy_ckpt = _write_safetensors(tmp_path / "h3.safetensors", {"w": ([2], "F32", b"\x00" * 8)})
     lib = FakeQFLib(engine_version=(0, 0, 26))
     h3 = QuantFuncMiniMaxH3Transformer3DModel.from_pretrained(
         dummy_ckpt, config=_make_h3_cfg(), lib=lib, torch_dtype=torch.float32, refs_speedup=True
     )
     try:
-        ref_img = torch.randn(1, 24, 1, 8, 8)
+        ref_img = torch.randn(1, 24, 1, 20, 20)
         vid = torch.randn(1, 24, 2, 8, 8)
         aud = torch.randn(1, 16, 2, 4)
         txt = torch.randn(1, 8, 64)
@@ -3930,11 +3949,11 @@ def test_h3_refs_speedup_adaptive_schedule_paths(tmp_path: Path) -> None:
         # U11: Audio & video_audio protection under refs_speedup=True
         h3.reset_request_state()
         ref_aud = torch.randn(1, 16, 2, 4)
-        ref_va = torch.randn(1, 24, 2, 8, 8)
+        ref_va = torch.randn(1, 24, 2, 20, 20)
         h3.set_av_conditions(
             refs=[
                 {"kind": "image", "latent": ref_img, "pixels": fg_img},
-                {"kind": "video_audio", "latent": ref_va, "audio_latent": ref_aud, "pixels": _make_translating_video(5, 128, 128)},
+                {"kind": "video_audio", "latent": ref_va, "audio_latent": ref_aud, "pixels": _make_translating_video(5, 320, 320)},
                 {"kind": "audio", "audio_latent": ref_aud},
             ]
         )
@@ -3952,14 +3971,14 @@ def test_h3_two_stage_refs_speedup_and_no_clobber(tmp_path: Path) -> None:
     from quantfunc.pipelines.minimax_h3 import make_minimax_h3_two_stage_stages
     from quantfunc.sampling.runner import MultiStageRunner
 
-    fg_img = _make_textured_quadrant_image(128, 128)
+    fg_img = _make_textured_quadrant_image(320, 320)
     dummy_ckpt = _write_safetensors(tmp_path / "h3.safetensors", {"w": ([2], "F32", b"\x00" * 8)})
     lib = FakeQFLib(engine_version=(0, 0, 26))
     h3 = QuantFuncMiniMaxH3Transformer3DModel.from_pretrained(
         dummy_ckpt, config=_make_h3_cfg(), lib=lib, torch_dtype=torch.float32, refs_speedup=True
     )
     try:
-        ref_img = torch.randn(1, 24, 1, 8, 8)
+        ref_img = torch.randn(1, 24, 1, 20, 20)
         vid = torch.randn(1, 24, 2, 8, 8)
         aud = torch.randn(1, 16, 2, 4)
         txt = torch.randn(1, 8, 64)
@@ -4164,7 +4183,8 @@ def test_four_pipeline_loaders_refs_speedup_and_condition_select(
     px_3d_chw = torch.rand(3, 64, 64, dtype=torch.float32)
     px_3d_hwc = torch.rand(64, 64, 3, dtype=torch.float32)
     px_4d_01 = torch.rand(1, 3, 64, 64, dtype=torch.float32)
-    px_4d_m11 = torch.rand(1, 3, 64, 64, dtype=torch.float32) * 2.0 - 1.0
+    px_4d_m11 = torch.zeros(1, 3, 64, 64, dtype=torch.float32)
+    px_4d_m11[..., :32, :32] = torch.rand(1, 3, 32, 32, dtype=torch.float32) * 2.0 - 1.0
     px_4d_255 = torch.randint(0, 256, (1, 3, 64, 64), dtype=torch.uint8)
     for raw_t in (px_3d_chw, px_3d_hwc, px_4d_01, px_4d_m11, px_4d_255):
         normed = _normalize_moss_ref_pixels_01(raw_t)
@@ -4174,11 +4194,15 @@ def test_four_pipeline_loaders_refs_speedup_and_condition_select(
 
     class _FakeMossVae:
         def encode(self, img: torch.Tensor) -> Any:
-            return SimpleNamespace(latents=torch.zeros((1, 128, 4, 4), dtype=img.dtype, device=img.device))
+            h_lat = max(4, int(img.shape[-2]) // 32)
+            w_lat = max(4, int(img.shape[-1]) // 32)
+            return SimpleNamespace(latents=torch.zeros((1, 128, h_lat, w_lat), dtype=img.dtype, device=img.device))
 
         def decode(self, z: torch.Tensor) -> Any:
             return SimpleNamespace(sample=torch.zeros((1, 3, 64, 64), dtype=z.dtype, device=z.device))
 
+    px_4d_m11_large = torch.zeros(1, 3, 320, 320, dtype=torch.float32)
+    px_4d_m11_large[..., :160, :160] = torch.rand(1, 3, 160, 160, dtype=torch.float32) * 2.0 - 1.0
     moss_xfm = QuantFuncMOSSImageTransformer2DModel.from_pretrained(
         dummy_ckpt, config=_make_moss_cfg(), lib=lib, torch_dtype=torch.float32, refs_speedup=True
     )
@@ -4200,7 +4224,7 @@ def test_four_pipeline_loaders_refs_speedup_and_condition_select(
             height=64,
             num_inference_steps=3,
             guidance_scale=1.0,
-            image=px_4d_m11,
+            image=px_4d_m11_large,
             output_type="latent",
         )
         assert compute_count == 1
@@ -4434,7 +4458,7 @@ def test_refs_speedup_mutation_arms(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     from quantfunc.pipelines.serving import ServingPipeline
     from quantfunc.sampling.runner import MultiStageRunner
 
-    fg_img = _make_textured_quadrant_image(128, 128)
+    fg_img = _make_textured_quadrant_image(320, 320)
     dummy_ckpt = _write_safetensors(tmp_path / "mut.safetensors", {"w": ([2], "F32", b"\x00" * 8)})
     lib = FakeQFLib(engine_version=(0, 0, 26))
 
@@ -4445,7 +4469,7 @@ def test_refs_speedup_mutation_arms(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         dummy_ckpt, config=_make_h3img_cfg(), lib=lib, torch_dtype=torch.float32, refs_speedup=True
     )
     try:
-        ref_img = torch.randn(1, 24, 1, 8, 8)
+        ref_img = torch.randn(1, 24, 1, 20, 20)
         vid = torch.randn(1, 24, 2, 8, 8)
         aud = torch.randn(1, 16, 2, 4)
         txt = torch.randn(1, 8, 64)
@@ -4922,7 +4946,7 @@ def test_real_source_level_mutations_m1_to_m4_and_m6(tmp_path: Path, monkeypatch
         exec(compile(mut_src, f"<mutated:{fn.__qualname__}>", "exec"), ns)
         return ns[fn.__name__]
 
-    fg_img = _make_textured_quadrant_image(128, 128)
+    fg_img = _make_textured_quadrant_image(320, 320)
     dummy_ckpt = _write_safetensors(tmp_path / "minimax-h3-fl2va-r128.safetensors", {"w": ([2], "F32", b"\x00" * 8)})
     lib = FakeQFLib(engine_version=(0, 0, 26))
 
@@ -4933,7 +4957,7 @@ def test_real_source_level_mutations_m1_to_m4_and_m6(tmp_path: Path, monkeypatch
         dummy_ckpt, config=_make_h3img_cfg(), lib=lib, torch_dtype=torch.float32, refs_speedup=True
     )
     try:
-        ref_img = torch.randn(1, 24, 1, 8, 8)
+        ref_img = torch.randn(1, 24, 1, 20, 20)
         vid = torch.randn(1, 24, 2, 8, 8)
         aud = torch.randn(1, 16, 2, 4)
         txt = torch.randn(1, 8, 64)
@@ -5085,11 +5109,12 @@ def test_ref_patch_size_2_grid_mapping_and_cache_key(tmp_path: Path, fake_qf_lib
     try:
         assert zm._supports_condition_select is True
         zm.set_refs_speedup(True)
-        ref_lat = torch.randn(1, 16, 8, 8, dtype=torch.float32)
-        ref_pix = torch.rand(1, 3, 64, 64, dtype=torch.float32)
+        ref_lat = torch.randn(1, 16, 20, 20, dtype=torch.float32)
+        ref_pix = torch.zeros(1, 3, 320, 320, dtype=torch.float32)
+        ref_pix[..., :160, :160] = torch.rand(1, 3, 160, 160, dtype=torch.float32)
         zm.set_ref_pixels([ref_pix])
 
-        # patch_size=2 maps latent (8, 8) -> (1, 4, 4) -> 16 patch tokens
+        # patch_size=2 maps latent (20, 20) -> (1, 10, 10) -> 100 patch tokens (>64 non-exempt)
         opts_p2 = zm._resolve_step_ref_select_options(
             refs=[ref_lat],
             condition_select=None,
@@ -5097,9 +5122,9 @@ def test_ref_patch_size_2_grid_mapping_and_cache_key(tmp_path: Path, fake_qf_lib
         )
         assert opts_p2 is not None
         masks_p2, _sched_p2 = opts_p2
-        assert masks_p2 is not None and masks_p2[0] is not None and masks_p2[0]["orig_tokens"] == 16
+        assert masks_p2 is not None and masks_p2[0] is not None and masks_p2[0]["orig_tokens"] == 100
 
-        # patch_size=1 maps latent (8, 8) -> (1, 8, 8) -> 64 tokens (distinct cache key, no cross-contamination)
+        # patch_size=1 maps latent (20, 20) -> (1, 20, 20) -> 400 tokens (distinct cache key, no cross-contamination)
         opts_p1 = zm._resolve_step_ref_select_options(
             refs=[ref_lat],
             condition_select=None,
@@ -5107,7 +5132,7 @@ def test_ref_patch_size_2_grid_mapping_and_cache_key(tmp_path: Path, fake_qf_lib
         )
         assert opts_p1 is not None
         masks_p1, _sched_p1 = opts_p1
-        assert masks_p1 is not None and masks_p1[0] is not None and masks_p1[0]["orig_tokens"] == 64
+        assert masks_p1 is not None and masks_p1[0] is not None and masks_p1[0]["orig_tokens"] == 400
     finally:
         zm.close()
 
@@ -5758,15 +5783,15 @@ def test_minimax_h3_audio_cond_select_propagation_and_downgrade(
         "default_audio_sigma_shift": 2.0,
         "frame_grid": {"base_frames": 5, "frame_stride": 17, "base_latent_t": 2, "latent_t_stride": 5},
     }
-    fg_img = _make_textured_quadrant_image(128, 128)
+    fg_img = _make_textured_quadrant_image(320, 320)
     wf_speech = _make_speech_like_audio(sample_rate=32000, duration_s=3.0, channels=2)
     dummy_ckpt = _write_safetensors(tmp_path / "h3_aud.safetensors", {"w": ([2], "F32", b"\x00" * 8)})
 
     vid = torch.randn(1, 24, 2, 8, 8)
     aud = torch.randn(1, 16, 2, 4)
     txt = torch.randn(1, 8, 64)
-    ref_img = torch.randn(1, 24, 1, 8, 8)
-    ref_va_lat = torch.randn(1, 24, 2, 8, 8)
+    ref_img = torch.randn(1, 24, 1, 20, 20)
+    ref_va_lat = torch.randn(1, 24, 2, 20, 20)
     ref_aud_40 = torch.randn(1, 16, 2, 40)
     ref_aud_3d = torch.randn(1, 80, 16)
     mask_a = [i % 2 == 0 for i in range(40)]
@@ -6073,6 +6098,1633 @@ def test_minimax_h3_audio_cond_select_propagation_and_downgrade(
     assert plan_no_aud is not None and plan_no_aud.audio_entries == ()
     assert "keep_mask_b64" in conds_no_aud[1] and "audio_keep_mask_b64" not in conds_no_aud[1]
     assert "audio_keep_mask_b64" not in conds_no_aud[2]
+
+
+# ── v0.0.30 refs_speedup v2.2/v2.3 Full SDK Tests (S1..S11 + Deltas 1..4) ────
+
+
+def test_diffusers_edit_and_layered_pipelines_refs_speedup_end_to_end(tmp_path: Path) -> None:
+    """S1: QwenImage21 Edit & QwenImage Edit/Layered Diffusers pipelines forward real step_ref_keep_masks."""
+    from PIL import Image
+
+    from quantfunc.models.qwen_image import QuantFuncQwenImageTransformer2DModel
+    from quantfunc.pipelines.qwen_image import load_qwen_image_pipeline
+    from quantfunc.pipelines.qwenimage21 import load_qwenimage21_pipeline
+    from quantfunc.pipelines.serving import ServingPipeline
+
+    ckpt = _write_safetensors(
+        tmp_path / "qi_edit_s1.safetensors",
+        {
+            "w": ([2], "F32", b"\x00" * 8),
+            "img_in.weight": ([16, 16], "F32", b"\x00" * (16 * 16 * 4)),
+            "txt_norm.weight": ([64], "F32", b"\x00" * (64 * 4)),
+            "txt_in.weight": ([64, 64], "F32", b"\x00" * (64 * 64 * 4)),
+            "transformer_blocks.0.weight": ([16, 16], "F32", b"\x00" * (16 * 16 * 4)),
+        },
+    )
+    lib = FakeQFLib(engine_version=(0, 0, 30))
+
+    arr_u8 = _make_textured_quadrant_image(320, 320).astype(np.uint8)
+    pil_im = Image.fromarray(arr_u8, mode="RGB")
+    img_path = tmp_path / "ref_s1.png"
+    pil_im.save(img_path)
+    t_m11 = torch.from_numpy(arr_u8.astype(np.float32) / 127.5 - 1.0).permute(2, 0, 1)  # 3D CHW [-1,1]
+    rgba_t = torch.cat([torch.from_numpy(arr_u8).permute(2, 0, 1), torch.full((1, 320, 320), 255, dtype=torch.uint8)], dim=0)
+    gray_t = torch.from_numpy(arr_u8[:, :, :1]).permute(2, 0, 1)  # 1ch grayscale
+
+    class _FakeEditPipe:
+        def __init__(self, transformer: Any) -> None:
+            self.transformer = transformer
+            self.scheduler = None
+
+        @classmethod
+        def from_pretrained(cls, _mid: str, *, transformer: Any, **_kw: Any) -> _FakeEditPipe:
+            return cls(transformer)
+
+        def __call__(
+            self,
+            image: Any = None,
+            prompt: str = "",
+            images: Any = None,
+        ) -> SimpleNamespace:
+            raw_in = image if image is not None else images
+            if raw_in is None:
+                n_refs = 0
+            elif isinstance(raw_in, list) and len(raw_in) == 1 and isinstance(raw_in[0], list):
+                n_refs = len(raw_in[0])
+            elif isinstance(raw_in, list):
+                n_refs = len(raw_in)
+            else:
+                n_refs = 1
+            refs = [torch.randn(1, 16, 10, 10) for _ in range(n_refs)]
+            if isinstance(self.transformer, QuantFuncQwenImage21Transformer2DModel):
+                self.transformer(
+                    torch.randn(1, 16, 8, 8),
+                    encoder_hidden_states=torch.randn(1, 8, 64),
+                    timestep=torch.tensor([0.5]),
+                    ref_latents=refs if refs else None,
+                )
+            else:
+                self.transformer(
+                    torch.randn(1, 16, 1, 8, 8),
+                    encoder_hidden_states=torch.randn(1, 8, 64),
+                    timestep=torch.tensor([0.5]),
+                    ref_latents=[r.unsqueeze(2) for r in refs] if refs else None,
+                )
+            self.transformer.end_session_if_open()
+            return SimpleNamespace(images=[pil_im], prompt=prompt)
+
+    class _FakeKwargsEditPipe(_FakeEditPipe):
+        def __call__(self, *args: Any, **kwargs: Any) -> SimpleNamespace:
+            return super().__call__(
+                image=kwargs.get("image", args[0] if args else None),
+                prompt=kwargs.get("prompt", ""),
+                images=kwargs.get("images"),
+            )
+
+    orig_sig = inspect.signature(_FakeEditPipe(None))
+
+    # (1) QwenImage21 Edit: positional, mixed media list, images=, nested [[im1, im2]], **kwargs pipe, ServingPipeline
+    xfm21 = QuantFuncQwenImage21Transformer2DModel.from_pretrained(
+        ckpt, config=_make_qi21_cfg(), lib=lib, torch_dtype=torch.float32, refs_speedup=True
+    )
+    try:
+        pipe21 = load_qwenimage21_pipeline(
+            "dummy/qi21-edit",
+            variant="edit",
+            transformer=xfm21,
+            refs_speedup=True,
+            attach_hooks=False,
+            scheduler=None,
+            pipeline_cls=_FakeEditPipe,
+        )
+        assert isinstance(pipe21, _FakeEditPipe)
+        assert inspect.signature(pipe21) == orig_sig
+
+        # Positional call pipe(img, prompt)
+        pipe21(pil_im, "edit positional")
+        opts1 = lib.sessions[-1]["options"]
+        assert "step_ref_keep_masks" in opts1 and len(opts1["step_ref_keep_masks"]) == 1
+        bits1 = unpack_keep_mask_b64(opts1["step_ref_keep_masks"][0]["keep_mask_b64"], 100)
+        assert sum(bits1) < 100
+        assert xfm21._active_ref_pixels is None
+
+        # Multi-type image=[pil, path, np, t_m11, rgba, gray]
+        pipe21(image=[pil_im, img_path, arr_u8, t_m11, rgba_t, gray_t], prompt="multi")
+        opts_multi = lib.sessions[-1]["options"]
+        assert len(opts_multi["step_ref_keep_masks"]) == 6
+        assert all(sum(unpack_keep_mask_b64(m["keep_mask_b64"], 100)) < 100 for m in opts_multi["step_ref_keep_masks"])
+
+        # images= kwarg & nested [[im1, im2]]
+        pipe21(images=[[pil_im, arr_u8]], prompt="nested")
+        opts_nest = lib.sessions[-1]["options"]
+        assert len(opts_nest["step_ref_keep_masks"]) == 2
+
+        # **kwargs forwarding pipeline
+        pipe21_kw = load_qwenimage21_pipeline(
+            "dummy/qi21-edit",
+            variant="edit",
+            transformer=xfm21,
+            refs_speedup=True,
+            attach_hooks=False,
+            scheduler=None,
+            pipeline_cls=_FakeKwargsEditPipe,
+        )
+        pipe21_kw(image=pil_im, prompt="via kwargs")
+        assert "step_ref_keep_masks" in lib.sessions[-1]["options"]
+
+        # ServingPipeline(pipe).generate(...) delegates to pipe.__call__
+        srv = ServingPipeline(pipe21)
+        srv.generate(image=pil_im, prompt="via serving")
+        assert "step_ref_keep_masks" in lib.sessions[-1]["options"]
+        assert xfm21._active_ref_pixels is None
+    finally:
+        xfm21.close()
+
+    # (2) QwenImage Edit & Layered variants
+    qi_cfg = {"in_channels": 16, "latent_channels": 16, "joint_attention_dim": 64, "spatial_compression": 8, "patch_size": 1}
+    for variant in ("edit", "layered"):
+        xfm_qi = QuantFuncQwenImageTransformer2DModel.from_pretrained(
+            ckpt, config=qi_cfg, lib=lib, torch_dtype=torch.float32, refs_speedup=True
+        )
+        try:
+            pipe_qi = load_qwen_image_pipeline(
+                "dummy/qi",
+                variant=variant,
+                transformer=xfm_qi,
+                refs_speedup=True,
+                attach_hooks=False,
+                scheduler=None,
+                pipeline_cls=_FakeEditPipe,
+            )
+            assert isinstance(pipe_qi, _FakeEditPipe)
+            pipe_qi(image=pil_im, prompt=f"qi {variant}")
+            opts_qi = lib.sessions[-1]["options"]
+            assert "step_ref_keep_masks" in opts_qi and len(opts_qi["step_ref_keep_masks"]) == 1
+            bits_qi = unpack_keep_mask_b64(opts_qi["step_ref_keep_masks"][0]["keep_mask_b64"], 100)
+            assert sum(bits_qi) < 100
+            assert xfm_qi._active_ref_pixels is None
+        finally:
+            xfm_qi.close()
+
+
+def test_diffusers_edit_wrapper_guards_none_precedence_and_cleanup(tmp_path: Path) -> None:
+    """S2: Edit wrapper guards: refs_speedup=False, image=None/[], non-**kwargs ref_pixels pop, presets, errors, .forward trap."""
+    from quantfunc.pipelines._common import attach_diffusers_edit_ref_pixels_wrapper
+
+    ckpt = _write_safetensors(tmp_path / "qi_s2.safetensors", {"w": ([2], "F32", b"\x00" * 8)})
+    lib = FakeQFLib(engine_version=(0, 0, 30))
+    arr_u8 = _make_textured_quadrant_image(64, 64)
+    arr_custom = _make_textured_quadrant_image(64, 64, noise_amp=0.1)
+
+    xfm = QuantFuncQwenImage21Transformer2DModel.from_pretrained(
+        ckpt, config=_make_qi21_cfg(), lib=lib, torch_dtype=torch.float32, refs_speedup=False
+    )
+    seen_tl_pixels: list[Any] = []
+    set_ref_calls: list[Any] = []
+    orig_set_ref = xfm.set_ref_pixels
+
+    def _spy_set_ref(px: Any) -> None:
+        set_ref_calls.append(px)
+        orig_set_ref(px)
+
+    xfm.set_ref_pixels = _spy_set_ref  # type: ignore[method-assign]
+
+    class _NoKwargsPipe:
+        # Has a .forward(ref_pixels=...) attribute to prove wrapper inspects __call__, NOT .forward!
+        def forward(self, ref_pixels: Any = None) -> None:
+            _ = ref_pixels
+
+        def __init__(self, transformer: Any, fail: bool = False) -> None:
+            self.transformer = transformer
+            self.fail = fail
+
+        def __call__(self, image: Any = None, prompt: str = "") -> str:
+            tl = getattr(self.transformer._thread_local_ref_pixels, "pixels", base_mod._SCOPE_UNSET)
+            seen_tl_pixels.append(tl)
+            if self.fail:
+                raise RuntimeError("boom inside pipe")
+            return prompt
+
+    class _DeclaresRefPixelsPipe:
+        def __init__(self, transformer: Any) -> None:
+            self.transformer = transformer
+            self.received: list[Any] = []
+
+        def __call__(self, image: Any = None, ref_pixels: Any = None) -> None:
+            tl = getattr(self.transformer._thread_local_ref_pixels, "pixels", base_mod._SCOPE_UNSET)
+            self.received.append((image, ref_pixels, tl))
+
+    try:
+        pipe = attach_diffusers_edit_ref_pixels_wrapper(_NoKwargsPipe(xfm), label="NoKwPipe")
+
+        # (a) refs_speedup=False -> zero extraction
+        pipe(image=arr_u8, prompt="off")
+        assert seen_tl_pixels[-1] is base_mod._SCOPE_UNSET
+
+        # (b) runtime set_refs_speedup(True) takes effect immediately
+        xfm.set_refs_speedup(True)
+        pipe(image=arr_u8, prompt="on")
+        assert isinstance(seen_tl_pixels[-1], list) and len(seen_tl_pixels[-1]) == 1
+
+        # (c) image=None / image=[] NEVER call set_ref_pixels([]) or inject []
+        set_ref_calls.clear()
+        pipe(image=None, prompt="none")
+        assert seen_tl_pixels[-1] is base_mod._SCOPE_UNSET
+        pipe(image=[], prompt="empty")
+        assert seen_tl_pixels[-1] is base_mod._SCOPE_UNSET
+        assert len(set_ref_calls) == 0
+
+        # (d) Non-**kwargs pipe with explicit ref_pixels=custom & ref_pixels=None: zero TypeError, overrides _active_ref_pixels, restores in finally!
+        preset_t = torch.zeros((1, 3, 64, 64))
+        xfm.set_ref_pixels([preset_t])
+        custom_t = torch.ones((1, 3, 64, 64))
+        pipe(image=arr_u8, prompt="explicit_custom", ref_pixels=[custom_t])
+        assert isinstance(seen_tl_pixels[-1], list) and seen_tl_pixels[-1][0] is custom_t
+        assert xfm._active_ref_pixels == [preset_t]
+
+        # Explicit ref_pixels=None shadows _active_ref_pixels during call, restores afterwards!
+        pipe(image=arr_u8, prompt="explicit_none", ref_pixels=None)
+        assert seen_tl_pixels[-1] is None
+        assert xfm._active_ref_pixels == [preset_t]
+        assert getattr(xfm._thread_local_ref_pixels, "pixels", base_mod._SCOPE_UNSET) is base_mod._SCOPE_UNSET
+
+        # (d2) Pipeline declaring ref_pixels in __call__ signature: passing ref_pixels=None skips Step 5 auto-extract!
+        decl_pipe = attach_diffusers_edit_ref_pixels_wrapper(_DeclaresRefPixelsPipe(xfm), label="DeclPipe")
+        xfm.set_ref_pixels(None)
+        decl_pipe(image=arr_u8, ref_pixels=None)
+        assert decl_pipe.received[-1][1] is None and decl_pipe.received[-1][2] is base_mod._SCOPE_UNSET
+
+        # (e) Preset _active_ref_pixels / _active_ref_keep_masks / _active_condition_keep_plan not overwritten
+        xfm.set_ref_pixels([preset_t])
+        pipe(image=arr_custom, prompt="preset_px")
+        assert seen_tl_pixels[-1] is base_mod._SCOPE_UNSET
+        xfm.set_ref_pixels(None)
+
+        xfm.set_ref_keep_masks([pack_keep_mask_b64([True] * 64)])
+        pipe(image=arr_custom, prompt="preset_mask")
+        assert seen_tl_pixels[-1] is base_mod._SCOPE_UNSET
+        xfm.set_ref_keep_masks(None)
+
+        xfm.set_condition_keep_plan(ConditionKeepPlan())
+        pipe(image=arr_custom, prompt="preset_plan")
+        assert seen_tl_pixels[-1] is base_mod._SCOPE_UNSET
+        xfm.set_condition_keep_plan(None)
+
+        # (f) Non-finite pixels raise ValueError
+        bad_nan = torch.full((1, 3, 64, 64), float("nan"))
+        with pytest.raises(ValueError, match="non-finite"):
+            pipe(image=bad_nan, prompt="nan")
+        assert getattr(xfm._thread_local_ref_pixels, "pixels", base_mod._SCOPE_UNSET) is base_mod._SCOPE_UNSET
+
+        # (g) Internal exception restores thread-local & _active_ref_pixels in finally
+        fail_pipe = attach_diffusers_edit_ref_pixels_wrapper(_NoKwargsPipe(xfm, fail=True), label="FailPipe")
+        with pytest.raises(RuntimeError, match="boom inside pipe"):
+            fail_pipe(image=arr_u8, prompt="boom")
+        assert getattr(xfm._thread_local_ref_pixels, "pixels", base_mod._SCOPE_UNSET) is base_mod._SCOPE_UNSET
+        assert xfm._active_ref_pixels is None
+
+        # (h) Non-callable SimpleNamespace stub returned untouched
+        ns_stub = SimpleNamespace(transformer=xfm)
+        assert attach_diffusers_edit_ref_pixels_wrapper(ns_stub) is ns_stub
+    finally:
+        xfm.close()
+
+
+def test_diffusers_edit_wrapper_gc_thread_isolation_and_multi_instance(tmp_path: Path) -> None:
+    """S3 + S4 (M-S1 a..e): Weakref GC cycle break, concurrent thread isolation, multi-instance, & mutations."""
+    import threading
+
+    from quantfunc.pipelines._common import attach_diffusers_edit_ref_pixels_wrapper
+
+    ckpt = _write_safetensors(tmp_path / "qi_s3.safetensors", {"w": ([2], "F32", b"\x00" * 8)})
+    lib = FakeQFLib(engine_version=(0, 0, 30))
+
+    # (a) GC cycle break: dynamically created pipeline class is collected when pipe goes out of scope!
+    def _wrap_and_drop() -> weakref.ReferenceType[type[Any]]:
+        class _EphemeralPipe:
+            def __init__(self, transformer: Any) -> None:
+                self.transformer = transformer
+
+            def __call__(self, image: Any = None) -> Any:
+                return image
+
+        p = attach_diffusers_edit_ref_pixels_wrapper(_EphemeralPipe(SimpleNamespace()))
+        ref_cls = weakref.ref(_EphemeralPipe)
+        del p
+        return ref_cls
+
+    cls_ref = _wrap_and_drop()
+    gc.collect()
+    assert cls_ref() is None
+
+    # (b) Two threads concurrently invoking the SAME pipeline with different images see isolated pixels!
+    xfm = QuantFuncQwenImage21Transformer2DModel.from_pretrained(
+        ckpt, config=_make_qi21_cfg(), lib=lib, torch_dtype=torch.float32, refs_speedup=True
+    )
+    try:
+        barrier = threading.Barrier(2)
+        thread_obs: dict[str, float] = {}
+
+        class _ConcurrentPipe:
+            def __init__(self, transformer: Any) -> None:
+                self.transformer = transformer
+
+            def __call__(self, image: Any = None, tag: str = "") -> None:
+                barrier.wait(timeout=5.0)
+                tl = getattr(self.transformer._thread_local_ref_pixels, "pixels", None)
+                assert tl is not None and len(tl) == 1
+                thread_obs[tag] = float(tl[0].mean().item())
+                barrier.wait(timeout=5.0)
+
+        cpipe = attach_diffusers_edit_ref_pixels_wrapper(_ConcurrentPipe(xfm), label="ConcPipe")
+        img_lo = torch.full((1, 3, 32, 32), 0.1)
+        img_hi = torch.full((1, 3, 32, 32), 0.9)
+        t1 = threading.Thread(target=lambda: cpipe(image=img_lo, tag="lo"))
+        t2 = threading.Thread(target=lambda: cpipe(image=img_hi, tag="hi"))
+        t1.start()
+        t2.start()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+        assert abs(thread_obs["lo"] - 0.1) < 1e-4
+        assert abs(thread_obs["hi"] - 0.9) < 1e-4
+
+        # (c) Two instances of the same class stay independent
+        xfm2 = QuantFuncQwenImage21Transformer2DModel.from_pretrained(
+            ckpt, config=_make_qi21_cfg(), lib=lib, torch_dtype=torch.float32, refs_speedup=False
+        )
+        try:
+            class _DualPipe:
+                def __init__(self, transformer: Any) -> None:
+                    self.transformer = transformer
+                    self.last_tl: Any = None
+
+                def __call__(self, image: Any = None) -> None:
+                    self.last_tl = getattr(self.transformer._thread_local_ref_pixels, "pixels", base_mod._SCOPE_UNSET)
+
+            p_on = attach_diffusers_edit_ref_pixels_wrapper(_DualPipe(xfm), label="P1")
+            p_off = attach_diffusers_edit_ref_pixels_wrapper(_DualPipe(xfm2), label="P2")
+            p_on(image=img_lo)
+            p_off(image=img_hi)
+            assert isinstance(p_on.last_tl, list) and p_off.last_tl is base_mod._SCOPE_UNSET
+        finally:
+            xfm2.close()
+
+        # (S4 Mutations M-S1 a..e) — genuine executable compiled mutants on production modules
+        from quantfunc.models.qwen_image import QuantFuncQwenImageTransformer2DModel
+        from quantfunc.pipelines import _common as common_mod
+        from quantfunc.pipelines import qwen_image as qwen_image_mod
+        from quantfunc.pipelines import qwenimage21 as qwenimage21_mod
+
+        tex_img = _make_textured_quadrant_image(320, 320)
+
+        # M-S1(a): Mutate load_qwenimage21_pipeline (qwenimage21.py:185-190) AND
+        # load_qwen_image_pipeline (qwen_image.py:809-814) to drop attach_diffusers_edit_ref_pixels_wrapper -> RED
+        class _RawEdit21:
+            def __init__(self, transformer: Any) -> None:
+                self.transformer = transformer
+                self.scheduler = None
+
+            @classmethod
+            def from_pretrained(cls, _m: str, *, transformer: Any, **_kw: Any) -> _RawEdit21:
+                return cls(transformer)
+
+            def __call__(self, image: Any = None) -> None:
+                _ = image
+                self.transformer(
+                    torch.randn(1, 16, 8, 8),
+                    encoder_hidden_states=torch.randn(1, 8, 64),
+                    timestep=torch.tensor([0.5]),
+                    ref_latents=[torch.randn(1, 16, 10, 10)],
+                )
+                self.transformer.end_session_if_open()
+
+        class _RawEditQi:
+            def __init__(self, transformer: Any) -> None:
+                self.transformer = transformer
+                self.scheduler = None
+
+            @classmethod
+            def from_pretrained(cls, _m: str, *, transformer: Any, **_kw: Any) -> _RawEditQi:
+                return cls(transformer)
+
+            def __call__(self, image: Any = None) -> None:
+                _ = image
+                self.transformer(
+                    torch.randn(1, 16, 1, 8, 8),
+                    encoder_hidden_states=torch.randn(1, 8, 64),
+                    timestep=torch.tensor([0.5]),
+                    ref_latents=[torch.randn(1, 16, 1, 10, 10)],
+                )
+                self.transformer.end_session_if_open()
+
+        ok_pipe_21 = qwenimage21_mod.load_qwenimage21_pipeline(
+            "dummy/qi21",
+            variant="edit",
+            transformer=xfm,
+            refs_speedup=True,
+            attach_hooks=False,
+            scheduler=None,
+            pipeline_cls=_RawEdit21,
+        )
+        ok_pipe_21(image=tex_img)
+        assert "step_ref_keep_masks" in lib.sessions[-1]["options"]
+
+        mut_load_21 = _compile_mutated_helper(
+            qwenimage21_mod.load_qwenimage21_pipeline,
+            'pipe = attach_diffusers_edit_ref_pixels_wrapper(\n'
+            '            pipe,\n'
+            '            label="QwenImage21EditPipeline",\n'
+            '        )',
+            "pass",
+        )
+        mut_pipe_21 = mut_load_21(
+            "dummy/qi21",
+            variant="edit",
+            transformer=xfm,
+            refs_speedup=True,
+            attach_hooks=False,
+            scheduler=None,
+            pipeline_cls=_RawEdit21,
+        )
+        mut_pipe_21(image=tex_img)
+        with pytest.raises(AssertionError):
+            assert "step_ref_keep_masks" in lib.sessions[-1]["options"]
+
+        ckpt_qi = _write_safetensors(
+            tmp_path / "qi_s3_mut_a.safetensors",
+            {
+                "w": ([2], "F32", b"\x00" * 8),
+                "img_in.weight": ([16, 16], "F32", b"\x00" * (16 * 16 * 4)),
+                "txt_norm.weight": ([64], "F32", b"\x00" * (64 * 4)),
+                "txt_in.weight": ([64, 64], "F32", b"\x00" * (64 * 64 * 4)),
+                "transformer_blocks.0.weight": ([16, 16], "F32", b"\x00" * (16 * 16 * 4)),
+            },
+        )
+        qi_cfg = {"in_channels": 16, "latent_channels": 16, "joint_attention_dim": 64, "spatial_compression": 8, "patch_size": 1}
+        mut_load_qi = _compile_mutated_helper(
+            qwen_image_mod.load_qwen_image_pipeline,
+            'pipe = attach_diffusers_edit_ref_pixels_wrapper(\n'
+            '            pipe,\n'
+            '            label="QwenImageEditPipeline",\n'
+            '        )',
+            "pass",
+        )
+        for qi_var in ("edit", "layered"):
+            xfm_qi = QuantFuncQwenImageTransformer2DModel.from_pretrained(
+                ckpt_qi, config=qi_cfg, lib=lib, torch_dtype=torch.float32, refs_speedup=True
+            )
+            try:
+                ok_pipe_qi = qwen_image_mod.load_qwen_image_pipeline(
+                    "dummy/qi",
+                    variant=qi_var,
+                    transformer=xfm_qi,
+                    refs_speedup=True,
+                    attach_hooks=False,
+                    scheduler=None,
+                    pipeline_cls=_RawEditQi,
+                )
+                ok_pipe_qi(image=tex_img)
+                assert "step_ref_keep_masks" in lib.sessions[-1]["options"]
+
+                mut_pipe_qi = mut_load_qi(
+                    "dummy/qi",
+                    variant=qi_var,
+                    transformer=xfm_qi,
+                    refs_speedup=True,
+                    attach_hooks=False,
+                    scheduler=None,
+                    pipeline_cls=_RawEditQi,
+                )
+                mut_pipe_qi(image=tex_img)
+                with pytest.raises(AssertionError):
+                    assert "step_ref_keep_masks" in lib.sessions[-1]["options"]
+            finally:
+                xfm_qi.close()
+
+        # M-S1(b): Dropping finally restore leaks thread-local pixels on exception -> RED
+        mut_scoped = _compile_mutated_helper(
+            base_mod.QuantFuncBaseTransformer._scoped_ref_pixels.__wrapped__,  # type: ignore[attr-defined]
+            'delattr(self._thread_local_ref_pixels, "pixels")',
+            "pass",
+        )
+        # Confirm normal _scoped_ref_pixels cleans up while mutated leaks
+        try:
+            with mut_scoped(xfm, [img_lo]):
+                raise RuntimeError("mut_b")
+        except RuntimeError:
+            pass
+        assert getattr(xfm._thread_local_ref_pixels, "pixels", base_mod._SCOPE_UNSET) is not base_mod._SCOPE_UNSET
+        delattr(xfm._thread_local_ref_pixels, "pixels")
+
+        # M-S1(c): Mutate _common.py WeakKeyDictionary -> plain {} on real attach_diffusers_edit_ref_pixels_wrapper -> RED
+        for cache_attr, allow_v5d in (
+            ("_EDIT_REF_WRAPPER_CLASSES", False),
+            ("_VIDEO_REF_WRAPPER_CLASSES", True),
+        ):
+            orig_cache = getattr(common_mod, cache_attr)
+            plain_cache: dict[type[Any], Any] = {}
+            setattr(common_mod, cache_attr, plain_cache)
+            try:
+                def _wrap_in_plain_cache(v5d: bool = allow_v5d) -> weakref.ReferenceType[type[Any]]:
+                    class _LeakyPipe:
+                        def __init__(self, transformer: Any) -> None:
+                            self.transformer = transformer
+
+                        def __call__(self, image: Any = None) -> Any:
+                            return image
+
+                    wrapped = common_mod.attach_diffusers_edit_ref_pixels_wrapper(
+                        _LeakyPipe(SimpleNamespace()), allow_video_5d=v5d
+                    )
+                    ref_orig = weakref.ref(_LeakyPipe)
+                    del wrapped
+                    return ref_orig
+
+                leak_ref = _wrap_in_plain_cache()
+                gc.collect()
+                with pytest.raises(AssertionError):
+                    assert leak_ref() is None
+            finally:
+                plain_cache.clear()
+                setattr(common_mod, cache_attr, orig_cache)
+
+        # Also prove storing strong subcls value in WeakKeyDictionary prevents subclass GC -> RED
+        mut_strong_val = _compile_mutated_helper(
+            common_mod.attach_diffusers_edit_ref_pixels_wrapper,
+            "cache[orig_cls] = weakref.ref(subcls)",
+            "cache[orig_cls] = subcls",
+        )
+        orig_edit_cache = common_mod._EDIT_REF_WRAPPER_CLASSES
+        tmp_weak_cache: weakref.WeakKeyDictionary[type[Any], Any] = weakref.WeakKeyDictionary()
+        common_mod._EDIT_REF_WRAPPER_CLASSES = tmp_weak_cache  # type: ignore[assignment]
+        try:
+            def _wrap_strong_subcls() -> tuple[weakref.ReferenceType[type[Any]], weakref.ReferenceType[type[Any]]]:
+                class _StrongValPipe:
+                    def __init__(self, transformer: Any) -> None:
+                        self.transformer = transformer
+
+                    def __call__(self, image: Any = None) -> Any:
+                        return image
+
+                wrapped = mut_strong_val(_StrongValPipe(SimpleNamespace()))
+                ref_base = weakref.ref(_StrongValPipe)
+                ref_sub = weakref.ref(type(wrapped))
+                del wrapped
+                return ref_base, ref_sub
+
+            b_ref, s_ref = _wrap_strong_subcls()
+            gc.collect()
+            with pytest.raises(AssertionError):
+                assert b_ref() is None and s_ref() is None
+        finally:
+            tmp_weak_cache.clear()
+            common_mod._EDIT_REF_WRAPPER_CLASSES = orig_edit_cache
+
+        # M-S1(d): Mutate _common.py:2259 `if not extracted:` guard -> image=[] / image=None calls set_ref_pixels([]) -> RED
+        class _FallbackSetRefXfm:
+            def __init__(self) -> None:
+                self._active_ref_pixels: Any = None
+                self.set_calls: list[Any] = []
+
+            def effective_condition_select(self) -> ConditionSelectConfig:
+                return ConditionSelectConfig(enabled=True)
+
+            def set_ref_pixels(self, px: Any) -> None:
+                self.set_calls.append(px)
+                self._active_ref_pixels = None if px is None else list(px)
+
+        class _SpyPipeD:
+            def __init__(self, transformer: Any) -> None:
+                self.transformer = transformer
+                self.seen_tl: Any = None
+
+            def __call__(self, image: Any = None) -> None:
+                _ = image
+                tl_holder = getattr(self.transformer, "_thread_local_ref_pixels", None)
+                self.seen_tl = (
+                    getattr(tl_holder, "pixels", base_mod._SCOPE_UNSET)
+                    if tl_holder is not None
+                    else self.transformer._active_ref_pixels
+                )
+
+        fb_xfm_d = _FallbackSetRefXfm()
+        pipe_d_fb = common_mod.attach_diffusers_edit_ref_pixels_wrapper(_SpyPipeD(fb_xfm_d), label="MutD_FB")
+        pipe_d_real = common_mod.attach_diffusers_edit_ref_pixels_wrapper(_SpyPipeD(xfm), label="MutD_Real")
+        # Unmutated baseline: image=[] never calls set_ref_pixels and never injects []
+        pipe_d_fb(image=[])
+        pipe_d_real(image=[])
+        assert fb_xfm_d.set_calls == []
+        assert pipe_d_real.seen_tl is base_mod._SCOPE_UNSET
+
+        mut_invoke_d = _compile_mutated_helper(
+            common_mod._invoke_with_edit_ref_pixels,
+            "if not extracted:\n        return orig_call(pipe_self, *args, **call_kwargs)",
+            "pass",
+        )
+        orig_invoke = common_mod._invoke_with_edit_ref_pixels
+        common_mod._invoke_with_edit_ref_pixels = mut_invoke_d
+        try:
+            pipe_d_fb(image=[])
+            with pytest.raises(AssertionError):
+                assert len(fb_xfm_d.set_calls) == 0
+            assert fb_xfm_d.set_calls[0] == []
+            pipe_d_real(image=[])
+            with pytest.raises(AssertionError):
+                assert pipe_d_real.seen_tl is base_mod._SCOPE_UNSET
+            assert pipe_d_real.seen_tl == []
+        finally:
+            common_mod._invoke_with_edit_ref_pixels = orig_invoke
+
+        # Also mutate raw_media is None + if not extracted guards -> image=None calls set_ref_pixels([]) -> RED
+        src_invoke_d = textwrap.dedent(inspect.getsource(common_mod._invoke_with_edit_ref_pixels))
+        mut_src_d_none = src_invoke_d.replace(
+            "if raw_media is None:\n        return orig_call(pipe_self, *args, **call_kwargs)",
+            "pass",
+            1,
+        ).replace(
+            "if not extracted:\n        return orig_call(pipe_self, *args, **call_kwargs)",
+            "pass",
+            1,
+        )
+        assert mut_src_d_none != src_invoke_d
+        ns_d_none: dict[str, Any] = dict(common_mod._invoke_with_edit_ref_pixels.__globals__)
+        exec(compile(mut_src_d_none, "<mutated:_invoke_with_edit_ref_pixels_none>", "exec"), ns_d_none)
+        mut_invoke_d_none = ns_d_none["_invoke_with_edit_ref_pixels"]
+        fb_xfm_d.set_calls.clear()
+        common_mod._invoke_with_edit_ref_pixels = mut_invoke_d_none
+        try:
+            pipe_d_fb(image=None)
+            with pytest.raises(AssertionError):
+                assert len(fb_xfm_d.set_calls) == 0
+            assert fb_xfm_d.set_calls[0] == []
+        finally:
+            common_mod._invoke_with_edit_ref_pixels = orig_invoke
+
+        # M-S1(e): Mutate _common.py:2200-2207 pop("ref_pixels") AFTER sig.bind_partial -> strict pipe raises TypeError -> RED
+        class _StrictPipeE:
+            def __init__(self, transformer: Any) -> None:
+                self.transformer = transformer
+                self.seen_tl: Any = None
+
+            def __call__(self, prompt: str, image: Any = None) -> str:
+                _ = image
+                self.seen_tl = getattr(self.transformer._thread_local_ref_pixels, "pixels", base_mod._SCOPE_UNSET)
+                return prompt
+
+        strict_pipe_e = common_mod.attach_diffusers_edit_ref_pixels_wrapper(_StrictPipeE(xfm), label="StrictE")
+        assert strict_pipe_e("hello", image=img_lo, ref_pixels=[img_lo]) == "hello"
+        assert isinstance(strict_pipe_e.seen_tl, list) and strict_pipe_e.seen_tl[0] is img_lo
+
+        mut_invoke_e = _compile_mutated_helper(
+            common_mod._invoke_with_edit_ref_pixels,
+            '    if not declares_ref_pixels and "ref_pixels" in call_kwargs:\n'
+            '        explicit_ref_pixels = call_kwargs.pop("ref_pixels")\n'
+            "\n"
+            "    try:\n"
+            "        bound = sig.bind_partial(pipe_self, *args, **call_kwargs)",
+            "    try:\n"
+            "        bound = sig.bind_partial(pipe_self, *args, **call_kwargs)\n"
+            '        if not declares_ref_pixels and "ref_pixels" in call_kwargs:\n'
+            '            explicit_ref_pixels = call_kwargs.pop("ref_pixels")',
+        )
+        common_mod._invoke_with_edit_ref_pixels = mut_invoke_e
+        try:
+            with pytest.raises(TypeError, match="ref_pixels"):
+                strict_pipe_e("hello", image=img_lo, ref_pixels=[img_lo])
+        finally:
+            common_mod._invoke_with_edit_ref_pixels = orig_invoke
+    finally:
+        xfm.close()
+
+
+def test_ltx25_sdk_refs_speedup_ref_audio_and_frozen_video(tmp_path: Path) -> None:
+    """S5 + Delta #4: Real compute_audio_condition_masks_parallel, B1/B2 CFG-parallel, 5D video temporal_grid=(8,None), batch=2 2*ppf slice, geom_key, reset."""
+    from quantfunc.core.config import ParallelConfig
+    from quantfunc.pipelines.ltx25 import load_ltx25_pipeline
+
+    ckpt = _write_safetensors(tmp_path / "ltx25_s5.safetensors", {"w": ([2], "F32", b"\x00" * 8)})
+    lib = FakeQFLib(engine_version=(0, 0, 30))
+    ltx_cfg = _make_ltx_cfg()
+    ltx_cfg["audio_latent_channels"] = 8
+    ltx_cfg["default_fps"] = 24.0
+
+    # Real speech-like waveform with long silence -> REAL compute_audio_condition_masks_parallel (NO mocking!)
+    wf_16k = _make_speech_like_audio(
+        sample_rate=16000,
+        duration_s=4.0,
+        channels=1,
+        leading_silence_s=1.2,
+        trailing_silence_s=1.2,
+    )
+    ref_aud_tokens = torch.randn(1, 50, 128)
+    vid_5d = torch.from_numpy(_make_static_video(9, 192, 192)).permute(0, 3, 1, 2).unsqueeze(0).float() / 255.0  # [1, 9, 3, 192, 192]
+
+    # (1) Single-batch B1: RefAudio + 5D multi-frame frozen prefix video (strict_frozen_frames=2 -> is_video=True, temporal_grid=(8,None))
+    m = QuantFuncLTX25Transformer3DModel.from_pretrained(
+        ckpt, config=ltx_cfg, lib=lib, torch_dtype=torch.float32, refs_speedup=True
+    )
+    try:
+        m.set_reference_audio(ref_aud_tokens, waveform=wf_16k, sample_rate=16000)
+        # 4 latent frames: frames 0,1 strictly frozen (0.0), frames 2,3 generated (1.0)
+        t_frozen2 = torch.tensor([[0.0, 0.0, 0.5, 0.5]])
+        hs = torch.randn(1, 128, 4, 6, 6)
+        ahs = torch.randn(1, 10, 128)
+        ctx = torch.randn(1, 8, 64)
+        actx = torch.randn(1, 8, 64)
+
+        m(
+            hs,
+            audio_hidden_states=ahs,
+            encoder_hidden_states=ctx,
+            audio_encoder_hidden_states=actx,
+            timestep=t_frozen2,
+            ref_pixels=[vid_5d[0]],  # [9, 3, 192, 192]
+        )
+        opts_b1 = lib.sessions[-1]["options"]
+        assert "av_conds" in opts_b1 and "audio_keep_mask_b64" in opts_b1["av_conds"][0]
+        aud_bits = unpack_keep_mask_b64(opts_b1["av_conds"][0]["audio_keep_mask_b64"], 50)
+        assert 1 <= sum(aud_bits) < 50
+        assert "step_ref_keep_masks" in opts_b1 and len(opts_b1["step_ref_keep_masks"]) == 1
+        assert opts_b1["step_ref_keep_masks"][0]["orig_tokens"] == 2 * 6 * 6
+        vid_bits = unpack_keep_mask_b64(opts_b1["step_ref_keep_masks"][0]["keep_mask_b64"], 72)
+        assert 1 <= sum(vid_bits) < 72
+        assert "cond_select_schedule" in opts_b1
+
+        # Verify base.py cache_key isolates is_video / temporal_grid
+        r_meta = torch.empty((1, 1, 2, 6, 6), device="meta")
+        m1, _ = m._resolve_step_ref_select_options(
+            refs=[r_meta], ref_pixels=[vid_5d[0]], is_video=True, temporal_grid=(8, None)
+        )
+        k1 = m._step_ref_select_cache[0] if m._step_ref_select_cache is not None else None
+        assert k1 is not None and k1[-2:] == (True, (8, None))
+        m._resolve_step_ref_select_options(
+            refs=[r_meta], ref_pixels=[vid_5d[0]], is_video=True, temporal_grid=(4, 17)
+        )
+        k2 = m._step_ref_select_cache[0] if m._step_ref_select_cache is not None else None
+        assert k2 != k1 and k2[-2:] == (True, (4, 17))
+        assert m1 is not None
+
+        # Changing audio_keep_mask changes geom_key and cleanly reopens session
+        begins_before = len(lib.sessions)
+        alt_aud_mask = [i % 2 == 0 for i in range(50)]
+        m(
+            hs,
+            audio_hidden_states=ahs,
+            encoder_hidden_states=ctx,
+            audio_encoder_hidden_states=actx,
+            timestep=t_frozen2,
+            audio_keep_mask=alt_aud_mask,
+            ref_pixels=[vid_5d[0]],
+        )
+        assert len(lib.sessions) > begins_before
+        opts_alt = lib.sessions[-1]["options"]
+        assert opts_alt["av_conds"][0]["audio_keep_mask_b64"] == pack_keep_mask_b64(alt_aud_mask)
+
+        # reset_request_state() clears transient audio waveform / sample_rate / keep_mask
+        m.reset_request_state()
+        assert m._ref_audio_waveform is None
+        assert m._ref_audio_sample_rate is None
+        assert m._ref_audio_keep_mask is None
+    finally:
+        m.close()
+
+    # (2) Delta #4: batch == 2 with len(frame_t_scales) == 2 * ppf (all-frozen slice per item, NEVER 2*ppf!)
+    m_b2 = QuantFuncLTX25Transformer3DModel.from_pretrained(
+        ckpt, config=ltx_cfg, lib=lib, torch_dtype=torch.float32, refs_speedup=True
+    )
+    try:
+        hs2 = torch.randn(2, 128, 3, 4, 4)
+        ctx2 = torch.randn(2, 8, 64)
+        actx2 = torch.randn(2, 8, 64)
+        # Simulate 2 * ppf all-frozen scales [0,0,0, 0,0,0] via _extract_video_sigma_and_frame_scales
+        orig_ext = m_b2._extract_video_sigma_and_frame_scales
+        m_b2._extract_video_sigma_and_frame_scales = lambda *_a, **_kw: ([0.5, 0.5], [0.0, 0.0, 0.0, 0.0, 0.0, 0.0])  # type: ignore[method-assign]
+        try:
+            m_b2(
+                hs2,
+                encoder_hidden_states=ctx2,
+                audio_encoder_hidden_states=actx2,
+                timestep=0.5,
+                ref_keep_masks=[pack_keep_mask_b64([True] * (3 * 4 * 4))],
+            )
+            opts_2ppf = lib.sessions[-1]["options"]
+            assert opts_2ppf["step_ref_keep_masks"][0]["orig_tokens"] == 3 * 4 * 4
+            assert len(opts_2ppf["frame_t_scales"]) == 3
+        finally:
+            m_b2._extract_video_sigma_and_frame_scales = orig_ext  # type: ignore[method-assign]
+    finally:
+        m_b2.close()
+
+    # (3) B2 CFG-parallel injection (both audio_keep_mask_b64 and step_ref_keep_masks)
+    par_cfg = ParallelConfig(devices=(0, 1), strategy="cfg_parallel")
+    m_par = QuantFuncLTX25Transformer3DModel.from_pretrained(
+        ckpt,
+        config=ltx_cfg,
+        lib=lib,
+        torch_dtype=torch.float32,
+        refs_speedup=True,
+        parallel=par_cfg,
+    )
+    try:
+        m_par.set_reference_audio(ref_aud_tokens, waveform=wf_16k, sample_rate=16000)
+        t_b2 = torch.tensor([[0.0, 0.5, 0.5], [0.0, 0.5, 0.5]])
+        m_par(
+            torch.randn(2, 128, 3, 10, 10),
+            audio_hidden_states=torch.randn(2, 10, 128),
+            encoder_hidden_states=torch.randn(2, 8, 64),
+            audio_encoder_hidden_states=torch.randn(2, 8, 64),
+            timestep=t_b2,
+            ref_pixels=[_make_textured_quadrant_image(320, 320)],
+        )
+        opts_par = lib.sessions[-1]["options"]
+        assert "av_conds" in opts_par and "audio_keep_mask_b64" in opts_par["av_conds"][0]
+        assert "step_ref_keep_masks" in opts_par and opts_par["step_ref_keep_masks"][0]["orig_tokens"] == 1 * 10 * 10
+        assert "cond_select_schedule" in opts_par
+    finally:
+        m_par.close()
+
+    # (4) load_ltx25_pipeline(refs_speedup=True) attaches allow_video_5d=True wrapper for video=
+    class _FakeLtxPipe:
+        def __init__(self, transformer: Any) -> None:
+            self.transformer = transformer
+            self.scheduler = None
+
+        @classmethod
+        def from_pretrained(cls, _m: str, *, transformer: Any, **_kw: Any) -> _FakeLtxPipe:
+            return cls(transformer)
+
+        def __call__(self, video: Any = None, prompt: str = "") -> SimpleNamespace:
+            self.transformer(
+                torch.randn(1, 128, 3, 6, 6),
+                encoder_hidden_states=torch.randn(1, 8, 64),
+                audio_encoder_hidden_states=torch.randn(1, 8, 64),
+                timestep=torch.tensor([[0.0, 0.0, 0.5]]),
+            )
+            self.transformer.end_session_if_open()
+            return SimpleNamespace(frames=[], prompt=prompt)
+
+    xfm_ltx_p = QuantFuncLTX25Transformer3DModel.from_pretrained(
+        ckpt, config=ltx_cfg, lib=lib, torch_dtype=torch.float32, refs_speedup=False
+    )
+    try:
+        ltx_pipe = load_ltx25_pipeline(
+            "dummy/ltx25",
+            transformer=xfm_ltx_p,
+            refs_speedup=True,
+            attach_hooks=False,
+            deterministic_scheduler=False,
+            scheduler=None,
+            pipeline_cls=_FakeLtxPipe,
+        )
+        assert xfm_ltx_p.refs_speedup is True
+        ltx_pipe(video=vid_5d, prompt="v2v")
+        opts_v2v = lib.sessions[-1]["options"]
+        assert "step_ref_keep_masks" in opts_v2v and opts_v2v["step_ref_keep_masks"][0]["orig_tokens"] == 2 * 6 * 6
+    finally:
+        xfm_ltx_p.close()
+
+
+def test_ltx25_sdk_refs_speedup_negative_guards_and_v030_gates(tmp_path: Path) -> None:
+    """S6 + Delta #2: T2V/soft-strength 0-op vs explicit mask error, v0.0.30 gates on ltx25 & auto, raw JSON guards."""
+    from quantfunc.pipelines.ltx25 import load_ltx25_pipeline
+
+    ckpt = _write_safetensors(tmp_path / "ltx25_s6.safetensors", {"w": ([2], "F32", b"\x00" * 8)})
+    lib30 = FakeQFLib(engine_version=(0, 0, 30))
+    ltx_cfg = _make_ltx_cfg()
+    ltx_cfg["audio_latent_channels"] = 8
+    ltx_cfg["default_fps"] = 24.0
+
+    # Non-bool refs_speedup rejected in load_ltx25_pipeline
+    with pytest.raises(ValueError, match="refs_speedup must be bool"):
+        load_ltx25_pipeline("dummy/ltx", refs_speedup=1)  # type: ignore[arg-type]
+
+    m = QuantFuncLTX25Transformer3DModel.from_pretrained(
+        ckpt, config=ltx_cfg, lib=lib30, torch_dtype=torch.float32, refs_speedup=True
+    )
+    try:
+        hs = torch.randn(1, 128, 2, 4, 4)
+        ctx = torch.randn(1, 8, 64)
+        actx = torch.randn(1, 8, 64)
+        px = _make_textured_quadrant_image(64, 64)
+
+        # T2V (frame_t_scales=None) + ref_pixels -> strict 0-op (no step_ref_keep_masks)
+        m(hs, encoder_hidden_states=ctx, audio_encoder_hidden_states=actx, timestep=0.5, ref_pixels=[px])
+        opts_t2v = lib30.sessions[-1]["options"]
+        assert "step_ref_keep_masks" not in opts_t2v and "cond_select_schedule" not in opts_t2v
+        m.end_session_if_open()
+
+        # Soft strength ([0.2, 1.0]) + ref_pixels -> strict 0-op; explicit ref_keep_masks -> ValueError!
+        t_soft = torch.tensor([[0.2, 1.0]])
+        m(hs, encoder_hidden_states=ctx, audio_encoder_hidden_states=actx, timestep=t_soft, ref_pixels=[px])
+        opts_soft = lib30.sessions[-1]["options"]
+        assert "step_ref_keep_masks" not in opts_soft
+        m.end_session_if_open()
+
+        with pytest.raises(ValueError, match="leading frozen frames"):
+            m(
+                hs,
+                encoder_hidden_states=ctx,
+                audio_encoder_hidden_states=actx,
+                timestep=t_soft,
+                ref_keep_masks=[pack_keep_mask_b64([True] * 16)],
+            )
+
+        # Missing sample_rate for waveform -> ValueError
+        with pytest.raises(ValueError, match="sample_rate"):
+            m.set_reference_audio(torch.randn(1, 10, 128), waveform=torch.zeros(1, 1600))
+        with pytest.raises(ValueError, match="ref_audio_sample_rate"):
+            m(
+                hs,
+                encoder_hidden_states=ctx,
+                audio_encoder_hidden_states=actx,
+                timestep=0.5,
+                ref_audio_waveform=torch.zeros(1, 1600),
+            )
+
+        # text_keep_plan still rejected
+        with pytest.raises(ValueError, match="text_keep_plan"):
+            m(
+                hs,
+                encoder_hidden_states=ctx,
+                audio_encoder_hidden_states=actx,
+                timestep=0.5,
+                text_keep_plan={"orig_len": 4, "keep_mask_b64": pack_keep_mask_b64([True] * 4)},
+            )
+    finally:
+        m.close()
+
+    # Engine 0.0.29 fails closed at BOTH _enforce_session_lib_version_gates (:1507) AND engine_version (:1575)
+    lib29 = FakeQFLib(engine_version=(0, 0, 29))
+    b64_25 = pack_keep_mask_b64([i % 2 == 0 for i in range(25)])
+    b64_16 = pack_keep_mask_b64([i % 2 == 0 for i in range(16)])
+
+    ltx_v030_payloads = [
+        ("ltx25", {"step_ref_keep_masks": [{"orig_tokens": 16, "keep_mask_b64": b64_16}]}),
+        ("ltx25", {"cond_select_schedule": {"mode": "static", "dense_tail_steps": 0}}),
+        (
+            "ltx25",
+            {
+                "av_conds": [
+                    {
+                        "kind": "audio",
+                        "audio_latent_ptr": "0x1000",
+                        "audio_latent_dims": [1, 25, 128],
+                        "audio_keep_mask_b64": b64_25,
+                    }
+                ]
+            },
+        ),
+        (
+            "auto",
+            {
+                "av_conds": [
+                    {
+                        "kind": "audio",
+                        "audio_latent_ptr": "0x1000",
+                        "audio_latent_dims": [1, 25, 128],
+                        "audio_keep_mask_b64": b64_25,
+                    }
+                ]
+            },
+        ),
+        (
+            "auto",
+            {
+                "av_conds": [
+                    {
+                        "kind": "audio",
+                        "audio_latent_ptr": "0x1000",
+                        "audio_latent_dims": [1, 8, 25, 16],
+                        "audio_keep_mask_b64": b64_25,
+                    }
+                ]
+            },
+        ),
+    ]
+    for arch, payload in ltx_v030_payloads:
+        with pytest.raises(UnsupportedError, match="0\\.0\\.30"):
+            validate_session_options(payload, model_arch=arch, _lib=lib29)
+        with pytest.raises(UnsupportedError, match="0\\.0\\.30"):
+            validate_session_options(payload, model_arch=arch, engine_version=(0, 0, 29))
+
+    # Delta #2: Malformed raw JSON passed before _validate_cond_select_session_options must NOT raise TypeError/IndexError
+    assert handle_mod._collect_v030_session_features({"av_conds": ["not-a-dict"]}, model_arch="auto") == []
+    assert validate_session_options({"av_conds": ["not-a-dict"]}, model_arch="auto", _lib=lib29) is not None
+    malformed_raw_payloads = [
+        {"av_conds": [{"kind": "audio", "audio_latent_ptr": "0x1000", "audio_latent_dims": [True, 25, 128], "audio_keep_mask_b64": b64_25}]},
+        {"av_conds": [{"kind": "audio", "audio_latent_ptr": "0x1000", "audio_latent_dims": "bad", "audio_keep_mask_b64": b64_25}]},
+        {"av_conds": [{"kind": "audio", "audio_latent_ptr": "0x1000", "audio_latent_dims": [1], "audio_keep_mask_b64": b64_25}]},
+    ]
+    for bad_raw in malformed_raw_payloads:
+        assert handle_mod._collect_v030_session_features(bad_raw, model_arch="auto") == []
+        with pytest.raises(InvalidArgError):
+            validate_session_options(bad_raw, model_arch="auto", _lib=lib29)
+
+
+def test_handle_audio_keep_mask_arch_and_auto_disambiguation() -> None:
+    """S7 + S8 (M-S2) + Delta #1: handle.py audio_keep_mask_b64 3D/4D, MAX_LTX25_AUDIO_ROWS=65536, auto disambiguation, & mutations."""
+    b64_10 = pack_keep_mask_b64([i % 2 == 0 for i in range(10)])
+    b64_2 = pack_keep_mask_b64([True, False])
+    b64_65536 = base64.b64encode(b"\xff" * (65536 // 8)).decode("ascii")
+    b64_65537 = base64.b64encode(b"\xff" * (65536 // 8) + b"\x01").decode("ascii")
+
+    def _mk_av(dims: list[int], b64: str, kind: str = "audio") -> dict[str, Any]:
+        return {
+            "av_conds": [
+                {
+                    "kind": kind,
+                    "audio_latent_ptr": "0x2000",
+                    "audio_latent_dims": dims,
+                    "audio_keep_mask_b64": b64,
+                }
+            ]
+        }
+
+    assert handle_mod.MAX_LTX25_AUDIO_ROWS == 65536
+
+    # Positive: ltx25 3D [1,R,128], 4D [1,8,R,16], exact 65536 boundary
+    assert validate_session_options(_mk_av([1, 10, 128], b64_10), model_arch="ltx25", engine_version=(0, 0, 30)) is not None
+    assert validate_session_options(_mk_av([1, 8, 10, 16], b64_10), model_arch="ltx25", engine_version=(0, 0, 30)) is not None
+    assert validate_session_options(_mk_av([1, 8, 2, 16], b64_2), model_arch="ltx25", engine_version=(0, 0, 30)) is not None
+    assert validate_session_options(_mk_av([1, 65536, 128], b64_65536), model_arch="ltx25", engine_version=(0, 0, 30)) is not None
+    assert validate_session_options(_mk_av([1, 8, 65536, 16], b64_65536), model_arch="ltx25", engine_version=(0, 0, 30)) is not None
+
+    # Delta #1 Negative: 65537 overflow rejected on BOTH 3D & 4D for ltx25 and auto!
+    for arch in ("ltx25", "auto"):
+        for dims_ov in ([1, 65537, 128], [1, 8, 65537, 16]):
+            with pytest.raises(InvalidArgError, match="exceeds maximum 65536"):
+                validate_session_options(_mk_av(dims_ov, b64_65537), model_arch=arch, engine_version=(0, 0, 30))
+
+    # Negative: ltx25 rejects video_audio & wrong shapes
+    with pytest.raises(InvalidArgError, match="kind='audio'"):
+        validate_session_options(_mk_av([1, 10, 128], b64_10, kind="video_audio"), model_arch="ltx25", engine_version=(0, 0, 30))
+    with pytest.raises(InvalidArgError):
+        validate_session_options(_mk_av([1, 8, 10, 32], b64_10), model_arch="ltx25", engine_version=(0, 0, 30))
+
+    # minimax_h3 accepts 4D, rejects 3D
+    assert validate_session_options(_mk_av([1, 32, 2, 10], b64_10, kind="video_audio"), model_arch="minimax_h3", engine_version=(0, 0, 30)) is not None
+    with pytest.raises(InvalidArgError, match="4D"):
+        validate_session_options(_mk_av([1, 10, 128], b64_10), model_arch="minimax_h3", engine_version=(0, 0, 30))
+
+    # arch_norm in ("", "auto") disambiguation
+    for auto_arch in ("", "auto"):
+        assert validate_session_options(_mk_av([1, 10, 128], b64_10), model_arch=auto_arch, engine_version=(0, 0, 30)) is not None
+        assert validate_session_options(_mk_av([1, 8, 10, 16], b64_10), model_arch=auto_arch, engine_version=(0, 0, 30)) is not None
+        assert validate_session_options(_mk_av([1, 32, 2, 10], b64_10, kind="video_audio"), model_arch=auto_arch, engine_version=(0, 0, 30)) is not None
+        assert validate_session_options(_mk_av([1, 8, 2, 10], b64_10, kind="video_audio"), model_arch=auto_arch, engine_version=(0, 0, 30)) is not None
+        with pytest.raises(InvalidArgError, match="kind='audio'"):
+            validate_session_options(_mk_av([1, 8, 10, 16], b64_10, kind="video_audio"), model_arch=auto_arch, engine_version=(0, 0, 30))
+        with pytest.raises(InvalidArgError, match="ambiguous"):
+            validate_session_options(_mk_av([1, 8, 2, 16], b64_2), model_arch=auto_arch, engine_version=(0, 0, 30))
+
+    # Unsupported architectures report ('minimax_h3', 'ltx25')
+    for bad_arch in ("krea2", "wan", "minimax_h3_image", "moss_image"):
+        with pytest.raises(InvalidArgError, match="ltx25"):
+            validate_session_options(_mk_av([1, 32, 2, 10], b64_10), model_arch=bad_arch, engine_version=(0, 0, 30))
+
+    # S8 Mutations M-S2(a..c)
+    # (a) Taking adims[2] instead of adims[1] for LTX 3D breaks length check -> RED
+    mut_a = _compile_mutated_helper(
+        handle_mod._validate_cond_select_session_options,
+        "if len(adims) == 3 and adims[0] == 1 and adims[2] == 128:\n                        audio_t = adims[1]",
+        "if len(adims) == 3 and adims[0] == 1 and adims[2] == 128:\n                        audio_t = adims[2]",
+    )
+    with pytest.raises(InvalidArgError):
+        mut_a(_mk_av([1, 10, 128], b64_10), model_arch="ltx25")
+
+    # (b) Dropping model_arch=arch_norm forwarding in _enforce_session_lib_version_gates AND
+    # validate_session_options call sites (handle.py:1612 & :1680) misses v0.0.30 gate -> RED
+    ltx_sched_payload = {"cond_select_schedule": {"mode": "static", "dense_tail_steps": 0}}
+    mut_b = _compile_mutated_helper(
+        handle_mod._enforce_session_lib_version_gates,
+        "_collect_v030_session_features(parsed, model_arch=model_arch)",
+        "_collect_v030_session_features(parsed)",
+    )
+    lib29 = FakeQFLib(engine_version=(0, 0, 29))
+    mut_b(ltx_sched_payload, lib29, model_arch="ltx25")
+    with pytest.raises(UnsupportedError, match="0\\.0\\.30"):
+        handle_mod._enforce_session_lib_version_gates(ltx_sched_payload, lib29, model_arch="ltx25")
+
+    mut_b_lib = _compile_mutated_helper(
+        handle_mod.validate_session_options,
+        "_enforce_session_lib_version_gates(parsed, _lib, model_arch=arch_norm)",
+        "_enforce_session_lib_version_gates(parsed, _lib)",
+    )
+    with pytest.raises(UnsupportedError, match="0\\.0\\.30"):
+        validate_session_options(ltx_sched_payload, model_arch="ltx25", _lib=lib29)
+    assert mut_b_lib(ltx_sched_payload, model_arch="ltx25", _lib=lib29) is not None
+
+    mut_b_ver = _compile_mutated_helper(
+        handle_mod.validate_session_options,
+        "used_v030 = _collect_v030_session_features(parsed, model_arch=arch_norm)",
+        "used_v030 = _collect_v030_session_features(parsed)",
+    )
+    with pytest.raises(UnsupportedError, match="0\\.0\\.30"):
+        validate_session_options(ltx_sched_payload, model_arch="ltx25", engine_version=(0, 0, 29))
+    assert mut_b_ver(ltx_sched_payload, model_arch="ltx25", engine_version=(0, 0, 29)) is not None
+
+    # (c) Dropping ambiguous [1,8,2,16] guard lets ambiguous shape pass -> RED
+    mut_c = _compile_mutated_helper(
+        handle_mod._validate_cond_select_session_options,
+        "if is_ltx_4d and is_h3_4d:",
+        "if False:",
+    )
+    mut_c(_mk_av([1, 8, 2, 16], b64_2), model_arch="auto")
+
+
+def test_qwen_image_pipeline_image_ref_images_isolation_and_warning(tmp_path: Path) -> None:
+    """S9: QuantFuncQwenImagePipeline image= auto encode/ref_pixels, ref_latents priority, ref_images isolation, 1-shot warning."""
+    import warnings as _warnings
+
+    from PIL import Image
+
+    from quantfunc.models.qwen_image import QuantFuncQwenImageTransformer2DModel
+    from quantfunc.pipelines.qwen_image import QuantFuncQwenImagePipeline
+
+    ckpt = _write_safetensors(
+        tmp_path / "qi_s9.safetensors",
+        {
+            "w": ([2], "F32", b"\x00" * 8),
+            "img_in.weight": ([16, 16], "F32", b"\x00" * (16 * 16 * 4)),
+            "txt_norm.weight": ([64], "F32", b"\x00" * (64 * 4)),
+            "txt_in.weight": ([64, 64], "F32", b"\x00" * (64 * 64 * 4)),
+            "transformer_blocks.0.weight": ([16, 16], "F32", b"\x00" * (16 * 16 * 4)),
+        },
+    )
+    lib = FakeQFLib(engine_version=(0, 0, 30))
+    qi_cfg = {"in_channels": 16, "latent_channels": 16, "joint_attention_dim": 64, "spatial_compression": 8, "patch_size": 1}
+
+    encode_calls = 0
+
+    class _FakeWanVae:
+        def encode(self, x: torch.Tensor) -> SimpleNamespace:
+            nonlocal encode_calls
+            encode_calls += 1
+            return SimpleNamespace(latent_dist=SimpleNamespace(mode=lambda: torch.randn(1, 16, 1, 10, 10)))
+
+        def decode(self, z: torch.Tensor) -> SimpleNamespace:
+            return SimpleNamespace(sample=torch.zeros(1, 3, 1, 64, 64))
+
+    xfm = QuantFuncQwenImageTransformer2DModel.from_pretrained(
+        ckpt, config=qi_cfg, lib=lib, torch_dtype=torch.float32, refs_speedup=True
+    )
+    try:
+        pipe = QuantFuncQwenImagePipeline(transformer=xfm, vae=_FakeWanVae())
+        assert pipe._warned_missing_ref_pixels is False
+
+        im1 = Image.fromarray(_make_textured_quadrant_image(320, 320).astype(np.uint8), mode="RGB")
+        im2 = Image.fromarray(_make_textured_quadrant_image(320, 320).astype(np.uint8), mode="RGB")
+        pe = torch.randn(1, 8, 64)
+
+        # (1) image= single & multi auto-encode + auto ref_pixels -> step_ref_keep_masks
+        pipe(prompt_embeds=pe, image=im1, width=64, height=64, num_inference_steps=1, output_type="latent")
+        assert encode_calls == 1
+        opts1 = lib.sessions[-1]["options"]
+        assert "step_ref_keep_masks" in opts1 and len(opts1["step_ref_keep_masks"]) == 1
+
+        pipe(prompt_embeds=pe, image=[im1, im2], width=64, height=64, num_inference_steps=1, output_type="latent")
+        assert encode_calls == 3
+        opts2 = lib.sessions[-1]["options"]
+        assert len(opts2["step_ref_keep_masks"]) == 2
+
+        # (2) ref_latents= takes priority over image= encoding, while image= STILL provides ref_pixels!
+        enc_before = encode_calls
+        pre_lat = torch.randn(1, 16, 1, 10, 10)
+        pipe(
+            prompt_embeds=pe,
+            image=im1,
+            ref_latents=[pre_lat],
+            width=64,
+            height=64,
+            num_inference_steps=1,
+            output_type="latent",
+        )
+        assert encode_calls == enc_before
+        assert "step_ref_keep_masks" in lib.sessions[-1]["options"]
+
+        # (3) ref_images= (face refine) is strictly isolated from image= (never triggers edit VAE encode)
+        enc_before = encode_calls
+        pipe(
+            prompt_embeds=pe,
+            ref_images=[im1],
+            width=64,
+            height=64,
+            num_inference_steps=1,
+            output_type="latent",
+        )
+        assert encode_calls == enc_before
+        assert "step_ref_keep_masks" not in lib.sessions[-1]["options"]
+
+        # (4) Bare ref_latents= + refs_speedup=True emits EXACTLY ONE UserWarning across 2 calls
+        with _warnings.catch_warnings(record=True) as wrec:
+            _warnings.simplefilter("always")
+            pipe(prompt_embeds=pe, ref_latents=[pre_lat], width=64, height=64, num_inference_steps=1, output_type="latent")
+            pipe(prompt_embeds=pe, ref_latents=[pre_lat], width=64, height=64, num_inference_steps=1, output_type="latent")
+        user_warns = [w for w in wrec if issubclass(w.category, UserWarning) and "bare ref_latents" in str(w.message)]
+        assert len(user_warns) == 1
+
+        # (5) vae=None + image= fails closed with RuntimeError
+        pipe_novae = QuantFuncQwenImagePipeline(transformer=xfm, vae=None)
+        with pytest.raises(RuntimeError, match="loaded VAE"):
+            pipe_novae(prompt_embeds=pe, image=im1, width=64, height=64, num_inference_steps=1, output_type="latent")
+
+        # (6) Invalid condition_select type fails fast BEFORE VAE encode (zero wasted encode calls)
+        enc_before_bad = encode_calls
+        with pytest.raises(TypeError, match="condition_select"):
+            pipe(
+                prompt_embeds=pe,
+                image=im1,
+                condition_select=123,  # type: ignore[arg-type]
+                width=64,
+                height=64,
+                num_inference_steps=1,
+                output_type="latent",
+            )
+        assert encode_calls == enc_before_bad
+    finally:
+        xfm.close()
+
+
+def test_minimax_h3_image_pipeline_per_call_condition_select(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """S10 + S11 (M-S3) + Delta #3: Per-call condition_select synced across set_image_conditions & forward, CFG guards, & TypeError."""
+    from PIL import Image
+
+    from quantfunc.pipelines import minimax_h3_image as h3i_pipe_mod
+
+    ckpt = _write_safetensors(tmp_path / "h3i_s10.safetensors", {"w": ([2], "F32", b"\x00" * 8)})
+    lib = FakeQFLib(engine_version=(0, 0, 30))
+
+    class _StubH3Vae:
+        pixel_norm_type = "imagenet"
+        latents_mean = [0.0] * 24
+        latents_std = [1.0] * 24
+
+        def encode(self, x: torch.Tensor) -> SimpleNamespace:
+            b, _c, t, h, w = x.shape
+            return SimpleNamespace(latent_dist=SimpleNamespace(mode=lambda: torch.randn(b, 24, t, h // 16, w // 16)))
+
+    pil_im = Image.fromarray(_make_textured_quadrant_image(128, 128).astype(np.uint8), mode="RGB")
+    pe = torch.randn(1, 10, 64)
+    npe = torch.randn(1, 10, 64)
+    tags = [0, 0, 1, 1, 1, 1, 1, 1, 0, 0]
+
+    # (1) refs_speedup=False + per-call condition_select={"enabled": True} -> BOTH set_image_conditions & forward emit keep_mask_b64!
+    xfm_off = QuantFuncMiniMaxH3ImageTransformer2DModel.from_pretrained(
+        ckpt, config=_make_h3img_cfg(), lib=lib, torch_dtype=torch.float32, refs_speedup=False
+    )
+    fwd_seen_cs: list[Any] = []
+    orig_fwd_off = xfm_off.forward
+
+    def _spy_fwd_off(*a: Any, **kw: Any) -> Any:
+        fwd_seen_cs.append(kw.get("condition_select"))
+        return orig_fwd_off(*a, **kw)
+
+    xfm_off.forward = _spy_fwd_off  # type: ignore[method-assign]
+    try:
+        pipe_off = QuantFuncMiniMaxH3ImagePipeline(transformer=xfm_off, vae=_StubH3Vae())
+        # Invalid type at top of __call__ even with image=None, text_token_tags=None -> immediate TypeError!
+        with pytest.raises(TypeError, match="condition_select"):
+            pipe_off(
+                prompt_embeds=pe,
+                image=None,
+                text_token_tags=None,
+                condition_select=123,  # type: ignore[arg-type]
+                width=128,
+                height=128,
+                num_inference_steps=2,
+                output_type="latent",
+            )
+
+        pipe_off(
+            prompt_embeds=pe,
+            image=pil_im,
+            width=128,
+            height=128,
+            num_inference_steps=2,
+            guidance_scale=1.0,
+            condition_select={"enabled": True, "select_vlm_vision": False},
+            output_type="latent",
+        )
+        assert fwd_seen_cs and all(isinstance(c, ConditionSelectConfig) and c.enabled for c in fwd_seen_cs)
+        opts_on = lib.sessions[-1]["options"]
+        assert "av_conds" in opts_on and "keep_mask_b64" in opts_on["av_conds"][0]
+    finally:
+        xfm_off.close()
+
+    # (2) refs_speedup=True + per-call enabled=False -> clears keep_mask_b64; CFG + select_vlm_vision=True + None/False cases (Delta #3)
+    xfm_on = QuantFuncMiniMaxH3ImageTransformer2DModel.from_pretrained(
+        ckpt, config=_make_h3img_cfg(), lib=lib, torch_dtype=torch.float32, refs_speedup=True
+    )
+    fwd_seen_on: list[Any] = []
+    orig_fwd_on = xfm_on.forward
+
+    def _spy_fwd_on(*a: Any, **kw: Any) -> Any:
+        fwd_seen_on.append(kw.get("condition_select"))
+        return orig_fwd_on(*a, **kw)
+
+    xfm_on.forward = _spy_fwd_on  # type: ignore[method-assign]
+    try:
+        pipe_on = QuantFuncMiniMaxH3ImagePipeline(transformer=xfm_on, vae=_StubH3Vae())
+
+        # Per-call enabled=False overrides refs_speedup=True
+        pipe_on(
+            prompt_embeds=pe,
+            image=pil_im,
+            width=128,
+            height=128,
+            num_inference_steps=2,
+            guidance_scale=1.0,
+            condition_select={"enabled": False},
+            output_type="latent",
+        )
+        assert fwd_seen_on and all(isinstance(c, ConditionSelectConfig) and not c.enabled for c in fwd_seen_on)
+        opts_disabled = lib.sessions[-1]["options"]
+        assert "keep_mask_b64" not in opts_disabled["av_conds"][0]
+
+        # CFG + select_vlm_vision=True + condition_select=None -> zero dataclasses.replace(None) crash, warning, visual keep_mask_b64 kept!
+        xfm_on.set_condition_select(ConditionSelectConfig(enabled=True, select_vlm_vision=True))
+        fwd_seen_on.clear()
+        with caplog.at_level(logging.WARNING, logger="quantfunc.pipelines.minimax_h3_image"):
+            caplog.clear()
+            pipe_on(
+                prompt_embeds=pe,
+                negative_prompt_embeds=npe,
+                image=pil_im,
+                text_token_tags=tags,
+                width=128,
+                height=128,
+                num_inference_steps=2,
+                guidance_scale=2.0,
+                condition_select=None,
+                output_type="latent",
+            )
+        assert any("skipping session-level text_keep_plan" in r.message for r in caplog.records)
+        assert len(fwd_seen_on) == 4  # 2 steps * (v_cond + v_uncond)
+        assert all(isinstance(c, ConditionSelectConfig) and c.enabled and not c.select_vlm_vision for c in fwd_seen_on)
+        opts_cfg = lib.sessions[-1]["options"]
+        assert "keep_mask_b64" in opts_cfg["av_conds"][0] and "text_keep_plan" not in opts_cfg
+
+        # Delta #3a: (refs_speedup=True, do_cfg=True, select_vlm_vision=True on xfm, condition_select={"enabled": False})
+        # MUST NOT be overwritten back to enabled=True and MUST NOT emit warning!
+        fwd_seen_on.clear()
+        with caplog.at_level(logging.WARNING, logger="quantfunc.pipelines.minimax_h3_image"):
+            caplog.clear()
+            pipe_on(
+                prompt_embeds=pe,
+                negative_prompt_embeds=npe,
+                image=pil_im,
+                text_token_tags=tags,
+                width=128,
+                height=128,
+                num_inference_steps=2,
+                guidance_scale=2.0,
+                condition_select={"enabled": False},
+                output_type="latent",
+            )
+        assert not any("skipping session-level text_keep_plan" in r.message for r in caplog.records)
+        assert all(isinstance(c, ConditionSelectConfig) and not c.enabled for c in fwd_seen_on)
+        assert "keep_mask_b64" not in lib.sessions[-1]["options"]["av_conds"][0]
+
+        # Delta #3b: (do_cfg=True, condition_select={"enabled": False, "select_vlm_vision": True}) -> ZERO spurious warning!
+        fwd_seen_on.clear()
+        with caplog.at_level(logging.WARNING, logger="quantfunc.pipelines.minimax_h3_image"):
+            caplog.clear()
+            pipe_on(
+                prompt_embeds=pe,
+                negative_prompt_embeds=npe,
+                image=pil_im,
+                text_token_tags=tags,
+                width=128,
+                height=128,
+                num_inference_steps=2,
+                guidance_scale=2.0,
+                condition_select={"enabled": False, "select_vlm_vision": True},
+                output_type="latent",
+            )
+        assert not any("skipping session-level text_keep_plan" in r.message for r in caplog.records)
+        assert all(isinstance(c, ConditionSelectConfig) and not c.enabled for c in fwd_seen_on)
+
+        # S11 Mutation M-S3: Dropping condition_select=cs_override from transformer forward calls breaks per-call override -> RED!
+        mut_call = _compile_mutated_helper(
+            h3i_pipe_mod.QuantFuncMiniMaxH3ImagePipeline.__call__,
+            'xfm_step_kw["condition_select"] = cs_override',
+            "pass",
+        )
+        fwd_seen_on.clear()
+        mut_call(
+            pipe_on,
+            prompt_embeds=pe,
+            image=pil_im,
+            width=128,
+            height=128,
+            num_inference_steps=2,
+            guidance_scale=1.0,
+            condition_select={"enabled": False},
+            output_type="latent",
+        )
+        with pytest.raises(AssertionError):
+            assert all(isinstance(c, ConditionSelectConfig) and not c.enabled for c in fwd_seen_on)
+    finally:
+        xfm_on.close()
+
+
+def test_normalize_video_ref_5d_01_bcthw_btchw_bthwc_disambiguation() -> None:
+    """R1 Regression: _normalize_video_ref_5d_01 handles BCTHW (T in 1/3/4/9), BTCHW (T in 1/9), & BTHWC (T in 1/4/9)."""
+    from quantfunc.pipelines._common import _normalize_video_ref_5d_01
+
+    h, w = 16, 20
+
+    # (1) [1, 3, 1, H, W]: 1-frame RGB BCTHW (NOT 3-frame grayscale!)
+    bcthw_1f = torch.zeros(1, 3, 1, h, w)
+    for c, v in enumerate((0.1, 0.5, 0.9)):
+        bcthw_1f[0, c, 0] = v
+    out_1f = _normalize_video_ref_5d_01(bcthw_1f, label="bcthw_1f")
+    assert tuple(out_1f.shape) == (1, 3, h, w)
+    for c, v in enumerate((0.1, 0.5, 0.9)):
+        assert torch.allclose(out_1f[0, c], torch.full((h, w), v), atol=1e-6)
+
+    # (2) [1, 3, 3, H, W]: 3-frame RGB BCTHW — verify channel values are NOT transposed into time!
+    bcthw_3f = torch.zeros(1, 3, 3, h, w)
+    for c in range(3):
+        for t in range(3):
+            bcthw_3f[0, c, t] = (c * 3 + t + 1) / 12.0
+    out_3f = _normalize_video_ref_5d_01(bcthw_3f, label="bcthw_3f")
+    assert tuple(out_3f.shape) == (3, 3, h, w)
+    for t in range(3):
+        for c in range(3):
+            expected = (c * 3 + t + 1) / 12.0
+            assert torch.allclose(out_3f[t, c], torch.full((h, w), expected), atol=1e-6)
+
+    # (3) [1, 3, 4, H, W] and [1, 3, 9, H, W]: multi-frame RGB BCTHW
+    for nf in (4, 9):
+        bcthw_nf = torch.zeros(1, 3, nf, h, w)
+        for c in range(3):
+            for t in range(nf):
+                bcthw_nf[0, c, t] = (c * nf + t + 1) / float(3 * nf + 2)
+        out_nf = _normalize_video_ref_5d_01(bcthw_nf, label=f"bcthw_{nf}f")
+        assert tuple(out_nf.shape) == (nf, 3, h, w)
+        for t in range(nf):
+            for c in range(3):
+                assert torch.allclose(out_nf[t, c], bcthw_nf[0, c, t], atol=1e-6)
+
+    # (4) [1, 1, 3, H, W] and [1, 1, 4, H, W]: 1-frame RGB/RGBA BTCHW (NOT 3/4-frame grayscale!)
+    btchw_1f = torch.zeros(1, 1, 3, h, w)
+    for c, v in enumerate((0.2, 0.4, 0.8)):
+        btchw_1f[0, 0, c] = v
+    out_btchw_1f = _normalize_video_ref_5d_01(btchw_1f, label="btchw_1f")
+    assert tuple(out_btchw_1f.shape) == (1, 3, h, w)
+    for c, v in enumerate((0.2, 0.4, 0.8)):
+        assert torch.allclose(out_btchw_1f[0, c], torch.full((h, w), v), atol=1e-6)
+
+    btchw_1f_rgba = torch.cat([btchw_1f, torch.ones(1, 1, 1, h, w)], dim=2)
+    out_btchw_1f_rgba = _normalize_video_ref_5d_01(btchw_1f_rgba, label="btchw_1f_rgba")
+    assert tuple(out_btchw_1f_rgba.shape) == (1, 3, h, w)
+    assert torch.allclose(out_btchw_1f_rgba, out_btchw_1f, atol=1e-6)
+
+    # (5) [1, 1, 1, H, W]: 1-frame grayscale repeats to (1, 3, H, W)
+    gray_1f = torch.full((1, 1, 1, h, w), 0.35)
+    out_gray = _normalize_video_ref_5d_01(gray_1f, label="gray_1f")
+    assert tuple(out_gray.shape) == (1, 3, h, w)
+    assert torch.allclose(out_gray, torch.full((1, 3, h, w), 0.35), atol=1e-6)
+
+    # (6) [1, 9, 3, H, W]: 9-frame RGB BTCHW
+    btchw_9f = torch.zeros(1, 9, 3, h, w)
+    for t in range(9):
+        for c in range(3):
+            btchw_9f[0, t, c] = (t * 3 + c + 1) / 30.0
+    out_btchw_9f = _normalize_video_ref_5d_01(btchw_9f, label="btchw_9f")
+    assert tuple(out_btchw_9f.shape) == (9, 3, h, w)
+    assert torch.allclose(out_btchw_9f, btchw_9f[0], atol=1e-6)
+
+    # (7) [1, 4, H, W, 3] (and T=1, 9): channel-last BTHWC
+    for nf in (1, 4, 9):
+        bthwc = torch.zeros(1, nf, h, w, 3)
+        for t in range(nf):
+            for c in range(3):
+                bthwc[0, t, :, :, c] = (t * 3 + c + 1) / float(nf * 3 + 2)
+        out_bthwc = _normalize_video_ref_5d_01(bthwc, label=f"bthwc_{nf}f")
+        assert tuple(out_bthwc.shape) == (nf, 3, h, w)
+        for t in range(nf):
+            for c in range(3):
+                assert torch.allclose(out_bthwc[t, c], bthwc[0, t, :, :, c], atol=1e-6)
+
+    # (8) Reject unsupported shape & batch != 1
+    with pytest.raises(ValueError, match="unsupported 5D"):
+        _normalize_video_ref_5d_01(torch.zeros(1, 2, 2, 2, 2), label="bad_5d")
+    with pytest.raises(ValueError, match="batch=1"):
+        _normalize_video_ref_5d_01(torch.zeros(2, 3, 4, h, w), label="bad_b2")
+
+
+def test_ltx25_inline_ref_audio_rebind_clears_stale_metadata(tmp_path: Path) -> None:
+    """R1 Regression: inline ref_audio=a2 clears stale waveform/sample_rate/keep_mask from set_reference_audio(a1)."""
+    ckpt = _write_safetensors(tmp_path / "ltx25_rebind.safetensors", {"w": ([2], "F32", b"\x00" * 8)})
+    lib = FakeQFLib(engine_version=(0, 0, 30))
+    ltx_cfg = _make_ltx_cfg()
+    ltx_cfg["audio_latent_channels"] = 8
+    ltx_cfg["default_fps"] = 24.0
+
+    wf1 = _make_speech_like_audio(sample_rate=16000, duration_s=2.0, leading_silence_s=0.5, trailing_silence_s=0.5)
+    a1 = torch.randn(1, 50, 128)
+    a2_diff_len = torch.randn(1, 30, 128)
+    a2_same_len = torch.randn(1, 50, 128)
+    mask1 = [i % 2 == 0 for i in range(50)]
+
+    hs = torch.randn(1, 128, 2, 4, 4)
+    ahs = torch.randn(1, 10, 128)
+    ctx = torch.randn(1, 8, 64)
+    actx = torch.randn(1, 8, 64)
+
+    m = QuantFuncLTX25Transformer3DModel.from_pretrained(
+        ckpt, config=ltx_cfg, lib=lib, torch_dtype=torch.float32, refs_speedup=True
+    )
+    try:
+        # (1) Same-object inline pass (a1 is prev_raw, unmodified) preserves attached waveform/SR/keep_mask
+        m.set_reference_audio(a1, waveform=wf1, sample_rate=16000, audio_keep_mask=mask1)
+        m(
+            hs,
+            audio_hidden_states=ahs,
+            encoder_hidden_states=ctx,
+            audio_encoder_hidden_states=actx,
+            timestep=0.5,
+            ref_audio=a1,
+        )
+        assert m._ref_audio_waveform is wf1
+        assert m._ref_audio_sample_rate == pytest.approx(16000.0)
+        assert m._ref_audio_keep_mask == mask1
+        assert lib.sessions[-1]["options"]["av_conds"][0]["audio_keep_mask_b64"] == pack_keep_mask_b64(mask1)
+        m.end_session_if_open()
+
+        # (2) New inline ref_audio (different tensor & different length) clears stale mask/waveform/SR
+        m(
+            hs,
+            audio_hidden_states=ahs,
+            encoder_hidden_states=ctx,
+            audio_encoder_hidden_states=actx,
+            timestep=0.5,
+            ref_audio=a2_diff_len,
+        )
+        assert m._ref_audio_waveform is None
+        assert m._ref_audio_sample_rate is None
+        assert m._ref_audio_keep_mask is None
+        assert "audio_keep_mask_b64" not in lib.sessions[-1]["options"]["av_conds"][0]
+        m.end_session_if_open()
+
+        # (3) New inline ref_audio of SAME length (50) MUST NOT silently inherit a1's mask1/waveform/SR!
+        m.set_reference_audio(a1, waveform=wf1, sample_rate=16000, audio_keep_mask=mask1)
+        m(
+            hs,
+            audio_hidden_states=ahs,
+            encoder_hidden_states=ctx,
+            audio_encoder_hidden_states=actx,
+            timestep=0.5,
+            ref_audio=a2_same_len,
+        )
+        assert m._ref_audio_waveform is None
+        assert m._ref_audio_sample_rate is None
+        assert m._ref_audio_keep_mask is None
+        assert "audio_keep_mask_b64" not in lib.sessions[-1]["options"]["av_conds"][0]
+        m.end_session_if_open()
+
+        # (4) In-place mutation of a1 between sessions also invalidates stale metadata
+        m.set_reference_audio(a1, waveform=wf1, sample_rate=16000, audio_keep_mask=mask1)
+        a1.add_(1.0)
+        m(
+            hs,
+            audio_hidden_states=ahs,
+            encoder_hidden_states=ctx,
+            audio_encoder_hidden_states=actx,
+            timestep=0.5,
+            ref_audio=a1,
+        )
+        assert m._ref_audio_waveform is None
+        assert m._ref_audio_sample_rate is None
+        assert m._ref_audio_keep_mask is None
+        assert "audio_keep_mask_b64" not in lib.sessions[-1]["options"]["av_conds"][0]
+        m.end_session_if_open()
+
+        # (5) Rebinding ref_audio=a2 with ref_audio_waveform=wf1 but NO ref_audio_sample_rate MUST fail closed
+        #     atomically without mutating prior a1 state or wiping its attached metadata.
+        m.set_reference_audio(a1, waveform=wf1, sample_rate=16000, audio_keep_mask=mask1)
+        with pytest.raises(ValueError, match="ref_audio_sample_rate"):
+            m(
+                hs,
+                audio_hidden_states=ahs,
+                encoder_hidden_states=ctx,
+                audio_encoder_hidden_states=actx,
+                timestep=0.5,
+                ref_audio=a2_same_len,
+                ref_audio_waveform=wf1,
+            )
+        assert m._ref_audio_state is not None and m._ref_audio_state[0] is a1
+        assert m._ref_audio_waveform is wf1
+        assert m._ref_audio_sample_rate == 16000.0
+        assert m._ref_audio_keep_mask is mask1
+    finally:
+        m.close()
+
 
 
 

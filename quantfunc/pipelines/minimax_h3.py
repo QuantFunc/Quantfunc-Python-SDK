@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import inspect
 import math
 import os
 import threading
+import types
+import weakref
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -14,12 +17,21 @@ from typing import Any, Literal
 
 import torch
 
+from quantfunc.core._gpu_combos import resolve_gpu_devices_spec
+from quantfunc.core._pipe_hooks import detach_session_hooks
 from quantfunc.core.cond_select import AudioSelectConfig, ConditionKeepPlan, ConditionSelectConfig
+from quantfunc.core.config import ParallelConfig
 from quantfunc.core.cond_select_providers import (
     resolve_audio_mask_provider,
     resolve_mask_provider,
     submit_audio_condition_masks,
     submit_condition_masks,
+)
+from quantfunc.core.memory import (
+    _inspect_unload_sig,
+    _invoke_unload_fn,
+    validate_unload_bytes,
+    validate_unload_mode,
 )
 from quantfunc.enhance import (
     CallbackRefineBackend,
@@ -42,8 +54,10 @@ from quantfunc.pipelines._common import (
     align_size,
     apply_loader_cond_select_options,
     apply_loader_refine_options,
+    resolve_pipeline_parallel_args,
     apply_optional_face_refine,
     attach_pipeline_face_refine,
+    close_pipeline_components,
     finalize_pipeline_load,
     import_diffusers_class,
     infer_module_device_dtype,
@@ -377,13 +391,13 @@ def build_minimax_h3_refine_backend(
     )
 
     eff_prompt = prompt
-    if (
-        isinstance(eff_prompt, str)
-        and eff_prompt.strip()
-        and not has_fl2va_backbone
-        and "<Picture" not in eff_prompt
-    ):
-        eff_prompt = f"<Picture 1> {eff_prompt}"
+    raw_refine_mode = str(extra.get("refine_mode") or "").strip().lower()
+    eff_vlm_mode: str | None = (
+        ("refine" if raw_refine_mode in ("", "auto") else raw_refine_mode)
+        if (isinstance(eff_prompt, str) and eff_prompt.strip() and not has_fl2va_backbone)
+        else None
+    )
+    eff_ref_vlm_encode = str(extra.get("ref_vlm_encode") or "auto")
     neg_has_picture = isinstance(negative_prompt, str) and ("<Picture" in negative_prompt)
 
     resolved_ctx = resolve_refine_prompt_context(
@@ -394,6 +408,8 @@ def build_minimax_h3_refine_backend(
         negative_prompt_embeds=negative_prompt_embeds,
         do_cfg=bool(extra.get("do_cfg", False)),
         skip_encode=bool(extra.get("_skip_prompt_encode", False)),
+        eff_mode=eff_vlm_mode,
+        ref_vlm_encode=eff_ref_vlm_encode,
     )
     eff_prompt_embeds = resolved_ctx["prompt_embeds"]
     eff_neg_embeds = resolved_ctx["negative_prompt_embeds"]
@@ -780,6 +796,28 @@ def encode_h3_image_latent(
         norm_mode = "0_1" if use_imagenet else "neg1_pos1"
         img_4d = pil_to_tensor(image, size=(width, height), dtype=torch.float32, normalize=norm_mode)
         img_5d = img_4d.unsqueeze(2)  # [1, 3, 1, H, W]
+
+    vae_dev_attr = getattr(vae, "device", None)
+    vae_is_cuda = (
+        (isinstance(vae_dev_attr, torch.device) and vae_dev_attr.type == "cuda")
+        or (isinstance(vae_dev_attr, str) and torch.device(vae_dev_attr).type == "cuda")
+    )
+    if (
+        use_imagenet
+        and getattr(vae, "_native_handle", None) is not None
+        and vae_is_cuda
+        and callable(getattr(vae, "encode_pixels_to_normalized_latents", None))
+    ):
+        with torch.no_grad():
+            lat = vae.encode_pixels_to_normalized_latents(img_5d, sample=False)
+        target_kwargs: dict[str, Any] = {}
+        if device is not None:
+            target_dev = torch.device(device)
+            if target_dev != lat.device:
+                target_kwargs["device"] = target_dev
+        if dtype is not None and dtype != lat.dtype:
+            target_kwargs["dtype"] = dtype
+        return lat.to(**target_kwargs) if target_kwargs else lat
 
     if use_imagenet:
         norm_fn = getattr(vae, "normalize_pixels", None)
@@ -1336,7 +1374,7 @@ def make_minimax_h3_two_stage_stages(
             and not isinstance(total_steps, bool)
             and total_steps in H3_FLEX_STEP_CHOICES
         ):
-            full_sigmas = build_h3_flex_sigmas(total_steps, schedule="two_stage_sharp", shift=shift)
+            full_sigmas = build_h3_flex_sigmas(total_steps, schedule="standard", shift=shift)
         else:
             full_sigmas = build_linear_sigmas(total_steps, shift=shift)
     elif schedule in H3_FLEX_SCHEDULES:
@@ -1456,6 +1494,8 @@ def make_minimax_h3_two_stage_stages(
                             av_conditions=kw_ref.get("av_conditions"),
                             shift=shift,
                             do_cfg=(float(active_refine_cfg.cfg) > 1.0),
+                            refine_mode=active_refine_cfg.refine_mode,
+                            ref_vlm_encode=active_refine_cfg.ref_vlm_encode,
                             _skip_prompt_encode=(
                                 active_refine_cfg.steps <= 0 or active_refine_cfg.denoise <= 0.0
                             ),
@@ -1515,6 +1555,701 @@ def _validate_h3_vae_args(explicit_vae: Any, vae_path: str | os.PathLike[str] | 
         )
 
 
+_MANAGED_CTX_SUBCLASSES: weakref.WeakKeyDictionary[type[Any], weakref.ReferenceType[type[Any]]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _coerce_h3_device_id(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be a non-negative integer, got {value!r}")
+    return int(value)
+
+
+def _resolve_h3_text_encoder_device_id(
+    *,
+    device_id: Any = None,
+    devices: int | Sequence[int] | str | None = None,
+    parallel: Any = None,
+    gpu_devices: int | Sequence[int] | str | None = None,
+    transformer: Any = None,
+) -> int:
+    """Resolve Fast CLIP device index: device_id > gpu_devices/devices > parallel > transformer > 0."""
+    if device_id is not None:
+        return _coerce_h3_device_id(device_id, "device_id")
+
+    if gpu_devices is not None and (devices is not None or parallel is not None):
+        raise ValueError("Pass at most one of 'gpu_devices' or 'devices'/'parallel', not both")
+
+    raw_spec = gpu_devices if gpu_devices is not None else devices
+    if raw_spec is not None:
+        resolved = resolve_gpu_devices_spec(
+            raw_spec,
+            allow_fallback=False,
+            validate_inventory=True,
+        )
+        if len(resolved) > 0:
+            return int(resolved[0])
+
+    if parallel is not None:
+        if isinstance(parallel, Mapping):
+            p_devs = parallel.get("devices")
+            if p_devs is not None:
+                resolved = resolve_gpu_devices_spec(
+                    p_devs,
+                    allow_fallback=False,
+                    validate_inventory=True,
+                )
+                if len(resolved) > 0:
+                    return int(resolved[0])
+        else:
+            p_devs = getattr(parallel, "devices", None)
+            if p_devs is not None:
+                resolved = resolve_gpu_devices_spec(
+                    p_devs,
+                    allow_fallback=False,
+                    validate_inventory=True,
+                )
+                if len(resolved) > 0:
+                    raw_primary = parallel.primary_device if hasattr(parallel, "primary_device") else resolved[0]
+                    return _coerce_h3_device_id(raw_primary, "parallel.primary_device")
+            elif hasattr(parallel, "primary_device"):
+                raw_primary = parallel.primary_device
+                if raw_primary is not None:
+                    return _coerce_h3_device_id(raw_primary, "parallel.primary_device")
+
+    if transformer is not None:
+        exec_dev = resolve_pipeline_execution_device(transformer)
+        if exec_dev.type == "cuda":
+            return 0 if exec_dev.index is None else int(exec_dev.index)
+        raw_dev_id = getattr(transformer, "_device_id", None)
+        if raw_dev_id is not None and not isinstance(raw_dev_id, bool) and isinstance(raw_dev_id, int) and raw_dev_id >= 0:
+            return int(raw_dev_id)
+
+    return 0
+
+
+def _validate_h3_text_encoder_args(
+    explicit_text_encoder: Any,
+    text_encoder_path: str | os.PathLike[str] | None,
+    *,
+    text_encoder_attention_backend: str = "int8",
+    text_encoder_sparse_attn: str = "off",
+    text_encoder_offload_mode: str = "auto",
+    text_encoder_vram_budget_mb: int = 0,
+    text_encoder_unload_after_encode: bool | None = None,
+    text_encoder_nvfp4_exec_mode: str = "auto",
+    loader_name: str = "load_minimax_h3_pipeline()",
+) -> None:
+    if explicit_text_encoder is not None and text_encoder_path is not None:
+        raise ValueError(
+            f"Cannot pass both 'text_encoder' and 'text_encoder_path' to {loader_name}; "
+            "provide either an instantiated encoder via 'text_encoder' or a checkpoint path via 'text_encoder_path'."
+        )
+    from quantfunc.models import clip as clip_mod
+
+    if text_encoder_path is not None:
+        clip_mod._validate_weights_path(text_encoder_path)
+    clip_mod._normalize_attn_backend(text_encoder_attention_backend)
+    clip_mod._normalize_sparse_mode(text_encoder_sparse_attn)
+    clip_mod._normalize_nvfp4_exec_mode(text_encoder_nvfp4_exec_mode)
+    if not isinstance(text_encoder_offload_mode, str) or (
+        text_encoder_offload_mode.strip().lower() not in clip_mod.CLIP_OFFLOAD_MODES
+    ):
+        raise ValueError(
+            f"Unsupported text_encoder_offload_mode={text_encoder_offload_mode!r}; "
+            f"expected one of {tuple(sorted(clip_mod.CLIP_OFFLOAD_MODES))}"
+        )
+    if isinstance(text_encoder_vram_budget_mb, bool) or not isinstance(text_encoder_vram_budget_mb, int) or (
+        text_encoder_vram_budget_mb < 0
+    ):
+        raise ValueError(
+            f"text_encoder_vram_budget_mb must be a non-negative integer, got {text_encoder_vram_budget_mb!r}"
+        )
+    if text_encoder_unload_after_encode is not None and not isinstance(text_encoder_unload_after_encode, bool):
+        raise ValueError(
+            f"text_encoder_unload_after_encode must be bool or None, got {text_encoder_unload_after_encode!r}"
+        )
+
+
+class _DiffusersFastClipAdapter:
+    """Thin diffusers-compatible wrapper around ``FastClipEncoder``."""
+
+    _is_quantfunc_text_encoder = True
+    _accepts_host_tokens = True
+
+    def __init__(self, encoder: Any) -> None:
+        self.encoder = encoder
+        self._closed = False
+
+    @property
+    def info(self) -> Any:
+        return getattr(self.encoder, "info", None)
+
+    @property
+    def device_id(self) -> int | None:
+        dev_id = getattr(self.encoder, "device_id", None)
+        if isinstance(dev_id, int) and not isinstance(dev_id, bool) and dev_id >= 0:
+            return int(dev_id)
+        return None
+
+    @property
+    def is_closed(self) -> bool:
+        return self._closed or bool(getattr(self.encoder, "is_closed", False))
+
+    @property
+    def config(self) -> SimpleNamespace:
+        info = self.info
+        return SimpleNamespace(
+            hidden_size=int(getattr(info, "hidden_size", 0)) if info is not None else 0,
+            num_hidden_layers=int(getattr(info, "num_layers", 0)) if info is not None else 0,
+            vocab_size=int(getattr(info, "vocab_size", 0)) if info is not None else 0,
+        )
+
+    @property
+    def device(self) -> torch.device:
+        resolver = getattr(self.encoder, "_resolve_output_device", None)
+        if callable(resolver):
+            try:
+                return resolver(torch)
+            except (ImportError, AttributeError):
+                pass
+        return torch.device("cpu")
+
+    @property
+    def dtype(self) -> torch.dtype:
+        info = self.info
+        if info is not None and hasattr(info, "act_dtype_id"):
+            from quantfunc.models import clip as clip_mod
+
+            return clip_mod._act_torch_dtype(torch, int(info.act_dtype_id))
+        return torch.bfloat16
+
+    def eval(self) -> _DiffusersFastClipAdapter:
+        return self
+
+    def to(self, *args: Any, **kwargs: Any) -> _DiffusersFastClipAdapter:
+        del args, kwargs
+        return self
+
+    def __call__(
+        self,
+        input_ids: Any = None,
+        attention_mask: Any = None,
+        *,
+        inputs_embeds: Any = None,
+        position_ids: Any = None,
+        visual_pos_mask: Any = None,
+        deepstack_embeds: Sequence[Any] | None = None,
+        tap_layers: int | str | Sequence[int] | None = None,
+        output_hidden_states: bool = False,
+        return_dict: bool = True,
+        **_unused: Any,
+    ) -> Any:
+        raw_out = self.encoder.encode(
+            input_ids=input_ids,
+            inputs_embeds=inputs_embeds,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            visual_pos_mask=visual_pos_mask,
+            deepstack_embeds=deepstack_embeds,
+            tap_layers=tap_layers,
+        )
+        hidden = raw_out[0] if isinstance(raw_out, tuple) else raw_out
+        if not return_dict:
+            return (hidden, (hidden,)) if output_hidden_states else (hidden,)
+        return SimpleNamespace(
+            last_hidden_state=hidden,
+            hidden_states=((hidden,) if output_hidden_states else None),
+        )
+
+    forward = __call__
+
+    def resident_vram_bytes(self) -> int:
+        if self.is_closed:
+            return 0
+        fn = getattr(self.encoder, "resident_vram_bytes", None)
+        if not callable(fn):
+            return 0
+        return max(0, int(fn() or 0))
+
+    def unload_vram(
+        self,
+        bytes_requested: int | None = None,
+        *,
+        mode: str = "offload_to_ram",
+    ) -> int:
+        eff_mode = validate_unload_mode(mode)
+        req = validate_unload_bytes(bytes_requested)
+        if self.is_closed:
+            return 0
+        ul_fn = getattr(self.encoder, "unload_vram", None)
+        if eff_mode == "release_all":
+            if callable(ul_fn):
+                bytes_style, accepts_mode, accepts_dev = _inspect_unload_sig(ul_fn)
+                if accepts_mode:
+                    freed = _invoke_unload_fn(
+                        ul_fn,
+                        bytes_style=bytes_style,
+                        accepts_mode=True,
+                        accepts_device_id=accepts_dev,
+                        eff_bytes=req,
+                        eff_mode="release_all",
+                        device_id=None,
+                    )
+                    self._closed = True
+                    return freed
+            try:
+                before = self.resident_vram_bytes()
+            except Exception:  # noqa: BLE001
+                before = 0
+            self.close()
+            return int(before)
+        if not callable(ul_fn):
+            return 0
+        bytes_style, accepts_mode, accepts_dev = _inspect_unload_sig(ul_fn)
+        return _invoke_unload_fn(
+            ul_fn,
+            bytes_style=bytes_style,
+            accepts_mode=accepts_mode,
+            accepts_device_id=accepts_dev,
+            eff_bytes=req,
+            eff_mode=eff_mode,
+            device_id=None,
+        )
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        close_fn = getattr(self.encoder, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+    def __enter__(self) -> _DiffusersFastClipAdapter:
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        self.close()
+
+
+def _load_h3_fast_clip_adapter(
+    text_encoder_path: str | os.PathLike[str],
+    *,
+    device_id: int = 0,
+    attention_backend: str = "int8",
+    sparse_attn: str = "off",
+    offload_mode: str = "auto",
+    vram_budget_mb: int = 0,
+    unload_after_encode: bool | None = None,
+    nvfp4_exec_mode: str = "auto",
+) -> _DiffusersFastClipAdapter:
+    from quantfunc.models.clip import FastClipEncoder
+
+    enc = FastClipEncoder(
+        text_encoder_path,
+        device_id=device_id,
+        attention_backend=attention_backend,
+        sparse_attn=sparse_attn,
+        offload_mode=offload_mode,
+        vram_budget_mb=vram_budget_mb,
+        unload_after_encode=unload_after_encode,
+        nvfp4_exec_mode=nvfp4_exec_mode,
+    )
+    try:
+        return _DiffusersFastClipAdapter(enc)
+    except BaseException:
+        if callable(getattr(enc, "close", None)):
+            enc.close()
+        raise
+
+
+def _invoke_descriptor(raw: Any, cls: type[Any], inst: Any, *args: Any) -> Any:
+    if isinstance(raw, staticmethod):
+        return raw.__func__(*args)
+    if isinstance(raw, classmethod):
+        return raw.__func__(cls, *args)
+    return raw.__get__(inst, cls)(*args)
+
+
+class _OwnedPipelineWrapper:
+    """Transparent fallback wrapper for slot-only, immutable, or non-subclassable external pipelines."""
+
+    def __init__(self, wrapped: Any, owned: tuple[Any, ...]) -> None:
+        self._wrapped = wrapped
+        self._owned_components = owned
+        self._closed = False
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._wrapped, name)
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return self._wrapped(*args, **kwargs)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        first_err: BaseException | None = None
+        for target in (self, self._wrapped):
+            try:
+                detach_session_hooks(target)
+            except BaseException as exc:  # noqa: BLE001
+                if first_err is None:
+                    first_err = exc
+        ext_close = getattr(self._wrapped, "close", None)
+        if callable(ext_close):
+            try:
+                ext_close()
+            except BaseException as exc:  # noqa: BLE001
+                if first_err is None:
+                    first_err = exc
+        try:
+            close_pipeline_components(*self._owned_components)
+        except BaseException as exc:  # noqa: BLE001
+            if first_err is None:
+                first_err = exc
+        if first_err is not None:
+            raise first_err
+
+    def __enter__(self) -> _OwnedPipelineWrapper:
+        enter_fn = getattr(self._wrapped, "__enter__", None)
+        if callable(enter_fn):
+            enter_fn()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> Any:
+        exit_fn = getattr(self._wrapped, "__exit__", None)
+        if callable(exit_fn):
+            try:
+                return exit_fn(exc_type, exc, tb)
+            finally:
+                self.close()
+        self.close()
+        return None
+
+
+def _attach_pipeline_close_ownership(pipe: Any, owned_components: Sequence[Any]) -> Any:
+    """Attach idempotent ``close()`` ownership (and chained context manager) without leaking classes or cycles."""
+    owned_list: list[Any] = []
+    seen: set[int] = set()
+    for comp in owned_components:
+        if comp is not None and id(comp) not in seen:
+            seen.add(id(comp))
+            owned_list.append(comp)
+    owned = tuple(owned_list)
+
+    if not owned:
+        try:
+            pipe._owned_components = owned
+        except (AttributeError, TypeError):
+            return pipe
+        if not callable(getattr(pipe, "close", None)):
+            try:
+                pipe.close = lambda: None
+            except (AttributeError, TypeError):
+                pass
+        return pipe
+
+    base_cls = type(pipe)
+    try:
+        inst_dict = vars(pipe)
+    except TypeError:
+        return _OwnedPipelineWrapper(pipe, owned)
+
+    inst_close: Any = None
+    inst_close_needs_self = False
+    cls_close_raw: Any = None
+    if isinstance(inst_dict, Mapping) and "close" in inst_dict:
+        raw_inst_close = inst_dict["close"]
+        if isinstance(raw_inst_close, types.MethodType) and raw_inst_close.__self__ is pipe:
+            inst_close = raw_inst_close.__func__
+            inst_close_needs_self = True
+        else:
+            inst_close = raw_inst_close
+    else:
+        cls_close_raw = inspect.getattr_static(base_cls, "close", None)
+
+    pipe_ref: weakref.ReferenceType[Any] | None = None
+    if cls_close_raw is not None or inst_close_needs_self:
+        try:
+            pipe_ref = weakref.ref(pipe)
+        except TypeError:
+            return _OwnedPipelineWrapper(pipe, owned)
+
+    has_ctx = (
+        inspect.getattr_static(base_cls, "__enter__", None) is not None
+        and inspect.getattr_static(base_cls, "__exit__", None) is not None
+    )
+    managed_ref = _MANAGED_CTX_SUBCLASSES.get(base_cls)
+    managed_cls = managed_ref() if managed_ref is not None else None
+    if managed_cls is None:
+        try:
+            if has_ctx:
+                orig_exit_raw = inspect.getattr_static(base_cls, "__exit__", None)
+
+                def _chained_exit(self: Any, exc_type: Any, exc: Any, tb: Any) -> Any:
+                    if orig_exit_raw is not None:
+                        try:
+                            return _invoke_descriptor(orig_exit_raw, base_cls, self, exc_type, exc, tb)
+                        finally:
+                            self.close()
+                    self.close()
+                    return None
+
+                cls_ns: dict[str, Any] = {"__exit__": _chained_exit}
+            else:
+                def _enter(self: Any) -> Any:
+                    return self
+
+                def _exit(self: Any, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+                    self.close()
+
+                cls_ns = {"__enter__": _enter, "__exit__": _exit}
+
+            managed_cls = type(f"_{base_cls.__name__}OwnedCtx", (base_cls,), cls_ns)
+        except Exception:  # noqa: BLE001
+            managed_cls = None
+        if managed_cls is not None:
+            try:
+                _MANAGED_CTX_SUBCLASSES[base_cls] = weakref.ref(managed_cls)
+            except TypeError:
+                pass
+
+    class_attached = False
+    if managed_cls is not None:
+        try:
+            pipe.__class__ = managed_cls
+            class_attached = True
+        except Exception:  # noqa: BLE001
+            class_attached = False
+
+    if not class_attached:
+        return _OwnedPipelineWrapper(pipe, owned)
+
+    detach_ref = pipe_ref
+    if detach_ref is None:
+        try:
+            detach_ref = weakref.ref(pipe)
+        except TypeError:
+            detach_ref = None
+
+    state = {"closed": False}
+
+    def _close() -> None:
+        if state["closed"]:
+            return
+        state["closed"] = True
+        first_err: BaseException | None = None
+        if detach_ref is not None:
+            target_for_detach = detach_ref()
+            if target_for_detach is not None:
+                try:
+                    detach_session_hooks(target_for_detach)
+                except BaseException as exc:  # noqa: BLE001
+                    first_err = exc
+        try:
+            if inst_close is not None:
+                if inst_close_needs_self:
+                    target = pipe_ref() if pipe_ref is not None else None
+                    if target is not None:
+                        inst_close(target)
+                elif callable(inst_close):
+                    inst_close()
+            elif cls_close_raw is not None:
+                target = pipe_ref() if pipe_ref is not None else None
+                if isinstance(cls_close_raw, staticmethod | classmethod) or target is not None:
+                    _invoke_descriptor(cls_close_raw, base_cls, target)
+        except BaseException as exc:  # noqa: BLE001
+            if first_err is None:
+                first_err = exc
+        try:
+            close_pipeline_components(*owned)
+        except BaseException as exc:  # noqa: BLE001
+            if first_err is None:
+                first_err = exc
+        if first_err is not None:
+            raise first_err
+
+    try:
+        pipe._owned_components = owned
+        pipe.close = _close
+    except (AttributeError, TypeError):
+        if class_attached:
+            try:
+                pipe.__class__ = base_cls
+            except Exception:  # noqa: BLE001
+                pass
+        return _OwnedPipelineWrapper(pipe, owned)
+    return pipe
+
+
+_MODULAR_INIT_KWARGS: frozenset[str] = frozenset(
+    {
+        "trust_remote_code",
+        "components_manager",
+        "collection",
+        "workflow",
+        "cache_dir",
+        "force_download",
+        "proxies",
+        "token",
+        "local_files_only",
+        "revision",
+    }
+)
+_MODULAR_HUB_FORWARD_KWARGS: frozenset[str] = frozenset(
+    {
+        "trust_remote_code",
+        "cache_dir",
+        "force_download",
+        "proxies",
+        "token",
+        "local_files_only",
+        "revision",
+    }
+)
+_MODULAR_SUPPLIED_COMPONENT_KEYS: frozenset[str] = frozenset(
+    {
+        "transformer",
+        "transformer_ref",
+        "vae",
+        "text_encoder",
+        "audio_vae",
+        "tokenizer",
+        "processor",
+        "scheduler",
+        "audio_scheduler",
+    }
+)
+
+
+def _is_modular_pipeline_cls(cls: Any) -> bool:
+    try:
+        from diffusers import ModularPipeline as _ModularPipeline  # type: ignore[import-not-found]
+
+        if isinstance(cls, type) and issubclass(cls, _ModularPipeline):
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    return callable(getattr(cls, "load_components", None)) and callable(
+        getattr(cls, "update_components", None)
+    )
+
+
+def _cleanup_partial_modular_pipe(
+    pipe: Any,
+    *,
+    supplied: Mapping[str, Any],
+    names: Sequence[str],
+) -> None:
+    """Best-effort close and detach partially instantiated modular pipeline components on load failure."""
+    supplied_ids = {id(v) for v in supplied.values() if v is not None}
+    to_close: list[Any] = []
+    to_clear: list[str] = []
+    comps_dict = getattr(pipe, "components", None)
+    if isinstance(comps_dict, Mapping):
+        for cname, comp in comps_dict.items():
+            if comp is not None and id(comp) not in supplied_ids:
+                to_close.append(comp)
+                to_clear.append(str(cname))
+    for cname in names:
+        comp = getattr(pipe, cname, None)
+        if comp is not None and id(comp) not in supplied_ids:
+            to_close.append(comp)
+            to_clear.append(str(cname))
+    if to_close:
+        try:
+            close_pipeline_components(*to_close)
+        except Exception:  # noqa: BLE001
+            pass
+    for cname in dict.fromkeys(to_clear):
+        try:
+            setattr(pipe, cname, None)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _load_modular_minimax_h3_pipeline(
+    cls: Any,
+    model_id_or_path: str,
+    *,
+    transformer: Any,
+    torch_dtype: torch.dtype | None,
+    pipe_kwargs: Mapping[str, Any],
+) -> Any:
+    init_kwargs: dict[str, Any] = {
+        k: pipe_kwargs[k] for k in _MODULAR_INIT_KWARGS if k in pipe_kwargs
+    }
+    supplied_components: dict[str, Any] = {}
+    if transformer is not None:
+        supplied_components["transformer"] = transformer
+    for comp_key in _MODULAR_SUPPLIED_COMPONENT_KEYS:
+        if comp_key != "transformer" and comp_key in pipe_kwargs and pipe_kwargs[comp_key] is not None:
+            supplied_components[comp_key] = pipe_kwargs[comp_key]
+
+    load_kwargs: dict[str, Any] = {
+        k: pipe_kwargs[k] for k in _MODULAR_HUB_FORWARD_KWARGS if k in pipe_kwargs
+    }
+    for k, v in pipe_kwargs.items():
+        if (
+            k in _MODULAR_INIT_KWARGS
+            or k in _MODULAR_SUPPLIED_COMPONENT_KEYS
+            or k in ("torch_dtype", "device_id")
+        ):
+            continue
+        load_kwargs[k] = v
+    if "dtype" not in load_kwargs:
+        eff_dtype = torch_dtype if torch_dtype is not None else pipe_kwargs.get("torch_dtype")
+        if eff_dtype is not None:
+            load_kwargs["dtype"] = eff_dtype
+
+    pipe = cls.from_pretrained(model_id_or_path, **init_kwargs)
+
+    excluded: set[str] = set(supplied_components.keys())
+    if "transformer" in supplied_components and "transformer_ref" not in supplied_components:
+        excluded.add("transformer_ref")
+    elif "transformer_ref" in supplied_components and "transformer" not in supplied_components:
+        excluded.add("transformer")
+
+    remaining_names: list[str] = []
+    specs = getattr(pipe, "_component_specs", None)
+    if isinstance(specs, Mapping) and specs:
+        for name, spec in specs.items():
+            if name in excluded:
+                continue
+            if getattr(spec, "default_creation_method", "from_pretrained") != "from_pretrained":
+                continue
+            if hasattr(spec, "pretrained_model_name_or_path") and spec.pretrained_model_name_or_path is None:
+                continue
+            if getattr(pipe, name, None) is not None:
+                continue
+            remaining_names.append(name)
+    else:
+        pretrained_names = getattr(pipe, "pretrained_component_names", None)
+        if pretrained_names is not None:
+            for name in pretrained_names:
+                if name in excluded or getattr(pipe, name, None) is not None:
+                    continue
+                remaining_names.append(name)
+
+    try:
+        if remaining_names:
+            pipe.load_components(names=remaining_names, **load_kwargs)
+            missing = [name for name in remaining_names if getattr(pipe, name, None) is None]
+            if missing:
+                raise RuntimeError(
+                    f"MiniMaxH3ModularPipeline failed to load required component(s): {missing!r}"
+                )
+
+        if supplied_components:
+            pipe.update_components(**supplied_components)
+    except BaseException:
+        _cleanup_partial_modular_pipe(pipe, supplied=supplied_components, names=remaining_names)
+        raise
+    return pipe
+
+
 def load_minimax_h3_pipeline(
     model_id_or_path: str,
     *,
@@ -1522,32 +2257,47 @@ def load_minimax_h3_pipeline(
     vae_path: str | os.PathLike[str] | None = None,
     vae_dtype: torch.dtype | str | None = None,
     vae_attention_mode: str = "auto",
+    vae_sparse_attention: str | bool = "auto",
     vae_pinned_memory: bool = False,
     vae_offload_mode: str = "auto",
     vae_vram_budget_mb: int = 0,
     vae_lazy: bool = True,
+    text_encoder_path: str | os.PathLike[str] | None = None,
+    text_encoder_attention_backend: str = "int8",
+    text_encoder_sparse_attn: str = "off",
+    text_encoder_offload_mode: str = "auto",
+    text_encoder_vram_budget_mb: int = 0,
+    text_encoder_unload_after_encode: bool | None = None,
+    text_encoder_nvfp4_exec_mode: str = "auto",
     torch_dtype: torch.dtype | None = None,
     attention_backend: str = "auto",
     offload_mode: str | None = None,
     attach_hooks: bool = True,
-    scheduler: str | None = "res_multistep",
+    scheduler: str | None = "lcm",
     refs_speedup: bool = False,
     condition_select: ConditionSelectConfig | Mapping[str, Any] | None = None,
     parallel: Any = None,
-    devices: Sequence[int] | None = None,
+    devices: int | Sequence[int] | str | None = None,
     license_path: str | os.PathLike[str] | None = None,
     refine_steps: int | None = None,
     refine_step_pct: float | None = None,
     refine_step_anchor: str | None = None,
+    weight_bit_mode: str = "auto",
+    prefix_2x: str | None = None,
+    cuda_graph_mode: str | None = None,
     pipeline_cls: Any | None = None,
+    gpu_devices: int | Sequence[int] | str | None = None,
     **kwargs: Any,
 ) -> Any:
-    """Load a MiniMax-H3 AV modular pipeline with a QuantFunc transformer and optional QuantFunc VAE.
+    """Load a MiniMax-H3 AV modular pipeline with a QuantFunc transformer and optional QuantFunc VAE / Fast CLIP.
 
     Pass ``vae_path`` to auto-detect and load a MiniMax-H3 video/image VAE
     (INT8 ConvRot or FP16/BF16 video/image VAE) via
     ``QuantFuncMiniMaxH3VideoVAE.from_pretrained()``, or pass an already
     constructed VAE via ``vae=...``. Providing both raises ``ValueError``.
+    Pass ``text_encoder_path`` to load a QuantFunc Fast CLIP encoder wrapped
+    for diffusers compatibility; passing both ``text_encoder`` and
+    ``text_encoder_path`` raises ``ValueError``.
     """
     if not isinstance(refs_speedup, bool):
         raise ValueError(f"refs_speedup must be bool, got {refs_speedup!r}")
@@ -1559,6 +2309,36 @@ def load_minimax_h3_pipeline(
         loader_name="load_minimax_h3_pipeline()",
     )
     _validate_h3_vae_args(kwargs.get("vae"), vae_path)
+    from quantfunc.models.minimax_h3_vae import _validate_attention_and_sparse
+
+    vae_attention_mode, vae_sparse_attention = _validate_attention_and_sparse(
+        vae_attention_mode, vae_sparse_attention
+    )
+    _validate_h3_text_encoder_args(
+        kwargs.get("text_encoder"),
+        text_encoder_path,
+        text_encoder_attention_backend=text_encoder_attention_backend,
+        text_encoder_sparse_attn=text_encoder_sparse_attn,
+        text_encoder_offload_mode=text_encoder_offload_mode,
+        text_encoder_vram_budget_mb=text_encoder_vram_budget_mb,
+        text_encoder_unload_after_encode=text_encoder_unload_after_encode,
+        text_encoder_nvfp4_exec_mode=text_encoder_nvfp4_exec_mode,
+        loader_name="load_minimax_h3_pipeline()",
+    )
+    if gpu_devices is not None or parallel is None or isinstance(parallel, ParallelConfig | Mapping):
+        eff_parallel, eff_devices = resolve_pipeline_parallel_args(
+            parallel, devices, gpu_devices, normalize_always=True
+        )
+    else:
+        eff_parallel, eff_devices = parallel, devices
+    if text_encoder_path is not None:
+        _resolve_h3_text_encoder_device_id(
+            device_id=kwargs.get("device_id"),
+            devices=eff_devices,
+            parallel=eff_parallel,
+            gpu_devices=None,
+            transformer=kwargs.get("transformer"),
+        )
 
     cls = pipeline_cls or import_diffusers_class(
         "diffusers",
@@ -1569,6 +2349,7 @@ def load_minimax_h3_pipeline(
     pipe_kwargs: dict[str, Any] = dict(kwargs)
     transformer = pipe_kwargs.pop("transformer", None)
 
+    created_text_encoder: Any = None
     created_vae: Any = None
     created_transformer: Any = None
     try:
@@ -1581,31 +2362,55 @@ def load_minimax_h3_pipeline(
                 vae_path,
                 torch_dtype=eff_vae_dtype,
                 attention_mode=vae_attention_mode,
+                sparse_attention=vae_sparse_attention,
                 pinned_memory=vae_pinned_memory,
                 offload_mode=vae_offload_mode,
                 vram_budget_mb=vae_vram_budget_mb,
                 lazy=vae_lazy,
                 license_path=license_path,
-                parallel=parallel,
-                devices=devices,
+                parallel=eff_parallel,
+                devices=eff_devices,
+                gpu_devices=None,
             )
             pipe_kwargs["vae"] = created_vae
 
+        is_modular = _is_modular_pipeline_cls(cls)
         if transformer is None:
-            transformer = QuantFuncMiniMaxH3Transformer3DModel.from_pretrained(
-                transformer_path or model_id_or_path,
-                torch_dtype=torch_dtype,
-                attention_backend=attention_backend,
-                refs_speedup=refs_speedup,
-                condition_select=condition_select,
-                parallel=parallel,
-                devices=devices,
-                license_path=license_path,
-                refine_steps=refine_steps,
-                refine_step_pct=refine_step_pct,
-                refine_step_anchor=refine_step_anchor,
-            )
-            created_transformer = transformer
+            if (
+                is_modular
+                and pipe_kwargs.get("transformer_ref") is not None
+                and transformer_path is None
+            ):
+                apply_loader_cond_select_options(
+                    pipe_kwargs["transformer_ref"],
+                    refs_speedup=refs_speedup,
+                    condition_select=condition_select,
+                )
+                apply_loader_refine_options(
+                    pipe_kwargs["transformer_ref"],
+                    refine_steps=refine_steps,
+                    refine_step_pct=refine_step_pct,
+                    refine_step_anchor=refine_step_anchor,
+                )
+            else:
+                transformer = QuantFuncMiniMaxH3Transformer3DModel.from_pretrained(
+                    transformer_path or model_id_or_path,
+                    torch_dtype=torch_dtype,
+                    attention_backend=attention_backend,
+                    refs_speedup=refs_speedup,
+                    condition_select=condition_select,
+                    parallel=eff_parallel,
+                    devices=eff_devices,
+                    gpu_devices=None,
+                    license_path=license_path,
+                    refine_steps=refine_steps,
+                    refine_step_pct=refine_step_pct,
+                    refine_step_anchor=refine_step_anchor,
+                    weight_bit_mode=weight_bit_mode,
+                    prefix_2x=prefix_2x,
+                    cuda_graph_mode=cuda_graph_mode,
+                )
+                created_transformer = transformer
         else:
             apply_loader_cond_select_options(
                 transformer,
@@ -1619,24 +2424,63 @@ def load_minimax_h3_pipeline(
                 refine_step_anchor=refine_step_anchor,
             )
 
-        if torch_dtype is not None:
-            pipe_kwargs["torch_dtype"] = torch_dtype
-        pipe = cls.from_pretrained(model_id_or_path, transformer=transformer, **pipe_kwargs)
+        if text_encoder_path is not None:
+            pipe_kwargs.pop("text_encoder", None)
+            te_device_id = _resolve_h3_text_encoder_device_id(
+                device_id=pipe_kwargs.get("device_id"),
+                devices=eff_devices,
+                parallel=eff_parallel,
+                gpu_devices=None,
+                transformer=transformer if transformer is not None else pipe_kwargs.get("transformer_ref"),
+            )
+            created_text_encoder = _load_h3_fast_clip_adapter(
+                text_encoder_path,
+                device_id=te_device_id,
+                attention_backend=text_encoder_attention_backend,
+                sparse_attn=text_encoder_sparse_attn,
+                offload_mode=text_encoder_offload_mode,
+                vram_budget_mb=text_encoder_vram_budget_mb,
+                unload_after_encode=text_encoder_unload_after_encode,
+                nvfp4_exec_mode=text_encoder_nvfp4_exec_mode,
+            )
+            pipe_kwargs["text_encoder"] = created_text_encoder
+
+        if is_modular:
+            pipe = _load_modular_minimax_h3_pipeline(
+                cls,
+                model_id_or_path,
+                transformer=transformer,
+                torch_dtype=torch_dtype,
+                pipe_kwargs=pipe_kwargs,
+            )
+        else:
+            if torch_dtype is not None:
+                pipe_kwargs["torch_dtype"] = torch_dtype
+            pipe = cls.from_pretrained(model_id_or_path, transformer=transformer, **pipe_kwargs)
+
+        eff_scheduler = scheduler
+        if isinstance(eff_scheduler, str) and eff_scheduler.strip().lower() == "auto":
+            src_name = os.path.basename(str(transformer_path or model_id_or_path)).lower()
+            eff_scheduler = "res_multistep" if "flex" in src_name else "lcm"
 
         pipe = finalize_pipeline_load(
             pipe,
             attach_hooks=attach_hooks,
             offload=offload_mode,
-            scheduler=scheduler,
+            scheduler=eff_scheduler,
         )
-        return attach_pipeline_face_refine(
+        pipe = attach_pipeline_face_refine(
             pipe,
             build_minimax_h3_refine_backend,
             is_video=True,
             label="MiniMaxH3Pipeline",
         )
+        return _attach_pipeline_close_ownership(
+            pipe,
+            (created_text_encoder, created_vae, created_transformer),
+        )
     except BaseException:
-        for obj in (created_vae, created_transformer):
+        for obj in (created_text_encoder, created_vae, created_transformer):
             if obj is not None and callable(getattr(obj, "close", None)):
                 try:
                     obj.close()

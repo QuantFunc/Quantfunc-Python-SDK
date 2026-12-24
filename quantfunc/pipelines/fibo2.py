@@ -15,8 +15,10 @@ from typing import Any
 import torch
 
 from quantfunc.core.cond_select import ConditionKeepPlan, ConditionSelectConfig
+from quantfunc.core.config import ParallelConfig
 from quantfunc.core.session import StagedSchedule
 from quantfunc.core.sol import SolConfig
+from quantfunc.sampling.policy import is_stochastic_scheduler
 from quantfunc.enhance import (
     FaceRefineConfig,
     RegionRefineConfig,
@@ -27,14 +29,15 @@ from quantfunc.models.fibo2 import (
     QuantFuncFibo2Transformer,
     _validate_fibo2_rope_options,
 )
+from quantfunc.pipelines.base_pipeline import BaseQuantFuncPipeline
 from quantfunc.pipelines._common import (
     _callable_accepts_kwarg,
     apply_loader_accel_options,
     apply_loader_cond_select_options,
     apply_loader_refine_options,
+    resolve_pipeline_parallel_args,
     apply_optional_face_refine,
     attach_pipeline_face_refine,
-    close_pipeline_components,
     finalize_pipeline_load,
     infer_module_device_dtype,
     invoke_pipeline_face_refine,
@@ -116,6 +119,9 @@ _TRANSFORMER_LOAD_KWARGS: frozenset[str] = frozenset(
         "local_files_only",
         "subfolder",
         "filename",
+        "weight_bit_mode",
+        "prefix_2x",
+        "cuda_graph_mode",
     }
 )
 
@@ -523,7 +529,7 @@ def _build_cfg_pair_inputs(
     return padded, mask
 
 
-class QuantFuncFibo2Pipeline:
+class QuantFuncFibo2Pipeline(BaseQuantFuncPipeline):
     """Native FIBO 2.0 (Dev 50-step & Edit-Turbo 4-step) T2I & multi-ref editing pipeline."""
 
     def __init__(
@@ -562,9 +568,6 @@ class QuantFuncFibo2Pipeline:
             "tokenizer": self.tokenizer,
             "scheduler": self.scheduler,
         }
-
-    def close(self) -> None:
-        close_pipeline_components(self.transformer, self.vae)
 
     def _prepare_scheduler(self, sigmas: list[float], device: torch.device) -> Any:
         sched = self.scheduler
@@ -711,24 +714,28 @@ class QuantFuncFibo2Pipeline:
         exec_dev = resolve_pipeline_execution_device(
             self.transformer, latents=latents, prompt_embeds=prompt_embeds
         )
+        t_dtype = getattr(self.transformer, "dtype", torch.float32)
+        if not isinstance(t_dtype, torch.dtype) or not t_dtype.is_floating_point:
+            t_dtype = torch.float32
         exec_dtype = (
-            latents.dtype
-            if torch.is_tensor(latents)
-            else (
-                prompt_embeds.dtype
-                if torch.is_tensor(prompt_embeds)
-                else self.transformer.dtype
-            )
+            prompt_embeds.dtype
+            if torch.is_tensor(prompt_embeds) and prompt_embeds.is_floating_point()
+            else t_dtype
         )
 
         self.transformer.reset_request_state()
         try:
+            is_stoch, stoch_reason = is_stochastic_scheduler(self.scheduler)
+            if callable(getattr(self.transformer, "set_bound_scheduler", None)):
+                self.transformer.set_bound_scheduler(self.scheduler)
             self.transformer.set_staged_schedule(
                 StagedSchedule(
                     sigmas=tuple(eff_sigmas),
                     num_steps=len(eff_sigmas) - 1,
                     guidance_scale=cfg_scale,
                     do_cfg=cfg_scale > 1.0,
+                    is_stochastic_sampler=is_stoch,
+                    stochastic_reason=stoch_reason,
                 )
             )
             self.transformer.set_sol_sigmas(eff_sigmas)
@@ -801,13 +808,15 @@ class QuantFuncFibo2Pipeline:
                 gen_dev = gen.device if isinstance(gen, torch.Generator) else exec_dev
                 sample_latents = torch.randn(
                     noise_shape, generator=gen, device=gen_dev, dtype=torch.float32
-                ).to(device=exec_dev, dtype=exec_dtype)
+                ).to(device=exec_dev, dtype=torch.float32)
             else:
                 if not torch.is_tensor(latents) or latents.ndim != 4:
                     raise ValueError(
                         f"FIBO 2.0 latents must be 4D [B, C, H, W], got {type(latents).__name__}"
                     )
-                sample_latents = latents.to(device=exec_dev, dtype=exec_dtype)
+                if not latents.is_floating_point():
+                    raise ValueError(f"FIBO 2.0 latents must be floating-point, got {latents.dtype}")
+                sample_latents = latents.to(device=exec_dev, dtype=torch.float32)
 
             eff_refs: list[torch.Tensor] | None = None
             if ref_latents is not None:
@@ -899,8 +908,9 @@ class QuantFuncFibo2Pipeline:
                     cur_cfg_embeds = cfg_tr_embeds if use_text_render else cfg_base_embeds
                     cur_cfg_mask = cfg_tr_mask if use_text_render else cfg_base_mask
 
+                    model_latents = sample_latents.to(dtype=exec_dtype)
                     if cur_cfg_embeds is not None:
-                        lat_b2 = torch.cat([sample_latents, sample_latents], dim=0)
+                        lat_b2 = torch.cat([model_latents, model_latents], dim=0)
                         t_b2 = t_model.reshape(1).expand(2) if t_model.numel() == 1 else t_model
                         b2_ctx_name = "cfg_batched_tr" if use_text_render else "cfg_batched_base"
                         with self.transformer.cache_context(b2_ctx_name):
@@ -922,7 +932,7 @@ class QuantFuncFibo2Pipeline:
                         if do_cfg and neg_embeds is not None:
                             with self.transformer.cache_context(pos_ctx_name):
                                 pred_cond = self.transformer(
-                                    sample_latents,
+                                    model_latents,
                                     encoder_hidden_states=cur_pos_embeds,
                                     timestep=t_model,
                                     rope_options=rope_options,
@@ -932,7 +942,7 @@ class QuantFuncFibo2Pipeline:
                                 )[0]
                             with self.transformer.cache_context("uncond"):
                                 pred_uncond = self.transformer(
-                                    sample_latents,
+                                    model_latents,
                                     encoder_hidden_states=neg_embeds,
                                     timestep=t_model,
                                     rope_options=rope_options,
@@ -944,7 +954,7 @@ class QuantFuncFibo2Pipeline:
                         elif pos_text_render_embeds is not None:
                             with self.transformer.cache_context(pos_ctx_name):
                                 noise_pred = self.transformer(
-                                    sample_latents,
+                                    model_latents,
                                     encoder_hidden_states=cur_pos_embeds,
                                     timestep=t_model,
                                     rope_options=rope_options,
@@ -954,7 +964,7 @@ class QuantFuncFibo2Pipeline:
                                 )[0]
                         else:
                             noise_pred = self.transformer(
-                                sample_latents,
+                                model_latents,
                                 encoder_hidden_states=cur_pos_embeds,
                                 timestep=t_model,
                                 rope_options=rope_options,
@@ -965,13 +975,11 @@ class QuantFuncFibo2Pipeline:
 
                     step_fn = getattr(sched, "step", None)
                     if callable(step_fn):
-                        step_out = step_fn(noise_pred, t_sched, sample_latents, return_dict=False)
+                        step_out = step_fn(noise_pred.float(), t_sched, sample_latents, return_dict=False)
                         sample_latents = step_out[0] if isinstance(step_out, tuple) else step_out
                     else:
                         dt = float(eff_sigmas[step_idx + 1]) - sigma_val
-                        sample_latents = (sample_latents.float() + dt * noise_pred.float()).to(
-                            dtype=sample_latents.dtype
-                        )
+                        sample_latents = sample_latents.float() + dt * noise_pred.float()
 
             self.transformer._end_session_if_open()
 
@@ -1145,11 +1153,15 @@ def load_fibo2_pipeline(
     refine_steps: int | None = None,
     refine_step_pct: float | None = None,
     refine_step_anchor: str | None = None,
+    parallel: ParallelConfig | Mapping[str, Any] | None = None,
+    devices: int | Sequence[int] | str | None = None,
+    license_path: str | os.PathLike[str] | None = None,
     transformer: QuantFuncFibo2Transformer | None = None,
     vae: Any | None = None,
     text_encoder: Any | None = None,
     tokenizer: Any | None = None,
     pipeline_cls: Any | None = None,
+    gpu_devices: int | Sequence[int] | str | None = None,
     **kwargs: Any,
 ) -> Any:
     """Load a FIBO 2.0 (``dev`` or ``edit-turbo``) pipeline backed by ``QuantFuncFibo2Transformer``."""
@@ -1182,6 +1194,7 @@ def load_fibo2_pipeline(
         )
     _ = build_fibo2_sigmas(1, mu=mu)  # validate mu upfront
 
+    eff_parallel, eff_devices = resolve_pipeline_parallel_args(parallel, devices, gpu_devices)
     xfm_kwargs = {k: kwargs.pop(k) for k in list(kwargs) if k in _TRANSFORMER_LOAD_KWARGS}
     if transformer is None:
         src_path = transformer_path or model_id_or_path
@@ -1201,6 +1214,10 @@ def load_fibo2_pipeline(
             refine_steps=refine_steps,
             refine_step_pct=refine_step_pct,
             refine_step_anchor=refine_step_anchor,
+            parallel=eff_parallel,
+            devices=eff_devices,
+            gpu_devices=None,
+            license_path=license_path,
             **xfm_kwargs,
         )
     else:

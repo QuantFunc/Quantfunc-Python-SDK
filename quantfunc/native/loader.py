@@ -28,6 +28,7 @@ from .capi import (
     _OPTIONAL_COMMERCIAL_TRUST_CAPI_SIGNATURES,
     _OPTIONAL_ENHANCE_CAPI_SIGNATURES,
     _OPTIONAL_FLOW_LOCK_CAPI_SIGNATURES,
+    _OPTIONAL_INTROSPECTION_CAPI_SIGNATURES,
     _OPTIONAL_OPENH3_REGEN_CAPI_SIGNATURES,
     _OPTIONAL_OPENH3_REGEN_VSR_POST_CAPI_SIGNATURES,
     _OPTIONAL_PSSR_CAPI_SIGNATURES,
@@ -42,6 +43,7 @@ from .capi import (
     QFDeviceCaps,
     QFHardwareIdsInfo,
 )
+from . import dll_hygiene as _dll_hygiene
 from .errors import EngineNotInstallable, console_safe, raise_for_status
 from .installer import (
     _BIN_SUBDIR,
@@ -56,10 +58,10 @@ from .installer import (
     _torch_cuda_major,
     assert_toolchain_compatible,
     elf_needed,
-    has_ready_so,
     install_engine,
     resolve_so_path,
 )
+from .installer import has_ready_so as has_ready_so
 
 EXPECTED_ENGINE_VERSION: str = QF_SDK_EXPECTED_ENGINE_VERSION
 
@@ -338,6 +340,9 @@ def _bind_optional_signature_group(
     """Non-intrusively probe and bind an optional C-API signature group without failing legacy engines."""
     if lib is None:
         return False
+    cached = getattr(lib, attr_name, None)
+    if isinstance(cached, bool):
+        return cached
     fns: list[tuple[Any, Any, Any]] = []
     for name, restype, argtypes in signatures:
         fn = getattr(lib, name, None)
@@ -467,6 +472,20 @@ def bind_optional_clip(lib: Any) -> bool:
 def has_native_clip_api(lib: Any = None) -> bool:
     """Return True iff ``lib`` (or loaded ``_LIB``) exposes all 9 ``qf_clip_*`` symbols."""
     return _has_optional_signature_group(lib, _OPTIONAL_CLIP_CAPI_SIGNATURES)
+
+
+def bind_optional_introspection(lib: Any) -> bool:
+    """Non-intrusively probe and bind v0.0.30 introspection symbols (#95..#96)."""
+    return _bind_optional_signature_group(
+        lib,
+        _OPTIONAL_INTROSPECTION_CAPI_SIGNATURES,
+        "_qf_has_introspection_api",
+    )
+
+
+def has_native_introspection_api(lib: Any = None) -> bool:
+    """Return True iff ``lib`` (or loaded ``_LIB``) exposes #95 and #96 introspection symbols."""
+    return _has_optional_signature_group(lib, _OPTIONAL_INTROSPECTION_CAPI_SIGNATURES)
 
 
 def has_native_hardware_ids_api(lib: Any = None) -> bool:
@@ -1126,6 +1145,9 @@ def _resolve_engine_version(resolved: str, *, explicit_or_local: bool) -> tuple[
         match = installer._ENGINE_PAIR_RE.fullmatch(parent_name)
         if match is not None:
             return _parse_engine_version_tuple(match.group(1))
+        rel_match = re.match(r"^(\d+\.\d+\.\d+)(?:\+[A-Za-z0-9._-]+)?-[a-z][a-z0-9_]{0,31}-cu(?:12|13)-[0-9a-f]{12}$", parent_name)
+        if rel_match is not None:
+            return _parse_engine_version_tuple(rel_match.group(1))
     return None
 
 
@@ -1155,6 +1177,7 @@ def _bind(lib: Any) -> Any:
     bind_optional_flow_lock(lib)
     bind_optional_commercial_trust(lib)
     bind_optional_clip(lib)
+    bind_optional_introspection(lib)
     return lib
 
 
@@ -1262,17 +1285,12 @@ def _assert_torch_cuda_family(provided: set[str], dirs: set[str], linker) -> Non
 
 
 def _register_windows_dll_dirs(so_path: str) -> None:
-    """Register DLL search directories on Windows and retain handles for process lifetime."""
-    add_dll_dir = getattr(os, "add_dll_directory", None)
-    if not (_IS_WINDOWS or os.name == "nt") or add_dll_dir is None:
-        return
-    dirs = [os.path.dirname(os.path.abspath(so_path))]
-    env_plugin_dir = os.environ.get(_ENV_KERNEL_PLUGIN_DIR, "").strip()
-    if env_plugin_dir and os.path.isdir(env_plugin_dir):
-        dirs.append(os.path.abspath(env_plugin_dir))
-    for d in dirs:
-        if d:
-            _DLL_DIR_HANDLES.append(add_dll_dir(d))
+    """Register DLL search directories on Windows (so_dir, QF_KERNEL_PLUGIN_DIR, torch/lib, CUDA_PATH/bin)."""
+    _dll_hygiene.register_windows_dll_dirs(
+        so_path,
+        _DLL_DIR_HANDLES,
+        is_windows_flag=bool(_IS_WINDOWS),
+    )
 
 
 def load_lib(
@@ -1281,7 +1299,7 @@ def load_lib(
     auto_install: bool = False,
     check_updates: bool = False,
 ) -> Any:
-    """Load and bind the 94-symbol QuantFunc native host library (25 required core + optional VAE/callback/enhance/VSR/CLIP extensions) once per process.
+    """Load and bind the 96-symbol QuantFunc native host library (25 required core + optional VAE/callback/enhance/VSR/CLIP/introspection extensions) once per process.
 
     - Never runs on bare ``import quantfunc``.
     - Default offline fail-closed: performs zero network requests and launches zero background
@@ -1316,16 +1334,13 @@ def load_lib(
                 raise RuntimeError(f"quantfunc: explicit so_path does not exist: {resolved!r}")
             resolved = os.path.realpath(resolved)
         else:
-            if not explicit_or_local and has_ready_so(device_id=device_id):
+            try:
                 resolved = resolve_so_path(device_id=device_id, trigger_self_heal=False)
-            else:
-                try:
-                    resolved = resolve_so_path(device_id=device_id, trigger_self_heal=False)
-                except RuntimeError:
-                    if not auto_install or explicit_or_local:
-                        raise
-                    install_engine(device_idx=device_id)
-                    resolved = resolve_so_path(device_id=device_id, trigger_self_heal=False)
+            except RuntimeError:
+                if not auto_install or explicit_or_local:
+                    raise
+                install_engine(device_idx=device_id)
+                resolved = resolve_so_path(device_id=device_id, trigger_self_heal=False)
 
         assert_toolchain_compatible(resolved)
         _register_windows_dll_dirs(resolved)
@@ -1494,12 +1509,16 @@ def probe_machine_gpu_uuid(
     nvsmi = _find_nvidia_smi()
     if nvsmi:
         try:
+            popen_kwargs: dict[str, Any] = {}
+            if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+                popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
             out = subprocess.check_output(
                 [nvsmi, "--query-gpu=uuid", "--format=csv,noheader"],
                 encoding="utf-8",
                 errors="replace",
                 stderr=subprocess.DEVNULL,
                 timeout=5,
+                **popen_kwargs,
             )
             uuids = [
                 norm_u
@@ -1614,6 +1633,8 @@ __all__ = [
     "bind_optional_commercial_trust",
     "bind_optional_clip",
     "has_native_clip_api",
+    "bind_optional_introspection",
+    "has_native_introspection_api",
     "has_native_hardware_ids_api",
     "has_native_license_tier_api",
     "bind_optional_enhance",

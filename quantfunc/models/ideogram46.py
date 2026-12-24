@@ -10,7 +10,12 @@ from typing import Any
 
 import torch
 
-from quantfunc.core.checkpoint import PresetMetadata, bundled_preset_dir, sniff_safetensors_header
+from quantfunc.core.checkpoint import (
+    PresetMetadata,
+    bundled_preset_dir,
+    probe_or_verify_sealed_family_header,
+    sniff_safetensors_header,
+)
 from quantfunc.core.cond_select import ConditionKeepPlan, ConditionSelectConfig
 from quantfunc.core.config import DEFAULT_MAX_CONTEXT_SEQ
 from quantfunc.core.registry import register_model
@@ -96,6 +101,7 @@ def validate_ideogram46_checkpoint(
     weights_path: str | None,
     *,
     expected_in_channels: int | None = None,
+    lib: Any = None,
 ) -> None:
     """Fail-closed safetensors header check: accepts Ideogram 4.6 dev, rejects legacy Ideogram 4.0."""
     if not (
@@ -104,6 +110,10 @@ def validate_ideogram46_checkpoint(
         and weights_path.lower().endswith(".safetensors")
         and os.path.isfile(weights_path)
     ):
+        return
+
+    probe = probe_or_verify_sealed_family_header(weights_path, "ideogram46", lib=lib)
+    if probe["is_sealed"]:
         return
 
     header = sniff_safetensors_header(weights_path)
@@ -211,6 +221,8 @@ def _trim_context_by_mask(
     pipeline_classes=("Ideogram46Pipeline", "QuantFuncIdeogram46Pipeline"),
     transformer_classes=("Ideogram46Transformer2DModel", "QuantFuncIdeogram46Transformer2DModel"),
     engine_arch="ideogram46",
+    supports_vae_path=True,
+    supports_refs_speedup=True,
 )
 class QuantFuncIdeogram46Transformer2DModel(QuantFuncBaseTransformer):
     """Drop-in Ideogram 4.6 dev 4D transformer supporting T2I, image-only, and multi-reference editing."""
@@ -230,7 +242,7 @@ class QuantFuncIdeogram46Transformer2DModel(QuantFuncBaseTransformer):
         self._ref_patch_size_val: int = _resolve_positive_int(
             self.config, "ref_patch_size", preset_doc.get("ref_patch_size")
         )
-        validate_ideogram46_checkpoint(self._weights_path, expected_in_channels=self._in_channels_val)
+        validate_ideogram46_checkpoint(self._weights_path, expected_in_channels=self._in_channels_val, lib=self._lib)
 
     @property
     def in_channels(self) -> int:
@@ -265,7 +277,7 @@ class QuantFuncIdeogram46Transformer2DModel(QuantFuncBaseTransformer):
         _ = (config_path, preset, kwargs)
         in_ch = _resolve_positive_int(config, "in_channels")
         _resolve_positive_int(config, "llm_features_dim")
-        validate_ideogram46_checkpoint(weights_path, expected_in_channels=in_ch)
+        validate_ideogram46_checkpoint(weights_path, expected_in_channels=in_ch, lib=kwargs.get("_native_lib"))
         return {}
 
     def _build_base_session_options(
@@ -504,6 +516,95 @@ class QuantFuncIdeogram46Transformer2DModel(QuantFuncBaseTransformer):
         stream_ptr = self._producer_stream_ptr(x_in)
         out4d = torch.empty_like(x_in)
         zero_slots = [0] * len(refs)
+
+        if self._can_attempt_cfg_parallel_b2(batch=batch, sigmas=sigmas):
+            sig0 = float(sigmas[0])
+            opts = self._build_base_session_options(
+                has_refs=has_refs,
+                batch=batch,
+                single_cond_group=False,
+            )
+            if step_ref_keep_masks is not None:
+                opts["step_ref_keep_masks"] = [
+                    (dict(m) if m is not None else None) for m in step_ref_keep_masks
+                ]
+            if cond_select_schedule is not None:
+                opts["cond_select_schedule"] = dict(cond_select_schedule)
+
+            def _exec_ideo_b2(step_idx: int, total_steps: int, ctx_key: int, packed_ctx: torch.Tensor | None) -> None:
+                x_b2 = x_in.contiguous()
+                if has_refs:
+                    ref_b2 = [r.to(device=dev, dtype=x_b2.dtype).contiguous() for r in refs]
+                    self._run_step_refs(
+                        latent_in=x_b2,
+                        velocity_out=out4d,
+                        sigma=sig0,
+                        step_index=step_idx,
+                        total_steps=total_steps,
+                        context=packed_ctx,
+                        ref_latents=ref_b2,
+                        image_slots=zero_slots,
+                        cfg_context_key=ctx_key,
+                        producer_stream=stream_ptr,
+                    )
+                else:
+                    self._run_step(
+                        latent_in=x_b2,
+                        velocity_out=out4d,
+                        sigma=sig0,
+                        step_index=step_idx,
+                        total_steps=total_steps,
+                        context=packed_ctx,
+                        cfg_context_key=ctx_key,
+                        producer_stream=stream_ptr,
+                    )
+
+            b2_ok = False
+            if trimmed_rows[0] is not None and trimmed_rows[1] is not None and encoder_hidden_states is not None:
+                idx1 = 1 if int(encoder_hidden_states.shape[0]) > 1 else 0
+                fp0 = self._context_fingerprint((encoder_hidden_states, encoder_attention_mask), 0)
+                fp1 = self._context_fingerprint((encoder_hidden_states, encoder_attention_mask), idx1)
+                b2_ok = self._run_cfg_parallel_b2(
+                    c0=trimmed_rows[0],
+                    c1=trimmed_rows[1],
+                    sig0_id=fp0,
+                    sig1_id=fp1,
+                    sigma=sig0,
+                    opts=opts,
+                    geometry_key=geom_key,
+                    width=pixel_w,
+                    height=pixel_h,
+                    producer_stream=stream_ptr,
+                    prepare_and_run=_exec_ideo_b2,
+                )
+            elif trimmed_rows[0] is None and trimmed_rows[1] is None:
+                cond_qf_dtype = _torch_dtype_to_qf(x_in.dtype)
+                pair_sig: Any = (
+                    (self._active_cache_context, "image_only")
+                    if self._active_cache_context is not None
+                    else ("image_only", "b2")
+                )
+                with self._step_error_cleanup():
+                    step_idx, total_steps, ctx_key = self._ensure_session_step(
+                        width=pixel_w,
+                        height=pixel_h,
+                        sigma=sig0,
+                        max_context_dims=(0, 0, 0),
+                        cond_dtype=cond_qf_dtype,
+                        options=opts,
+                        geometry_key=geom_key,
+                        ctx_identity=pair_sig,
+                        producer_stream=stream_ptr,
+                        preserve_ctx_state_on_options_rotate=True,
+                    )
+                    _exec_ideo_b2(step_idx, total_steps, ctx_key, None)
+                b2_ok = True
+
+            if b2_ok:
+                sample = out4d.to(dtype=orig_dtype)
+                if return_dict:
+                    return Transformer2DModelOutput(sample=sample)
+                return (sample,)
 
         for i in range(batch):
             with self._step_error_cleanup():

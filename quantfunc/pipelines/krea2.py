@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+import os
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import torch
 
+from quantfunc.core.config import ParallelConfig
 from quantfunc.enhance import (
     FaceRefineConfig,
     RegionRefineConfig,
@@ -18,6 +20,7 @@ from quantfunc.models.krea2 import QuantFuncKrea2Transformer2DModel
 from quantfunc.pipelines._common import (
     align_size,
     apply_loader_refine_options,
+    resolve_pipeline_parallel_args,
     apply_optional_face_refine,
     attach_pipeline_face_refine,
     finalize_pipeline_load,
@@ -312,7 +315,14 @@ def load_krea2_pipeline(
     refine_steps: int | None = None,
     refine_step_pct: float | None = None,
     refine_step_anchor: str | None = None,
+    parallel: ParallelConfig | Mapping[str, Any] | None = None,
+    devices: int | Sequence[int] | str | None = None,
+    license_path: str | os.PathLike[str] | None = None,
+    weight_bit_mode: str = "auto",
+    prefix_2x: str | None = None,
+    cuda_graph_mode: str | None = None,
     pipeline_cls: Any | None = None,
+    gpu_devices: int | Sequence[int] | str | None = None,
     **kwargs: Any,
 ) -> Any:
     """Load a Krea-2 pipeline with a QuantFunc-accelerated transformer."""
@@ -329,6 +339,7 @@ def load_krea2_pipeline(
         repo_hint="https://github.com/krea-ai/krea-2",
     )
 
+    eff_parallel, eff_devices = resolve_pipeline_parallel_args(parallel, devices, gpu_devices)
     transformer = kwargs.pop("transformer", None)
     if transformer is None:
         transformer = QuantFuncKrea2Transformer2DModel.from_pretrained(
@@ -338,6 +349,13 @@ def load_krea2_pipeline(
             refine_steps=refine_steps,
             refine_step_pct=refine_step_pct,
             refine_step_anchor=refine_step_anchor,
+            parallel=eff_parallel,
+            devices=eff_devices,
+            gpu_devices=None,
+            license_path=license_path,
+            weight_bit_mode=weight_bit_mode,
+            prefix_2x=prefix_2x,
+            cuda_graph_mode=cuda_graph_mode,
         )
     else:
         apply_loader_refine_options(

@@ -11,7 +11,7 @@ from __future__ import annotations
 import math
 from typing import Any, Literal
 
-from quantfunc.accelerate.hooks import _get_hook_state, attach_session_hooks
+from quantfunc.core.protocols import get_step_observer
 from quantfunc.sampling.res_multistep import (
     _DEFAULT_MIN_STEP_RATIO,
     FlowMatchResMultistepScheduler,
@@ -90,6 +90,10 @@ def use_lcm_scheduler(
         sched.s_noise = val_s_noise
         sched.s_noise_end = val_s_noise_end
         sched.noise_clip_std = val_noise_clip
+        observer = get_step_observer()
+        bind_fn = getattr(observer, "bind_scheduler", None)
+        if callable(bind_fn):
+            bind_fn(pipe, sched)
         return sched
 
     is_compatible = isinstance(sched, FlowMatchResMultistepScheduler) or _is_flow_match_euler_scheduler(sched)
@@ -115,7 +119,8 @@ def use_lcm_scheduler(
         if cur_shift is None or float(orig_shift) != float(cur_shift):
             new_sched.set_shift(float(orig_shift))
 
-    hook_state = _get_hook_state(pipe)
+    observer = get_step_observer()
+    hook_state = observer.get_hook_state(pipe)
     was_hooked_primary = hook_state is not None and hook_state.primary_scheduler is sched
 
     if primary_scheduler is None or getattr(pipe, "scheduler", None) is sched:
@@ -126,10 +131,14 @@ def use_lcm_scheduler(
                 pipe.__dict__[attr] = new_sched
 
     if was_hooked_primary:
-        attach_session_hooks(
+        observer.attach_session_hooks(
             pipe,
             primary_scheduler=new_sched if primary_scheduler is not None else None,
         )
+    else:
+        bind_fn = getattr(observer, "bind_scheduler", None)
+        if callable(bind_fn):
+            bind_fn(pipe, new_sched)
 
     return new_sched
 

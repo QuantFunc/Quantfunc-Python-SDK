@@ -18,6 +18,14 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from quantfunc.native.errors import (
+    LORA_CONVERT_URL as LORA_CONVERT_URL,
+)
+from quantfunc.native.errors import (
+    LORA_DOCS_HINT as _LORA_DOCS_HINT,
+)
+
+from . import checkpoint as _ckpt
 from .config import default_cache_dir
 
 _MAX_HEADER_BYTES = 128 * 1024 * 1024
@@ -184,6 +192,7 @@ _BFL_TAIL_MAP = {
     "mlp.down": "ff.down",
 }
 _BFL_MARKERS = ("txtfusion.", "tmlp.", "txtmlp.", "tproj.")
+_BFL_ATTN_BLOCK_RE = re.compile(r"^blocks\.\d+\.attn\.w[qkvo]$")
 _BFL_BLOCK_RE = re.compile(r"(blocks|txtfusion\.(?:layerwise|refiner)_blocks)\.(\d+)\.(.+)$")
 
 _TE_PREFIXES = ("lora_te_", "lora_te1_", "lora_te2_")
@@ -442,32 +451,60 @@ def _read_safetensors_core(path: str, *, read_blob: bool = False) -> tuple[dict[
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
     fd = os.open(path, flags)
     try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
+        fst_pre = os.fstat(fd)
+        if not stat.S_ISREG(fst_pre.st_mode):
             raise ValueError(f"Safetensors path is not a regular file: {path!r}")
-        if st.st_size < 8:
-            raise ValueError(f"File too small for safetensors header in {path!r} ({st.st_size} bytes)")
+        if fst_pre.st_size < 8:
+            raise ValueError(f"File too small for safetensors header in {path!r} ({fst_pre.st_size} bytes)")
         fh = os.fdopen(fd, "rb")
     except BaseException:
         os.close(fd)
         raise
+    cache_key = _ckpt._make_st_header_cache_key(path, fst_pre)
     with fh:
+        cached = _ckpt._get_cached_st_header(cache_key) if cache_key is not None else None
+        if cached is not None:
+            hdr, data_base, _data_size, _ov, n = cached
+            if n == 0 or n > max_bytes:
+                raise ValueError(f"Implausible safetensors header size {n} in {path!r}")
+            if n > fst_pre.st_size - 8:
+                raise ValueError(f"Safetensors header length {n} exceeds file size {fst_pre.st_size} in {path!r}")
+            if read_blob:
+                fh.seek(data_base)
+                blob = fh.read()
+            else:
+                blob = b""
+            if not isinstance(hdr, dict):
+                raise ValueError(f"Safetensors header in {path!r} must be a JSON object, got {type(hdr).__name__}")
+            meta = _validate_header_metadata(hdr.get("__metadata__"), path)
+            return hdr, meta, blob
+
         raw_len = fh.read(8)
         if len(raw_len) != 8:
             raise ValueError(f"Truncated safetensors header in {path!r}")
         n = struct.unpack("<Q", raw_len)[0]
         if n == 0 or n > max_bytes:
             raise ValueError(f"Implausible safetensors header size {n} in {path!r}")
-        if n > st.st_size - 8:
-            raise ValueError(f"Safetensors header length {n} exceeds file size {st.st_size} in {path!r}")
+        if n > fst_pre.st_size - 8:
+            raise ValueError(f"Safetensors header length {n} exceeds file size {fst_pre.st_size} in {path!r}")
         raw_hdr = fh.read(n)
         if len(raw_hdr) != n:
             raise ValueError(f"Truncated safetensors header JSON in {path!r} (read {len(raw_hdr)} of {n} bytes)")
         blob = fh.read() if read_blob else b""
-    hdr = json.loads(raw_hdr.decode("utf-8"))
+        fst_post = os.fstat(fh.fileno())
+    hdr = json.loads(raw_hdr.decode("utf-8"), parse_constant=_ckpt._reject_json_constant)
     if not isinstance(hdr, dict):
         raise ValueError(f"Safetensors header in {path!r} must be a JSON object, got {type(hdr).__name__}")
     meta = _validate_header_metadata(hdr.get("__metadata__"), path)
+    if cache_key is not None and _ckpt._stat4(fst_pre) == _ckpt._stat4(fst_post):
+        _ckpt._put_cached_st_header(
+            cache_key,
+            hdr,
+            8 + n,
+            fst_pre.st_size - (8 + n),
+            offsets_validated=False,
+            raw_hdr_len=n,
+        )
     return hdr, meta, blob
 
 
@@ -573,17 +610,19 @@ def preflight_lora_compatibility(
         if model_family and excluded_hits:
             target_label = "/".join(sorted(lora_families)) if lora_families else excluded_hits[0]
             _warn(
-                "[quantfunc] LoRA model family mismatch: '%s' targets %s, which is excluded for base model family '%s'.",
+                "[quantfunc] LoRA model family mismatch: '%s' targets %s, which is excluded for base model family '%s'. %s",
                 bname,
                 target_label,
                 model_family,
+                _LORA_DOCS_HINT,
             )
         elif model_family and lora_families and model_family not in lora_families:
             _warn(
-                "[quantfunc] LoRA model family mismatch: '%s' metadata targets %s, but base model family is '%s'.",
+                "[quantfunc] LoRA model family mismatch: '%s' metadata targets %s, but base model family is '%s'. %s",
                 bname,
                 "/".join(sorted(lora_families)),
                 model_family,
+                _LORA_DOCS_HINT,
             )
 
     trunk_applies = bool(policy.trunk_rules) and (
@@ -830,6 +869,11 @@ def _convert_key(orig: str, src_fmt: str, model_inv: dict[str, str] | None = Non
     return f"{dotted}.{leaf}.weight"
 
 
+def _is_bfl_body(body: str) -> bool:
+    stripped = _strip_root(body)
+    return stripped.startswith(_BFL_MARKERS) or bool(_BFL_ATTN_BLOCK_RE.match(stripped))
+
+
 def _convert_keys(
     keys: Sequence[str],
     fmt: str,
@@ -837,7 +881,7 @@ def _convert_keys(
 ) -> tuple[list[tuple[str, str | None]], bool]:
     conv = [(k, _convert_key(k, fmt, model_inv)) for k in keys]
     has_bfl = any(
-        nk is not None and _strip_root(_split_role(nk)[0] or "").startswith(_BFL_MARKERS)
+        nk is not None and _is_bfl_body(_split_role(nk)[0] or "")
         for _, nk in conv
     )
     if not has_bfl:
@@ -903,19 +947,21 @@ def convert_lora_file(
     if kind is not None:
         name, why = kind
         raise ValueError(
-            f"Unsupported LoRA kind {name}: {why}. Re-export or merge to a plain (A, B) LoRA first."
+            f"Unsupported LoRA kind {name}: {why}. Re-export or merge to a plain (A, B) LoRA first. "
+            f"{_LORA_DOCS_HINT}"
         )
 
     fmt = detect_lora_format(keys)
     if fmt == "unknown":
         raise ValueError(
-            f"Could not detect LoRA format in {src!r} (no Kohya lora_unet_* or diffusers .lora_A/.lora_down keys)"
+            f"Could not detect LoRA format in {src!r} (no Kohya lora_unet_* or diffusers .lora_A/.lora_down keys). "
+            f"{_LORA_DOCS_HINT}"
         )
 
     conv, bfl_renamed = _convert_keys(keys, fmt, model_inv)
     why = _check_refusal(conv, meta, bfl_renamed)
     if why is not None:
-        raise ValueError(f"Refusing LoRA conversion for {src!r}: {why}")
+        raise ValueError(f"Refusing LoRA conversion for {src!r}: {why}. {_LORA_DOCS_HINT}")
 
     out_tensors: list[tuple[str, dict[str, Any]]] = []
     seen: dict[str, str] = {}
@@ -950,7 +996,7 @@ def _needs_conversion(keys: Sequence[str], fmt: str) -> bool:
         if _PEFT_ADAPTER_RE.match(k):
             return True
         body, _ = _split_role(k)
-        if body is not None and _strip_root(body).startswith(_BFL_MARKERS):
+        if body is not None and _is_bfl_body(body):
             return True
     return False
 
@@ -1086,11 +1132,11 @@ class LoRAManager:
         kind = unsupported_lora_kind(keys)
         if kind is not None:
             name, why = kind
-            raise ValueError(f"Unsupported LoRA kind {name}: {why}")
+            raise ValueError(f"Unsupported LoRA kind {name}: {why}. {_LORA_DOCS_HINT}")
 
         fmt = detect_lora_format(keys)
         if fmt == "unknown":
-            raise ValueError(f"Could not detect LoRA format in {raw_label!r}")
+            raise ValueError(f"Could not detect LoRA format in {raw_label!r}. {_LORA_DOCS_HINT}")
 
         eff_model = os.path.realpath(model_path) if model_path else ""
         file_key = (abs_path, st.st_mtime_ns, st.st_size, st.st_ino, eff_model)
@@ -1100,7 +1146,7 @@ class LoRAManager:
             conv, bfl = _convert_keys(keys, fmt)
             why = _check_refusal(conv, meta if isinstance(meta, dict) else {}, bfl)
             if why is not None:
-                raise ValueError(f"Refusing LoRA {raw_label!r}: {why}")
+                raise ValueError(f"Refusing LoRA {raw_label!r}: {why}. {_LORA_DOCS_HINT}")
             return abs_path
 
         cache_key = hashlib.sha256(
@@ -1333,5 +1379,6 @@ __all__ = [
     "detect_lora_format",
     "unsupported_lora_kind",
     "convert_lora_file",
+    "LORA_CONVERT_URL",
     "LoRAManager",
 ]

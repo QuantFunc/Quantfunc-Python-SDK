@@ -8,6 +8,7 @@ import inspect
 import json
 import math
 import struct
+import sys
 import textwrap
 from collections.abc import Sequence
 from pathlib import Path
@@ -755,7 +756,7 @@ def test_cli_doctor_vram_render_serve_and_examples(
     # (a) doctor --json
     assert cli.main(["doctor", "--json"]) == 0
     doc = json.loads(capsys.readouterr().out)
-    assert doc["sdk_version"] == "0.1.11"
+    assert doc["sdk_version"] == "0.1.12"
     assert doc["auth"]["status"] == "unconfigured"
     assert "minimax_h3_image" in doc["registered_models"]
     assert "moss_image" in doc["registered_models"]
@@ -1469,7 +1470,7 @@ def test_moss_refine_default_override_and_call_restore(
         attach_hooks=False,
     )
     try:
-        # 1. Default MOSS on >=0.0.28 emits 5.0 / int8convrot / first
+        # 1. Default MOSS on >=0.0.28 emits 5.0 / first (omitting refine_algo so engine selects)
         pos = torch.randn((1, 8, 4096), dtype=torch.float32)
         pipe(
             prompt_embeds=pos,
@@ -1481,7 +1482,7 @@ def test_moss_refine_default_override_and_call_restore(
         )
         opts_def = lib28.sessions[-1]["options"]
         assert opts_def["refine_step_pct"] == pytest.approx(5.0)
-        assert opts_def["refine_algo"] == "int8convrot"
+        assert "refine_algo" not in opts_def
         assert opts_def["refine_step_anchor"] == "first"
 
         # 2. Explicit 0.0 suppresses Engine 25% fallback & QF_REFINE_STEP_PCT env (without exposing refine_algo)
@@ -1540,7 +1541,7 @@ def test_moss_refine_default_override_and_call_restore(
         assert "refine_algo" not in lib28.sessions[-1]["options"]
         assert pipe.transformer._snapshot_refine_options() == (20.0, "last")
 
-        # 3b. Calling with restored pct=20.0 emits hardcoded refine_algo='int8convrot' even with QF_REFINE_ALGO=2xq4
+        # 3b. Calling with restored pct=20.0 omits refine_algo even when QF_REFINE_ALGO env is set
         pipe(
             prompt_embeds=pos,
             width=64,
@@ -1551,7 +1552,7 @@ def test_moss_refine_default_override_and_call_restore(
         )
         opts_restored = lib28.sessions[-1]["options"]
         assert opts_restored["refine_step_pct"] == pytest.approx(20.0)
-        assert opts_restored["refine_algo"] == "int8convrot"
+        assert "refine_algo" not in opts_restored
         assert opts_restored["refine_step_anchor"] == "last"
 
         # 4. Exception during __call__ STILL restores exact prior 2-tuple atomically
@@ -1595,3 +1596,888 @@ def test_moss_refine_default_override_and_call_restore(
         pipe.transformer.set_refine_options(refine_step_pct=20.0, refine_step_anchor="last")
     finally:
         pipe.transformer.close()
+
+
+def test_h3_image_default_refine_and_zero_suppress(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Track 3 v2.2: MiniMax-H3-Image has _ENGINE_HAS_DEFAULT_REFINE=False and single-key native refine_steps on >=0.0.30."""
+    ckpt = _make_h3_image_ckpt(tmp_path / "h3_img_def_ref.safetensors")
+    lib30 = FakeQFLib(engine_version=(0, 0, 30))
+    m_img = QuantFuncMiniMaxH3ImageTransformer2DModel.from_pretrained(
+        ckpt, lib=lib30, torch_dtype=torch.float32
+    )
+    try:
+        monkeypatch.delenv("QF_REFINE_STEP_PCT", raising=False)
+        assert m_img._ENGINE_HAS_DEFAULT_REFINE is False
+        opts_def = m_img._build_base_session_options(total_steps=6)
+        assert "refine_step_pct" not in opts_def
+        assert "refine_steps" not in opts_def
+        assert "refine_algo" not in opts_def
+        assert "refine_step_anchor" not in opts_def
+
+        # P0 #3: On Engine >= 0.0.30, explicit refine_steps=0 unconditionally emits {"refine_steps": 0}
+        # even when _ENGINE_HAS_DEFAULT_REFINE is False and QF_REFINE_STEP_PCT is unset
+        m_img.set_refine_options(refine_steps=0)
+        opts_zero = m_img._build_base_session_options(total_steps=6)
+        assert opts_zero["refine_steps"] == 0
+        assert "refine_step_pct" not in opts_zero
+        assert "refine_algo" not in opts_zero
+        assert "refine_step_anchor" not in opts_zero
+
+        # Explicit refine_steps=2 + anchor='ends' emits native integer refine_steps on 0.0.30 (single-key wire)
+        m_img.set_refine_options(refine_steps=2, refine_step_anchor="ends")
+        opts_ends = m_img._build_base_session_options(total_steps=6)
+        assert opts_ends["refine_steps"] == 2
+        assert "refine_step_pct" not in opts_ends
+        assert opts_ends["refine_step_anchor"] == "ends"
+        assert "refine_algo" not in opts_ends
+
+        # Legacy 0.0.29 Mutation UT-A2-M4: flipping _ENGINE_HAS_DEFAULT_REFINE toggles legacy 0.0 suppression
+        lib29 = FakeQFLib(engine_version=(0, 0, 29))
+        m_img.set_refine_options(refine_steps=0)
+        with monkeypatch.context() as mp:
+            mp.setattr(m_img, "_lib", lib29)
+            mp.setattr(m_img, "_cached_engine_default_refine", None, raising=False)
+            assert "refine_step_pct" not in m_img._build_base_session_options(total_steps=6)
+            mp.setattr(m_img, "_ENGINE_HAS_DEFAULT_REFINE", True)
+            mp.setattr(m_img, "_cached_engine_default_refine", None, raising=False)
+            mut_opts = m_img._build_base_session_options(total_steps=6)
+            assert mut_opts.get("refine_step_pct") == pytest.approx(0.0)
+    finally:
+        m_img.close()
+
+
+def _install_h3_image_fast_clip_spy(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    import quantfunc.models.clip as clip_mod
+
+    created: list[Any] = []
+
+    class _SpyFastClip:
+        def __init__(self, weights_path: Any, **kw: Any) -> None:
+            self.weights_path = str(weights_path)
+            self.init_kwargs = dict(kw)
+            self.device_id = int(kw.get("device_id", 0))
+            self.info = SimpleNamespace(hidden_size=5120, num_layers=50, vocab_size=151936, act_dtype_id=2)
+            self.encode_calls: list[dict[str, Any]] = []
+            self.close_calls = 0
+            self._closed = False
+            created.append(self)
+
+        @property
+        def is_closed(self) -> bool:
+            return self._closed
+
+        def _resolve_output_device(self, _torch_mod: Any) -> torch.device:
+            return torch.device("cpu")
+
+        def encode(self, input_ids: Any = None, **kw: Any) -> torch.Tensor:
+            self.encode_calls.append({"input_ids": input_ids, **kw})
+            seq = int(input_ids.shape[1]) if torch.is_tensor(input_ids) else 4
+            return torch.ones((1, seq, 5120), dtype=torch.float32) * 0.1
+
+        def close(self) -> None:
+            self.close_calls += 1
+            self._closed = True
+
+    monkeypatch.setattr(clip_mod, "FastClipEncoder", _SpyFastClip)
+    return created
+
+
+def test_h3_image_text_encoder_path_and_tokenizer_resolution(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify H3-Image text_encoder_path adapter mounting and tokenizer dir/parent/embedded resolution."""
+    import quantfunc.pipelines.minimax_h3 as h3_pipe_mod
+
+    ckpt = _make_h3_image_ckpt(tmp_path / "h3_img_te.safetensors")
+    created_tes = _install_h3_image_fast_clip_spy(monkeypatch)
+    tok_load_paths: list[str] = []
+
+    class _FakeAutoTok:
+        @staticmethod
+        def from_pretrained(path: str) -> Any:
+            tok_load_paths.append(path)
+
+            def _tok(text: Any, **_kw: Any) -> dict[str, torch.Tensor]:
+                n = 4 if isinstance(text, str) else 3
+                return {"input_ids": torch.ones((1, n), dtype=torch.long), "attention_mask": torch.ones((1, n), dtype=torch.long)}
+
+            return _tok
+
+    fake_transformers = SimpleNamespace(AutoTokenizer=_FakeAutoTok)
+    monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
+
+    # (a) Tokenizer resolved from model_id_or_path/tokenizer
+    model_dir = tmp_path / "model_root"
+    (model_dir / "tokenizer").mkdir(parents=True)
+    clip_file = tmp_path / "clips" / "qwen3_vl.safetensors"
+    _write_safetensors(clip_file, {"dummy.weight": ([1], "F32", struct.pack("<f", 1.0))})
+
+    xfm = QuantFuncMiniMaxH3ImageTransformer2DModel.from_pretrained(ckpt, lib=FakeQFLib(), torch_dtype=torch.float32)
+    try:
+        pipe_a = load_minimax_h3_image_pipeline(
+            model_dir,
+            transformer=xfm,
+            text_encoder_path=clip_file,
+            text_encoder_nvfp4_exec_mode="mxfp8",
+            attach_hooks=False,
+        )
+        assert isinstance(pipe_a.text_encoder, h3_pipe_mod._DiffusersFastClipAdapter)
+        assert created_tes[-1].init_kwargs["nvfp4_exec_mode"] == "mxfp8"
+        assert tok_load_paths[-1] == str(model_dir / "tokenizer")
+        cond_a, uncond_a, _ = pipe_a.encode_prompt("hi")
+        assert cond_a.shape == (1, 4, 5120) and uncond_a is None
+        pipe_a.close()
+        assert created_tes[-1].close_calls == 1
+
+        # (b) Tokenizer resolved from text_encoder_path.parent when model_id_or_path is a file
+        (clip_file.parent / "tokenizer_config.json").write_text("{}", encoding="utf-8")
+        pipe_b = load_minimax_h3_image_pipeline(
+            ckpt,
+            transformer=xfm,
+            text_encoder_path=clip_file,
+            attach_hooks=False,
+        )
+        assert tok_load_paths[-1] == str(clip_file.parent)
+        cond_b, _, _ = pipe_b.encode_prompt("hi")
+        assert cond_b.shape == (1, 4, 5120)
+        pipe_b.close()
+
+        # (c) Embedded *_tokenizer_json in safetensors metadata
+        emb_clip = tmp_path / "embedded_only" / "qwen3_emb.safetensors"
+        _write_safetensors(
+            emb_clip,
+            {"dummy.weight": ([1], "F32", struct.pack("<f", 1.0))},
+            metadata={
+                "bad_tokenizer_json": "{not-valid",
+                "qwen3_tokenizer_json": json.dumps({"version": "1.0"}),
+            },
+        )
+
+        class _FakeTokObj:
+            def token_to_id(self, tok: str) -> int | None:
+                return 9 if tok == "<|endoftext|>" else None
+
+            def encode(self, text: str) -> Any:
+                n = max(1, len(text.split()) + 1)
+                return SimpleNamespace(ids=list(range(1, 1 + n)), attention_mask=[1] * n)
+
+        class _FakeTokenizerCls:
+            @staticmethod
+            def from_str(raw: str) -> Any:
+                parsed = json.loads(raw)
+                assert parsed["version"] == "1.0"
+                return _FakeTokObj()
+
+        monkeypatch.setitem(sys.modules, "tokenizers", SimpleNamespace(Tokenizer=_FakeTokenizerCls))
+        pipe_c = load_minimax_h3_image_pipeline(
+            ckpt,
+            transformer=xfm,
+            text_encoder_path=emb_clip,
+            attach_hooks=False,
+        )
+        assert isinstance(pipe_c.tokenizer, h3_img_pipe_mod._EmbeddedJsonTokenizer)
+        cond_c, _, _ = pipe_c.encode_prompt("hi")
+        assert cond_c.shape == (1, 2, 5120)
+        batch_tok = pipe_c.tokenizer(["a", "a b c"], return_tensors="pt", padding=True)
+        assert tuple(batch_tok["input_ids"].shape) == (2, 4)
+        assert batch_tok["input_ids"][0, 3].item() == 9
+        assert batch_tok["attention_mask"][0, 3].item() == 0
+        pipe_c.close()
+
+        # (d) Negative: mutual exclusion & invalid nvfp4_exec_mode
+        te_before = len(created_tes)
+        with pytest.raises(ValueError, match="text_encoder.*text_encoder_path"):
+            load_minimax_h3_image_pipeline(
+                ckpt,
+                transformer=xfm,
+                text_encoder=object(),
+                text_encoder_path=emb_clip,
+                attach_hooks=False,
+            )
+        with pytest.raises(ValueError, match="nvfp4_exec_mode"):
+            load_minimax_h3_image_pipeline(
+                ckpt,
+                transformer=xfm,
+                text_encoder_path=emb_clip,
+                text_encoder_nvfp4_exec_mode="invalid",
+                attach_hooks=False,
+            )
+        assert len(created_tes) == te_before
+    finally:
+        xfm.close()
+
+
+def test_h3_image_no_tokenizer_prompt_embeds_ok_and_prompt_raises(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When neither dirs nor safetensors provide a tokenizer, prompt_embeds works and prompt= raises clearly."""
+    ckpt = _make_h3_image_ckpt(tmp_path / "h3_img_notok.safetensors")
+    bare_clip = tmp_path / "bare" / "clip.safetensors"
+    _write_safetensors(bare_clip, {"dummy.weight": ([1], "F32", struct.pack("<f", 1.0))})
+    created_tes = _install_h3_image_fast_clip_spy(monkeypatch)
+
+    pipe = load_minimax_h3_image_pipeline(
+        ckpt,
+        text_encoder_path=bare_clip,
+        torch_dtype=torch.float32,
+        lib=FakeQFLib(),
+        attach_hooks=False,
+    )
+    try:
+        assert pipe.tokenizer is None
+        assert pipe.text_encoder is not None
+        # Positive: precomputed prompt_embeds succeeds without tokenizer
+        emb = torch.randn((1, 4, 5120), dtype=torch.float32)
+        cond, uncond, _ = pipe.encode_prompt(None, prompt_embeds=emb)
+        assert cond.shape == (1, 4, 5120) and uncond is None
+        out = pipe(
+            prompt_embeds=emb,
+            width=64,
+            height=64,
+            num_inference_steps=1,
+            output_type="latent",
+        )
+        assert out.images.shape[0] == 1
+        # Negative: prompt string raises explicit error mentioning tokenizer
+        with pytest.raises(RuntimeError, match="tokenizer"):
+            pipe.encode_prompt("hello")
+        with pytest.raises(RuntimeError, match="tokenizer"):
+            pipe(prompt="hello", width=64, height=64, num_inference_steps=1, output_type="latent")
+    finally:
+        pipe.close()
+    assert created_tes[-1].close_calls == 1
+
+
+def test_h3_image_close_ownership(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify H3-Image pipe.close() ownership, idempotency, mid-init cleanup, and M13 mutation arm."""
+    ckpt = _make_h3_image_ckpt(tmp_path / "h3_img_own.safetensors")
+    bare_clip = tmp_path / "own" / "clip.safetensors"
+    _write_safetensors(bare_clip, {"dummy.weight": ([1], "F32", struct.pack("<f", 1.0))})
+    created_tes = _install_h3_image_fast_clip_spy(monkeypatch)
+
+    class _SpyObj:
+        def __init__(self, tag: str, log: list[str]) -> None:
+            self.tag = tag
+            self._log = log
+            self.close_calls = 0
+
+        def close(self) -> None:
+            self.close_calls += 1
+            self._log.append(self.tag)
+
+    events: list[str] = []
+    ext_xfm = _SpyObj("ext_xfm", events)
+    ext_xfm.dtype = torch.float32
+    ext_vae = _SpyObj("ext_vae", events)
+
+    # 1. Native pipeline owning only text_encoder leaves external transformer & vae untouched
+    with load_minimax_h3_image_pipeline(
+        ckpt,
+        transformer=ext_xfm,
+        vae=ext_vae,
+        text_encoder_path=bare_clip,
+        attach_hooks=False,
+    ) as pipe_own_te:
+        assert isinstance(pipe_own_te, QuantFuncMiniMaxH3ImagePipeline)
+        assert pipe_own_te._owned_components == (pipe_own_te.text_encoder,)
+        te_spy = created_tes[-1]
+    pipe_own_te.close()
+    assert te_spy.close_calls == 1
+    assert ext_xfm.close_calls == 0
+    assert ext_vae.close_calls == 0
+
+    # 2. Native pipeline owning all 3 closes all 3 idempotently
+    created_xfms: list[_SpyObj] = []
+    created_vaes: list[_SpyObj] = []
+    monkeypatch.setattr(
+        QuantFuncMiniMaxH3ImageTransformer2DModel,
+        "from_pretrained",
+        classmethod(lambda cls, *_a, **_kw: (created_xfms.append(_SpyObj("xfm", events)) or created_xfms[-1])),
+    )
+    monkeypatch.setattr(
+        QuantFuncMiniMaxH3VideoVAE,
+        "from_pretrained",
+        classmethod(lambda cls, *_a, **_kw: (created_vaes.append(_SpyObj("vae", events)) or created_vaes[-1])),
+    )
+    pipe_all = load_minimax_h3_image_pipeline(
+        ckpt,
+        vae_path=ckpt,
+        text_encoder_path=bare_clip,
+        attach_hooks=False,
+    )
+    te_all = created_tes[-1]
+    pipe_all.close()
+    pipe_all.close()
+    assert te_all.close_calls == 1
+    assert created_vaes[-1].close_calls == 1
+    assert created_xfms[-1].close_calls == 1
+
+    # 3. External pipeline_cls with close(): chains existing close() and closes owned TE only
+    class _ExtImgPipeWithClose:
+        def __init__(self, *, transformer: Any, vae: Any = None, text_encoder: Any = None, **_kw: Any) -> None:
+            self.transformer = transformer
+            self.vae = vae
+            self.text_encoder = text_encoder
+            self.ext_close_calls = 0
+
+        @classmethod
+        def from_pretrained(cls, *_a: Any, **kw: Any) -> Any:
+            return cls(**kw)
+
+        def close(self) -> None:
+            self.ext_close_calls += 1
+
+    pipe_ext = load_minimax_h3_image_pipeline(
+        ckpt,
+        transformer=ext_xfm,
+        vae=ext_vae,
+        text_encoder_path=bare_clip,
+        pipeline_cls=_ExtImgPipeWithClose,
+        attach_hooks=False,
+    )
+    te_ext = created_tes[-1]
+    pipe_ext.close()
+    pipe_ext.close()
+    assert pipe_ext.ext_close_calls == 1
+    assert te_ext.close_calls == 1
+    assert ext_xfm.close_calls == 0
+    assert ext_vae.close_calls == 0
+
+    # 4. Mid-construction failure cleans up (te, vae, xfm) in reverse order
+    class _BoomPipe:
+        @classmethod
+        def from_pretrained(cls, *_a: Any, **_kw: Any) -> Any:
+            raise RuntimeError("boom h3 img")
+
+    events.clear()
+    orig_close_te = created_tes[-1].__class__.close
+
+    def _tracked_close(self_te: Any) -> None:
+        events.append("te")
+        orig_close_te(self_te)
+
+    monkeypatch.setattr(created_tes[-1].__class__, "close", _tracked_close)
+    with pytest.raises(RuntimeError, match="boom h3 img"):
+        load_minimax_h3_image_pipeline(
+            ckpt,
+            vae_path=ckpt,
+            text_encoder_path=bare_clip,
+            pipeline_cls=_BoomPipe,
+            attach_hooks=False,
+        )
+    assert events == ["te", "vae", "xfm"]
+    assert created_tes[-1].close_calls == 1
+    assert created_vaes[-1].close_calls == 1
+    assert created_xfms[-1].close_calls == 1
+
+    # 5. Mutation M13 (image): removing created_text_encoder from except cleanup turns leak check RED
+    src = textwrap.dedent(inspect.getsource(h3_img_pipe_mod.load_minimax_h3_image_pipeline))
+    mut_src = src.replace(
+        "for obj in (created_text_encoder, created_vae, created_transformer):",
+        "for obj in (created_vae, created_transformer):",
+        1,
+    )
+    assert mut_src != src
+    ns_mut: dict[str, Any] = {}
+    exec(mut_src, h3_img_pipe_mod.__dict__, ns_mut)
+    with pytest.raises(RuntimeError, match="boom h3 img"):
+        ns_mut["load_minimax_h3_image_pipeline"](
+            ckpt,
+            vae_path=ckpt,
+            text_encoder_path=bare_clip,
+            pipeline_cls=_BoomPipe,
+            attach_hooks=False,
+        )
+    with pytest.raises(AssertionError):
+        assert created_tes[-1].close_calls == 1
+
+    # Mutation M13 (image pipe.close): closing external transformer instead of owned components turns assertion RED
+    close_src = textwrap.dedent(inspect.getsource(QuantFuncMiniMaxH3ImagePipeline.close))
+    mut_close_src = close_src.replace(
+        "close_pipeline_components(*self._owned_components)",
+        "close_pipeline_components(self.transformer)",
+        1,
+    )
+    assert mut_close_src != close_src
+    ns_close: dict[str, Any] = {}
+    exec(mut_close_src, h3_img_pipe_mod.__dict__, ns_close)
+    with monkeypatch.context() as mp:
+        mp.setattr(QuantFuncMiniMaxH3ImagePipeline, "close", ns_close["close"])
+        p_mut = load_minimax_h3_image_pipeline(
+            ckpt,
+            transformer=ext_xfm,
+            text_encoder_path=bare_clip,
+            attach_hooks=False,
+        )
+        p_mut.close()
+        with pytest.raises(AssertionError):
+            assert created_tes[-1].close_calls == 1
+        with pytest.raises(AssertionError):
+            assert ext_xfm.close_calls == 0
+
+
+def test_h3_image_fastclip_skips_h2d_tokenizer_contract_and_header_vuln(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify H3-Image skips H2D for FastClip, enforces tokenizer/header contracts, and aligns multi-GPU te_device_id."""
+    import quantfunc.pipelines.minimax_h3 as h3_pipe_mod
+    from quantfunc.core.config import ParallelConfig
+
+    ckpt = _make_h3_image_ckpt(tmp_path / "h3_img_r2.safetensors")
+    clip_file = tmp_path / "clips_r2" / "clip.safetensors"
+    _write_safetensors(clip_file, {"dummy.weight": ([1], "F32", struct.pack("<f", 1.0))})
+    created_tes = _install_h3_image_fast_clip_spy(monkeypatch)
+
+    # 1. _encode_single_prompt skips H2D for _DiffusersFastClipAdapter (dict and tensor tokenizer outputs)
+    xfm = QuantFuncMiniMaxH3ImageTransformer2DModel.from_pretrained(ckpt, lib=FakeQFLib(), torch_dtype=torch.float32)
+    try:
+        pipe = load_minimax_h3_image_pipeline(
+            ckpt,
+            transformer=xfm,
+            text_encoder_path=clip_file,
+            attach_hooks=False,
+        )
+        te_spy = created_tes[-1]
+        assert pipe.text_encoder._accepts_host_tokens is True
+        monkeypatch.setattr(te_spy, "_resolve_output_device", lambda _t: torch.device("cuda:0"))
+        monkeypatch.setattr(
+            h3_img_pipe_mod,
+            "_resolve_module_device",
+            lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("H2D device resolution must be skipped for FastClip")),
+        )
+
+        # Dict output from tokenizer stays on CPU
+        pipe.tokenizer = lambda _txt, **_kw: {
+            "input_ids": torch.ones((1, 3), dtype=torch.long),
+            "attention_mask": torch.ones((1, 3), dtype=torch.long),
+        }
+        cond_d, _, _ = pipe.encode_prompt("hi")
+        assert cond_d.shape == (1, 3, 5120)
+        assert te_spy.encode_calls[-1]["input_ids"].device.type == "cpu"
+        assert te_spy.encode_calls[-1]["attention_mask"].device.type == "cpu"
+
+        # Bare tensor output from tokenizer stays on CPU
+        pipe.tokenizer = lambda _txt, **_kw: torch.ones((1, 2), dtype=torch.long)
+        cond_t, _, _ = pipe.encode_prompt("hi")
+        assert cond_t.shape == (1, 2, 5120)
+        assert te_spy.encode_calls[-1]["input_ids"].device.type == "cpu"
+        pipe.close()
+
+        # Non-host text encoder still invokes _resolve_module_device
+        dev_calls: list[str] = []
+        monkeypatch.setattr(
+            h3_img_pipe_mod,
+            "_resolve_module_device",
+            lambda _m, fb: (dev_calls.append("called") or fb),
+        )
+
+        def _non_host_te(input_ids: Any = None, attention_mask: Any = None, **_kw: Any) -> Any:
+            del attention_mask
+            return torch.ones((1, int(input_ids.shape[1]), 5120), dtype=torch.float32)
+
+        pipe_ext_te = QuantFuncMiniMaxH3ImagePipeline(
+            transformer=xfm,
+            text_encoder=_non_host_te,
+            tokenizer=lambda _txt, **_kw: {
+                "input_ids": torch.ones((1, 2), dtype=torch.long),
+                "attention_mask": torch.ones((1, 2), dtype=torch.long),
+            },
+        )
+        pipe_ext_te.encode_prompt("hi")
+        assert dev_calls == ["called"]
+
+        # 2. _EmbeddedJsonTokenizer full contract (empty prompt, truncation, padding, return_tensors, pad_id chain)
+        class _ChainTok:
+            def __init__(
+                self,
+                *,
+                padding: Any = None,
+                token_map: dict[str, int] | None = None,
+                model_max_length: int | None = None,
+                truncation: Any = None,
+                empty_for_blank: bool = True,
+                bad_mask: bool = False,
+            ) -> None:
+                self.padding = padding
+                self._map = dict(token_map or {})
+                self.model_max_length = model_max_length
+                self.truncation = truncation
+                self._empty_for_blank = empty_for_blank
+                self._bad_mask = bad_mask
+
+            def token_to_id(self, tok: str) -> int | None:
+                return self._map.get(tok)
+
+            def encode(self, text: str) -> Any:
+                if text == "" and self._empty_for_blank:
+                    return SimpleNamespace(ids=[], attention_mask=([1] if self._bad_mask else []))
+                toks = text.split()
+                ids = list(range(10, 10 + len(toks)))
+                mask = [1] * (len(ids) + (1 if self._bad_mask else 0))
+                return SimpleNamespace(ids=ids, attention_mask=mask)
+
+        # pad_token_id fallback chain: padding["pad_id"] -> <|endoftext|> -> <pad> -> </s> -> 0
+        assert h3_img_pipe_mod._EmbeddedJsonTokenizer(_ChainTok(padding={"pad_id": 42}, token_map={"<|endoftext|>": 9})).pad_token_id == 42
+        assert h3_img_pipe_mod._EmbeddedJsonTokenizer(_ChainTok(token_map={"<|endoftext|>": 9, "<pad>": 7})).pad_token_id == 9
+        assert h3_img_pipe_mod._EmbeddedJsonTokenizer(_ChainTok(token_map={"<pad>": 7, "</s>": 2})).pad_token_id == 7
+        assert h3_img_pipe_mod._EmbeddedJsonTokenizer(_ChainTok(token_map={"</s>": 2})).pad_token_id == 2
+        assert h3_img_pipe_mod._EmbeddedJsonTokenizer(_ChainTok()).pad_token_id == 0
+
+        tok_emb = h3_img_pipe_mod._EmbeddedJsonTokenizer(_ChainTok(token_map={"<|endoftext|>": 9}))
+        # Empty prompt "" (default negative_prompt=None under do_cfg=True) produces seq_len >= 1
+        empty_out = tok_emb("", return_tensors="pt", padding=True, truncation=True)
+        assert empty_out["input_ids"].tolist() == [[9]]
+        assert empty_out["attention_mask"].tolist() == [[1]]
+
+        # End-to-end CFG with negative_prompt=None uses empty prompt safely
+        pipe_cfg = QuantFuncMiniMaxH3ImagePipeline(
+            transformer=xfm,
+            text_encoder=h3_pipe_mod._DiffusersFastClipAdapter(te_spy),
+            tokenizer=tok_emb,
+        )
+        cond_cfg, uncond_cfg, _ = pipe_cfg.encode_prompt("a b", negative_prompt=None, do_cfg=True)
+        assert cond_cfg.shape == (1, 2, 5120) and uncond_cfg is not None and uncond_cfg.shape == (1, 1, 5120)
+
+        # Truncation & max_length
+        trunc_out = tok_emb("a b c d", return_tensors="pt", truncation=True, max_length=2)
+        assert trunc_out["input_ids"].tolist() == [[10, 11]]
+        assert trunc_out["attention_mask"].tolist() == [[1, 1]]
+        trunc_str = tok_emb("a b c d", return_tensors=None, truncation="longest_first", max_length=2)
+        assert trunc_str == {"input_ids": [[10, 11]], "attention_mask": [[1, 1]]}
+        no_trunc = tok_emb("a b c d", return_tensors=None, truncation="do_not_truncate", max_length=2)
+        assert len(no_trunc["input_ids"][0]) == 4
+
+        tok_default_max = h3_img_pipe_mod._EmbeddedJsonTokenizer(_ChainTok(model_max_length=2))
+        assert tok_default_max("a b c d", return_tensors=None, truncation=True)["input_ids"] == [[10, 11]]
+        tok_cfg_max = h3_img_pipe_mod._EmbeddedJsonTokenizer(_ChainTok(truncation={"max_length": 3}))
+        assert tok_cfg_max("a b c d", return_tensors=None, truncation=True)["input_ids"] == [[10, 11, 12]]
+
+        # Padding modes & return_tensors=None
+        pad_max = tok_emb(["a", "a b"], return_tensors=None, padding="max_length", max_length=4)
+        assert pad_max["input_ids"] == [[10, 9, 9, 9], [10, 11, 9, 9]]
+        assert pad_max["attention_mask"] == [[1, 0, 0, 0], [1, 1, 0, 0]]
+        pad_none = tok_emb(["a", "a b c"], return_tensors=None, padding="do_not_pad")
+        assert [len(r) for r in pad_none["input_ids"]] == [1, 3]
+        pad_false = tok_emb(["a", "a b c"], return_tensors=None, padding=False)
+        assert [len(r) for r in pad_false["input_ids"]] == [1, 3]
+        pad_longest = tok_emb(["a", "a b c"], return_tensors=None, padding="longest")
+        assert [len(r) for r in pad_longest["input_ids"]] == [3, 3]
+
+        # Negative validation
+        with pytest.raises(ValueError, match="max_length"):
+            tok_emb("a", padding="max_length")
+        for bad_call in (
+            {"text": "a", "return_tensors": "np"},
+            {"text": "a", "padding": "invalid"},
+            {"text": "a", "padding": 123},
+            {"text": "a", "truncation": "invalid"},
+            {"text": "a", "max_length": 0},
+            {"text": "a", "max_length": -2},
+            {"text": "a", "max_length": True},
+            {"text": []},
+            {"text": b"bytes"},
+            {"text": bytearray(b"bytes")},
+            {"text": None},
+            {"text": ["ok", 123]},
+        ):
+            with pytest.raises(ValueError):
+                tok_emb(**bad_call)  # type: ignore[arg-type]
+
+        bad_mask_tok = h3_img_pipe_mod._EmbeddedJsonTokenizer(_ChainTok(bad_mask=True))
+        with pytest.raises(ValueError, match="attention_mask"):
+            bad_mask_tok("a b")
+
+        # 3. Malformed / malicious safetensors headers & NUL model_id_or_path (Dim 3 security negative tests)
+        def _write_raw(name: str, data: bytes) -> Path:
+            p = tmp_path / "bad_headers" / name
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(data)
+            return p
+
+        monkeypatch.setitem(
+            sys.modules,
+            "tokenizers",
+            SimpleNamespace(Tokenizer=SimpleNamespace(from_str=lambda _s: _ChainTok())),
+        )
+        malformed_files = (
+            _write_raw("short_len.safetensors", b"\x01\x02\x03\x04"),
+            _write_raw("zero_hdr.safetensors", struct.pack("<Q", 0)),
+            _write_raw("huge_hdr.safetensors", struct.pack("<Q", h3_img_pipe_mod._MAX_SAFETENSORS_HEADER_BYTES + 1)),
+            _write_raw("fake_64mib_10b.safetensors", struct.pack("<Q", h3_img_pipe_mod._MAX_SAFETENSORS_HEADER_BYTES) + b"{}"),
+            _write_raw("trunc_hdr.safetensors", struct.pack("<Q", 100) + b"{}"),
+            _write_raw("bad_json.safetensors", struct.pack("<Q", 4) + b"{bad"),
+            _write_raw("list_hdr.safetensors", struct.pack("<Q", 5) + b"[1,2]"),
+            _write_raw("bad_meta.safetensors", struct.pack("<Q", 21) + b'{"__metadata__": [1]}'),
+        )
+        for mf in malformed_files:
+            assert h3_img_pipe_mod._try_load_embedded_safetensors_tokenizer(mf) is None
+
+        bad_meta_exact = json.dumps({"__metadata__": ["oops"]}).encode("utf-8")
+        assert (
+            h3_img_pipe_mod._try_load_embedded_safetensors_tokenizer(
+                _write_raw("list_meta.safetensors", struct.pack("<Q", len(bad_meta_exact)) + bad_meta_exact)
+            )
+            is None
+        )
+        ws_meta = json.dumps({"__metadata__": {"qwen3_tokenizer_json": "   \n"}}).encode("utf-8")
+        assert (
+            h3_img_pipe_mod._try_load_embedded_safetensors_tokenizer(
+                _write_raw("ws_meta.safetensors", struct.pack("<Q", len(ws_meta)) + ws_meta)
+            )
+            is None
+        )
+
+        # Missing `tokenizers` module returns None cleanly
+        good_meta = json.dumps({"__metadata__": {"qwen3_tokenizer_json": json.dumps({"version": "1.0"})}}).encode("utf-8")
+        valid_emb = _write_raw("valid_emb.safetensors", struct.pack("<Q", len(good_meta)) + good_meta)
+        monkeypatch.setitem(sys.modules, "tokenizers", None)
+        assert h3_img_pipe_mod._try_load_embedded_safetensors_tokenizer(valid_emb) is None
+
+        # NUL byte in model_id_or_path fails closed
+        with pytest.raises(ValueError):
+            h3_img_pipe_mod._resolve_h3_image_tokenizer("bad\x00dir", clip_file)
+        with pytest.raises(ValueError):
+            load_minimax_h3_image_pipeline(
+                "bad\x00dir",
+                transformer=xfm,
+                text_encoder_path=clip_file,
+                attach_hooks=False,
+            )
+
+        # 4. _try_load_dir_tokenizer: tokenizer.json-only positive & AutoTokenizer failure fallback
+        tok_json_dir = tmp_path / "tok_json_only"
+        tok_json_dir.mkdir()
+        (tok_json_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+        seen_paths: list[str] = []
+
+        class _OkAutoTok:
+            @staticmethod
+            def from_pretrained(path: str) -> Any:
+                seen_paths.append(path)
+                return "ok-tok"
+
+        monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace(AutoTokenizer=_OkAutoTok))
+        assert h3_img_pipe_mod._try_load_dir_tokenizer(tok_json_dir) == "ok-tok"
+        assert seen_paths == [str(tok_json_dir)]
+
+        class _FailAutoTok:
+            @staticmethod
+            def from_pretrained(_path: str) -> Any:
+                raise RuntimeError("broken tokenizer dir")
+
+        monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace(AutoTokenizer=_FailAutoTok))
+        assert h3_img_pipe_mod._try_load_dir_tokenizer(tok_json_dir) is None
+
+        # 5. load_minimax_h3_image_pipeline: all 6 text_encoder_* & multi-GPU te_device_id priority
+        for extra_kw, exp_dev in (
+            ({"device_id": 2, "devices": [3], "parallel": {"devices": [4, 5]}}, 2),
+            ({"parallel": ParallelConfig(devices=(2, 3)), "devices": [4]}, 4),
+            ({"parallel": {"devices": [3, 4]}, "devices": [5]}, 5),
+            ({"devices": [4]}, 4),
+            ({"parallel": ParallelConfig(devices=()), "devices": [5]}, 5),
+        ):
+            p = load_minimax_h3_image_pipeline(
+                ckpt,
+                transformer=xfm,
+                text_encoder_path=clip_file,
+                text_encoder_attention_backend="int8",
+                text_encoder_sparse_attn="balanced",
+                text_encoder_offload_mode="resident",
+                text_encoder_vram_budget_mb=4096,
+                text_encoder_unload_after_encode=True,
+                text_encoder_nvfp4_exec_mode="w4a16",
+                attach_hooks=False,
+                **extra_kw,
+            )
+            assert created_tes[-1].init_kwargs == {
+                "device_id": exp_dev,
+                "attention_backend": "int8",
+                "sparse_attn": "balanced",
+                "offload_mode": "resident",
+                "vram_budget_mb": 4096,
+                "unload_after_encode": True,
+                "nvfp4_exec_mode": "w4a16",
+            }
+            p.close()
+
+        # External transformer on cuda:1 propagates device_id=1 when no explicit device arg is given
+        cuda1_xfm = SimpleNamespace(device=torch.device("cuda:1"), dtype=torch.float32)
+        p_cuda1 = load_minimax_h3_image_pipeline(
+            ckpt,
+            transformer=cuda1_xfm,
+            text_encoder_path=clip_file,
+            attach_hooks=False,
+        )
+        assert created_tes[-1].init_kwargs["device_id"] == 1
+        p_cuda1.close()
+
+        # bool device_id rejected before creating FastClipEncoder
+        te_before = len(created_tes)
+        for bad_dev_kw in (
+            {"device_id": True},
+            {"devices": [True]},
+            {"parallel": {"devices": [False]}},
+        ):
+            with pytest.raises(ValueError):
+                load_minimax_h3_image_pipeline(
+                    ckpt,
+                    transformer=xfm,
+                    text_encoder_path=clip_file,
+                    attach_hooks=False,
+                    **bad_dev_kw,
+                )
+        assert len(created_tes) == te_before
+    finally:
+        xfm.close()
+
+
+def test_moss_image_pipeline_fp32_interstep_and_boundary_cast(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S4: MOSS-Image keeps sample_latents FP32 in sched.step while casting model_latents/cond/ctrl/refs to BF16."""
+    ckpt = _make_moss_ckpt(tmp_path / "moss_fp32.safetensors", in_channels=128)
+
+    class _DummyMossVAE:
+        config = SimpleNamespace(scaling_factor=0.5, shift_factor=0.25)
+
+        def encode(self, x: torch.Tensor) -> SimpleNamespace:
+            return SimpleNamespace(
+                latents=torch.full((int(x.shape[0]), 128, 4, 4), 0.5, dtype=x.dtype, device=x.device)
+            )
+
+        def decode(self, z: torch.Tensor) -> SimpleNamespace:
+            return SimpleNamespace(sample=torch.zeros((int(z.shape[0]), 3, 64, 64), dtype=z.dtype))
+
+    pipe = load_moss_image_pipeline(
+        transformer_path=ckpt,
+        vae=_DummyMossVAE(),
+        scheduler="euler",
+        lib=FakeQFLib(),
+        torch_dtype=torch.bfloat16,
+    )
+    seen_calls: list[dict[str, Any]] = []
+    seen_sched_dtypes: list[torch.dtype] = []
+
+    def _spy_moss(hidden_states: torch.Tensor, **kw: Any) -> tuple[torch.Tensor]:
+        refs = kw.get("ref_latents")
+        ctrl = kw.get("concat_latent_image")
+        seen_calls.append(
+            {
+                "x_dtype": hidden_states.dtype,
+                "ctx_dtype": kw["encoder_hidden_states"].dtype,
+                "ctrl_dtype": ctrl.dtype if torch.is_tensor(ctrl) else None,
+                "ref_dtypes": [r.dtype for r in refs] if refs is not None else [],
+            }
+        )
+        return (torch.full_like(hidden_states, 1e-3, dtype=torch.bfloat16),)
+
+    orig_step = pipe.scheduler.step
+
+    def _spy_step(model_output: torch.Tensor, timestep: Any, sample: torch.Tensor, **kw: Any) -> Any:
+        seen_sched_dtypes.append(sample.dtype)
+        return orig_step(model_output, timestep, sample, **kw)
+
+    monkeypatch.setattr(pipe.transformer, "forward", _spy_moss)
+    monkeypatch.setattr(pipe.scheduler, "step", _spy_step)
+
+    pos = torch.randn(1, 8, 2560, dtype=torch.bfloat16)
+    neg = torch.randn(1, 8, 2560, dtype=torch.bfloat16)
+    ctrl_lat = torch.randn(1, 128, 4, 4, dtype=torch.bfloat16)
+    img_ref = torch.rand(1, 3, 64, 64, dtype=torch.float32)
+    sigs_8 = [1.0 - i / 8.0 for i in range(9)]
+
+    try:
+        for cfg_scale, expected_calls in ((3.0, 16), (1.0, 8)):
+            for init_lat in (
+                None,
+                torch.ones((1, 128, 4, 4), dtype=torch.bfloat16),
+                torch.ones((1, 128, 4, 4), dtype=torch.float32),
+            ):
+                cb_dtypes: list[torch.dtype] = []
+                seen_calls.clear()
+                seen_sched_dtypes.clear()
+                out = pipe(
+                    prompt_embeds=pos,
+                    negative_prompt_embeds=neg,
+                    concat_latent_image=ctrl_lat,
+                    image=img_ref,
+                    latents=init_lat,
+                    width=64,
+                    height=64,
+                    sigmas=sigs_8,
+                    guidance_scale=cfg_scale,
+                    output_type="latent",
+                    callback_on_step_end=lambda _p, _i, _t, kw: cb_dtypes.append(kw["latents"].dtype),
+                )
+                assert out.images.dtype == torch.float32
+                assert cb_dtypes == [torch.float32] * 8
+                assert seen_sched_dtypes == [torch.float32] * 8
+                assert len(seen_calls) == expected_calls
+                assert all(c["x_dtype"] == torch.bfloat16 for c in seen_calls)
+                assert all(c["ctx_dtype"] == torch.bfloat16 for c in seen_calls)
+                assert all(c["ctrl_dtype"] == torch.bfloat16 for c in seen_calls)
+                assert all(c["ref_dtypes"] == [torch.bfloat16] for c in seen_calls)
+                if init_lat is not None:
+                    assert float((out.images - 0.999).abs().max().item()) < 1e-5
+
+        # Real diffusers.FlowMatchEulerDiscreteScheduler with BF16 pred must keep sample_latents FP32
+        diffusers_mod = pytest.importorskip("diffusers")
+        df_sched = diffusers_mod.FlowMatchEulerDiscreteScheduler()
+        orig_df_step = df_sched.step
+        df_sample_dtypes: list[torch.dtype] = []
+
+        def _spy_df_step(model_output: torch.Tensor, timestep: Any, sample: torch.Tensor, **kw: Any) -> Any:
+            df_sample_dtypes.append(sample.dtype)
+            return orig_df_step(model_output, timestep, sample, **kw)
+
+        monkeypatch.setattr(df_sched, "step", _spy_df_step)
+        pipe_df = QuantFuncMOSSImagePipeline(transformer=pipe.transformer, vae=_DummyMossVAE(), scheduler=df_sched)
+        ctrl_fp32 = torch.randn(1, 128, 4, 4, dtype=torch.float32)
+        cb_df: list[torch.dtype] = []
+        seen_calls.clear()
+        out_df = pipe_df(
+            prompt_embeds=pos,
+            concat_latent_image=ctrl_fp32,
+            latents=torch.ones((1, 128, 4, 4), dtype=torch.float32),
+            width=64,
+            height=64,
+            sigmas=sigs_8,
+            guidance_scale=1.0,
+            output_type="latent",
+            callback_on_step_end=lambda _p, _i, _t, kw: cb_df.append(kw["latents"].dtype),
+        )
+        assert out_df.images.dtype == torch.float32
+        assert cb_df == [torch.float32] * 8
+        assert df_sample_dtypes == [torch.float32] * 8
+        assert all(c["x_dtype"] == torch.bfloat16 for c in seen_calls)
+        assert all(c["ctrl_dtype"] == torch.float32 for c in seen_calls)
+        assert float((out_df.images - 0.999).abs().max().item()) < 1e-5
+
+        for bad_lat in (
+            torch.zeros((1, 128, 4, 4), dtype=torch.int64),
+            torch.zeros((1, 128, 4, 4), dtype=torch.bool),
+            "bad",
+            [1.0],
+        ):
+            with pytest.raises(ValueError):
+                pipe(
+                    prompt_embeds=pos,
+                    latents=bad_lat,  # type: ignore[arg-type]
+                    width=64,
+                    height=64,
+                    num_inference_steps=2,
+                    guidance_scale=1.0,
+                    output_type="latent",
+                )
+    finally:
+        pipe.transformer.close()
+

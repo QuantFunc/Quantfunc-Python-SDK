@@ -9,7 +9,12 @@ from typing import Any
 
 import torch
 
-from quantfunc.core.checkpoint import PresetMetadata, bundled_preset_dir, sniff_safetensors_header
+from quantfunc.core.checkpoint import (
+    PresetMetadata,
+    bundled_preset_dir,
+    probe_or_verify_sealed_family_header,
+    sniff_safetensors_header,
+)
 from quantfunc.core.cond_select import ConditionKeepPlan, ConditionSelectConfig
 from quantfunc.core.registry import register_model
 from quantfunc.models.base import (
@@ -84,6 +89,7 @@ def validate_zimage_checkpoint(
     weights_path: str | None,
     *,
     config: Mapping[str, Any] | None = None,
+    lib: Any = None,
 ) -> None:
     """Fail-closed safetensors header check: accepts Z-Image, rejects Lumina-2.0/PixelSpace/NewBie/MingImage."""
     if not (
@@ -92,6 +98,10 @@ def validate_zimage_checkpoint(
         and weights_path.lower().endswith(".safetensors")
         and os.path.isfile(weights_path)
     ):
+        return
+
+    probe = probe_or_verify_sealed_family_header(weights_path, "zimage", lib=lib)
+    if probe["is_sealed"]:
         return
 
     header = sniff_safetensors_header(weights_path)
@@ -180,6 +190,8 @@ def validate_zimage_checkpoint(
     pipeline_classes=("ZImagePipeline", "QuantFuncZImagePipeline"),
     transformer_classes=("ZImageTransformer2DModel", "QuantFuncZImageTransformer2DModel"),
     engine_arch="zimage",
+    supports_vae_path=True,
+    supports_refs_speedup=True,
 )
 class QuantFuncZImageTransformer2DModel(QuantFuncBaseTransformer):
     """Drop-in Z-Image transformer supporting Turbo/Base/Omni in both 4D tensor and diffusers list formats."""
@@ -196,7 +208,7 @@ class QuantFuncZImageTransformer2DModel(QuantFuncBaseTransformer):
         preset_rps = getattr(self._preset, "ref_patch_size", None) if self._preset is not None else None
         fallback_rps = preset_doc.get("ref_patch_size", preset_rps if preset_rps is not None else 2)
         self._ref_patch_size_val: int = _resolve_positive_int(self.config, "ref_patch_size", fallback_rps)
-        validate_zimage_checkpoint(self._weights_path, config=self.config)
+        validate_zimage_checkpoint(self._weights_path, config=self.config, lib=self._lib)
 
     @property
     def in_channels(self) -> int:
@@ -232,7 +244,7 @@ class QuantFuncZImageTransformer2DModel(QuantFuncBaseTransformer):
         _resolve_positive_int(config, "in_channels")
         _resolve_positive_int(config, "dim")
         _resolve_positive_int(config, "cap_feat_dim")
-        validate_zimage_checkpoint(weights_path, config=config)
+        validate_zimage_checkpoint(weights_path, config=config, lib=kwargs.get("_native_lib"))
         return {}
 
     def _validate_ref_latents(
@@ -336,6 +348,101 @@ class QuantFuncZImageTransformer2DModel(QuantFuncBaseTransformer):
             else None
         )
         out_list: list[torch.Tensor] = []
+
+        if self._can_attempt_cfg_parallel_b2(batch=batch, sigmas=sigmas):
+            item0, item1 = x_list[0], x_list[1]
+            cap0, cap1 = cap_feats[0], cap_feats[1]
+            for idx_chk, (it_chk, cap_chk) in enumerate(((item0, cap0), (item1, cap1))):
+                if not torch.is_tensor(it_chk) or it_chk.ndim != _RANK_4D or int(it_chk.shape[1]) != 1:
+                    raise ValueError(
+                        f"Z-Image diffusers list x[{idx_chk}] must be 4D [C, 1, H, W], got "
+                        f"{tuple(it_chk.shape) if torch.is_tensor(it_chk) else type(it_chk).__name__}"
+                    )
+                cc, _, lh, lw = (int(d) for d in it_chk.shape)
+                if cc != self._in_channels_val or lh <= 0 or lw <= 0:
+                    raise ValueError(f"Z-Image diffusers list x[{idx_chk}] invalid shape {tuple(it_chk.shape)}")
+                if not torch.is_tensor(cap_chk) or cap_chk.ndim != _RANK_2D or int(cap_chk.shape[1]) != self._cap_feat_dim_val:
+                    raise ValueError(
+                        f"Z-Image cap_feats[{idx_chk}] must be 2D [S, {self._cap_feat_dim_val}], got "
+                        f"{tuple(cap_chk.shape) if torch.is_tensor(cap_chk) else type(cap_chk).__name__}"
+                    )
+            if tuple(item0.shape) == tuple(item1.shape) and item0.device == item1.device and item0.dtype == item1.dtype:
+                orig_dtype = item0.dtype
+                dev = item0.device
+                c, _, lat_h, lat_w = (int(d) for d in item0.shape)
+                act_dtype = self.dtype if self.dtype in (torch.float16, torch.bfloat16, torch.float32) else orig_dtype
+                x_b2 = torch.cat(
+                    [it.squeeze(1).unsqueeze(0).to(device=dev, dtype=act_dtype) for it in (item0, item1)],
+                    dim=0,
+                ).contiguous()
+                c0 = cap0.unsqueeze(0).to(device=dev, dtype=act_dtype)
+                c1 = cap1.unsqueeze(0).to(device=dev, dtype=act_dtype)
+                fp0 = self._context_fingerprint(cap0, 0)
+                fp1 = self._context_fingerprint(cap1, 1)
+                opts = self._build_base_session_options(
+                    has_refs=has_refs,
+                    batch=batch,
+                    single_cond_group=False,
+                )
+                if step_ref_keep_masks is not None:
+                    opts["step_ref_keep_masks"] = [
+                        (dict(m) if m is not None else None) for m in step_ref_keep_masks
+                    ]
+                if cond_select_schedule is not None:
+                    opts["cond_select_schedule"] = dict(cond_select_schedule)
+                geom_key = (c, lat_h, lat_w, has_refs, int(c0.shape[2]), select_sig, sched_sig)
+                sig0 = float(sigmas[0])
+                stream_ptr = self._producer_stream_ptr(x_b2)
+                b2_out_list: list[torch.Tensor] = []
+
+                def _exec_zimg_list_b2(step_idx: int, total_steps: int, ctx_key: int, packed_ctx: torch.Tensor) -> None:
+                    out_b2 = torch.empty_like(x_b2)
+                    if has_refs:
+                        ref_b2 = [r.to(device=dev, dtype=x_b2.dtype).contiguous() for r in refs]
+                        self._run_step_refs(
+                            latent_in=x_b2,
+                            velocity_out=out_b2,
+                            sigma=sig0,
+                            step_index=step_idx,
+                            total_steps=total_steps,
+                            context=packed_ctx,
+                            ref_latents=ref_b2,
+                            image_slots=zero_slots,
+                            cfg_context_key=ctx_key,
+                            producer_stream=stream_ptr,
+                        )
+                    else:
+                        self._run_step(
+                            latent_in=x_b2,
+                            velocity_out=out_b2,
+                            sigma=sig0,
+                            step_index=step_idx,
+                            total_steps=total_steps,
+                            context=packed_ctx,
+                            cfg_context_key=ctx_key,
+                            producer_stream=stream_ptr,
+                        )
+                    b2_out_list.extend(
+                        (-out_b2[idx_b].unsqueeze(1)).to(dtype=orig_dtype).contiguous()
+                        for idx_b in range(batch)
+                    )
+
+                if self._run_cfg_parallel_b2(
+                    c0=c0,
+                    c1=c1,
+                    sig0_id=fp0,
+                    sig1_id=fp1,
+                    sigma=sig0,
+                    opts=opts,
+                    geometry_key=geom_key,
+                    width=lat_w * spatial_scale,
+                    height=lat_h * spatial_scale,
+                    producer_stream=stream_ptr,
+                    prepare_and_run=_exec_zimg_list_b2,
+                ):
+                    if return_dict:
+                        return Transformer2DModelOutput(sample=b2_out_list)
+                    return (b2_out_list,)
 
         for i in range(batch):
             item = x_list[i]
@@ -452,8 +559,15 @@ class QuantFuncZImageTransformer2DModel(QuantFuncBaseTransformer):
 
         # Diffusers ZImagePipeline calls transformer(x_list, t, cap_feats, return_dict=False).
         if isinstance(hidden_states, list | tuple):
-            t_in = encoder_hidden_states if cap_feats is not None or isinstance(timestep, list | tuple) else timestep
-            caps_in = cap_feats if cap_feats is not None else (timestep if isinstance(timestep, list | tuple) else None)
+            if cap_feats is not None:
+                t_in = encoder_hidden_states if encoder_hidden_states is not None else timestep
+                caps_in = cap_feats
+            elif isinstance(timestep, list | tuple):
+                t_in = encoder_hidden_states
+                caps_in = timestep
+            else:
+                t_in = None
+                caps_in = None
             if t_in is None or caps_in is None:
                 raise ValueError("Z-Image diffusers list call requires (x_list, t, cap_feats)")
             refs = self._validate_ref_latents(ref_latents, batch=len(hidden_states))
@@ -578,6 +692,70 @@ class QuantFuncZImageTransformer2DModel(QuantFuncBaseTransformer):
         cond_qf_dtype = _torch_dtype_to_qf(ctx_in.dtype)
         out4d = torch.empty_like(x_in)
         zero_slots = [0] * len(refs)
+
+        if self._can_attempt_cfg_parallel_b2(batch=batch, sigmas=sigmas):
+            sig0 = float(sigmas[0])
+            idx1 = 1 if cb > 1 else 0
+            c0, c1 = self._slice_b2_cfg_contexts(ctx_in)
+            fp0 = self._context_fingerprint(encoder_hidden_states, 0)
+            fp1 = self._context_fingerprint(encoder_hidden_states, idx1)
+            opts = self._build_base_session_options(
+                has_refs=has_refs,
+                batch=batch,
+                single_cond_group=False,
+            )
+            if step_ref_keep_masks is not None:
+                opts["step_ref_keep_masks"] = [
+                    (dict(m) if m is not None else None) for m in step_ref_keep_masks
+                ]
+            if cond_select_schedule is not None:
+                opts["cond_select_schedule"] = dict(cond_select_schedule)
+
+            def _exec_zimg_b2(step_idx: int, total_steps: int, ctx_key: int, packed_ctx: torch.Tensor) -> None:
+                x_b2 = x_in.contiguous()
+                if has_refs:
+                    ref_b2 = [r.to(device=dev, dtype=x_b2.dtype).contiguous() for r in refs]
+                    self._run_step_refs(
+                        latent_in=x_b2,
+                        velocity_out=out4d,
+                        sigma=sig0,
+                        step_index=step_idx,
+                        total_steps=total_steps,
+                        context=packed_ctx,
+                        ref_latents=ref_b2,
+                        image_slots=zero_slots,
+                        cfg_context_key=ctx_key,
+                        producer_stream=stream_ptr,
+                    )
+                else:
+                    self._run_step(
+                        latent_in=x_b2,
+                        velocity_out=out4d,
+                        sigma=sig0,
+                        step_index=step_idx,
+                        total_steps=total_steps,
+                        context=packed_ctx,
+                        cfg_context_key=ctx_key,
+                        producer_stream=stream_ptr,
+                    )
+
+            if self._run_cfg_parallel_b2(
+                c0=c0,
+                c1=c1,
+                sig0_id=fp0,
+                sig1_id=fp1,
+                sigma=sig0,
+                opts=opts,
+                geometry_key=geom_key,
+                width=pixel_w,
+                height=pixel_h,
+                producer_stream=stream_ptr,
+                prepare_and_run=_exec_zimg_b2,
+            ):
+                sample = out4d.to(dtype=orig_dtype)
+                if return_dict:
+                    return Transformer2DModelOutput(sample=sample)
+                return (sample,)
 
         for i in range(batch):
             with self._step_error_cleanup():

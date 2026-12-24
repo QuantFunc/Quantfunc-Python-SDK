@@ -15,8 +15,10 @@ from unittest import mock
 from quantfunc.core import config as qf_cfg
 from quantfunc.native import capi
 from quantfunc.native import handle as qf_handle
+from quantfunc.native._handle import wire_transport as _qf_wire_transport
+from tests._source_map import read_logical_source
 
-_HANDLE_PATH = Path(__file__).resolve().parent.parent / "quantfunc" / "native" / "handle.py"
+_REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def _touch_with_mtime(path: str, mtime: float, content: bytes = b"cached-entry\n") -> None:
@@ -30,14 +32,14 @@ def _fake_symlink_stat(mtime: float) -> os.stat_result:
 
 
 def _extract_handle_fn_source(fn_name: str) -> str:
-    src = _HANDLE_PATH.read_text(encoding="utf-8")
+    src = read_logical_source(_REPO_ROOT, "quantfunc/native/handle.py")
     tree = ast.parse(src)
     for node in tree.body:
         if isinstance(node, ast.FunctionDef) and node.name == fn_name:
             seg = ast.get_source_segment(src, node)
             if seg:
                 return seg
-    raise AssertionError(f"{fn_name} not found in quantfunc/native/handle.py")
+    raise AssertionError(f"{fn_name} not found in quantfunc/native/handle.py logical source")
 
 
 def _compile_mutated_refresh(old_snippet: str, new_snippet: str):
@@ -65,6 +67,7 @@ def _compile_mutated_handle_fn(fn_name: str, old_snippet: str, new_snippet: str)
         raise AssertionError(f"mutation target missing in {fn_name}: {old_snippet!r}")
     mut_src = "from __future__ import annotations\n" + fn_src.replace(old_snippet, new_snippet, 1)
     ns = dict(qf_handle.__dict__)
+    ns["_w"] = _qf_wire_transport
     exec(compile(mut_src, f"<mutated_{fn_name}>", "exec"), ns)  # noqa: S102
     return ns[fn_name]
 
@@ -401,6 +404,7 @@ class CacheBundleSyncTests(unittest.TestCase):
             self.assertTrue(observed["marker_exists_during_configure"])
 
             # Failure inside refresh helper must never break auth configuration.
+            qf_handle.clear_bundle_sync_cache()
             with mock.patch.object(
                 qf_handle, "_refresh_stale_cached_bundles", side_effect=RuntimeError("boom")
             ):
@@ -854,7 +858,7 @@ class TestMutations(unittest.TestCase):
     def test_mutation_5_dropping_create_transformer_refresh_caught(self) -> None:
         mut_create = _compile_mutated_handle_fn(
             "create_transformer",
-            "_refresh_cache_dir_best_effort(config_json=params.config_json)",
+            "_w._refresh_cache_dir_best_effort(config_json=params.config_json)",
             "pass",
         )
         stale_ts = qf_handle._BUNDLE_SYNC_CUTOFF_TS - 3600.0

@@ -11,7 +11,7 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
-__version__ = "0.1.11"
+__version__ = "0.1.12"
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # L0: quantfunc.native
@@ -70,6 +70,13 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "refine_steps_to_pct": ("quantfunc.core.config", "refine_steps_to_pct"),
     "validate_refine_options": ("quantfunc.core.config", "validate_refine_options"),
     "ParallelConfig": ("quantfunc.core.config", "ParallelConfig"),
+    "normalize_parallel_config": ("quantfunc.core.config", "normalize_parallel_config"),
+    "GpuInfo": ("quantfunc.core._gpu_combos", "GpuInfo"),
+    "GpuCombo": ("quantfunc.core._gpu_combos", "GpuCombo"),
+    "probe_gpu_inventory": ("quantfunc.core._gpu_combos", "probe_gpu_inventory"),
+    "list_gpu_combinations": ("quantfunc.core._gpu_combos", "list_gpu_combinations"),
+    "resolve_gpu_combo": ("quantfunc.core._gpu_combos", "resolve_gpu_combo"),
+    "resolve_gpu_devices_spec": ("quantfunc.core._gpu_combos", "resolve_gpu_devices_spec"),
     "CacheConfig": ("quantfunc.core.config", "CacheConfig"),
     "QualityConfig": ("quantfunc.core.config", "QualityConfig"),
     "EngineConfig": ("quantfunc.core.config", "EngineConfig"),
@@ -90,6 +97,8 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "LoRAManager": ("quantfunc.core.lora", "LoRAManager"),
     "convert_lora_file": ("quantfunc.core.lora", "convert_lora_file"),
     "detect_lora_format": ("quantfunc.core.lora", "detect_lora_format"),
+    "VALID_UNLOAD_MODES": ("quantfunc.core.memory", "VALID_UNLOAD_MODES"),
+    "unload_vram": ("quantfunc.core.memory", "unload_vram"),
     "UNSET": ("quantfunc.core.overrides", "UNSET"),
     "RuntimeOverrides": ("quantfunc.core.overrides", "RuntimeOverrides"),
     "NATIVE_MB_ALGO_VERSION": ("quantfunc.core.cond_select", "NATIVE_MB_ALGO_VERSION"),

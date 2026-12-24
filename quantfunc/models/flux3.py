@@ -13,7 +13,12 @@ from typing import Any
 
 import torch
 
-from quantfunc.core.checkpoint import PresetMetadata, bundled_preset_dir, sniff_safetensors_header
+from quantfunc.core.checkpoint import (
+    PresetMetadata,
+    bundled_preset_dir,
+    probe_or_verify_sealed_family_header,
+    sniff_safetensors_header,
+)
 from quantfunc.core.cond_select import ConditionKeepPlan, ConditionSelectConfig
 from quantfunc.core.config import DEFAULT_MAX_CONTEXT_SEQ
 from quantfunc.core.registry import register_model
@@ -208,16 +213,21 @@ def _extract_2d_shape(header: Mapping[str, Any], candidates: Sequence[str]) -> t
     return None
 
 
-def probe_flux3_header_metadata(weights_path: str | None) -> dict[str, Any]:
+def probe_flux3_header_metadata(
+    weights_path: str | None,
+    *,
+    header: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     """Read lightweight FLUX.3 shape and variant flags (Base vs Distilled flow_map, fused_qkv)."""
-    if not (
-        isinstance(weights_path, str)
-        and weights_path
-        and weights_path.lower().endswith(".safetensors")
-        and os.path.isfile(weights_path)
-    ):
-        return {}
-    header = sniff_safetensors_header(weights_path)
+    if header is None:
+        if not (
+            isinstance(weights_path, str)
+            and weights_path
+            and weights_path.lower().endswith(".safetensors")
+            and os.path.isfile(weights_path)
+        ):
+            return {}
+        header = sniff_safetensors_header(weights_path)
     if not header:
         return {}
     stripped = {_strip_prefix(k): v for k, v in header.items() if k != "__metadata__"}
@@ -241,6 +251,7 @@ def validate_flux3_checkpoint(
     weights_path: str | None,
     *,
     expected_in_channels: int | None = None,
+    lib: Any = None,
 ) -> dict[str, Any]:
     """Fail-closed safetensors header check: validates FLUX.3 anchors and rejects mixed fused+split QKV blocks."""
     if not (
@@ -250,6 +261,10 @@ def validate_flux3_checkpoint(
         and os.path.isfile(weights_path)
     ):
         return {}
+
+    probe = probe_or_verify_sealed_family_header(weights_path, "flux3", lib=lib)
+    if probe["is_sealed"]:
+        return {"sealed": True, "tier": probe["tier"]}
 
     header = sniff_safetensors_header(weights_path)
     if not header:
@@ -299,7 +314,7 @@ def validate_flux3_checkpoint(
             f"{mixed_blocks}: {weights_path}"
         )
 
-    info = probe_flux3_header_metadata(weights_path)
+    info = probe_flux3_header_metadata(weights_path, header=header)
     if expected_in_channels is not None and "in_channels" in info:
         if int(info["in_channels"]) != int(expected_in_channels):
             raise ValueError(
@@ -314,6 +329,9 @@ def validate_flux3_checkpoint(
     pipeline_classes=("Flux3Pipeline", "QuantFuncFlux3Pipeline"),
     transformer_classes=("Flux3Transformer2DModel", "QuantFuncFlux3Transformer2DModel"),
     engine_arch="flux3",
+    supports_vae_path=True,
+    supports_refs_speedup=True,
+    supports_ref_latents_method=True,
 )
 class QuantFuncFlux3Transformer2DModel(QuantFuncBaseTransformer):
     """Drop-in FLUX.3 Image (5.6B Base & Distilled flow-map) 4D transformer."""
@@ -323,7 +341,7 @@ class QuantFuncFlux3Transformer2DModel(QuantFuncBaseTransformer):
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
-        header_info = validate_flux3_checkpoint(self._weights_path)
+        header_info = validate_flux3_checkpoint(self._weights_path, lib=self._lib)
 
         self._in_channels_val: int = _resolve_positive_int(
             self.config, "in_channels", header_info.get("in_channels")
@@ -399,7 +417,7 @@ class QuantFuncFlux3Transformer2DModel(QuantFuncBaseTransformer):
     ) -> dict[str, Any]:
         _ = (config_path, preset, kwargs)
         in_ch = _resolve_positive_int(config, "in_channels")
-        validate_flux3_checkpoint(weights_path, expected_in_channels=in_ch)
+        validate_flux3_checkpoint(weights_path, expected_in_channels=in_ch, lib=kwargs.get("_native_lib"))
         return {}
 
     def _step_input_dtype(self, tensor: torch.Tensor) -> torch.dtype:
@@ -712,6 +730,74 @@ class QuantFuncFlux3Transformer2DModel(QuantFuncBaseTransformer):
         stream_ptr = self._producer_stream_ptr(x_in)
         out4d = torch.empty_like(x_in)
         zero_slots = [0] * len(refs)
+
+        if self._can_attempt_cfg_parallel_b2(batch=batch, sigmas=sigmas):
+            sig0 = float(sigmas[0])
+            idx1 = 1 if cb > 1 else 0
+            fp0 = self._context_fingerprint((encoder_hidden_states, encoder_attention_mask), 0)
+            fp1 = self._context_fingerprint((encoder_hidden_states, encoder_attention_mask), idx1)
+            opts = self._build_base_session_options(
+                has_refs=has_refs,
+                batch=batch,
+                single_cond_group=False,
+                sigmas=eff_sample_sigmas,
+            )
+            if eff_sample_sigmas is not None:
+                opts["sample_sigmas"] = list(eff_sample_sigmas)
+            if eff_ref_method is not None:
+                opts["ref_latents_method"] = eff_ref_method
+            if step_ref_keep_masks is not None:
+                opts["step_ref_keep_masks"] = [
+                    (dict(m) if m is not None else None) for m in step_ref_keep_masks
+                ]
+            if cond_select_schedule is not None:
+                opts["cond_select_schedule"] = dict(cond_select_schedule)
+
+            def _exec_flux3_b2(step_idx: int, total_steps: int, ctx_key: int, packed_ctx: torch.Tensor) -> None:
+                x_b2 = x_in.contiguous()
+                if has_refs:
+                    ref_b2 = [r.to(device=dev, dtype=act_dtype).contiguous() for r in refs]
+                    self._run_step_refs(
+                        latent_in=x_b2,
+                        velocity_out=out4d,
+                        sigma=sig0,
+                        step_index=step_idx,
+                        total_steps=total_steps,
+                        context=packed_ctx,
+                        ref_latents=ref_b2,
+                        image_slots=zero_slots,
+                        cfg_context_key=ctx_key,
+                        producer_stream=stream_ptr,
+                    )
+                else:
+                    self._run_step(
+                        latent_in=x_b2,
+                        velocity_out=out4d,
+                        sigma=sig0,
+                        step_index=step_idx,
+                        total_steps=total_steps,
+                        context=packed_ctx,
+                        cfg_context_key=ctx_key,
+                        producer_stream=stream_ptr,
+                    )
+
+            if self._run_cfg_parallel_b2(
+                c0=prepared_rows[0],
+                c1=prepared_rows[1],
+                sig0_id=fp0,
+                sig1_id=fp1,
+                sigma=sig0,
+                opts=opts,
+                geometry_key=geom_key,
+                width=pixel_w,
+                height=pixel_h,
+                producer_stream=stream_ptr,
+                prepare_and_run=_exec_flux3_b2,
+            ):
+                sample = out4d if out4d.dtype == orig_dtype else out4d.to(dtype=orig_dtype)
+                if return_dict:
+                    return Transformer2DModelOutput(sample=sample)
+                return (sample,)
 
         for i in range(batch):
             with self._step_error_cleanup():

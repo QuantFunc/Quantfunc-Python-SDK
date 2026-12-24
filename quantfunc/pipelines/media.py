@@ -7,7 +7,7 @@ when needed).
 
 from __future__ import annotations
 
-import ctypes
+from quantfunc.core.tensor_bytes import tensor_cpu_bytes_view
 import math
 import os
 import re
@@ -260,13 +260,7 @@ def _require_pos_int(value: Any, name: str) -> int:
 
 
 def _tensor_to_bytes(tensor: torch.Tensor) -> bytes:
-    cpu_contig = tensor.detach().cpu().contiguous()
-    if cpu_contig.numel() == 0:
-        return b""
-    return ctypes.string_at(
-        cpu_contig.data_ptr(),
-        cpu_contig.numel() * cpu_contig.element_size(),
-    )
+    return tensor_cpu_bytes_view(tensor)
 
 
 def _to_cpu_tensor(obj: Any, *, name: str) -> torch.Tensor:

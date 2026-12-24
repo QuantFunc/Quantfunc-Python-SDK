@@ -6,8 +6,10 @@ import ctypes
 import logging
 import math
 import os
+import threading
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
+import contextlib
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, NoReturn
@@ -36,7 +38,6 @@ from quantfunc.core.cond_select_providers import compute_condition_masks_paralle
 from quantfunc.core.config import (
     DEFAULT_MAX_CONTEXT_SEQ,
     DEFAULT_QUALITY_RATIO,
-    DEFAULT_REFINE_ALGO,
     DEFAULT_TIMESTEP_SCALE,
     WIRE_QUALITY_RATIO_KEY,
     AuthConfig,
@@ -57,12 +58,36 @@ from quantfunc.core.lora import (
     LoRATrunkMismatchRule,
     normalize_lora_entries,
 )
+from quantfunc.core.session_schema import (
+    normalize_cuda_graph_mode,
+    normalize_prefix_2x,
+    normalize_weight_bit_mode,
+)
+from quantfunc.models._base import (
+    CondSelectMixin,
+    LockingMixin,
+    RefinePolicyMixin,
+    SessionExecutionMixin,
+)
+from quantfunc.native.handle import (
+    probe_checkpoint_capabilities,
+    query_model_runtime_policy,
+)
+from quantfunc.core.memory import (
+    _best_effort_empty_cuda_cache,
+    validate_unload_bytes,
+    validate_unload_mode,
+)
 from quantfunc.core.registry import get_model_spec
+from quantfunc.core._scheduler_policy import is_stochastic_scheduler
 from quantfunc.core.session import (
     DEFAULT_AUTO_SESSION_MAX_STEPS,
     AutoSessionTracker,
     SamplingSession,
     StagedSchedule,
+    _WeakOrDirectRef,
+    _make_scheduler_ref,
+    _make_weak_method_callback,
 )
 from quantfunc.core.sol import SolConfig
 from quantfunc.native.capi import (
@@ -75,11 +100,14 @@ from quantfunc.native.capi import (
     QFStepParams,
     QFStepRefsParams,
 )
-from quantfunc.native.errors import UnsupportedError
+from quantfunc.native.errors import InvalidArgError, OutOfMemoryError, UnsupportedError
 from quantfunc.native.handle import (
+    MAX_CFG_CONTEXT_PAIRS,
+    MAX_CONTEXT_BIAS_ENTRIES,
     MIN_ENGINE_VERSION_FOR_COND_SELECT,
     MIN_ENGINE_VERSION_FOR_MULTIGPU,
     MIN_ENGINE_VERSION_FOR_V028_FEATURES,
+    MIN_ENGINE_VERSION_FOR_V030_FEATURES,
     VALID_PEER_POLICIES,
     QFEngineHandle,
     estimate_vram,
@@ -93,10 +121,16 @@ from quantfunc.native.loader import (
 )
 
 logger = logging.getLogger(__name__)
+_STOCHASTIC_EVAL_TLS = threading.local()
 
 _CUDA_STREAM_LEGACY: int = 1  # cudaStreamLegacy sentinel (0x1) for GPU-side default-stream sync
 _MAX_SESSION_CTX_KEEPALIVE: int = 16
+_CFG_B2_BATCH: int = 2
+_HYBRID_MIN_WORLD: int = 4
+_CFG_PARALLEL_STRATEGIES: tuple[str, ...] = ("auto", "cfg_parallel", "hybrid_cfg_sp")
+_SIGMA_EPS_BASE: float = 1e-6
 _UNSET: Any = object()
+_SCOPE_UNSET: Any = object()
 _NONCANONICAL_ACCEL_KWARGS: dict[str, str] = {
     "step_cache_thresh": "step_cache",
     "block_cache_thresh": "block_cache",
@@ -586,14 +620,24 @@ def _normalize_single_visual_keep_mask(
     return None
 
 
-class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixin):
+class QuantFuncBaseTransformer(
+    LockingMixin,
+    RefinePolicyMixin,
+    CondSelectMixin,
+    SessionExecutionMixin,
+    _BaseModelMixin,
+    _BaseConfigMixin,
+    _BaseCacheMixin,
+):
     """Base drop-in transformer delegating compute to a QuantFunc PC Engine handle."""
 
     config_name: str = "config.json"
     model_arch: str = ""
     _is_quantfunc_transformer: bool = True
+    _is_quantfunc_transformer_base: bool = True
     _supports_gradient_checkpointing: bool = False
     _supports_condition_select: bool = False
+    _supports_stage_split_odd_world: bool = False
     _refs_speedup_adaptive_schedule: bool = False
     _ENGINE_HAS_DEFAULT_REFINE: bool = False
     _DEFAULT_REFINE_OPTIONS: tuple[float, str] | None = None
@@ -612,8 +656,10 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         device_id: int = 0,
         extra_create_config: Mapping[str, Any] | None = None,
         lib: Any | None = None,
+        weight_bit_mode: str = "auto",
     ) -> None:
         super().__init__()
+        self._init_instance_locking()
         self.register_to_config(**dict(config))
         eff_dtype = torch.bfloat16 if torch_dtype is None else torch_dtype
         self._qf_device_anchor = nn.Parameter(
@@ -637,18 +683,22 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         self._lora_manager: LoRAManager = LoRAManager(
             self._handle,
             model_path=self._weights_path,
-            on_before_rebind=self._end_session_if_open,
+            on_before_rebind=_make_weak_method_callback(self._end_session_if_open),
             compatibility_policy=_build_lora_compatibility_policy(eff_arch, self._weights_path),
         )
 
         self._default_steps: int = int(DEFAULT_AUTO_SESSION_MAX_STEPS)
         self._session_ctx_keepalive: dict[int, torch.Tensor] = {}
+        self._active_cfg_context_pairs: dict[int, dict[str, int]] = {}
+        self._active_cfg_biases: dict[int, list[float]] = {}
         self._session_tracker: AutoSessionTracker = AutoSessionTracker(
             self._handle,
             default_steps=self._default_steps,
-            on_session_reset=self._session_ctx_keepalive.clear,
+            on_session_reset=_make_weak_method_callback(self._clear_session_bind_caches),
         )
         self._staged_schedule: StagedSchedule | None = None
+        self._bound_scheduler_ref: _WeakOrDirectRef | None = None
+        self._last_stochastic_guard_log_key: tuple[str, bool] | None = None
         self._sol_sigmas: list[float] | None = None
         self._session_saw_scaled_timestep: bool = False
         self._scaled_timestep_session_ref: Any = None
@@ -662,6 +712,7 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         self._active_condition_keep_plan: ConditionKeepPlan | None = None
         self._active_ref_keep_masks: list[Any] | None = None
         self._active_ref_pixels: list[Any] | None = None
+        self._thread_local_ref_pixels: threading.local = threading.local()
         self._step_ref_select_cache: (
             tuple[Any, list[dict[str, Any] | None], dict[str, Any], tuple[Any, ...]] | None
         ) = None
@@ -679,6 +730,11 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         self._refine_steps: int | None = None
         self._refine_step_pct: float | None = None
         self._refine_step_anchor: str | None = None
+        self._prefix_2x: str | None = None
+        self._cuda_graph_mode: str | None = None
+        self._weight_bit_mode: str = normalize_weight_bit_mode(
+            weight_bit_mode if weight_bit_mode != "auto" else getattr(self._engine_config, "weight_bit_mode", "auto")
+        )
         self._scratch: dict[str, torch.Tensor] = {}
         self._closed: bool = False
 
@@ -687,13 +743,33 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         par = getattr(self._engine_config, "parallel", None)
         return par if isinstance(par, ParallelConfig) else None
 
+    def _clear_session_bind_caches(self) -> None:
+        self._session_ctx_keepalive.clear()
+        self._active_cfg_context_pairs.clear()
+        self._active_cfg_biases.clear()
+
     def supports_cfg_parallel(self) -> bool:
         par = self.parallel_config
-        return bool(
-            par is not None
-            and par.is_distributed
-            and par.strategy in ("cfg_parallel", "hybrid_cfg_sp")
+        if par is None or not par.is_distributed:
+            return False
+        world = len(par.devices)
+        valid_world = world == _CFG_B2_BATCH or (world >= _HYBRID_MIN_WORLD and world % _CFG_B2_BATCH == 0)
+        return bool(valid_world and par.strategy in _CFG_PARALLEL_STRATEGIES)
+
+    def _engine_supports_cfg_context_pairs(self) -> bool:
+        lib = getattr(self, "_lib", None)
+        if lib is None:
+            lib = getattr(getattr(self, "_handle", None), "lib", None)
+        is_versioned = lib is not None and (
+            isinstance(lib, ctypes.CDLL)
+            or callable(getattr(lib, "qf_version", None))
+            or getattr(lib, "_qf_engine_version", None) is not None
+            or getattr(lib, "_qf_marker_version", None) is not None
         )
+        if not is_versioned:
+            return False
+        eff_ver = resolve_effective_engine_version(lib)
+        return eff_ver is not None and eff_ver >= MIN_ENGINE_VERSION_FOR_V030_FEATURES
 
     # ── Construction factories ──────────────────────────────────────────────
 
@@ -767,11 +843,15 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         parallel_config: ParallelConfig | Mapping[str, Any] | None = None,
         parallel_strategy: str | None = None,
         wire_dtype: str | None = None,
-        devices: Sequence[int] | None = None,
+        devices: int | Sequence[int] | str | None = None,
         license_path: str | os.PathLike[str] | None = None,
         refine_steps: int | None = None,
         refine_step_pct: float | None = None,
         refine_step_anchor: str | None = None,
+        weight_bit_mode: str = "auto",
+        prefix_2x: str | bool | None = None,
+        cuda_graph_mode: str | None = None,
+        gpu_devices: int | Sequence[int] | str | None = None,
         **kwargs: Any,
     ) -> QuantFuncBaseTransformer:
         """Load a QuantFunc transformer from a local file/dir, HuggingFace Hub, or ModelScope."""
@@ -809,6 +889,7 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
             parallel_config=parallel_config,
             strategy=parallel_strategy,
             wire_dtype=wire_dtype,
+            gpu_devices=gpu_devices,
         )
         eff_device_id = (
             int(eff_parallel.primary_device)
@@ -886,7 +967,63 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
                 resolved_cfg = dict(cfg_res)
                 resolved_cfg_path = str(config_path) if config_path is not None else None
 
+        if (
+            getattr(cls, "_supports_stage_split_odd_world", False)
+            and eff_parallel is not None
+            and eff_parallel.is_distributed
+            and eff_parallel.strategy == "auto"
+        ):
+            world = len(eff_parallel.devices)
+            raw_heads = None
+            for h_key in ("num_attention_heads", "num_heads", "n_heads"):
+                cand = resolved_cfg.get(h_key)
+                if cand is not None:
+                    raw_heads = cand
+                    break
+            parsed_heads = (
+                int(raw_heads)
+                if (not isinstance(raw_heads, bool) and isinstance(raw_heads, int) and raw_heads > 0)
+                else None
+            )
+            use_stage_split = False
+            if parsed_heads is not None:
+                if parsed_heads % world != 0:
+                    use_stage_split = True
+                    logger.warning(
+                        "[QuantFunc] Selected %dx GPUs on %s; auto-selecting stage_split for parallel execution.",
+                        world,
+                        arch or cls.__name__,
+                    )
+            elif world >= 3 and (world & (world - 1)) != 0:
+                use_stage_split = True
+                logger.warning(
+                    "[QuantFunc] Selected %dx GPUs on %s (config head count unavailable); "
+                    "auto-selecting stage_split for parallel execution.",
+                    world,
+                    arch or cls.__name__,
+                )
+            if use_stage_split:
+                eff_parallel = ParallelConfig(
+                    devices=eff_parallel.devices,
+                    strategy="stage_split",
+                    vae_strategy=eff_parallel.vae_strategy,
+                    transport=eff_parallel.transport,
+                    wire_dtype=eff_parallel.wire_dtype,
+                    balance_mode=eff_parallel.balance_mode,
+                    timeout_ms=eff_parallel.timeout_ms,
+                    prefix_guard=eff_parallel.prefix_guard,
+                    vram_weights=eff_parallel.vram_weights,
+                )
+
         norm_backend = normalize_attention_backend(attention_backend)
+        raw_wbm = weight_bit_mode
+        if raw_wbm == "auto":
+            env_wbm = os.environ.get("QF_WEIGHT_BIT_MODE", "").strip()
+            if env_wbm:
+                raw_wbm = env_wbm
+        eff_weight_bit_mode = normalize_weight_bit_mode(raw_wbm)
+        eff_prefix_2x = normalize_prefix_2x(prefix_2x)
+        eff_cuda_graph_mode = normalize_cuda_graph_mode(cuda_graph_mode)
         eng_cfg = EngineConfig(
             model_arch=engine_arch,
             attention_backend=norm_backend,
@@ -901,6 +1038,7 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
             keep_host_backup=keep_host_backup,
             parallel=eff_parallel,
             license_path=os.fspath(license_path) if license_path is not None else None,
+            weight_bit_mode=eff_weight_bit_mode,
         )
         auth_cfg = resolve_auth(
             api_key=api_key,
@@ -908,13 +1046,34 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
             cache_dir=str(cache_dir) if cache_dir is not None else None,
         )
 
-        extra_create = cls._build_extra_create_config(
-            weights_path=resolved_weights,
-            config=resolved_cfg,
-            config_path=resolved_cfg_path,
-            preset=resolved_preset,
-            kwargs=kwargs,
-        )
+        native_lib: Any = None
+        deferred_lib_exc: BaseException | None = None
+        if handle is None:
+            if lib is not None:
+                native_lib = lib
+            else:
+                try:
+                    native_lib = load_lib(
+                        device_id=eff_device_id,
+                        so_path=str(so_path) if so_path is not None else None,
+                        auto_install=auto_install,
+                    )
+                except (RuntimeError, FileNotFoundError, OSError) as exc:
+                    deferred_lib_exc = exc
+        else:
+            native_lib = lib if lib is not None else getattr(handle, "lib", None)
+
+        kwargs["_native_lib"] = native_lib
+        try:
+            extra_create = cls._build_extra_create_config(
+                weights_path=resolved_weights,
+                config=resolved_cfg,
+                config_path=resolved_cfg_path,
+                preset=resolved_preset,
+                kwargs=kwargs,
+            )
+        finally:
+            kwargs.pop("_native_lib", None)
         if resolved_cfg_path is not None and "config_path" not in extra_create:
             extra_create["config_path"] = resolved_cfg_path
 
@@ -922,16 +1081,20 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
             getattr(resolved_preset, "min_engine_version", None) if resolved_preset is not None else None
         )
         if handle is None:
-            native_lib = (
-                lib
-                if lib is not None
-                else load_lib(
-                    device_id=eff_device_id,
-                    so_path=str(so_path) if so_path is not None else None,
-                    auto_install=auto_install,
-                )
-            )
+            if deferred_lib_exc is not None:
+                raise deferred_lib_exc
             _check_min_engine_version(native_lib, min_engine_version, arch=arch)
+            if eff_weight_bit_mode != "auto" and resolved_weights:
+                probed = probe_checkpoint_capabilities(native_lib, resolved_weights, hint_arch=engine_arch)
+                if probed is None and engine_arch:
+                    probed = query_model_runtime_policy(native_lib, engine_arch, sm_arch=0)
+                if isinstance(probed, dict):
+                    supported_modes = probed.get("supports_weight_bit_mode")
+                    if isinstance(supported_modes, list) and eff_weight_bit_mode not in supported_modes:
+                        raise UnsupportedError(
+                            f"Checkpoint/model does not support weight_bit_mode={eff_weight_bit_mode!r}; "
+                            f"supported modes: {supported_modes}"
+                        )
             if eff_parallel is not None and eff_parallel.is_distributed:
                 eff_ver = resolve_effective_engine_version(native_lib)
                 if eff_ver is None or eff_ver < MIN_ENGINE_VERSION_FOR_MULTIGPU:
@@ -969,8 +1132,11 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
             device_id=eff_device_id,
             extra_create_config=extra_create,
             lib=native_lib,
+            weight_bit_mode=eff_weight_bit_mode,
             **kwargs,
         )
+        model._prefix_2x = eff_prefix_2x
+        model._cuda_graph_mode = eff_cuda_graph_mode
         model.set_attention_backend(norm_backend)
         model.set_quality_enhance(quality_enhance)
         if validated_refine:
@@ -1164,16 +1330,19 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
             lora_registry=saved_registry,
             allowed_lora_roots=saved_roots,
             strict_registry=saved_strict,
-            on_before_rebind=self._end_session_if_open,
+            on_before_rebind=_make_weak_method_callback(self._end_session_if_open),
             compatibility_policy=saved_policy,
         )
         self._session_tracker = AutoSessionTracker(
             new_handle,
             default_steps=self._default_steps,
-            on_session_reset=self._session_ctx_keepalive.clear,
+            on_session_reset=_make_weak_method_callback(self._clear_session_bind_caches),
         )
         if self._staged_schedule is not None:
             self._session_tracker.set_schedule(self._staged_schedule)
+        prev_sched = getattr(self, "bound_scheduler", None)
+        if prev_sched is not None:
+            self._session_tracker.set_bound_scheduler(prev_sched)
         if saved_loras:
             self.set_loras(saved_loras, force=True)
 
@@ -1589,6 +1758,28 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         self._active_ref_pixels = list(pixels)
         self._step_ref_select_cache = None
 
+    @contextmanager
+    def _scoped_ref_pixels(self, pixels: Sequence[Any] | None) -> Iterator[None]:
+        """Thread-local per-call ref_pixels override (supports explicit ``None`` shadowing)."""
+        if pixels is not None:
+            if isinstance(pixels, str | bytes | bytearray) or not isinstance(pixels, Sequence):
+                raise ValueError(
+                    f"ref_pixels must be a sequence or None, got {type(pixels).__name__}"
+                )
+            scoped_val: list[Any] | None = list(pixels)
+        else:
+            scoped_val = None
+        prev = getattr(self._thread_local_ref_pixels, "pixels", _SCOPE_UNSET)
+        self._thread_local_ref_pixels.pixels = scoped_val
+        try:
+            yield
+        finally:
+            if prev is _SCOPE_UNSET:
+                if hasattr(self._thread_local_ref_pixels, "pixels"):
+                    delattr(self._thread_local_ref_pixels, "pixels")
+            else:
+                self._thread_local_ref_pixels.pixels = prev
+
     def _active_cond_select_schedule_wire(
         self,
         plan: ConditionKeepPlan | None = None,
@@ -1620,6 +1811,8 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         condition_keep_plan: ConditionKeepPlan | None = None,
         condition_select: ConditionSelectConfig | Mapping[str, Any] | None = None,
         ref_patch_size: int = 1,
+        is_video: bool = False,
+        temporal_grid: tuple[int, int | None] | None = None,
     ) -> tuple[list[dict[str, Any] | None] | None, dict[str, Any] | None]:
         """Resolve validated ``(step_ref_keep_masks, cond_select_schedule)`` for step-reference models."""
         if isinstance(ref_patch_size, bool) or not isinstance(ref_patch_size, int) or ref_patch_size < 1:
@@ -1634,8 +1827,12 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
 
         eff_plan = condition_keep_plan if condition_keep_plan is not None else self._active_condition_keep_plan
         eff_masks = ref_keep_masks if ref_keep_masks is not None else self._active_ref_keep_masks
-        eff_pixels = ref_pixels if ref_pixels is not None else self._active_ref_pixels
-        cfg, _ = self._resolve_effective_condition_select(condition_select)
+        if ref_pixels is not None:
+            eff_pixels = ref_pixels
+        else:
+            tl_pixels = getattr(self._thread_local_ref_pixels, "pixels", _SCOPE_UNSET)
+            eff_pixels = self._active_ref_pixels if tl_pixels is _SCOPE_UNSET else tl_pixels
+        cfg, is_auto = self._resolve_effective_condition_select(condition_select)
         num_refs = len(refs)
 
         if num_refs == 0:
@@ -1723,10 +1920,20 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
                 cache_key: tuple[Any, ...] | None = None
                 if px_fps is not None:
                     ref_grids = tuple(_ref_token_grid(r) for r in refs)
-                    cache_key = (_cond_select_cfg_cache_key(cfg), ps, ref_grids, px_fps)
+                    cache_key = (
+                        _cond_select_cfg_cache_key(cfg),
+                        bool(is_auto),
+                        ps,
+                        ref_grids,
+                        px_fps,
+                        bool(is_video),
+                        temporal_grid,
+                    )
                     cached = self._step_ref_select_cache
                     if cached is not None and cached[0] == cache_key:
                         cached_wire, cached_sched = cached[1], cached[2]
+                        if cached_wire is None:
+                            return None, None
                         return (
                             [dict(m) if m is not None else None for m in cached_wire],
                             dict(cached_sched),
@@ -1738,20 +1945,26 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
                 for idx, (ref, px) in enumerate(zip(refs, strong_refs, strict=True)):
                     if px is None:
                         continue
-                    tasks.append(
-                        {
-                            "cond_index": idx,
-                            "orig_grid": _ref_token_grid(ref),
-                            "pixels": px,
-                            "is_video": False,
-                        }
-                    )
+                    task_item: dict[str, Any] = {
+                        "cond_index": idx,
+                        "orig_grid": _ref_token_grid(ref),
+                        "pixels": px,
+                        "is_video": bool(is_video),
+                    }
+                    if temporal_grid is not None:
+                        task_item["temporal_grid"] = temporal_grid
+                    tasks.append(task_item)
                 if not tasks:
                     self._step_ref_select_cache = None
                     return None, None
                 plan = compute_condition_masks_parallel(tasks, config=cfg)
-                wire_masks = plan.step_ref_keep_masks_wire(num_refs=num_refs)
-                sched_wire = plan.schedule.to_wire_dict()
+                guarded_plan = self._apply_auto_bind_plan_guards(plan, is_auto=is_auto)
+                if guarded_plan is None:
+                    if cache_key is not None:
+                        self._step_ref_select_cache = (cache_key, None, None, strong_refs)  # type: ignore[assignment]
+                    return None, None
+                wire_masks = guarded_plan.step_ref_keep_masks_wire(num_refs=num_refs)
+                sched_wire = guarded_plan.schedule.to_wire_dict()
                 if cache_key is not None:
                     stored_wire = [dict(m) if m is not None else None for m in wire_masks]
                     stored_sched = dict(sched_wire)
@@ -1762,14 +1975,16 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
                     )
                 return wire_masks, sched_wire
             if cfg.provider == "custom_mask" and cfg.custom_masks is not None:
-                tasks = [
-                    {
+                tasks = []
+                for idx, ref in enumerate(refs):
+                    task_item = {
                         "cond_index": idx,
                         "orig_grid": _ref_token_grid(ref),
-                        "is_video": False,
+                        "is_video": bool(is_video),
                     }
-                    for idx, ref in enumerate(refs)
-                ]
+                    if temporal_grid is not None:
+                        task_item["temporal_grid"] = temporal_grid
+                    tasks.append(task_item)
                 plan = compute_condition_masks_parallel(tasks, config=cfg)
                 return plan.step_ref_keep_masks_wire(num_refs=num_refs), plan.schedule.to_wire_dict()
 
@@ -1875,6 +2090,81 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
             self._peer_release_on_last_step = prev_rel
             self._peer_policy = prev_pol
 
+    def set_bound_scheduler(self, scheduler: Any | None) -> None:
+        """Bind or clear a live scheduler via weakref for real-time stochastic guard checks."""
+        tracker = getattr(self, "_session_tracker", None)
+        if tracker is not None and callable(getattr(tracker, "set_bound_scheduler", None)):
+            tracker.set_bound_scheduler(scheduler)
+            self._bound_scheduler_ref = None
+        else:
+            self._bound_scheduler_ref = _make_scheduler_ref(scheduler)
+
+    @property
+    def bound_scheduler(self) -> Any | None:
+        tracker = getattr(self, "_session_tracker", None)
+        if tracker is not None and callable(getattr(tracker, "set_bound_scheduler", None)):
+            return getattr(tracker, "bound_scheduler", None)
+        ref = getattr(self, "_bound_scheduler_ref", None)
+        return ref() if ref is not None else None
+
+    def live_stochastic_status(self) -> tuple[bool, str]:
+        """Return ``(is_stochastic, reason)`` from live bound scheduler or staged schedule."""
+        tracker = getattr(self, "_session_tracker", None)
+        if tracker is not None and callable(getattr(tracker, "live_stochastic_status", None)):
+            return tracker.live_stochastic_status()
+        ref = getattr(self, "_bound_scheduler_ref", None)
+        sched = ref() if ref is not None else None
+        if sched is not None:
+            return is_stochastic_scheduler(sched)
+        staged = getattr(self, "_staged_schedule", None)
+        if staged is not None:
+            return (
+                bool(getattr(staged, "is_stochastic_sampler", False)),
+                str(getattr(staged, "stochastic_reason", "")),
+            )
+        return (False, "")
+
+    def _supports_x0_space_cat(self) -> bool:
+        """Query native runtime policy for ``supports_x0_space_cat`` (fail-closed ``False``)."""
+        lib_ref = getattr(self, "_lib", None) or getattr(getattr(self, "_handle", None), "lib", None)
+        eng_cfg = getattr(self, "_engine_config", None)
+        raw_arch = (
+            (getattr(eng_cfg, "model_arch", "") if eng_cfg is not None else "")
+            or getattr(self, "model_arch", "")
+            or getattr(self, "engine_arch", "")
+        )
+        arch_str = str(raw_arch or "").strip().lower()
+        if lib_ref is None or not arch_str:
+            return False
+        try:
+            pol = query_model_runtime_policy(lib_ref, arch_str, sm_arch=0)
+        except Exception as exc:  # noqa: BLE001 - fail-closed on incompatible/legacy native libs
+            logger.debug("query_model_runtime_policy failed for arch=%r: %s", arch_str, exc)
+            return False
+        if not isinstance(pol, Mapping):
+            return False
+        return pol.get("supports_x0_space_cat") is True
+
+    def _maybe_log_stochastic_guard(self, reason: str, supports_x0_cat: bool) -> None:
+        key = (reason, bool(supports_x0_cat))
+        if getattr(self, "_last_stochastic_guard_log_key", None) == key:
+            return
+        self._last_stochastic_guard_log_key = key
+        if supports_x0_cat:
+            logger.info(
+                "Stochastic scheduler detected (%s): disabling step/block cache; "
+                "keeping %s enabled (supports_x0_space_cat=True).",
+                reason,
+                WIRE_QUALITY_RATIO_KEY,
+            )
+        else:
+            logger.info(
+                "Stochastic scheduler detected (%s): disabling step/block cache "
+                "and forcing %s=1.0 (supports_x0_space_cat=False).",
+                reason,
+                WIRE_QUALITY_RATIO_KEY,
+            )
+
     def _effective_quality_ratio(
         self,
         has_refs: bool = False,
@@ -1884,6 +2174,19 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         """Compute model-appropriate quality ratio for session options."""
         if self._quality_enhance or has_refs or batch != 1 or not single_cond_group:
             return 1.0
+        eval_ctx = getattr(_STOCHASTIC_EVAL_TLS, "ctx", None)
+        if eval_ctx is not None and eval_ctx[0] is self:
+            _, is_stoch, reason, get_supports_x0 = eval_ctx
+        else:
+            is_stoch, reason = self.live_stochastic_status()
+            get_supports_x0 = self._supports_x0_space_cat
+        if is_stoch:
+            supports_x0 = get_supports_x0()
+            self._maybe_log_stochastic_guard(reason, supports_x0)
+            if not supports_x0:
+                return 1.0
+        else:
+            self._last_stochastic_guard_log_key = None
         if self._preset is not None and self._preset.default_quality_ratio is not None:
             return float(self._preset.default_quality_ratio)
         return float(DEFAULT_QUALITY_RATIO)
@@ -1906,161 +2209,8 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
             return int(self._default_steps)
         return None
 
-    def _snapshot_refine_options(self) -> tuple[float | None, str | None]:
-        """Return the raw configured ``(refine_step_pct, refine_step_anchor)`` pair."""
-        return (
-            getattr(self, "_refine_step_pct", None),
-            getattr(self, "_refine_step_anchor", None),
-        )
-
-    def _snapshot_refine_state(self) -> tuple[int | None, float | None, str | None]:
-        """Return the raw configured ``(refine_steps, refine_step_pct, refine_step_anchor)`` triple."""
-        return (
-            getattr(self, "_refine_steps", None),
-            getattr(self, "_refine_step_pct", None),
-            getattr(self, "_refine_step_anchor", None),
-        )
-
-    def _merge_refine_options(
-        self,
-        *,
-        refine_steps: Any = _UNSET,
-        refine_step_pct: Any = _UNSET,
-        refine_step_anchor: Any = _UNSET,
-    ) -> tuple[int | None, float | None, str | None]:
-        """Merge non-unset overrides onto current refine options without clobbering siblings."""
-        prev = self._snapshot_refine_state()
-        prev_steps, prev_pct, prev_anchor = prev
-        if refine_steps is not _UNSET and refine_steps is not None and refine_step_pct is _UNSET:
-            new_steps = refine_steps
-            new_pct = None
-        elif refine_step_pct is not _UNSET and refine_step_pct is not None and refine_steps is _UNSET:
-            new_steps = None
-            new_pct = refine_step_pct
-        else:
-            new_steps = prev_steps if refine_steps is _UNSET else refine_steps
-            new_pct = prev_pct if refine_step_pct is _UNSET else refine_step_pct
-        new_anchor = prev_anchor if refine_step_anchor is _UNSET else refine_step_anchor
-        self.set_refine_options(
-            refine_steps=new_steps,
-            refine_step_pct=new_pct,
-            refine_step_anchor=new_anchor,
-        )
-        return prev
-
-    def set_refine_options(
-        self,
-        *,
-        refine_steps: int | None = None,
-        refine_step_pct: float | None = None,
-        refine_step_anchor: str | None = None,
-    ) -> None:
-        """Configure step-level activation refinement parameters for subsequent sessions."""
-        validated = validate_refine_options(
-            refine_steps=refine_steps,
-            refine_step_pct=refine_step_pct,
-            refine_step_anchor=refine_step_anchor,
-        )
-        self._refine_steps = validated.get("refine_steps")
-        self._refine_step_pct = validated.get("refine_step_pct")
-        self._refine_step_anchor = validated.get("refine_step_anchor")
-
-    def _resolve_refine_total_steps(self, *, total_steps: int | None = None) -> int:
-        """Resolve the exact step count passed to ``session_begin`` for ``refine_steps`` conversion."""
-        if total_steps is not None and not isinstance(total_steps, bool) and int(total_steps) > 0:
-            return int(total_steps)
-        tracker = getattr(self, "_session_tracker", None)
-        if tracker is not None and callable(getattr(tracker, "_active_schedule_and_total_steps", None)):
-            _, planned = tracker._active_schedule_and_total_steps()
-            if isinstance(planned, int) and not isinstance(planned, bool) and planned > 0:
-                return int(planned)
-        staged = getattr(self, "_staged_schedule", None)
-        if staged is not None and getattr(staged, "num_steps", 0) > 0:
-            return int(staged.num_steps)
-        return int(getattr(self, "_default_steps", DEFAULT_AUTO_SESSION_MAX_STEPS))
-
-    def _resolve_refine_session_options(self, *, total_steps: int | None = None) -> dict[str, Any]:
-        """Resolve effective step-level refinement session options with v0.0.28 version gating."""
-        raw_steps, raw_pct, raw_anchor = self._snapshot_refine_state()
-        if raw_steps is not None and raw_pct is not None:
-            raise ValueError("Pass at most one of 'refine_steps' or 'refine_step_pct', not both")
-        default_pair = self._DEFAULT_REFINE_OPTIONS
-        has_engine_default = bool(self._ENGINE_HAS_DEFAULT_REFINE)
-        has_env_pct = bool(os.environ.get("QF_REFINE_STEP_PCT", "").strip())
-
-        _self_lib = getattr(self, "_lib", None)
-        _self_handle = getattr(self, "_handle", None)
-        lib = _self_lib if _self_lib is not None else getattr(_self_handle, "lib", None)
-        is_real_or_versioned_lib = lib is not None and (
-            isinstance(lib, ctypes.CDLL)
-            or callable(getattr(lib, "qf_version", None))
-            or getattr(lib, "_qf_engine_version", None) is not None
-            or getattr(lib, "_qf_marker_version", None) is not None
-        )
-        if not is_real_or_versioned_lib:
-            eff_ver: tuple[int, int, int] | None = None
-            supports_v028 = True
-        else:
-            eff_ver = resolve_effective_engine_version(lib)
-            supports_v028 = eff_ver is not None and eff_ver >= MIN_ENGINE_VERSION_FOR_V028_FEATURES
-
-        def _fail_v028(keys: Sequence[str]) -> NoReturn:
-            ver_desc = describe_engine_version(lib, eff_ver)
-            min_str = ".".join(str(x) for x in MIN_ENGINE_VERSION_FOR_V028_FEATURES)
-            raise UnsupportedError(
-                f"QuantFunc native engine {ver_desc} does not support v0.0.28 session option(s) "
-                f"{', '.join(keys)} (requires >= {min_str}); run `quantfunc update` (or `quantfunc update-engine`)."
-            )
-
-        out: dict[str, Any] = {}
-        eff_pct: float | None = None
-        is_steps_mode = raw_steps is not None
-        if raw_steps is not None:
-            steps_i = int(raw_steps)
-            if steps_i <= 0:
-                eff_pct = 0.0
-            else:
-                eff_total = self._resolve_refine_total_steps(total_steps=total_steps)
-                eff_pct = refine_steps_to_pct(steps_i, eff_total)
-        elif raw_pct is not None:
-            eff_pct = float(raw_pct)
-
-        if eff_pct is not None:
-            if eff_pct > 0.0:
-                if not supports_v028:
-                    _fail_v028(("refine_step_pct",))
-                out["refine_step_pct"] = eff_pct
-                out["refine_algo"] = DEFAULT_REFINE_ALGO
-                eff_anchor = (
-                    raw_anchor
-                    if raw_anchor is not None
-                    else (default_pair[1] if default_pair else ("auto" if is_steps_mode else None))
-                )
-                if eff_anchor is not None:
-                    out["refine_step_anchor"] = str(eff_anchor)
-                return out
-            # Explicit 0 / 0.0 disables refinement: emit on >= 0.0.28 when needed to suppress engine default or env.
-            if (has_engine_default or has_env_pct) and supports_v028:
-                out["refine_step_pct"] = 0.0
-            return out
-
-        if default_pair is not None:
-            if not supports_v028:
-                if raw_anchor is not None:
-                    _fail_v028(("refine_step_anchor",))
-                return out
-            def_pct, def_anchor = default_pair
-            out["refine_step_pct"] = float(def_pct)
-            out["refine_algo"] = DEFAULT_REFINE_ALGO
-            out["refine_step_anchor"] = str(raw_anchor if raw_anchor is not None else def_anchor)
-            return out
-
-        if raw_anchor is not None:
-            if not supports_v028:
-                _fail_v028(("refine_step_anchor",))
-            out["refine_algo"] = DEFAULT_REFINE_ALGO
-            out["refine_step_anchor"] = str(raw_anchor)
-        return out
+    # Refine policy methods (_snapshot_refine_options, _snapshot_refine_state, _merge_refine_options,
+    # set_refine_options, _resolve_refine_total_steps, _resolve_refine_session_options) live in RefinePolicyMixin.
 
     def set_parallel_rank_pin(self, rank: int | None) -> int | None:
         """Pin sessions to a single multi-GPU rank (>= 0), or clear with ``None`` / ``-1``."""
@@ -2083,20 +2233,39 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         sigmas: Sequence[float] | None = None,
         total_steps: int | None = None,
     ) -> dict[str, Any]:
-        opts: dict[str, Any] = {
-            "attention_backend": self._attention_backend,
-            WIRE_QUALITY_RATIO_KEY: float(
+        is_stoch, stoch_reason = self.live_stochastic_status()
+        supports_x0: bool | None = None
+
+        def _get_supports_x0() -> bool:
+            nonlocal supports_x0
+            if supports_x0 is None:
+                supports_x0 = self._supports_x0_space_cat()
+            return supports_x0
+
+        prev_eval = getattr(_STOCHASTIC_EVAL_TLS, "ctx", None)
+        _STOCHASTIC_EVAL_TLS.ctx = (self, is_stoch, stoch_reason, _get_supports_x0)
+        try:
+            qr = float(
                 self._effective_quality_ratio(
                     has_refs=has_refs,
                     batch=batch,
                     single_cond_group=single_cond_group,
                 )
-            ),
+            )
+        finally:
+            _STOCHASTIC_EVAL_TLS.ctx = prev_eval
+        opts: dict[str, Any] = {
+            "attention_backend": self._attention_backend,
+            WIRE_QUALITY_RATIO_KEY: qr,
         }
-        if self._cache_config.step_cache > 0.0:
-            opts["step_cache_thresh"] = float(self._cache_config.step_cache)
-        if self._cache_config.block_cache > 0.0:
-            opts["block_cache_thresh"] = float(self._cache_config.block_cache)
+        if is_stoch:
+            if self._cache_config.step_cache > 0.0 or self._cache_config.block_cache > 0.0:
+                self._maybe_log_stochastic_guard(stoch_reason, _get_supports_x0())
+        else:
+            if self._cache_config.step_cache > 0.0:
+                opts["step_cache_thresh"] = float(self._cache_config.step_cache)
+            if self._cache_config.block_cache > 0.0:
+                opts["block_cache_thresh"] = float(self._cache_config.block_cache)
         if self._sol_config is not None and self._sol_config.enabled:
             eff_sigmas = sigmas
             if eff_sigmas is None:
@@ -2120,7 +2289,38 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         refine_opts = self._resolve_refine_session_options(total_steps=total_steps)
         if refine_opts:
             opts.update(refine_opts)
+        lib_ref = getattr(self, "_lib", None) or getattr(getattr(self, "_handle", None), "lib", None)
+        eff_ver = resolve_effective_engine_version(lib_ref) if lib_ref is not None else None
+        is_pre_v030 = (eff_ver is None and lib_ref is not None) or (
+            eff_ver is not None and eff_ver < (0, 0, 30)
+        )
+        p2x_val = getattr(self, "_prefix_2x", None)
+        if p2x_val is not None and not (is_pre_v030 and str(p2x_val) == "auto"):
+            opts["prefix_2x"] = str(p2x_val)
+        cgm_val = getattr(self, "_cuda_graph_mode", None)
+        if cgm_val is not None and not (is_pre_v030 and str(cgm_val) == "auto"):
+            opts["cuda_graph_mode"] = str(cgm_val)
         return opts
+
+    def _validate_cond_select_wire_options(self, opts: Mapping[str, Any] | None) -> None:
+        """Validate L1 capability-parameterized condition-selection keys before opening/reusing a session."""
+        if not opts or not any(
+            k in opts for k in ("text_keep_plan", "step_ref_keep_masks", "cond_select_schedule")
+        ):
+            return
+        from quantfunc.core.session_schema import (
+            CondSelectSchemaCaps,
+            validate_cond_select_session_schema,
+        )
+
+        validate_cond_select_session_schema(
+            opts,
+            caps=CondSelectSchemaCaps(
+                supports_text_keep_plan=bool(getattr(self, "_supports_condition_select", True)),
+                supports_step_ref_keep_masks=bool(getattr(self, "_supports_condition_select", True)),
+                supports_cond_select_schedule=bool(getattr(self, "_supports_condition_select", True)),
+            ),
+        )
 
     # ── Session & VRAM lifecycle ────────────────────────────────────────────
 
@@ -2157,6 +2357,7 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         )
         if options:
             merged_opts.update(dict(options))
+        self._validate_cond_select_wire_options(merged_opts)
         return SamplingSession(
             handle=self._handle,
             tracker=self._session_tracker,
@@ -2168,7 +2369,7 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
             options=merged_opts,
             sigmas=sigmas,
             do_cfg=do_cfg,
-            on_session_end=self._session_ctx_keepalive.clear,
+            on_session_end=_make_weak_method_callback(self._clear_session_bind_caches),
         )
 
     def end_session_if_open(self) -> tuple[bool, bool]:
@@ -2177,45 +2378,44 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
 
     def reset_request_state(self) -> None:
         """Clear per-request transient session/schedule/scratch state without unloading weights or LoRAs."""
-        if not self._closed:
-            self._end_session_if_open()
-        else:
+        lock = getattr(self, "_instance_lock", None)
+        with lock if lock is not None else contextlib.nullcontext():
+            if not self._closed:
+                self._end_session_if_open()
+            else:
+                self._release_scratch()
+                self._reset_timestep_scale_tracking()
+            self.set_staged_schedule(None)
+            self._last_stochastic_guard_log_key = None
+            self._sol_sigmas = None
+            self._active_cache_context = None
+            self._active_condition_keep_plan = None
+            self._active_ref_keep_masks = None
+            self._active_ref_pixels = None
+            self._refs_speedup_stage_hint = None
+            self._step_ref_select_cache = None
             self._release_scratch()
-            self._reset_timestep_scale_tracking()
-        self.set_staged_schedule(None)
-        self._sol_sigmas = None
-        self._active_cache_context = None
-        self._active_condition_keep_plan = None
-        self._active_ref_keep_masks = None
-        self._active_ref_pixels = None
-        self._refs_speedup_stage_hint = None
-        self._step_ref_select_cache = None
-        self._release_scratch()
 
     def _reset_timestep_scale_tracking(self) -> None:
         self._session_saw_scaled_timestep = False
         self._scaled_timestep_session_ref = None
         self._pending_scaled_timestep_for_open = False
 
-    def _end_session_if_open(self) -> tuple[bool, bool]:
-        self._release_scratch()
-        self._session_ctx_keepalive.clear()
-        self._reset_timestep_scale_tracking()
-        if self._session_tracker is not None and hasattr(self._session_tracker, "end_session_if_open"):
-            return self._session_tracker.end_session_if_open()
-        if self._handle is not None:
-            return self._handle.end_session_if_open()
-        return (False, True)
+    def _end_session_if_open(self, *, preserve_cursor: bool = False) -> tuple[bool, bool]:
+        lock = getattr(self, "_instance_lock", None)
+        with lock if lock is not None else contextlib.nullcontext():
+            self._release_scratch()
+            self._clear_session_bind_caches()
+            self._reset_timestep_scale_tracking()
+            if self._session_tracker is not None and hasattr(self._session_tracker, "end_session_if_open"):
+                if preserve_cursor:
+                    return self._session_tracker.end_session_if_open(preserve_cursor=True)
+                return self._session_tracker.end_session_if_open()
+            if self._handle is not None:
+                return self._handle.end_session_if_open()
+            return (False, True)
 
-    def unload_vram(self, bytes_requested: int = QF_UINT64_MAX) -> int:
-        """Unload up to bytes_requested of engine GPU memory."""
-        self._active_ref_pixels = None
-        self._refs_speedup_stage_hint = None
-        self._step_ref_select_cache = None
-        self._release_scratch()
-        if self._handle is None:
-            return 0
-        return int(self._handle.unload_vram(bytes_requested))
+    # unload_vram(nonblocking=...) and non-blocking __del__ live in LockingMixin.
 
     def resident_vram_bytes(self) -> int:
         """Query current engine resident VRAM bytes."""
@@ -2235,27 +2435,49 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         sync_native_auth_config(self._lib, self._auth_config, device_id=self._device_id)
         return estimate_vram(self._lib, params)
 
-    def close(self) -> None:
-        """Close any active session, free scratch buffers, and destroy the engine handle."""
-        if self._closed:
-            return
+    def _clear_pre_unload_transient_state(self) -> None:
+        self._active_condition_keep_plan = None
+        self._active_ref_keep_masks = None
         self._active_ref_pixels = None
         self._refs_speedup_stage_hint = None
         self._step_ref_select_cache = None
         self._release_scratch()
-        try:
-            self._end_session_if_open()
-        finally:
-            if self._handle is not None:
-                self._handle.destroy()
-            self._closed = True
+        clear_sub = getattr(self, "_clear_subclass_vram_caches", None)
+        if callable(clear_sub):
+            clear_sub()
 
-    def __del__(self) -> None:
+    def close(self) -> None:
+        """Close any active session, free scratch buffers, and destroy the engine handle."""
+        cond = getattr(self, "_session_cond", None)
+        slot_owned = False
+        if cond is not None and getattr(self, "_active_session_owner_tid", None) != threading.get_ident():
+            self._acquire_session_slot()
+            slot_owned = True
+        lock = getattr(self, "_instance_lock", None)
         try:
-            if not getattr(self, "_closed", True):
-                self.close()
-        except Exception:
-            pass
+            with lock if lock is not None else contextlib.nullcontext():
+                if self._closed:
+                    return
+                self._clear_pre_unload_transient_state()
+                end_err: BaseException | None = None
+                try:
+                    self._end_session_if_open()
+                except BaseException as exc:  # noqa: BLE001
+                    end_err = exc
+                finally:
+                    if self._handle is not None:
+                        try:
+                            self._handle.destroy()
+                        except BaseException as destroy_exc:
+                            if end_err is None:
+                                raise
+                            raise end_err from destroy_exc
+                    self._closed = True
+                if end_err is not None:
+                    raise end_err
+        finally:
+            if slot_owned:
+                self._release_session_slot()
 
     # ── Shared internal helpers for L2 subclasses ───────────────────────────
 
@@ -2443,14 +2665,408 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
         return ("val", tuple(val_sig), batch_idx)
 
     def _max_context_dims_for(self, ctx_item: torch.Tensor) -> tuple[int, int, int]:
-        batch = max(1, int(ctx_item.shape[0]))
         seq = max(int(ctx_item.shape[1]), int(DEFAULT_MAX_CONTEXT_SEQ))
-        return (batch, seq, int(ctx_item.shape[2]))
+        return (1, seq, int(ctx_item.shape[2]))
+
+    def _pack_cfg_parallel_b2(
+        self,
+        *,
+        c0: torch.Tensor,
+        c1: torch.Tensor,
+        sig0_id: Any,
+        sig1_id: Any,
+        sigma: float,
+        opts: dict[str, Any],
+        geometry_key: Any,
+        bias0: tuple[list[float], bytes] | None = None,
+        bias1: tuple[list[float], bytes] | None = None,
+        extra_biases: Mapping[int, tuple[list[float], bytes]] | None = None,
+    ) -> tuple[torch.Tensor, tuple[int, int, int], Any, Callable[[], None]] | None:
+        """Pack B=2 CFG contexts ([2, S, D] equal or [1, S0+S1, D] varlen) & register cfg_context_pairs.
+
+        Returns ``(packed_ctx, max_context_dims, pair_sig, after_begin_sync)`` or ``None`` if the caller
+        must fall back to serial ``B=1x2`` execution (legacy <0.0.30 engine or explicit session mismatch).
+        """
+        if not self._engine_supports_cfg_context_pairs():
+            return None
+
+        seq0 = int(c0.shape[1])
+        seq1 = int(c1.shape[1])
+        ctx_dim = int(c0.shape[2])
+        required_seq = seq0 if seq0 == seq1 else seq0 + seq1
+
+        b0_sig = bias0[1] if bias0 is not None else None
+        b1_sig = bias1[1] if bias1 is not None else None
+        eff_sig0 = (sig0_id, b0_sig) if b0_sig is not None else sig0_id
+        eff_sig1 = (sig1_id, b1_sig) if b1_sig is not None else sig1_id
+        pair_sig: Any = ("b2_cfg", eff_sig0, eff_sig1, seq0, seq1)
+
+        tracker = self._session_tracker
+        assigner = getattr(tracker, "_ctx_assigner", None)
+        explicit_sess = getattr(tracker, "_explicit_session", None)
+        if explicit_sess is not None:
+            exp_mcd = explicit_sess.max_context_dims
+            if exp_mcd is not None and any(int(d) > 0 for d in exp_mcd) and int(exp_mcd[1]) < required_seq:
+                return None
+            exp_open = bool(getattr(tracker, "_session_open", False)) and (
+                getattr(self._handle, "current_session", None) is not None
+            )
+            if exp_open:
+                exp_opts = explicit_sess.options or {}
+                if "cfg_context_pairs" not in exp_opts:
+                    if (
+                        seq0 != seq1
+                        or bias0 is not None
+                        or bias1 is not None
+                        or bool(extra_biases)
+                        or getattr(self, "_ctx_biases_explicit", False)
+                    ):
+                        return None
+                    legacy_pair_sig: Any = ("b2_cfg", sig0_id, sig1_id, seq0, seq1)
+                    max_dims = (
+                        (1, int(exp_mcd[1]), int(exp_mcd[2]))
+                        if (exp_mcd is not None and any(int(d) > 0 for d in exp_mcd))
+                        else (1, max(int(DEFAULT_MAX_CONTEXT_SEQ), required_seq), ctx_dim)
+                    )
+                    packed_ctx = torch.cat([c0, c1], dim=0 if seq0 == seq1 else 1).contiguous()
+                    return (packed_ctx, max_dims, legacy_pair_sig, lambda: None)
+                raw_exp_pairs = exp_opts.get("cfg_context_pairs")
+                existing_map = assigner.snapshot() if assigner is not None else {}
+                cand_pk = existing_map.get(pair_sig)
+                cand_b0 = existing_map.get(("branch", eff_sig0))
+                cand_b1 = existing_map.get(("branch", eff_sig1))
+                matched_pair = (
+                    isinstance(raw_exp_pairs, Sequence)
+                    and not isinstance(raw_exp_pairs, str | bytes)
+                    and cand_pk is not None
+                    and cand_b0 is not None
+                    and cand_b1 is not None
+                    and any(
+                        isinstance(e, Mapping)
+                        and int(e.get("pair_key", -1)) == int(cand_pk)
+                        and int(e.get("seq0", -1)) == seq0
+                        and int(e.get("seq1", -1)) == seq1
+                        and int(e.get("key_b0", -1)) == int(cand_b0)
+                        and int(e.get("key_b1", -1)) == int(cand_b1)
+                        for e in raw_exp_pairs
+                    )
+                )
+                if not matched_pair:
+                    return None
+                if bias0 is not None or bias1 is not None or bool(extra_biases):
+                    raw_exp_biases = exp_opts.get("context_attention_biases")
+                    exp_bias_map: dict[int, list[float]] = {}
+                    if isinstance(raw_exp_biases, Sequence) and not isinstance(raw_exp_biases, str | bytes):
+                        for be in raw_exp_biases:
+                            if isinstance(be, Mapping) and "cfg_context_key" in be and "bias" in be:
+                                exp_bias_map[int(be["cfg_context_key"])] = [float(x) for x in be["bias"]]
+                    if extra_biases and any(
+                        exp_bias_map.get(int(k)) != [float(x) for x in v[0]] for k, v in extra_biases.items()
+                    ):
+                        return None
+                    if bias0 is not None and exp_bias_map.get(int(cand_b0)) != [float(x) for x in bias0[0]]:
+                        return None
+                    if bias1 is not None and exp_bias_map.get(int(cand_b1)) != [float(x) for x in bias1[0]]:
+                        return None
+                max_dims = (
+                    (1, int(exp_mcd[1]), int(exp_mcd[2]))
+                    if (exp_mcd is not None and any(int(d) > 0 for d in exp_mcd))
+                    else (1, max(int(DEFAULT_MAX_CONTEXT_SEQ), required_seq), ctx_dim)
+                )
+                packed_ctx = torch.cat([c0, c1], dim=0 if seq0 == seq1 else 1).contiguous()
+                return (packed_ctx, max_dims, pair_sig, lambda: None)
+
+        req_max_seq = max(int(DEFAULT_MAX_CONTEXT_SEQ), required_seq)
+        sess_alive = bool(getattr(tracker, "_session_open", False)) and (
+            getattr(self._handle, "current_session", None) is not None
+        )
+        cur_sigma = float(sigma)
+        last_sigma = getattr(tracker, "_last_sigma", None)
+        bound_seq = int(getattr(tracker, "_bound_max_ctx_seq", 0) or 0)
+        sigma_upjump = last_sigma is not None and cur_sigma > float(last_sigma) + _SIGMA_EPS_BASE
+        steps_exhausted = (
+            last_sigma is not None
+            and abs(cur_sigma - float(last_sigma)) > _SIGMA_EPS_BASE
+            and int(getattr(tracker, "_step_index", -1)) + 1 >= int(getattr(tracker, "_bound_total_steps", 0))
+        )
+        schedule = getattr(tracker, "staged_schedule", getattr(self, "_staged_schedule", None))
+        will_reopen = explicit_sess is None and (
+            (not sess_alive)
+            or (geometry_key != getattr(tracker, "_bound_geom_key", None))
+            or (req_max_seq > bound_seq)
+            or (schedule is None and (sigma_upjump or steps_exhausted))
+            or (
+                schedule is not None
+                and int(schedule.num_steps) > int(getattr(tracker, "_bound_total_steps", 0))
+            )
+        )
+
+        if explicit_sess is not None:
+            exp_mcd = explicit_sess.max_context_dims
+            if exp_mcd is not None and any(int(d) > 0 for d in exp_mcd):
+                max_ctx_dims = (1, int(exp_mcd[1]), int(exp_mcd[2]))
+            else:
+                max_ctx_dims = (1, req_max_seq, ctx_dim)
+        elif (not will_reopen) and getattr(tracker, "_session_open", False):
+            max_ctx_dims = (1, max(req_max_seq, bound_seq), ctx_dim)
+        else:
+            max_ctx_dims = (1, req_max_seq, ctx_dim)
+
+        # Build & validate next state atomically before closing the active session or mutating caches.
+        assigner_snap: dict[Any, int] = (
+            {} if (will_reopen or assigner is None) else assigner.snapshot()
+        )
+        next_pairs: dict[int, dict[str, int]] = (
+            {} if will_reopen else dict(self._active_cfg_context_pairs)
+        )
+        next_biases: dict[int, list[float]] = (
+            {} if will_reopen else dict(self._active_cfg_biases)
+        )
+
+        def _alloc_key(sig_id: Any) -> int:
+            existing = assigner_snap.get(sig_id)
+            if existing is not None:
+                return int(existing)
+            assigned = len(assigner_snap) + 1
+            assigner_snap[sig_id] = assigned
+            return assigned
+
+        pair_key = _alloc_key(pair_sig)
+        key_b0 = _alloc_key(("branch", eff_sig0))
+        key_b1 = _alloc_key(("branch", eff_sig1))
+
+        pair_entry = {
+            "pair_key": int(pair_key),
+            "seq0": int(seq0),
+            "seq1": int(seq1),
+            "key_b0": int(key_b0),
+            "key_b1": int(key_b1),
+        }
+        evicted_bias_keys: tuple[int, ...] = ()
+        if pair_key not in next_pairs and len(next_pairs) >= MAX_CFG_CONTEXT_PAIRS:
+            oldest_k = next(iter(next_pairs))
+            evicted = next_pairs.pop(oldest_k, None)
+            if evicted is not None:
+                evicted_bias_keys = (int(evicted["key_b0"]), int(evicted["key_b1"]))
+        next_pairs[pair_key] = pair_entry
+        if evicted_bias_keys and not getattr(self, "_ctx_biases_explicit", False):
+            live_bias_keys = {
+                bk
+                for entry in next_pairs.values()
+                for bk in (int(entry["key_b0"]), int(entry["key_b1"]))
+            }
+            for orphan_k in evicted_bias_keys:
+                if orphan_k not in live_bias_keys:
+                    next_biases.pop(orphan_k, None)
+
+        if extra_biases:
+            for k, val in extra_biases.items():
+                ik = int(k)
+                if ik not in next_biases and len(next_biases) >= MAX_CONTEXT_BIAS_ENTRIES:
+                    raise InvalidArgError(
+                        f"Active context_attention_biases exceed {MAX_CONTEXT_BIAS_ENTRIES}"
+                    )
+                next_biases[ik] = list(val[0])
+        for bk, bval in ((key_b0, bias0), (key_b1, bias1)):
+            if bval is not None:
+                if bk not in next_biases and len(next_biases) >= MAX_CONTEXT_BIAS_ENTRIES:
+                    raise InvalidArgError(
+                        f"Active context_attention_biases exceed {MAX_CONTEXT_BIAS_ENTRIES}"
+                    )
+                next_biases[bk] = list(bval[0])
+            elif not getattr(self, "_ctx_biases_explicit", False):
+                next_biases.pop(bk, None)
+
+        def _collect_ptr_ids(node: Any, out_ptrs: set[int]) -> None:
+            if isinstance(node, tuple):
+                if len(node) >= 2 and node[0] == "ptr" and isinstance(node[1], tuple):
+                    for rec in node[1]:
+                        if isinstance(rec, tuple) and rec and isinstance(rec[0], int):
+                            out_ptrs.add(rec[0])
+                else:
+                    for item in node:
+                        _collect_ptr_ids(item, out_ptrs)
+
+        if will_reopen:
+            cur_ptrs: set[int] = set()
+            _collect_ptr_ids((sig0_id, sig1_id), cur_ptrs)
+            saved_keepalive: dict[int, torch.Tensor] = {
+                k: v for k, v in self._session_ctx_keepalive.items() if k in cur_ptrs
+            }
+        else:
+            saved_keepalive = dict(self._session_ctx_keepalive)
+
+        packed_ctx = torch.cat([c0, c1], dim=0 if seq0 == seq1 else 1).contiguous()
+        if will_reopen:
+            self._end_session_if_open(preserve_cursor=True)
+            if saved_keepalive:
+                self._session_ctx_keepalive.update(saved_keepalive)
+        if assigner is not None:
+            assigner.restore(assigner_snap)
+        self._active_cfg_context_pairs = next_pairs
+        self._active_cfg_biases = next_biases
+
+        opts["cfg_context_pairs"] = [dict(next_pairs[k]) for k in sorted(next_pairs)]
+        if next_biases:
+            opts["context_attention_biases"] = [
+                {"cfg_context_key": k, "bias": list(next_biases[k])}
+                for k in sorted(next_biases)
+            ]
+
+        saved_pairs = {k: dict(v) for k, v in next_pairs.items()}
+        saved_biases = {k: list(v) for k, v in next_biases.items()}
+        saved_assigner_snap = dict(assigner_snap)
+
+        def _after_begin_sync() -> None:
+            # Restore pairs/biases/assigner/keepalive wiped by AutoSessionTracker._reset_session_tracking() on cold/non-rotate opens.
+            self._active_cfg_context_pairs = {k: dict(v) for k, v in saved_pairs.items()}
+            self._active_cfg_biases = {k: list(v) for k, v in saved_biases.items()}
+            if saved_keepalive:
+                self._session_ctx_keepalive.update(saved_keepalive)
+            cur_assigner = getattr(tracker, "_ctx_assigner", None)
+            if cur_assigner is not None:
+                cur_assigner.restore(dict(saved_assigner_snap))
+
+        return (packed_ctx, max_ctx_dims, pair_sig, _after_begin_sync)
+
+    def _can_attempt_cfg_parallel_b2(
+        self,
+        *,
+        batch: int,
+        sigmas: Sequence[float],
+        sigma_eps: float = _SIGMA_EPS_BASE,
+        allow_explicit_session: bool = True,
+    ) -> bool:
+        """Unified eligibility gate for B=2 CFG-parallel dispatch across transformer subclasses."""
+        if batch != _CFG_B2_BATCH or len(sigmas) < _CFG_B2_BATCH:
+            return False
+        return bool(
+            self.supports_cfg_parallel()
+            and self._parallel_rank_pin is None
+            and not getattr(self, "_ctx_biases_explicit", False)
+            and (allow_explicit_session or self._session_tracker.explicit_session is None)
+            and self._engine_supports_cfg_context_pairs()
+            and abs(float(sigmas[0]) - float(sigmas[1])) <= sigma_eps
+        )
+
+    def _run_cfg_parallel_b2(
+        self,
+        *,
+        c0: torch.Tensor,
+        c1: torch.Tensor,
+        sig0_id: Any,
+        sig1_id: Any,
+        sigma: float,
+        opts: dict[str, Any],
+        geometry_key: Any,
+        width: int,
+        height: int,
+        producer_stream: int,
+        prepare_and_run: Callable[[int, int, int, torch.Tensor], None],
+        bias0: tuple[list[float], bytes] | None = None,
+        bias1: tuple[list[float], bytes] | None = None,
+        extra_biases: Mapping[int, tuple[list[float], bytes]] | None = None,
+        allow_busy_retry: bool = True,
+        use_ctx_identity_factory: bool = False,
+        before_begin: Callable[[], None] | None = None,
+        after_begin: Callable[[], None] | None = None,
+    ) -> bool:
+        """Pack, open/rotate session, and execute a B=2 CFG-parallel step inside ``_step_error_cleanup``."""
+        with self._step_error_cleanup():
+            pack_res = self._pack_cfg_parallel_b2(
+                c0=c0,
+                c1=c1,
+                sig0_id=sig0_id,
+                sig1_id=sig1_id,
+                sigma=sigma,
+                opts=opts,
+                geometry_key=geometry_key,
+                bias0=bias0,
+                bias1=bias1,
+                extra_biases=extra_biases,
+            )
+            if pack_res is None:
+                return False
+            packed_ctx, max_ctx_dims, pair_sig, after_b2_sync = pack_res
+
+            def _combined_after() -> None:
+                after_b2_sync()
+                if after_begin is not None:
+                    after_begin()
+
+            step_idx, total_steps, ctx_key = self._ensure_session_step(
+                width=width,
+                height=height,
+                sigma=sigma,
+                max_context_dims=max_ctx_dims,
+                cond_dtype=_torch_dtype_to_qf(packed_ctx.dtype),
+                options=opts,
+                geometry_key=geometry_key,
+                ctx_identity=None if use_ctx_identity_factory else pair_sig,
+                ctx_identity_factory=(lambda: pair_sig) if use_ctx_identity_factory else None,
+                producer_stream=producer_stream,
+                allow_busy_retry=allow_busy_retry,
+                preserve_ctx_state_on_options_rotate=True,
+                before_begin=before_begin,
+                after_begin=_combined_after,
+            )
+            prepare_and_run(step_idx, total_steps, ctx_key, packed_ctx)
+            return True
+
+    @staticmethod
+    def _slice_b2_cfg_contexts(
+        ctx_in: torch.Tensor,
+        *,
+        attention_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Extract leading token slice views ``(c0, c1)`` as ``[1, S_b, D]`` for B=2 CFG."""
+        cb = int(ctx_in.shape[0])
+        txt_len = int(ctx_in.shape[1])
+        idx1 = 1 if cb > 1 else 0
+        seq0 = txt_len
+        seq1 = txt_len
+        if isinstance(attention_mask, torch.Tensor) and attention_mask.ndim >= 1 and int(attention_mask.shape[-1]) == txt_len:
+            if attention_mask.ndim == 1:
+                m_cpu = (attention_mask.detach() != 0).to(device="cpu")
+                kept = int(m_cpu.sum().item())
+                seq0 = seq1 = kept if (1 <= kept < txt_len and bool(m_cpu[:kept].all().item())) else txt_len
+            else:
+                mb = int(attention_mask.shape[0])
+                rows_needed = 2 if mb > 1 else 1
+                m_cpu = (attention_mask[:rows_needed].detach() != 0).to(device="cpu")
+                parsed_seqs: list[int] = []
+                for r_idx in range(rows_needed):
+                    m_row = m_cpu[r_idx]
+                    kept = int(m_row.sum().item())
+                    parsed_seqs.append(kept if (1 <= kept < txt_len and bool(m_row[:kept].all().item())) else txt_len)
+                seq0 = parsed_seqs[0]
+                seq1 = parsed_seqs[1] if rows_needed > 1 else parsed_seqs[0]
+        elif ctx_in.device.type == "cpu" and cb > 1:
+            parsed_seqs = []
+            for b_idx in (0, 1):
+                active = ctx_in[b_idx].detach().ne(0).any(dim=-1)
+                kept = int(active.sum().item())
+                parsed_seqs.append(kept if (1 <= kept < txt_len and bool(active[:kept].all().item())) else txt_len)
+            seq0, seq1 = parsed_seqs[0], parsed_seqs[1]
+        return (
+            ctx_in[0:1, :seq0, :],
+            ctx_in[idx1 : idx1 + 1, :seq1, :],
+        )
 
     def _session_is_open(self) -> bool:
         return getattr(self._handle, "current_session", None) is not None
 
-    def _abort_session_on_error(self) -> None:
+    def _abort_session_on_error(
+        self,
+        exc: BaseException | None = None,
+        *,
+        session_begin_failed: bool = False,
+    ) -> None:
+        is_oom = isinstance(exc, OutOfMemoryError)
+        if not is_oom and exc is not None:
+            cuda_oom = getattr(getattr(torch, "cuda", None), "OutOfMemoryError", None)
+            if cuda_oom is not None and isinstance(exc, cuda_oom):
+                is_oom = True
         try:
             if self._handle is not None:
                 self._handle.end_session_if_open()
@@ -2459,15 +3075,31 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
                 if hasattr(self._session_tracker, "on_session_closed"):
                     self._session_tracker.on_session_closed()
             finally:
-                self._session_ctx_keepalive.clear()
+                self._release_scratch()
+                self._clear_session_bind_caches()
                 self._reset_timestep_scale_tracking()
+                if self._handle is not None and (is_oom or session_begin_failed):
+                    ref_pending = False
+                    ref_fn = getattr(self._handle, "reference_audio_pending", None)
+                    if callable(ref_fn):
+                        try:
+                            ref_pending = bool(ref_fn())
+                        except Exception:  # noqa: BLE001
+                            ref_pending = True
+                    if not ref_pending:
+                        try:
+                            self._handle.unload_vram(QF_UINT64_MAX if is_oom else 0)
+                        except Exception:  # noqa: BLE001
+                            pass
+                    if is_oom:
+                        _best_effort_empty_cuda_cache(self._device_id)
 
     @contextmanager
-    def _step_error_cleanup(self) -> Iterator[None]:
+    def _step_error_cleanup(self, *, session_begin_failed: bool = False) -> Iterator[None]:
         try:
             yield
-        except BaseException:
-            self._abort_session_on_error()
+        except BaseException as exc:
+            self._abort_session_on_error(exc=exc, session_begin_failed=session_begin_failed)
             raise
 
     def _ensure_session_step(
@@ -2497,26 +3129,39 @@ class QuantFuncBaseTransformer(_BaseModelMixin, _BaseConfigMixin, _BaseCacheMixi
             if after_begin is not None:
                 after_begin()
 
-        with self._step_error_cleanup():
-            return self._session_tracker.prepare_step(
-                width=int(width),
-                height=int(height),
-                sigma=float(sigma),
-                max_context_dims=max_context_dims,
-                cond_dtype=int(cond_dtype),
-                options=options,
-                geometry_key=geometry_key,
-                ctx_identity=ctx_identity,
-                ctx_identity_factory=ctx_identity_factory,
-                producer_stream=int(producer_stream),
-                allow_busy_retry=allow_busy_retry,
-                preserve_ctx_state_on_options_rotate=bool(preserve_ctx_state_on_options_rotate),
-                before_begin=before_begin,
-                after_begin=_wrapped_after_begin,
-            )
+        self._validate_cond_select_wire_options(options)
+        lock = getattr(self, "_instance_lock", None)
+        with lock if lock is not None else contextlib.nullcontext():
+            self._in_session_op_depth = int(getattr(self, "_in_session_op_depth", 0)) + 1
+            was_open = self._session_is_open()
+            try:
+                return self._session_tracker.prepare_step(
+                    width=int(width),
+                    height=int(height),
+                    sigma=float(sigma),
+                    max_context_dims=max_context_dims,
+                    cond_dtype=int(cond_dtype),
+                    options=options,
+                    geometry_key=geometry_key,
+                    ctx_identity=ctx_identity,
+                    ctx_identity_factory=ctx_identity_factory,
+                    producer_stream=int(producer_stream),
+                    allow_busy_retry=allow_busy_retry,
+                    preserve_ctx_state_on_options_rotate=bool(preserve_ctx_state_on_options_rotate),
+                    before_begin=before_begin,
+                    after_begin=_wrapped_after_begin,
+                )
+            except BaseException as exc:
+                self._abort_session_on_error(
+                    exc=exc,
+                    session_begin_failed=(not was_open and not self._session_is_open()),
+                )
+                raise
+            finally:
+                self._in_session_op_depth = max(0, int(getattr(self, "_in_session_op_depth", 1)) - 1)
 
     def _call_step_guarded(self, step_fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-        with self._step_error_cleanup():
+        with self._guarded_auto_session_call(), self._step_error_cleanup():
             return step_fn(*args, **kwargs)
 
     @staticmethod

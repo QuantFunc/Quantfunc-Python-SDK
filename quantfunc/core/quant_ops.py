@@ -21,6 +21,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from quantfunc.core import memory as _memory
+
 MAX_CHECKPOINT_HEADER_BYTES: int = 64 * 1024 * 1024
 MAX_COMFY_QUANT_BYTES: int = 64 * 1024
 SUPPORTED_INT8_FORMATS: frozenset[str] = frozenset({"int8_tensorwise", "int8"})
@@ -33,6 +35,18 @@ SUPPORTED_4BIT_FORMATS: frozenset[str] = frozenset(
         "convrot_w4a4",
     }
 )
+SUPPORTED_FP8_FORMATS: frozenset[str] = frozenset(
+    {
+        "float8_e4m3fn",
+        "float8_e4m3fn_scaled",
+        "float8_e4m3fn_rowwise",
+        "float8_e4m3fn_blockwise",
+        "fp8_e4m3fn",
+    }
+)
+_FP8_MAX_BLOCK_SIZE: int = 4096
+_FP8_QUANT_CONFIG_MAX_BYTES: int = 16 * 1024 * 1024
+_FP8_QUANT_CONFIG_MAX_DEPTH: int = 16
 _CONVROT_4BIT_FORMAT: str = "convrot_w4a4"
 _VALID_CONVROT_4BIT_LINEAR_DTYPES: frozenset[str] = frozenset({"", "int8", "int4"})
 DEFAULT_MIN_SQ_FOR_INT8_ATTN: int = 64
@@ -67,6 +81,44 @@ def _canonical_device_key(dev: torch.device) -> tuple[str, int | None]:
             idx = int(torch.cuda.current_device())
         return ("cuda", idx)
     return (dev.type, dev.index)
+
+
+def clear_caches(device_id: int | None = None, *, cuda_only: bool = False) -> int:
+    """Clear cached orthogonal matrices and RoPE LUT tensors, returning evicted entry count."""
+    eff_dev = _memory._validate_device_id(device_id)
+
+    def _matches(dev_key: Any, val: Any) -> bool:
+        if eff_dev is not None:
+            return (
+                isinstance(dev_key, tuple)
+                and len(dev_key) == 2
+                and dev_key[0] == "cuda"
+                and dev_key[1] == eff_dev
+            )
+        if cuda_only:
+            return (
+                isinstance(dev_key, tuple) and len(dev_key) >= 1 and dev_key[0] == "cuda"
+            ) or bool(getattr(val, "is_cuda", False))
+        return True
+
+    removed = 0
+    with _CACHE_LOCK:
+        for key in [k for k, v in _ORTHOGONAL_CACHE.items() if _matches(k[1], v)]:
+            _ORTHOGONAL_CACHE.pop(key, None)
+            removed += 1
+        for key in [k for k, v in _ROPE_LUT_CACHE.items() if _matches(k[5], v)]:
+            _ROPE_LUT_CACHE.pop(key, None)
+            removed += 1
+    return removed
+
+
+_memory.register_vram_cache_cleaner(
+    "quant_ops",
+    lambda mode, dev_id: clear_caches(
+        device_id=dev_id,
+        cuda_only=(dev_id is None and mode != "release_all"),
+    ),
+)
 
 _StateT = TypeVar("_StateT")
 _ResultT = TypeVar("_ResultT")
@@ -199,10 +251,115 @@ class QuantLinearMeta:
     fmt: str = "int8_tensorwise"
     convrot: bool = False
     convrot_groupsize: int = 256
+    block_size_n: int = 0
+    block_size_k: int = 0
+    group_size: int = 0
 
     @property
     def is_4bit(self) -> bool:
         return self.fmt in SUPPORTED_4BIT_FORMATS
+
+    @property
+    def is_fp8(self) -> bool:
+        return self.fmt in SUPPORTED_FP8_FORMATS
+
+
+def _validate_fp8_block_dim(val: Any, label: str) -> int:
+    if type(val) is not int or not (1 <= val <= _FP8_MAX_BLOCK_SIZE):
+        raise ValueError(f"Invalid {label} {val!r}; expected int in [1, {_FP8_MAX_BLOCK_SIZE}]")
+    return val
+
+
+def _json_depth_within(obj: Any, max_depth: int) -> bool:
+    stack: list[tuple[Any, int]] = [(obj, 0)]
+    while stack:
+        cur, depth = stack.pop()
+        if isinstance(cur, dict):
+            nd = depth + 1
+            if nd > max_depth:
+                return False
+            for v in cur.values():
+                if isinstance(v, dict | list):
+                    stack.append((v, nd))
+        elif isinstance(cur, list):
+            nd = depth + 1
+            if nd > max_depth:
+                return False
+            for item in cur:
+                if isinstance(item, dict | list):
+                    stack.append((item, nd))
+    return True
+
+
+def _json_lexical_depth_within(raw: str, max_depth: int) -> bool:
+    """O(N) string-aware lexical bracket-depth pre-scan before ``json.loads``."""
+    depth = 0
+    in_str = False
+    escaped = False
+    for ch in raw:
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                return False
+        elif ch in "}]":
+            depth -= 1
+            if depth < 0:
+                return False
+    return not in_str and depth == 0
+
+
+def parse_global_fp8_quant_config(
+    metadata: Mapping[str, Any] | None,
+    *,
+    max_bytes: int = _FP8_QUANT_CONFIG_MAX_BYTES,
+    max_depth: int = _FP8_QUANT_CONFIG_MAX_DEPTH,
+) -> tuple[int, int]:
+    """Parse optional ``__metadata__['quantization_config']`` global FP8 ``weight_block_size``."""
+    if not metadata or "quantization_config" not in metadata:
+        return (0, 0)
+    raw = metadata["quantization_config"]
+    if raw is None:
+        return (0, 0)
+    parsed: Any
+    if isinstance(raw, str):
+        if not raw or len(raw) > max_bytes or "\x00" in raw:
+            return (0, 0)
+        if len(raw.encode("utf-8")) > max_bytes:
+            return (0, 0)
+        if not _json_lexical_depth_within(raw, max_depth):
+            return (0, 0)
+        try:
+            parsed = json.loads(raw, parse_constant=_reject_json_constant)
+        except (ValueError, RecursionError):
+            return (0, 0)
+    elif isinstance(raw, Mapping):
+        parsed = dict(raw)
+    else:
+        return (0, 0)
+    if not isinstance(parsed, dict) or not _json_depth_within(parsed, max_depth):
+        return (0, 0)
+    if parsed.get("quant_method") != "fp8":
+        return (0, 0)
+    wbs = parsed.get("weight_block_size")
+    if wbs is None:
+        return (0, 0)
+    if not isinstance(wbs, list) or len(wbs) != 2:
+        raise ValueError(
+            f"Invalid quantization_config weight_block_size {wbs!r}; expected [block_n, block_k]"
+        )
+    bn = _validate_fp8_block_dim(wbs[0], "quantization_config.weight_block_size[0]")
+    bk = _validate_fp8_block_dim(wbs[1], "quantization_config.weight_block_size[1]")
+    return (bn, bk)
 
 
 def parse_comfy_quant_entry(
@@ -211,6 +368,7 @@ def parse_comfy_quant_entry(
     in_features: int | None = None,
     max_bytes: int = MAX_COMFY_QUANT_BYTES,
     allow_4bit: bool = False,
+    allow_fp8: bool = False,
 ) -> QuantLinearMeta:
     """Parse and strictly validate a ``.comfy_quant`` tensor/bytes or metadata dict entry."""
     data: dict[str, Any]
@@ -248,11 +406,15 @@ def parse_comfy_quant_entry(
             raise ValueError("Invalid .comfy_quant payload: expected JSON object")
         data = parsed
 
-    allowed_formats = (SUPPORTED_INT8_FORMATS | SUPPORTED_4BIT_FORMATS) if allow_4bit else SUPPORTED_INT8_FORMATS
+    allowed_formats_set = set(SUPPORTED_INT8_FORMATS)
+    if allow_4bit:
+        allowed_formats_set.update(SUPPORTED_4BIT_FORMATS)
+    if allow_fp8:
+        allowed_formats_set.update(SUPPORTED_FP8_FORMATS)
     fmt = data.get("format")
-    if not isinstance(fmt, str) or fmt not in allowed_formats:
+    if not isinstance(fmt, str) or fmt not in allowed_formats_set:
         raise ValueError(
-            f"Unsupported quantization format {fmt!r}; expected one of {sorted(allowed_formats)}"
+            f"Unsupported quantization format {fmt!r}; expected one of {sorted(allowed_formats_set)}"
         )
 
     if fmt == _CONVROT_4BIT_FORMAT:
@@ -268,6 +430,32 @@ def parse_comfy_quant_entry(
     convrot = data.get("convrot", False)
     if type(convrot) is not bool:
         raise ValueError(f"Invalid convrot flag {convrot!r}; expected bool")
+
+    if fmt in SUPPORTED_FP8_FORMATS:
+        if convrot:
+            raise ValueError(f"Unsupported convrot=True for FP8 quantization format {fmt!r}")
+        bn = 0
+        bk = 0
+        gs_fp8 = 0
+        raw_wbs = data.get("weight_block_size")
+        if raw_wbs is not None:
+            if not isinstance(raw_wbs, list | tuple) or len(raw_wbs) != 2:
+                raise ValueError(
+                    f"Invalid weight_block_size {raw_wbs!r} for {fmt!r}; expected [block_n, block_k]"
+                )
+            bn = _validate_fp8_block_dim(raw_wbs[0], "weight_block_size[0]")
+            bk = _validate_fp8_block_dim(raw_wbs[1], "weight_block_size[1]")
+        raw_gs = data.get("group_size")
+        if raw_gs is not None:
+            gs_fp8 = _validate_fp8_block_dim(raw_gs, "group_size")
+        return QuantLinearMeta(
+            fmt=fmt,
+            convrot=False,
+            convrot_groupsize=0,
+            block_size_n=bn,
+            block_size_k=bk,
+            group_size=gs_fp8,
+        )
 
     has_gs = "convrot_groupsize" in data
     gs = data.get("convrot_groupsize", 256)
@@ -290,6 +478,7 @@ def parse_quantization_metadata_map(
     metadata: Mapping[str, Any] | None,
     *,
     allow_4bit: bool = False,
+    allow_fp8: bool = False,
 ) -> dict[str, QuantLinearMeta]:
     """Parse optional ``__metadata__['_quantization_metadata']`` (Comfy v2 format)."""
     if not metadata or "_quantization_metadata" not in metadata:
@@ -319,7 +508,7 @@ def parse_quantization_metadata_map(
     for layer_name, entry in layers.items():
         if not isinstance(layer_name, str) or not isinstance(entry, Mapping):
             raise ValueError(f"Invalid quantization metadata entry for layer {layer_name!r}")
-        out[layer_name] = parse_comfy_quant_entry(entry, allow_4bit=allow_4bit)
+        out[layer_name] = parse_comfy_quant_entry(entry, allow_4bit=allow_4bit, allow_fp8=allow_fp8)
     return out
 
 
@@ -1422,6 +1611,7 @@ __all__ = [
     "build_periodic_3d_rope_table",
     "build_shifted_window_3d_plan",
     "can_use_kitchen_conv3d_ndhwc",
+    "clear_caches",
     "compute_vram_budget",
     "fused_fp16_conv3d",
     "fused_group_norm_silu_pad3d",

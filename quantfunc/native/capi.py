@@ -20,6 +20,7 @@ QF_ERR_BUSY = 6
 QF_ERR_AUTH = 7
 QF_ERR_UNSUPPORTED = 8
 QF_ERR_CANCELLED = 9
+QF_ERR_BUFFER_TOO_SMALL = 10
 
 # qf_dtype_t
 QF_DTYPE_FP32 = 0
@@ -97,10 +98,12 @@ class QFAuthConfig(ctypes.Structure):
         ("cache_dir", ctypes.c_char_p),
         ("device_id", ctypes.c_int32),
         ("plugin_promo_code", ctypes.c_char_p),
+        ("fallback_endpoints", ctypes.c_char_p),
     ]
 
 
 _QF_AUTH_CONFIG_V1_SIZE: int = QFAuthConfig.plugin_promo_code.offset
+_QF_AUTH_CONFIG_V2_SIZE: int = QFAuthConfig.fallback_endpoints.offset
 
 
 class QFDeviceCaps(ctypes.Structure):
@@ -567,7 +570,7 @@ _OPTIONAL_AUDIO_VAE_CAPI_SIGNATURES = (
 # ── ABI v17 / v0.0.28 Additive Constants & Structs (#58..#85 + v2 Enhance) ───
 
 QF_ABI_VERSION = 17
-QF_SDK_EXPECTED_ENGINE_VERSION = "0.0.29"
+QF_SDK_EXPECTED_ENGINE_VERSION = "0.0.30"
 
 # Enhance v2 additive flag bits & Open-H3-Regen presets (#54..#57 compatible)
 QF_ENHANCE_PLAN_FLAG_V2_TRACKER = 1 << 1
@@ -717,7 +720,12 @@ QF_VSR_POST_OP_YUV_FFT_DETAIL_FUSE = 3
 
 QF_VSR_POST_FLAG_INPUT_IS_HOST = 1 << 0
 QF_VSR_POST_FLAG_OUTPUT_IS_HOST = 1 << 1
-QF_VSR_POST_FLAGS_KNOWN_MASK = QF_VSR_POST_FLAG_INPUT_IS_HOST | QF_VSR_POST_FLAG_OUTPUT_IS_HOST
+QF_VSR_POST_FLAG_FAST_MODE = 1 << 2
+QF_VSR_POST_FLAGS_KNOWN_MASK = (
+    QF_VSR_POST_FLAG_INPUT_IS_HOST
+    | QF_VSR_POST_FLAG_OUTPUT_IS_HOST
+    | QF_VSR_POST_FLAG_FAST_MODE
+)
 QF_VSR_POST_MAX_ELEMENTS = 256 * 1024 * 1024
 
 
@@ -772,7 +780,8 @@ _OPTIONAL_OPENH3_REGEN_CAPI_SIGNATURES = (
 QF_VSR_STEP_FLAG_COND_IS_HOST = 1 << 0
 QF_VSR_STEP_FLAG_RESET_CACHE = 1 << 1
 QF_VSR_STEP_FLAG_USE_NEG_COND = 1 << 2
-QF_VSR_STEP_FLAGS_KNOWN_MASK = 0x07
+QF_VSR_STEP_FLAG_FINAL_STREAM_CHUNK = 1 << 3
+QF_VSR_STEP_FLAGS_KNOWN_MASK = 0x0F
 
 QF_VAE_COND_FLAG_IS_HOST = 1 << 0
 QF_VAE_COND_FLAG_RESET_STREAM_MEM = 1 << 1
@@ -1032,6 +1041,11 @@ QF_CLIP_FMT_UNKNOWN = 0
 QF_CLIP_FMT_NVFP4 = 1
 QF_CLIP_FMT_INT8_CONVROT = 2
 QF_CLIP_FMT_A8W4 = 3
+QF_CLIP_FMT_MIXED = 4
+QF_CLIP_FMT_CONVROT_W4A8 = 5
+QF_CLIP_FMT_SYM_INT4 = 6
+QF_CLIP_FMT_FP8 = 7
+QF_CLIP_FMT_DENSE = 8
 
 QF_CLIP_ARCH_UNKNOWN = 0
 QF_CLIP_ARCH_QWEN3 = 1
@@ -1043,7 +1057,9 @@ QF_CLIP_ARCH_UMT5 = 6
 QF_CLIP_ARCH_GEMMA3 = 7
 
 QF_CLIP_CFG_FLAG_RESPECT_FULL_PREC_MM = 1 << 0
-QF_CLIP_CFG_FLAG_KNOWN_MASK = 0x1
+QF_CLIP_CFG_FLAG_NVFP4_W4A16_EXEC = 1 << 1
+QF_CLIP_CFG_FLAG_NVFP4_MXFP8_EXEC = 1 << 2
+QF_CLIP_CFG_FLAG_KNOWN_MASK = 0x7
 
 QF_CLIP_FLAG_FINAL_NORM_TAPS = 1 << 0
 QF_CLIP_FLAG_OUTPUT_FP32 = 1 << 1
@@ -1133,6 +1149,32 @@ _OPTIONAL_CLIP_CAPI_SIGNATURES = (
     ),
 )
 
+# #95..#96: v0.0.30 Append-Only Checkpoint Capability & Runtime Policy Introspection
+_OPTIONAL_INTROSPECTION_CAPI_SIGNATURES = (
+    (
+        "qf_probe_checkpoint_capabilities_json",
+        ctypes.c_int,
+        [
+            ctypes.c_char_p,
+            ctypes.c_char_p,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_size_t),
+        ],
+    ),
+    (
+        "qf_query_model_runtime_policy_json",
+        ctypes.c_int,
+        [
+            ctypes.c_char_p,
+            ctypes.c_int32,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_size_t),
+        ],
+    ),
+)
+
 __all__ = [
     "QF_ABI_VERSION",
     "QF_SDK_EXPECTED_ENGINE_VERSION",
@@ -1146,6 +1188,7 @@ __all__ = [
     "QF_ERR_AUTH",
     "QF_ERR_UNSUPPORTED",
     "QF_ERR_CANCELLED",
+    "QF_ERR_BUFFER_TOO_SMALL",
     "QF_DTYPE_FP32",
     "QF_DTYPE_FP16",
     "QF_DTYPE_BF16",
@@ -1193,11 +1236,13 @@ __all__ = [
     "QF_VSR_POST_OP_YUV_FFT_DETAIL_FUSE",
     "QF_VSR_POST_FLAG_INPUT_IS_HOST",
     "QF_VSR_POST_FLAG_OUTPUT_IS_HOST",
+    "QF_VSR_POST_FLAG_FAST_MODE",
     "QF_VSR_POST_FLAGS_KNOWN_MASK",
     "QF_VSR_POST_MAX_ELEMENTS",
     "QF_VSR_STEP_FLAG_COND_IS_HOST",
     "QF_VSR_STEP_FLAG_RESET_CACHE",
     "QF_VSR_STEP_FLAG_USE_NEG_COND",
+    "QF_VSR_STEP_FLAG_FINAL_STREAM_CHUNK",
     "QF_VSR_STEP_FLAGS_KNOWN_MASK",
     "QF_VAE_COND_FLAG_IS_HOST",
     "QF_VAE_COND_FLAG_RESET_STREAM_MEM",
@@ -1268,6 +1313,11 @@ __all__ = [
     "QF_CLIP_FMT_NVFP4",
     "QF_CLIP_FMT_INT8_CONVROT",
     "QF_CLIP_FMT_A8W4",
+    "QF_CLIP_FMT_MIXED",
+    "QF_CLIP_FMT_CONVROT_W4A8",
+    "QF_CLIP_FMT_SYM_INT4",
+    "QF_CLIP_FMT_FP8",
+    "QF_CLIP_FMT_DENSE",
     "QF_CLIP_ARCH_UNKNOWN",
     "QF_CLIP_ARCH_QWEN3",
     "QF_CLIP_ARCH_QWEN25_VL",
@@ -1277,6 +1327,8 @@ __all__ = [
     "QF_CLIP_ARCH_UMT5",
     "QF_CLIP_ARCH_GEMMA3",
     "QF_CLIP_CFG_FLAG_RESPECT_FULL_PREC_MM",
+    "QF_CLIP_CFG_FLAG_NVFP4_W4A16_EXEC",
+    "QF_CLIP_CFG_FLAG_NVFP4_MXFP8_EXEC",
     "QF_CLIP_CFG_FLAG_KNOWN_MASK",
     "QF_CLIP_FLAG_FINAL_NORM_TAPS",
     "QF_CLIP_FLAG_OUTPUT_FP32",
@@ -1341,4 +1393,5 @@ __all__ = [
     "_OPTIONAL_FLOW_LOCK_CAPI_SIGNATURES",
     "_OPTIONAL_COMMERCIAL_TRUST_CAPI_SIGNATURES",
     "_OPTIONAL_CLIP_CAPI_SIGNATURES",
+    "_OPTIONAL_INTROSPECTION_CAPI_SIGNATURES",
 ]

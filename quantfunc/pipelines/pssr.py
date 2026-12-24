@@ -8,7 +8,6 @@ Preserves RGBA alpha channels and passes audio through losslessly with ``export_
 
 from __future__ import annotations
 
-import ctypes
 import json
 import math
 import os
@@ -20,7 +19,8 @@ from typing import Any
 import torch
 
 from quantfunc.core.checkpoint import sniff_safetensors_header
-from quantfunc.core.config import AuthConfig, resolve_auth, sync_native_auth_config
+from quantfunc.core.config import AuthConfig, resolve_auth
+from quantfunc.models import pssr as _pssr_model_mod
 from quantfunc.models.pssr import (
     PSSR_SPEC,
     QF_VSR_POST_FLAG_INPUT_IS_HOST,
@@ -31,15 +31,15 @@ from quantfunc.models.pssr import (
     QF_VSR_POST_OP_YUV_FFT_DETAIL_FUSE,
     VALID_PSSR_COLOR_MATCH,
     VALID_PSSR_MODES,
+    QuantFuncPSSRRuntime,
     QuantFuncPSSRTransformer3DModel,
+    _PSSRNativeRuntimeCompatMixin,
     assert_pssr_engine_version,
     make_pssr_chunk_ctx_key,
-    normalize_pssr_parallel_payload,
 )
 from quantfunc.native import capi as _capi
-from quantfunc.native import errors as _errors
-from quantfunc.native import handle as _handle
-from quantfunc.native import loader as _loader
+from quantfunc.native._facade import install_facade
+from .base_pipeline import BaseQuantFuncPipeline
 
 _RGB_CHANNELS: int = 3
 _RGBA_CHANNELS: int = 4
@@ -248,7 +248,7 @@ def _load_pssr_context_tensor(path: str, *, dtype: torch.dtype, device: torch.de
     return t.to(device=device, dtype=dtype)
 
 
-class QuantFuncPSSRPipeline:
+class QuantFuncPSSRPipeline(_PSSRNativeRuntimeCompatMixin, BaseQuantFuncPipeline):
     """High-level L4 SDK pipeline for QuantFunc PSSR video and RGBA image upscaling."""
 
     def __init__(
@@ -257,17 +257,30 @@ class QuantFuncPSSRPipeline:
         transformer: QuantFuncPSSRTransformer3DModel,
         vae_path: str | None = None,
         empty_context_path: str | None = None,
-        parallel: Mapping[str, Any] | None = None,
-        devices: Sequence[int] | None = None,
+        parallel: Any = None,
+        devices: int | Sequence[int] | str | None = None,
+        gpu_devices: int | Sequence[int] | str | None = None,
+        license_path: str | os.PathLike[str] | None = None,
         auth: AuthConfig | str | None = None,
         _runner: Callable[..., torch.Tensor] | None = None,
         _lib: Any = None,
         _sm_probe: Callable[[int], int | None] | None = None,
     ) -> None:
+        from quantfunc.models.pssr import _normalize_pssr_parallel_obj
+
         self.transformer = transformer
         self.vae_path = vae_path
         self.empty_context_path = empty_context_path or transformer._empty_context_path
-        self.parallel = normalize_pssr_parallel_payload(parallel, devices=devices, sm_probe=_sm_probe) or transformer._parallel
+        self.license_path: str | None = (
+            os.fspath(license_path)
+            if license_path is not None
+            else getattr(transformer, "_license_path", None)
+        )
+        par_obj = _normalize_pssr_parallel_obj(
+            parallel, devices=devices, gpu_devices=gpu_devices, sm_probe=_sm_probe
+        ) or getattr(transformer, "_parallel_obj", None)
+        self._parallel_obj = par_obj
+        self.parallel = par_obj.to_wire_dict(role="transformer") if par_obj is not None else transformer._parallel
         if auth is None:
             self._auth: AuthConfig | None = getattr(transformer, "_auth", None)
         elif isinstance(auth, AuthConfig):
@@ -278,12 +291,21 @@ class QuantFuncPSSRPipeline:
             raise TypeError(f"auth must be AuthConfig, str, or None, got {type(auth).__name__}")
         self._sm_probe = _sm_probe
         self._runner = _runner
-        eff_lib = _lib if _lib is not None else getattr(transformer, "_lib", None)
-        self._lib_load_error: Exception | None = getattr(transformer, "_lib_load_error", None)
-        if eff_lib is None and _runner is None:
-            dev_id = int(self.parallel["devices"][0]) if self.parallel else 0
-            eff_lib, self._lib_load_error = _loader.try_load_lib(device_id=dev_id)
-        self._lib = eff_lib
+        dev_id = (
+            int(par_obj.primary_device)
+            if par_obj is not None
+            else (
+                int(self.parallel["devices"][0])
+                if self.parallel
+                else int(getattr(transformer, "_primary_device", 0))
+            )
+        )
+        self._runtime = QuantFuncPSSRRuntime(
+            transformer=transformer,
+            explicit_lib=_lib,
+            dev_id=dev_id,
+            skip_autoload=(_runner is not None),
+        )
 
     def __call__(
         self,
@@ -342,8 +364,11 @@ class QuantFuncPSSRPipeline:
             out_w = max(min_dim, min(max_dim, _align_up(int(round(in_w * fscale)), align)))
             out_h = max(min_dim, min(max_dim, _align_up(int(round(in_h * fscale)), align)))
 
+        from quantfunc.models.pssr import _normalize_pssr_parallel_obj
+
         windows = plan_pssr_temporal_windows(n_frames, window_frames, window_overlap)
-        eff_par = normalize_pssr_parallel_payload(parallel, devices=devices, sm_probe=_sm_probe) or self.parallel
+        eff_par_obj = _normalize_pssr_parallel_obj(parallel, devices=devices, sm_probe=_sm_probe) or self._parallel_obj
+        eff_par = eff_par_obj.to_wire_dict(role="transformer") if eff_par_obj is not None else self.parallel
         total_steps = int(PSSR_SPEC["fast_total_steps"]) if mode == "fast" else int(PSSR_SPEC["quality_total_steps"])
         nominal_times = (
             [int(PSSR_SPEC["base_nominal_time"])]
@@ -374,31 +399,28 @@ class QuantFuncPSSRPipeline:
             if self._runner is not None:
                 out_rgb = self._runner(rgb=rgb, spec=spec, context_embeds=context_embeds)
             else:
-                dev_id = int(eff_par["devices"][0]) if eff_par else 0
-                if self._lib is None:
-                    self._lib, load_exc = _loader.try_load_lib(device_id=dev_id)
-                    err = load_exc or self._lib_load_error
-                    if self._lib is None:
-                        detail = f" ({err})" if err is not None else ""
-                        raise RuntimeError(
-                            f"QuantFunc Engine (>= 0.0.28) native handle is required for PSSR inference{detail}"
-                        ) from err
-                assert_pssr_engine_version(self._lib)
+                dev_id = (
+                    int(eff_par_obj.primary_device)
+                    if eff_par_obj is not None
+                    else (
+                        int(eff_par["devices"][0])
+                        if eff_par
+                        else int(getattr(self.transformer, "_primary_device", 0))
+                    )
+                )
+                self._runtime.ensure_lib(dev_id=dev_id)
                 if self.transformer._handle is None or self.transformer._handle.xfm is None:
                     raise RuntimeError(
                         "QuantFunc Engine (>= 0.0.28) native transformer handle is required for PSSR inference"
                     )
                 if self.vae_path is None:
                     raise RuntimeError("PSSR native execution requires vae_path (Wan 2.1 causal video VAE .safetensors)")
-                if not (_loader.has_native_vae_api(self._lib) and _loader.has_native_vae_encode_api(self._lib)):
-                    raise RuntimeError("Loaded QuantFunc Engine lacks qf_vae_* / qf_vae_encode* C-API symbols")
+                self._runtime.assert_vae_api()
 
                 work_rgb = rgb.contiguous()
                 if work_rgb.dtype not in (torch.float32, torch.float16, torch.bfloat16):
                     work_rgb = work_rgb.float()
-                requires_dev = isinstance(self._lib, ctypes.CDLL) or bool(
-                    getattr(self._lib, "_qf_requires_device_ptrs", False)
-                )
+                requires_dev = self._runtime.requires_device_ptrs()
                 if work_rgb.device.type == "cuda":
                     step_device = work_rgb.device
                 elif requires_dev:
@@ -420,12 +442,10 @@ class QuantFuncPSSRPipeline:
                     torch.float16: _capi.QF_DTYPE_FP16,
                     torch.bfloat16: _capi.QF_DTYPE_BF16,
                 }
-                work_dtype = _loader.resolve_native_compute_dtype(
-                    self._lib,
-                    device=step_device,
-                    device_id=eff_dev_id,
+                work_dtype = self._runtime.resolve_work_dtype(
+                    step_device=step_device,
+                    eff_dev_id=eff_dev_id,
                     sm_probe=(_sm_probe if _sm_probe is not None else self._sm_probe),
-                    torch_mod=torch,
                 )
                 qf_dt = dt_map[work_dtype]
 
@@ -436,74 +456,29 @@ class QuantFuncPSSRPipeline:
                     src_b: torch.Tensor | None = None,
                     opts: Mapping[str, Any] | None = None,
                 ) -> None:
-                    pp = _capi.QFEnhanceVsrPostprocessParams()
-                    ctypes.memset(ctypes.byref(pp), 0, ctypes.sizeof(pp))
-                    pp.struct_size = ctypes.sizeof(_capi.QFEnhanceVsrPostprocessParams)
-                    pp.op_mode = int(op_mode)
-                    fl = 0
-                    if not src_a.is_cuda:
-                        fl |= QF_VSR_POST_FLAG_INPUT_IS_HOST
-                    if not dst.is_cuda:
-                        fl |= QF_VSR_POST_FLAG_OUTPUT_IS_HOST
-                    pp.flags = fl
-                    pp.device_id = int(eff_dev_id)
-                    pp.xfm_ctx = self.transformer._native_xfm
-                    pp_stream_ptr = _cuda_stream_ptr(src_a)
-                    if pp_stream_ptr and hasattr(pp, "producer_stream"):
-                        pp.producer_stream = pp_stream_ptr
-                    pp.src_a = int(src_a.data_ptr())
-                    pp.src_a_bytes = int(src_a.numel() * src_a.element_size())
-                    if src_b is not None:
-                        pp.src_b = int(src_b.data_ptr())
-                        pp.src_b_bytes = int(src_b.numel() * src_b.element_size())
-                        pp.dims_b = (ctypes.c_int32 * 5)(*(int(d) for d in src_b.shape))
-                    else:
-                        pp.dims_b = (ctypes.c_int32 * 5)(*(int(d) for d in dst.shape))
-                    pp.dst = int(dst.data_ptr())
-                    pp.dst_capacity = int(dst.numel() * dst.element_size())
-                    pp.dims_a = (ctypes.c_int32 * 5)(*(int(d) for d in src_a.shape))
-                    pp.dtype = int(dt_map[src_a.dtype])
-                    opts_b = json.dumps(dict(opts), sort_keys=True).encode("utf-8") if opts else None
-                    pp._opts = opts_b
-                    pp.options_json = opts_b
-                    st_p = int(self._lib.qf_enhance_vsr_postprocess(ctypes.byref(pp)))
-                    if st_p != _capi.QF_OK:
-                        raise RuntimeError(
-                            f"qf_enhance_vsr_postprocess (op={op_mode}) failed with status {st_p}"
-                            f"{_loader.last_error_detail(self._lib)}"
-                        )
+                    self._runtime.run_postprocess(
+                        op_mode,
+                        src_a,
+                        dst,
+                        eff_dev_id=eff_dev_id,
+                        xfm_ctx=self.transformer._native_xfm,
+                        src_b=src_b,
+                        opts=opts,
+                    )
 
-                plan_p = self._lib.qf_default_upscale_tile_plan_params()
-                plan_p.struct_size = ctypes.sizeof(_capi.QFUpscaleTilePlanParams)
-                plan_p.full_height = int(in_h)
-                plan_p.full_width = int(in_w)
-                plan_p.num_frames = int(n_frames)
-                plan_p.target_full_height = int(out_h)
-                plan_p.target_full_width = int(out_w)
-                plan_p.align_multiple = align
-                plan_p.tile_h = int(tile_size)
-                plan_p.tile_w = int(tile_size)
-                plan_p.overlap_h = int(tile_overlap)
-                plan_p.overlap_w = int(tile_overlap)
-                plan_p.bytes_per_out_px = _AUTO_BYTES_PER_OUT_PX
-                n_tiles_c = ctypes.c_int32(0)
-                eff_th_c = ctypes.c_int32(0)
-                eff_tw_c = ctypes.c_int32(0)
-                plan_p.out_num_tiles = ctypes.pointer(n_tiles_c)
-                plan_p.out_eff_tile_h = ctypes.pointer(eff_th_c)
-                plan_p.out_eff_tile_w = ctypes.pointer(eff_tw_c)
-                sync_native_auth_config(self._lib, self._auth, device_id=eff_dev_id)
-                st_plan = int(self._lib.qf_upscale_plan_tiles(ctypes.byref(plan_p)))
-                if st_plan != _capi.QF_OK:
-                    _errors.raise_for_status(
-                        st_plan,
-                        context="qf_upscale_plan_tiles",
-                        detail=_loader.last_err(self._lib),
-                    )
-                if n_tiles_c.value <= 0:
-                    raise RuntimeError(
-                        f"qf_upscale_plan_tiles returned invalid tile count {n_tiles_c.value}"
-                    )
+                self._runtime.plan_tiles(
+                    in_h=in_h,
+                    in_w=in_w,
+                    n_frames=n_frames,
+                    out_h=out_h,
+                    out_w=out_w,
+                    align=align,
+                    tile_size=tile_size,
+                    tile_overlap=tile_overlap,
+                    bytes_per_out_px=_AUTO_BYTES_PER_OUT_PX,
+                    eff_dev_id=eff_dev_id,
+                    auth=self._auth,
+                )
 
                 ctx_t = (
                     context_embeds.to(device=step_device, dtype=work_dtype).contiguous()
@@ -522,16 +497,24 @@ class QuantFuncPSSRPipeline:
                     "radius": int(PSSR_SPEC["static_radius"]),
                     "keep_first": True,
                 }
-                sync_native_auth_config(self._lib, self._auth, device_id=eff_dev_id)
-                vae_h = _handle.NativeVaeHandle.create(
-                    self._lib,
-                    weights_path=self.vae_path,
-                    device_id=eff_dev_id,
-                    config_json={
-                        "vae_arch": str(PSSR_SPEC["vae_arch"]),
-                        "latents_mean": [float(v) for v in PSSR_SPEC["vae_latents_mean"]],
-                        "latents_std": [float(v) for v in PSSR_SPEC["vae_latents_std"]],
-                    },
+                vae_cfg: dict[str, Any] = {
+                    "vae_arch": str(PSSR_SPEC["vae_arch"]),
+                    "latents_mean": [float(v) for v in PSSR_SPEC["vae_latents_mean"]],
+                    "latents_std": [float(v) for v in PSSR_SPEC["vae_latents_std"]],
+                }
+                if eff_par_obj is not None:
+                    vae_par = eff_par_obj.to_wire_dict(role="vae")
+                    if vae_par is not None:
+                        vae_cfg["parallel"] = vae_par
+                elif eff_par is not None:
+                    vae_cfg["parallel"] = eff_par
+                if self.license_path is not None:
+                    vae_cfg["license_path"] = self.license_path
+                vae_h = self._runtime.create_vae_handle(
+                    vae_path=self.vae_path,
+                    eff_dev_id=eff_dev_id,
+                    vae_cfg=vae_cfg,
+                    auth=self._auth,
                 )
                 try:
                     def _stabilize_latent(lat_t: torch.Tensor, ref_lq: torch.Tensor) -> torch.Tensor:
@@ -546,31 +529,17 @@ class QuantFuncPSSRPipeline:
                         return stab_t
 
                     def _decode_latent_f32(lat_t: torch.Tensor, f_keep: int, f_pad_win: int) -> torch.Tensor:
-                        dp = vae_h.new_decode_params()
-                        dp.latent_in = int(lat_t.data_ptr())
-                        dp.dims = (ctypes.c_int32 * 5)(*(int(d) for d in lat_t.shape))
-                        dp.latent_dtype = int(qf_dt)
-                        dp.out_dtype = int(qf_dt)
-                        dp.out_layout = _capi.QF_VAE_LAYOUT_BCTHW
-                        dp.color_space = _capi.QF_VAE_COLOR_RGB_01
-                        dp_flags = int(_capi.QF_VAE_FLAG_APPLY_LATENT_DENORM)
-                        if not lat_t.is_cuda:
-                            dp_flags |= _capi.QF_VAE_FLAG_LATENT_IS_HOST
-                            dp_flags |= _capi.QF_VAE_FLAG_OUTPUT_IS_HOST
-                        dp.flags = dp_flags
-                        dec_stream_ptr = _cuda_stream_ptr(lat_t)
-                        if dec_stream_ptr and hasattr(dp, "producer_stream"):
-                            dp.producer_stream = dec_stream_ptr
-                        dec_dims, _ = vae_h.query_output_shape(dp)
-                        out_dec_shape = (
-                            dec_dims if all(d > 0 for d in dec_dims) else (1, 3, f_pad_win, out_h, out_w)
+                        return self._runtime.decode_latent_f32(
+                            vae_h,
+                            lat_t,
+                            qf_dt=qf_dt,
+                            work_dtype=work_dtype,
+                            step_device=step_device,
+                            f_keep=f_keep,
+                            f_pad_win=f_pad_win,
+                            out_h=out_h,
+                            out_w=out_w,
                         )
-                        dec_bcthw = torch.empty(out_dec_shape, dtype=work_dtype, device=step_device)
-                        dp.pixels_out = int(dec_bcthw.data_ptr())
-                        dp.pixels_out_capacity = int(dec_bcthw.numel() * dec_bcthw.element_size())
-                        vae_h.decode(dp)
-                        dec_f32 = dec_bcthw if dec_bcthw.dtype == torch.float32 else dec_bcthw.float()
-                        return dec_f32[:, :, :f_keep].contiguous()
 
                     def _stitch_window_f32(
                         accum: torch.Tensor,
@@ -633,34 +602,19 @@ class QuantFuncPSSRPipeline:
                             opts={"clamp_unit": True},
                         )
                         enc_bcthw = resized_f32.to(dtype=work_dtype).contiguous()
-
-                        ep = vae_h.new_encode_params()
-                        ep.pixels_in = int(enc_bcthw.data_ptr())
-                        ep.dims = (ctypes.c_int32 * 5)(1, 3, f_pad, out_h, out_w)
-                        ep.pixels_dtype = int(qf_dt)
-                        ep.out_dtype = int(qf_dt)
-                        ep.in_layout = _capi.QF_VAE_LAYOUT_BCTHW
-                        ep.color_space = _capi.QF_VAE_COLOR_RGB_01
-                        ep_flags = int(_capi.QF_VAE_ENC_FLAG_APPLY_LATENT_NORM)
-                        if not enc_bcthw.is_cuda:
-                            ep_flags |= _capi.QF_VAE_ENC_FLAG_PIXELS_IS_HOST
-                            ep_flags |= _capi.QF_VAE_ENC_FLAG_OUTPUT_IS_HOST
-                        ep.flags = ep_flags
-                        enc_stream_ptr = _cuda_stream_ptr(enc_bcthw)
-                        if enc_stream_ptr and hasattr(ep, "producer_stream"):
-                            ep.producer_stream = enc_stream_ptr
-                        enc_dims, _ = vae_h.query_encode_output_shape(ep)
-                        lat_shape = enc_dims if all(d > 0 for d in enc_dims) else (
-                            1,
-                            int(PSSR_SPEC["out_dim"]),
-                            max(1, (f_pad - 1) // t_scale + 1),
-                            out_h // s_scale,
-                            out_w // s_scale,
+                        lq_lat = self._runtime.encode_pixels_latent(
+                            vae_h,
+                            enc_bcthw,
+                            qf_dt=qf_dt,
+                            work_dtype=work_dtype,
+                            step_device=step_device,
+                            f_pad=f_pad,
+                            out_h=out_h,
+                            out_w=out_w,
+                            out_dim=int(PSSR_SPEC["out_dim"]),
+                            t_scale=t_scale,
+                            s_scale=s_scale,
                         )
-                        lq_lat = torch.empty(lat_shape, dtype=work_dtype, device=step_device)
-                        ep.latent_out = int(lq_lat.data_ptr())
-                        ep.latent_out_capacity = int(lq_lat.numel() * lq_lat.element_size())
-                        vae_h.encode(ep)
 
                         cur_lat = lq_lat.clone()
                         base_x0: torch.Tensor | None = None
@@ -744,9 +698,6 @@ class QuantFuncPSSRPipeline:
         out_audio = dict(audio) if isinstance(audio, Mapping) else audio
         return SimpleNamespace(frames=out_frames, images=out_frames, audio=out_audio, spec=spec)
 
-    def close(self) -> None:
-        self.transformer.close()
-
 
 def load_pssr_pipeline(
     base_model_path: str | os.PathLike[str],
@@ -759,12 +710,13 @@ def load_pssr_pipeline(
     pinned_memory: bool = False,
     vram_budget_mb: int = 0,
     parallel: Mapping[str, Any] | None = None,
-    devices: Sequence[int] | None = None,
+    devices: int | Sequence[int] | str | None = None,
     license_path: str | os.PathLike[str] | None = None,
     auth: AuthConfig | None = None,
     _runner: Callable[..., torch.Tensor] | None = None,
     _lib: Any = None,
     _sm_probe: Callable[[int], int | None] | None = None,
+    gpu_devices: int | Sequence[int] | str | None = None,
 ) -> QuantFuncPSSRPipeline:
     """Load QuantFunc PSSR Base + optional Draft pipeline."""
     transformer = QuantFuncPSSRTransformer3DModel.from_single_file(
@@ -777,6 +729,7 @@ def load_pssr_pipeline(
         vram_budget_mb=vram_budget_mb,
         parallel=parallel,
         devices=devices,
+        gpu_devices=gpu_devices,
         license_path=license_path,
         auth=auth,
         _lib=_lib,
@@ -788,9 +741,23 @@ def load_pssr_pipeline(
         transformer=transformer,
         vae_path=vae_str,
         empty_context_path=transformer._empty_context_path,
-        parallel=transformer._parallel,
+        parallel=transformer._parallel_obj or transformer._parallel,
+        devices=None,
+        gpu_devices=None,
+        license_path=license_path,
         auth=auth,
         _runner=_runner,
         _lib=_lib,
         _sm_probe=_sm_probe,
     )
+
+
+install_facade(
+    __name__,
+    {
+        "sync_native_auth_config": _pssr_model_mod,
+        "_handle": _pssr_model_mod,
+        "_loader": _pssr_model_mod,
+        "_errors": _pssr_model_mod,
+    },
+)

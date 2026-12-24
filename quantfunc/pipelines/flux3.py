@@ -14,6 +14,7 @@ from typing import Any
 import torch
 
 from quantfunc.core.cond_select import ConditionKeepPlan, ConditionSelectConfig
+from quantfunc.core.config import ParallelConfig
 from quantfunc.core.sol import SolConfig
 from quantfunc.enhance import (
     FaceRefineConfig,
@@ -25,14 +26,15 @@ from quantfunc.models.flux3 import (
     QuantFuncFlux3Transformer2DModel,
     load_flux3_preset_doc,
 )
+from quantfunc.pipelines.base_pipeline import BaseQuantFuncPipeline
 from quantfunc.pipelines._common import (
     _callable_accepts_kwarg,
     apply_loader_accel_options,
     apply_loader_cond_select_options,
     apply_loader_refine_options,
+    resolve_pipeline_parallel_args,
     apply_optional_face_refine,
     attach_pipeline_face_refine,
-    close_pipeline_components,
     encode_prompt_with_text_encoder,
     finalize_pipeline_load,
     infer_module_device_dtype,
@@ -88,6 +90,9 @@ _TRANSFORMER_LOAD_KWARGS: frozenset[str] = frozenset(
         "filename",
         "api_key",
         "server_url",
+        "weight_bit_mode",
+        "prefix_2x",
+        "cuda_graph_mode",
     }
 )
 
@@ -365,7 +370,7 @@ def build_flux3_refine_backend(
 _build_refine_backend = build_flux3_refine_backend
 
 
-class QuantFuncFlux3Pipeline:
+class QuantFuncFlux3Pipeline(BaseQuantFuncPipeline):
     """Native FLUX.3 Image (5.6B Base variable-length CFG & Distilled flow-map) pipeline."""
 
     def __init__(
@@ -407,9 +412,6 @@ class QuantFuncFlux3Pipeline:
             if comp is not None and callable(getattr(comp, "to", None)):
                 comp.to(*args, **kwargs)
         return self
-
-    def close(self) -> None:
-        close_pipeline_components(self.transformer, self.vae)
 
     def _prepare_scheduler(self, sigmas: list[float], device: torch.device) -> Any:
         sched = self.scheduler
@@ -575,7 +577,7 @@ class QuantFuncFlux3Pipeline:
                 latents=latents,
                 prompt_embeds=prompt_embeds,
             )
-            exec_dtype = latents.dtype if torch.is_tensor(latents) else t_dtype
+            exec_dtype = t_dtype
 
             if prompt_embeds is not None:
                 pos_embeds = prompt_embeds.unsqueeze(0) if prompt_embeds.ndim == 2 else prompt_embeds
@@ -612,11 +614,13 @@ class QuantFuncFlux3Pipeline:
                     generator=gen,
                     device=gen_dev,
                     dtype=torch.float32,
-                ).to(device=exec_dev, dtype=exec_dtype)
+                ).to(device=exec_dev, dtype=torch.float32)
             else:
                 if not torch.is_tensor(latents) or latents.ndim != 4:
                     raise ValueError(f"FLUX.3 latents must be 4D [B, C, H, W], got {type(latents).__name__}")
-                sample_latents = latents.to(device=exec_dev, dtype=exec_dtype)
+                if not latents.is_floating_point():
+                    raise ValueError(f"FLUX.3 latents must be floating-point, got {latents.dtype}")
+                sample_latents = latents.to(device=exec_dev, dtype=torch.float32)
 
             image_list: list[Any] = []
             if image is not None:
@@ -721,7 +725,7 @@ class QuantFuncFlux3Pipeline:
                             **common_kw,
                         )[0]
 
-                    sample_latents = sched.step(pred, t_sched, sample_latents, return_dict=False)[0]
+                    sample_latents = sched.step(pred.float(), t_sched, sample_latents, return_dict=False)[0]
                     if callback_on_step_end is not None:
                         callback_on_step_end(self, step_idx, t_sched, {"latents": sample_latents})
 
@@ -783,11 +787,15 @@ def load_flux3_pipeline(
     refine_steps: int | None = None,
     refine_step_pct: float | None = None,
     refine_step_anchor: str | None = None,
+    parallel: ParallelConfig | Mapping[str, Any] | None = None,
+    devices: int | Sequence[int] | str | None = None,
+    license_path: str | os.PathLike[str] | None = None,
     transformer: QuantFuncFlux3Transformer2DModel | None = None,
     vae: Any | None = None,
     text_encoder: Any | None = None,
     tokenizer: Any | None = None,
     pipeline_cls: Any | None = None,
+    gpu_devices: int | Sequence[int] | str | None = None,
     **kwargs: Any,
 ) -> Any:
     """Load a FLUX.3 pipeline backed by ``QuantFuncFlux3Transformer2DModel``."""
@@ -815,6 +823,7 @@ def load_flux3_pipeline(
             f"Unsupported FLUX.3 scheduler {scheduler!r}; expected one of {_VALID_SCHEDULERS}"
         )
 
+    eff_parallel, eff_devices = resolve_pipeline_parallel_args(parallel, devices, gpu_devices)
     xfm_kwargs = {k: kwargs.pop(k) for k in list(kwargs) if k in _TRANSFORMER_LOAD_KWARGS}
     if transformer is None:
         src_path = transformer_path or model_id_or_path
@@ -833,6 +842,10 @@ def load_flux3_pipeline(
             refine_steps=refine_steps,
             refine_step_pct=refine_step_pct,
             refine_step_anchor=refine_step_anchor,
+            parallel=eff_parallel,
+            devices=eff_devices,
+            gpu_devices=None,
+            license_path=license_path,
             **xfm_kwargs,
         )
     else:

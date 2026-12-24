@@ -999,8 +999,10 @@ def test_selective_safe_open_deferred_encoder_and_2d_qc(
 def test_l0_live_handles_gc_deferred_discard_and_atexit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # 1. minimax_h3_vae.py must NOT register its own atexit hook; handle.__all__ untouched
-    vae_src = (REPO_ROOT / "quantfunc" / "models" / "minimax_h3_vae.py").read_text(encoding="utf-8")
+    # 1. minimax_h3_vae.py (and all _h3_vae submodules) must NOT register their own atexit hook; handle.__all__ untouched
+    from tests._source_map import read_logical_source
+
+    vae_src = read_logical_source(REPO_ROOT, "quantfunc/models/minimax_h3_vae.py")
     tree = ast.parse(vae_src)
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -1029,9 +1031,10 @@ def test_l0_live_handles_gc_deferred_discard_and_atexit(
     with handle._LIVE_HANDLES_LOCK:
         assert vae_gc._native_handle._real in handle._LIVE_HANDLES  # type: ignore[union-attr]
 
-    # del + gc.collect() immediately destroys native handle (WeakSet does NOT keep alive)
+    # del + gc.collect() non-blockingly enqueues native handle onto _DEFERRED_RAW_C_DESTROYS; safe drain destroys it!
     del vae_gc
     gc.collect()
+    handle._drain_deferred_raw_c_destroys(suppress_errors=True)
     assert gc_hid in lib.vae_destroyed
 
     # _REGISTRY_SNAPSHOT_DEPTH > 0 defers discard with (self, True, False) without reference_audio_pending
@@ -1393,10 +1396,12 @@ def test_agile_loading_mutations_turn_red(
             vae3.close()
 
     # SM4: mutating _LazyNativeVaeHandle.unload_vram to call self.ensure() -> S04 turns RED
-    mut_sm4 = unl_src.replace("if real is None:\n        return 0", "if real is None:\n        real = self.ensure()", 1)
+    from quantfunc.native._handle import vae_audio_handle as _vae_handle_mod
+
+    mut_sm4 = unl_src.replace("if real is None:\n            return 0", "if real is None:\n            real = self.ensure()", 1)
     assert mut_sm4 != unl_src
     ns4: dict[str, Any] = {}
-    exec(mut_sm4, minimax_h3_vae.__dict__, ns4)
+    exec(mut_sm4, _vae_handle_mod.__dict__, ns4)
     lib4 = _EstimateCapturingMockVaeLib()
     loader._bind(lib4)
     with monkeypatch.context() as mp:
@@ -1410,11 +1415,11 @@ def test_agile_loading_mutations_turn_red(
         finally:
             vae4.close()
 
-    # SM5: mutating _LazyNativeVaeHandle.unload_vram to skip _validate_uint64_bytes -> S04 turns RED
-    mut_sm5 = unl_src.replace("req = _validate_uint64_bytes(bytes_requested)", "req = bytes_requested", 1)
+    # SM5: mutating _LazyNativeVaeHandle.unload_vram to skip _validate_unload_bytes_uint64 -> S04 turns RED
+    mut_sm5 = unl_src.replace("req = _w._validate_unload_bytes_uint64(bytes_requested)", "req = bytes_requested", 1)
     assert mut_sm5 != unl_src
     ns5: dict[str, Any] = {}
-    exec(mut_sm5, minimax_h3_vae.__dict__, ns5)
+    exec(mut_sm5, _vae_handle_mod.__dict__, ns5)
     with monkeypatch.context() as mp:
         mp.setattr(minimax_h3_vae, "load_lib", lambda **_kw: lib4)
         vae5 = QuantFuncMiniMaxH3VideoVAE.from_pretrained(ckpt_256, device="cuda", dtype="fp16")
@@ -1443,14 +1448,16 @@ def test_agile_loading_mutations_turn_red(
                 vae6.ensure()
 
     # SM7: mutating _ensure_native_or_fallback to hardcode cpu instead of eff_dev -> S07 turns RED
+    from quantfunc.models._h3_vae import video_vae as _h3_video_vae_mod
+
     mut_sm7 = ens_src.replace(
-        'eff_dev = target_dev if _is_physical_cuda_device(target_dev) else torch.device("cpu")',
+        'eff_dev = target_dev if _nv._is_physical_cuda_device(target_dev) else torch.device("cpu")',
         'eff_dev = torch.device("cpu")',
         1,
     )
     assert mut_sm7 != ens_src
     ns7: dict[str, Any] = {}
-    exec(mut_sm7, minimax_h3_vae.__dict__, ns7)
+    exec(mut_sm7, _h3_video_vae_mod.__dict__, ns7)
     with monkeypatch.context() as mp:
         mp.setattr(minimax_h3_vae, "load_lib", lambda **_kw: lib6)
         vae7 = QuantFuncMiniMaxH3VideoVAE.from_pretrained(ckpt_64, device="cuda", dtype="fp16", backend="auto")
@@ -1474,9 +1481,10 @@ def test_agile_loading_mutations_turn_red(
     mut_sm8 = res_src.replace("if vram_budget_mb > 0:", "if False:", 1)
     assert mut_sm8 != res_src
     ns8: dict[str, Any] = {}
-    exec(mut_sm8, minimax_h3_vae.__dict__, ns8)
+    exec(mut_sm8, {**minimax_h3_vae.__dict__, **_resolve_vae_vram_budget_mb.__globals__}, ns8)
+    mut_fn8 = ns8.get("_resolve_vae_vram_budget_mb") or ns8["resolve_vram_budget_mb"]
     with monkeypatch.context() as mp:
-        mp.setattr(minimax_h3_vae, "_resolve_vae_vram_budget_mb", ns8["_resolve_vae_vram_budget_mb"])
+        mp.setattr(minimax_h3_vae, "_resolve_vae_vram_budget_mb", mut_fn8)
         with pytest.raises(pytest.fail.Exception):
             with pytest.raises(ValueError, match="Cannot pass both"):
                 QuantFuncMiniMaxH3VideoVAE.from_pretrained(

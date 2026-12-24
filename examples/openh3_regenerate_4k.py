@@ -19,7 +19,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--resolution", choices=("1080p", "2k", "4k", "4k_dci"), default="4k")
     parser.add_argument("--refine-steps", type=int, default=3)
     parser.add_argument("--upscale-model", default=None, help="Path to minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors.")
-    parser.add_argument("--sharp-model", default=None, help="Optional 100T sharp_curve_branches or 516T lms_v1.0_r64.")
+    parser.add_argument("--sharp-model", default=None, help="Optional auxiliary detail branch weights (.safetensors).")
     parser.add_argument("--sharp-curve", default=None, help="Optional sharp/lms_curve.bin.")
     parser.add_argument("--silence-audio", default=None, help="Optional assets/silence_audio_124f.safetensors.")
     parser.add_argument("--sharp-strength", type=float, default=1.0)

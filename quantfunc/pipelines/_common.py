@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-import ctypes
+import functools
 import importlib
 import inspect
 import math
 import os
+import threading
+import weakref
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
@@ -15,9 +17,11 @@ from typing import Any
 import torch
 
 from quantfunc.accelerate.hooks import attach_session_hooks, enable_offload
+from quantfunc.core.tensor_bytes import is_cdll_instance, tensor_cpu_bytes_view
 from quantfunc.core.config import (
     WIRE_QUALITY_RATIO_KEY,
     normalize_attention_backend,
+    normalize_parallel_config,
     validate_refine_options,
 )
 from quantfunc.core.sol import SolConfig
@@ -123,6 +127,32 @@ def import_diffusers_class(
     )
 
 
+def resolve_pipeline_parallel_args(
+    parallel: Any = None,
+    devices: int | Sequence[int] | str | None = None,
+    gpu_devices: int | Sequence[int] | str | None = None,
+    *,
+    normalize_always: bool = False,
+    gpu_probe: Callable[[], Sequence[Any]] | None = None,
+) -> tuple[Any, int | Sequence[int] | str | None]:
+    """Resolve pipeline ``(parallel, devices, gpu_devices)`` once upfront.
+
+    When ``normalize_always`` is True or ``gpu_devices is not None``, validates and
+    returns ``(resolved_parallel, None)`` so downstream loaders never re-probe or
+    self-conflict. Otherwise forwards ``(parallel, devices)`` verbatim to preserve
+    caller-mocked forwarding assertions.
+    """
+    if gpu_devices is not None or normalize_always:
+        resolved = normalize_parallel_config(
+            parallel,
+            devices=devices,
+            gpu_devices=gpu_devices,
+            gpu_probe=gpu_probe,
+        )
+        return resolved, None
+    return parallel, devices
+
+
 def align_size(value: int | float, multiple: int) -> int:
     """Round ``value`` to the nearest positive integer multiple of ``multiple``."""
     if isinstance(multiple, bool) or not isinstance(multiple, int) or multiple <= 0:
@@ -155,7 +185,7 @@ def resolve_pipeline_execution_device(
     if native_lib is None and handle is not None:
         native_lib = getattr(handle, "lib", None)
     if (
-        isinstance(native_lib, ctypes.CDLL) or bool(getattr(native_lib, "_qf_requires_device_ptrs", False))
+        is_cdll_instance(native_lib) or bool(getattr(native_lib, "_qf_requires_device_ptrs", False))
     ) and torch.cuda.is_available():
         raw_dev_id = getattr(transformer, "_device_id", None)
         if raw_dev_id is None and handle is not None:
@@ -511,9 +541,48 @@ def tensor_to_pil_list(images: torch.Tensor) -> list[Any]:
             hwc = hwc.expand(h, w, 3).contiguous()
         elif c != 3:
             raise ValueError(f"Expected 1 or 3 image channels for PIL output, got {c}")
-        raw = ctypes.string_at(hwc.data_ptr(), hwc.numel())
+        raw = tensor_cpu_bytes_view(hwc)
         out.append(Image.frombytes("RGB", (w, h), raw))
     return out
+
+
+_LDM_VAE_PREFIXES: tuple[str, ...] = ("", "first_stage_model.", "vae.")
+_SINGLE_FILE_16CH_LATENTS: int = 16
+_CONV_OUT_4D_RANK: int = 4
+
+
+def _single_file_vae_config_kwargs(vp: Path) -> dict[str, Any]:
+    """Infer pure topology AutoencoderKL overrides from a safetensors header (including extensionless blobs)."""
+    from quantfunc.core.checkpoint import sniff_safetensors_header  # noqa: PLC0415
+
+    try:
+        header = sniff_safetensors_header(str(vp))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(header, Mapping) or not header:
+        return {}
+    latent_ch: int | None = None
+    for pfx in _LDM_VAE_PREFIXES:
+        meta = header.get(f"{pfx}encoder.conv_out.weight")
+        shape = meta.get("shape") if isinstance(meta, Mapping) else None
+        if isinstance(shape, list | tuple) and len(shape) == _CONV_OUT_4D_RANK:
+            out_ch = shape[0]
+            if isinstance(out_ch, int) and not isinstance(out_ch, bool) and out_ch > 0 and out_ch % 2 == 0:
+                latent_ch = out_ch // 2
+                break
+    if latent_ch != _SINGLE_FILE_16CH_LATENTS:
+        return {}
+    has_quant_conv = any(
+        f"{pfx}quant_conv.weight" in header or f"{pfx}post_quant_conv.weight" in header
+        for pfx in _LDM_VAE_PREFIXES
+    )
+    if has_quant_conv:
+        return {"latent_channels": _SINGLE_FILE_16CH_LATENTS}
+    return {
+        "latent_channels": _SINGLE_FILE_16CH_LATENTS,
+        "use_quant_conv": False,
+        "use_post_quant_conv": False,
+    }
 
 
 def load_optional_vae(
@@ -522,6 +591,7 @@ def load_optional_vae(
     torch_dtype: torch.dtype | None,
     prefer_flux2: bool = True,
     label: str = "VAE",
+    single_file_config_overrides: Mapping[str, Any] | None = None,
 ) -> Any | None:
     """Load an optional Diffusers VAE from a local file or directory."""
     if vae_path is None:
@@ -530,15 +600,22 @@ def load_optional_vae(
     if not vp.exists():
         raise FileNotFoundError(f"{label} path does not exist: {vp}")
     diffusers = importlib.import_module("diffusers")
-    vae_cls = (
-        (getattr(diffusers, "AutoencoderKLFlux2", None) or diffusers.AutoencoderKL)
-        if prefer_flux2
-        else diffusers.AutoencoderKL
-    )
+    auto_kl = diffusers.AutoencoderKL
+    vae_cls = (getattr(diffusers, "AutoencoderKLFlux2", None) or auto_kl) if prefer_flux2 else auto_kl
     kw: dict[str, Any] = {}
     if torch_dtype is not None:
         kw["torch_dtype"] = torch_dtype
     if vp.is_file() and hasattr(vae_cls, "from_single_file"):
+        if vae_cls is auto_kl:
+            inferred = _single_file_vae_config_kwargs(vp)
+            if inferred:
+                kw.update(inferred)
+                if (
+                    single_file_config_overrides
+                    and inferred.get("use_quant_conv") is False
+                    and inferred.get("use_post_quant_conv") is False
+                ):
+                    kw.update(single_file_config_overrides)
         return vae_cls.from_single_file(str(vp), **kw)
     return vae_cls.from_pretrained(str(vp), **kw)
 
@@ -737,6 +814,8 @@ def resolve_refine_prompt_context(
     skip_encode: bool = False,
     device: torch.device | None = None,
     dtype: torch.dtype | None = None,
+    eff_mode: str | None = None,
+    ref_vlm_encode: str = "auto",
 ) -> dict[str, Any]:
     """Resolve prompt embeddings & masks for face refinement from precomputed tensors or text ``prompt``.
 
@@ -746,6 +825,17 @@ def resolve_refine_prompt_context(
     ``pipe.tokenizer`` + ``pipe.text_encoder`` so diffusion refinement with ``steps > 0``
     never passes ``encoder_hidden_states=None``.
     """
+    use_vlm_ref = False
+    resolved_prompt_text: str | None = prompt if isinstance(prompt, str) else None
+    if eff_mode is not None and (prompt is None or isinstance(prompt, str)):
+        from quantfunc._enhance.vlm_prompt import resolve_ref_vlm_prompt
+
+        use_vlm_ref, resolved_prompt_text = resolve_ref_vlm_prompt(
+            eff_mode,
+            user_prompt=prompt if isinstance(prompt, str) else None,
+            ref_vlm_encode=ref_vlm_encode,
+        )
+        prompt = resolved_prompt_text
     pos_emb = prompt_embeds if torch.is_tensor(prompt_embeds) else None
     neg_emb = negative_prompt_embeds if torch.is_tensor(negative_prompt_embeds) else None
     pooled_emb = pooled_prompt_embeds if torch.is_tensor(pooled_prompt_embeds) else None
@@ -959,6 +1049,8 @@ def resolve_refine_prompt_context(
         "negative_prompt_attention_mask": neg_mask,
         "encoder_attention_mask": pos_mask,
         "negative_encoder_attention_mask": neg_mask,
+        "use_vlm_ref": use_vlm_ref,
+        "resolved_prompt": resolved_prompt_text,
         "attention_mask": pos_mask,
         "negative_attention_mask": neg_mask,
         "text_token_tags": tags,
@@ -1872,6 +1964,10 @@ def invoke_pipeline_face_refine(
             eff_kw.setdefault("do_cfg", True)
         if active_cfg.steps <= 0 or active_cfg.denoise <= 0.0:
             eff_kw.setdefault("_skip_prompt_encode", True)
+        if hasattr(active_cfg, "ref_vlm_encode"):
+            eff_kw.setdefault("ref_vlm_encode", active_cfg.ref_vlm_encode)
+        if hasattr(active_cfg, "refine_mode"):
+            eff_kw.setdefault("refine_mode", active_cfg.refine_mode)
     eff_lib = getattr(pipe, "_enhance_lib", None) if lib is None else lib
     resolved_factory: Callable[[], Any] | None
     if backend_factory is not None:
@@ -1973,6 +2069,421 @@ def attach_pipeline_face_refine(
     return pipe
 
 
+_EDIT_REF_WRAPPER_CLASSES: weakref.WeakKeyDictionary[
+    type[Any], weakref.ReferenceType[type[Any]]
+] = weakref.WeakKeyDictionary()
+_VIDEO_REF_WRAPPER_CLASSES: weakref.WeakKeyDictionary[
+    type[Any], weakref.ReferenceType[type[Any]]
+] = weakref.WeakKeyDictionary()
+_EDIT_REF_WRAPPER_LOCK = threading.Lock()
+_FALLBACK_REF_PIXELS_LOCKS: weakref.WeakKeyDictionary[Any, threading.RLock] = (
+    weakref.WeakKeyDictionary()
+)
+_FALLBACK_REF_PIXELS_LOCK_GUARD = threading.Lock()
+_REF_PIXELS_UNSET: Any = object()
+_UINT8_SCALE: float = 255.0
+_VALID_IMAGE_CHANNELS: tuple[int, ...] = (1, 3, 4)
+
+
+def _normalize_channel_dim_4d(t_f: torch.Tensor, *, label: str) -> torch.Tensor:
+    c = int(t_f.shape[1])
+    if c == 1:
+        return t_f.repeat(1, 3, 1, 1)
+    if c == 4:
+        return t_f[:, :3, :, :]
+    if c == 3:
+        return t_f
+    raise ValueError(f"{label}: unsupported channel count {c} (expected 1, 3, or 4)")
+
+
+def _normalize_value_range_01(t_f: torch.Tensor, *, was_u8: bool) -> torch.Tensor:
+    if not was_u8 and t_f.numel() > 0:
+        t_min = float(t_f.min().item())
+        t_max = float(t_f.max().item())
+        if t_min < 0.0:
+            t_f = t_f * 0.5 + 0.5
+        elif t_max > 1.0:
+            t_f = t_f / _UINT8_SCALE
+    return t_f.clamp(0.0, 1.0).contiguous()
+
+
+def _tensor_to_cpu_f32_01_raw(t: torch.Tensor, *, label: str) -> tuple[torch.Tensor, bool]:
+    if t.dtype == torch.uint8:
+        return t.detach().to(device="cpu", dtype=torch.float32) / _UINT8_SCALE, True
+    if t.is_floating_point():
+        t_f = t.detach().to(device="cpu", dtype=torch.float32)
+        if not bool(torch.isfinite(t_f).all().item()):
+            raise ValueError(f"{label}: reference pixel tensor contains non-finite (NaN/Inf) values")
+        return t_f, False
+    raise ValueError(f"{label}: unsupported reference pixel tensor dtype {t.dtype}")
+
+
+def normalize_ref_pixels_01(image: Any, *, label: str = "reference") -> torch.Tensor:
+    """Normalize a single reference image (Tensor/ndarray/PIL/path) to CPU FP32 ``[B, 3, H, W]`` in ``[0, 1]``."""
+    if torch.is_tensor(image):
+        t_f, was_u8 = _tensor_to_cpu_f32_01_raw(image, label=label)
+        if t_f.ndim == 3:
+            sh = tuple(int(d) for d in t_f.shape)
+            if sh[0] in _VALID_IMAGE_CHANNELS and sh[-1] not in _VALID_IMAGE_CHANNELS:
+                t_4d = t_f.unsqueeze(0)
+            elif sh[-1] in _VALID_IMAGE_CHANNELS and sh[0] not in _VALID_IMAGE_CHANNELS:
+                t_4d = t_f.permute(2, 0, 1).unsqueeze(0)
+            elif sh[0] in _VALID_IMAGE_CHANNELS:
+                t_4d = t_f.unsqueeze(0)
+            else:
+                raise ValueError(f"{label}: unsupported 3D reference pixel shape {sh}")
+        elif t_f.ndim == 4:
+            sh = tuple(int(d) for d in t_f.shape)
+            if sh[1] in _VALID_IMAGE_CHANNELS and sh[-1] not in _VALID_IMAGE_CHANNELS:
+                t_4d = t_f
+            elif sh[-1] in _VALID_IMAGE_CHANNELS and sh[1] not in _VALID_IMAGE_CHANNELS:
+                t_4d = t_f.permute(0, 3, 1, 2)
+            elif sh[1] in _VALID_IMAGE_CHANNELS:
+                t_4d = t_f
+            else:
+                raise ValueError(f"{label}: unsupported 4D reference pixel shape {sh}")
+        else:
+            raise ValueError(f"{label}: reference pixel tensor must be 3D or 4D, got {t_f.ndim}D")
+        t_4d = _normalize_channel_dim_4d(t_4d, label=label)
+        return _normalize_value_range_01(t_4d, was_u8=was_u8)
+
+    if _is_pil_image(image) or isinstance(image, str | os.PathLike):
+        from quantfunc.pipelines.media import pil_to_tensor  # noqa: PLC0415
+
+        return (
+            pil_to_tensor(image, dtype=torch.float32, normalize="0_1")
+            .detach()
+            .to(device="cpu", dtype=torch.float32)
+            .contiguous()
+        )
+
+    try:
+        import numpy as np  # noqa: PLC0415
+
+        if isinstance(image, np.ndarray):
+            return normalize_ref_pixels_01(torch.from_numpy(np.ascontiguousarray(image)), label=label)
+    except ImportError:
+        pass
+
+    raise TypeError(f"{label}: unsupported reference image type {type(image).__name__}")
+
+
+def _normalize_video_ref_5d_01(video: torch.Tensor, *, label: str) -> torch.Tensor:
+    t_f, was_u8 = _tensor_to_cpu_f32_01_raw(video, label=label)
+    if t_f.ndim != 5:
+        raise ValueError(f"{label}: expected 5D video tensor, got {t_f.ndim}D")
+    if int(t_f.shape[0]) != 1:
+        raise ValueError(f"{label}: 5D reference video must have batch=1, got shape {tuple(t_f.shape)}")
+    inner = t_f[0]
+    sh = tuple(int(d) for d in inner.shape)
+    c0 = sh[0] in _VALID_IMAGE_CHANNELS
+    c1 = sh[1] in _VALID_IMAGE_CHANNELS
+    c2 = sh[2] in _VALID_IMAGE_CHANNELS
+    c3 = sh[3] in _VALID_IMAGE_CHANNELS
+    if c3 and not c1 and (not c0 or not c2):
+        # BTHWC: channel-last [1, T, H, W, C] (including T in (1, 3, 4) when H/W are spatial)
+        tchw = inner.permute(0, 3, 1, 2)
+    elif c0 and not c1:
+        # Unambiguous BCTHW: [1, C, T, H, W]
+        tchw = inner.permute(1, 0, 2, 3)
+    elif c1 and not c0:
+        # Unambiguous BTCHW: [1, T, C, H, W]
+        tchw = inner
+    elif c0 and c1:
+        # Both leading dims in (1, 3, 4): [1, 1, 3/4, H, W] is 1-frame RGB/RGBA BTCHW;
+        # otherwise prefer PyTorch/Diffusers BCTHW ([1, 3/4, 1/3/4, H, W] and [1, 1, 1, H, W]).
+        if sh[0] == 1 and sh[1] != 1:
+            tchw = inner
+        else:
+            tchw = inner.permute(1, 0, 2, 3)
+    else:
+        raise ValueError(f"{label}: unsupported 5D reference video shape {tuple(t_f.shape)}")
+    tchw = _normalize_channel_dim_4d(tchw, label=label)
+    return _normalize_value_range_01(tchw, was_u8=was_u8)
+
+
+def extract_ref_pixels_list(
+    raw_image: Any,
+    *,
+    label: str = "reference",
+    allow_video_5d: bool = False,
+) -> list[torch.Tensor]:
+    """Extract a list of normalized CPU FP32 ``[B/T, 3, H, W]`` ``[0, 1]`` reference tensors."""
+    if raw_image is None:
+        return []
+    if allow_video_5d:
+        if torch.is_tensor(raw_image) and raw_image.ndim == 5:
+            return [_normalize_video_ref_5d_01(raw_image, label=label)]
+        try:
+            import numpy as np  # noqa: PLC0415
+
+            if isinstance(raw_image, np.ndarray) and raw_image.ndim == 5:
+                return [
+                    _normalize_video_ref_5d_01(
+                        torch.from_numpy(np.ascontiguousarray(raw_image)),
+                        label=label,
+                    )
+                ]
+        except ImportError:
+            pass
+    if (
+        isinstance(raw_image, Sequence)
+        and not isinstance(raw_image, str | bytes | bytearray)
+        and not torch.is_tensor(raw_image)
+    ):
+        seq = list(raw_image)
+        if not seq:
+            return []
+        if (
+            len(seq) == 1
+            and isinstance(seq[0], Sequence)
+            and not isinstance(seq[0], str | bytes | bytearray)
+            and not torch.is_tensor(seq[0])
+        ):
+            seq = list(seq[0])
+            if not seq:
+                return []
+        out: list[torch.Tensor] = []
+        for item in seq:
+            if item is None:
+                continue
+            if allow_video_5d and torch.is_tensor(item) and item.ndim == 5:
+                out.append(_normalize_video_ref_5d_01(item, label=label))
+            else:
+                out.append(normalize_ref_pixels_01(item, label=label))
+        return out
+    return [normalize_ref_pixels_01(raw_image, label=label)]
+
+
+@contextmanager
+def _scoped_xfm_ref_pixels(xfm: Any, pixels: Sequence[Any] | None) -> Iterator[None]:
+    scoped_fn = getattr(xfm, "_scoped_ref_pixels", None)
+    if callable(scoped_fn):
+        with scoped_fn(pixels):
+            yield
+        return
+    with _FALLBACK_REF_PIXELS_LOCK_GUARD:
+        lock = _FALLBACK_REF_PIXELS_LOCKS.get(xfm)
+        if lock is None:
+            lock = threading.RLock()
+            _FALLBACK_REF_PIXELS_LOCKS[xfm] = lock
+    with lock:
+        prev = getattr(xfm, "_active_ref_pixels", None)
+        set_fn = getattr(xfm, "set_ref_pixels", None)
+        if callable(set_fn):
+            set_fn(pixels)
+        else:
+            xfm._active_ref_pixels = None if pixels is None else list(pixels)
+        try:
+            yield
+        finally:
+            if callable(set_fn):
+                set_fn(prev)
+            else:
+                xfm._active_ref_pixels = prev
+
+
+def _invoke_with_edit_ref_pixels(
+    pipe_self: Any,
+    orig_call: Callable[..., Any],
+    sig: inspect.Signature,
+    declares_ref_pixels: bool,
+    varkw_name: str | None,
+    allow_video_5d: bool,
+    label: str,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> Any:
+    xfm = getattr(pipe_self, "transformer", None)
+    if xfm is None:
+        return orig_call(pipe_self, *args, **kwargs)
+
+    call_kwargs = dict(kwargs)
+    explicit_ref_pixels: Any = _REF_PIXELS_UNSET
+    if not declares_ref_pixels and "ref_pixels" in call_kwargs:
+        explicit_ref_pixels = call_kwargs.pop("ref_pixels")
+
+    try:
+        bound = sig.bind_partial(pipe_self, *args, **call_kwargs)
+        arg_map: dict[str, Any] = dict(bound.arguments)
+        if varkw_name is not None:
+            extra_kw = bound.arguments.get(varkw_name)
+            if isinstance(extra_kw, dict):
+                arg_map.update(extra_kw)
+    except TypeError:
+        arg_map = dict(call_kwargs)
+
+    if declares_ref_pixels and "ref_pixels" in arg_map:
+        return orig_call(pipe_self, *args, **call_kwargs)
+
+    if explicit_ref_pixels is not _REF_PIXELS_UNSET:
+        if explicit_ref_pixels is None:
+            with _scoped_xfm_ref_pixels(xfm, None):
+                return orig_call(pipe_self, *args, **call_kwargs)
+        if (
+            isinstance(explicit_ref_pixels, Sequence)
+            and not isinstance(explicit_ref_pixels, str | bytes | bytearray)
+            and not torch.is_tensor(explicit_ref_pixels)
+        ):
+            explicit_list: list[Any] = list(explicit_ref_pixels)
+        else:
+            explicit_list = [explicit_ref_pixels]
+        with _scoped_xfm_ref_pixels(xfm, explicit_list):
+            return orig_call(pipe_self, *args, **call_kwargs)
+
+    if (
+        getattr(xfm, "_active_ref_pixels", None) is not None
+        or getattr(xfm, "_active_ref_keep_masks", None) is not None
+        or getattr(xfm, "_active_condition_keep_plan", None) is not None
+    ):
+        return orig_call(pipe_self, *args, **call_kwargs)
+
+    eff_fn = getattr(xfm, "effective_condition_select", None)
+    eff_cs = eff_fn() if callable(eff_fn) else None
+    if (
+        eff_cs is None
+        or not bool(getattr(eff_cs, "enabled", False))
+        or getattr(eff_cs, "provider", None) == "custom_mask"
+    ):
+        return orig_call(pipe_self, *args, **call_kwargs)
+
+    media_keys = ("image", "images", "video") if allow_video_5d else ("image", "images")
+    media_key: str | None = None
+    raw_media: Any = None
+    for mk in media_keys:
+        if mk in arg_map and arg_map[mk] is not None:
+            media_key = mk
+            raw_media = arg_map[mk]
+            break
+    if raw_media is None:
+        return orig_call(pipe_self, *args, **call_kwargs)
+
+    extracted = extract_ref_pixels_list(raw_media, label=label, allow_video_5d=allow_video_5d)
+    if not extracted:
+        return orig_call(pipe_self, *args, **call_kwargs)
+
+    if allow_video_5d and media_key == "video" and len(extracted) > 1:
+        extracted = [torch.cat(extracted, dim=0)]
+
+    with _scoped_xfm_ref_pixels(xfm, extracted):
+        return orig_call(pipe_self, *args, **call_kwargs)
+
+
+class _RefPixelsForwardingProxy:
+    """Fallback proxy when a pipeline class cannot rebind ``__class__`` (e.g., C-layout/``__slots__``)."""
+
+    _qf_ref_pixels_wrapped: bool = True
+
+    def __init__(
+        self,
+        pipe: Any,
+        *,
+        sig: inspect.Signature,
+        declares_ref_pixels: bool,
+        varkw_name: str | None,
+        allow_video_5d: bool,
+        label: str,
+    ) -> None:
+        object.__setattr__(self, "_pipe", pipe)
+        object.__setattr__(self, "_sig", sig)
+        object.__setattr__(self, "_declares_ref_pixels", declares_ref_pixels)
+        object.__setattr__(self, "_varkw_name", varkw_name)
+        object.__setattr__(self, "_allow_video_5d", allow_video_5d)
+        object.__setattr__(self, "_label", label)
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        pipe = object.__getattribute__(self, "_pipe")
+        return _invoke_with_edit_ref_pixels(
+            pipe,
+            type(pipe).__call__,
+            object.__getattribute__(self, "_sig"),
+            object.__getattribute__(self, "_declares_ref_pixels"),
+            object.__getattribute__(self, "_varkw_name"),
+            object.__getattribute__(self, "_allow_video_5d"),
+            object.__getattribute__(self, "_label"),
+            args,
+            kwargs,
+        )
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(object.__getattribute__(self, "_pipe"), name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        setattr(object.__getattribute__(self, "_pipe"), name, value)
+
+
+def attach_diffusers_edit_ref_pixels_wrapper(
+    pipe: Any,
+    *,
+    label: str = "EditPipeline",
+    allow_video_5d: bool = False,
+) -> Any:
+    """Wrap a Diffusers Edit/Video pipeline's ``__call__`` to auto-supply thread-local ``ref_pixels``."""
+    if pipe is None or not callable(pipe) or getattr(pipe, "_qf_ref_pixels_wrapped", False):
+        return pipe
+
+    orig_cls = type(pipe)
+    orig_call = orig_cls.__call__
+    try:
+        sig = inspect.signature(orig_call)
+    except (TypeError, ValueError):
+        return pipe
+
+    declares_ref_pixels = (
+        "ref_pixels" in sig.parameters
+        and sig.parameters["ref_pixels"].kind != inspect.Parameter.VAR_KEYWORD
+    )
+    varkw_name = next(
+        (n for n, p in sig.parameters.items() if p.kind == inspect.Parameter.VAR_KEYWORD),
+        None,
+    )
+
+    cache = _VIDEO_REF_WRAPPER_CLASSES if allow_video_5d else _EDIT_REF_WRAPPER_CLASSES
+    with _EDIT_REF_WRAPPER_LOCK:
+        subcls_ref = cache.get(orig_cls)
+        subcls = subcls_ref() if subcls_ref is not None else None
+        if subcls is None:
+            @functools.wraps(orig_call)
+            def _wrapped_call(self: Any, *args: Any, **kwargs: Any) -> Any:
+                eff_label = str(getattr(self, "_qf_ref_pixels_label", "EditPipeline"))
+                return _invoke_with_edit_ref_pixels(
+                    self,
+                    orig_call,
+                    sig,
+                    declares_ref_pixels,
+                    varkw_name,
+                    allow_video_5d,
+                    eff_label,
+                    args,
+                    kwargs,
+                )
+
+            subcls = type(
+                orig_cls.__name__,
+                (orig_cls,),
+                {
+                    "__call__": _wrapped_call,
+                    "_qf_ref_pixels_wrapped": True,
+                    "__module__": orig_cls.__module__,
+                },
+            )
+            cache[orig_cls] = weakref.ref(subcls)
+
+    try:
+        pipe.__class__ = subcls
+        pipe._qf_ref_pixels_label = label
+        return pipe
+    except TypeError:
+        return _RefPixelsForwardingProxy(
+            pipe,
+            sig=sig,
+            declares_ref_pixels=declares_ref_pixels,
+            varkw_name=varkw_name,
+            allow_video_5d=allow_video_5d,
+            label=label,
+        )
+
+
 __all__ = [
     "COMMON_REFINE_KWARGS",
     "COMMON_TRANSFORMER_ACCEL_KWARGS",
@@ -1983,9 +2494,11 @@ __all__ = [
     "apply_loader_cond_select_options",
     "apply_loader_refine_options",
     "apply_optional_face_refine",
+    "attach_diffusers_edit_ref_pixels_wrapper",
     "attach_pipeline_face_refine",
     "close_pipeline_components",
     "encode_prompt_with_text_encoder",
+    "extract_ref_pixels_list",
     "finalize_pipeline_load",
     "import_diffusers_class",
     "infer_module_device_dtype",
@@ -1995,6 +2508,7 @@ __all__ = [
     "make_2d_serial_refine_backend",
     "normalize_anchor_latent_4d",
     "normalize_pixels_to_neg1_1",
+    "normalize_ref_pixels_01",
     "patchify_flux2_latents",
     "resolve_pipeline_execution_device",
     "resolve_refine_prompt_context",

@@ -3,9 +3,9 @@ name: quantfunc_update
 description: "Safely update QuantFunc Python SDK packages (GitHub/PyPI) and cryptographically verified Cloudflare R2 (https://releases.quantfunc.com/engine) native engine binaries via 3-branch routing, verify cu12/cu13 dependency consistency, run dual-library startup verification with clean shutdown, and provide signed rollback instructions."
 ---
 
-# QuantFunc Python SDK — Update Skill (`v0.1.11` · `Engine 0.0.29`)
+# QuantFunc Python SDK — Update Skill (`v0.1.12` · `Engine 0.0.30`)
 
-Use this skill to safely check for and apply **QuantFunc Python SDK** and **native engine** updates from **Cloudflare R2 (`https://releases.quantfunc.com/engine`)** on Linux or Windows, verify runtime health, and leave zero lingering processes. (**Live now (`v0.0.29`)**: signed single-file manifest verified offline against pinned release public keys + dual-floor anti-downgrade + strong-`ETag` HTTP Range resume (`206 Partial Content`) + whole-file SHA-256; **coming soon (next release)**: hardware-backed **Google Cloud & SSL.com** Windows `MYNDEER LLC` Authenticode + RFC 3161 timestamp, automatically enforced via native Win32 `WinVerifyTrust` once flipped on in the signed release manifest with zero client update required.)
+Use this skill to safely check for and apply **QuantFunc Python SDK** and **native engine** updates from **Cloudflare R2 (`https://releases.quantfunc.com/engine`)** on Linux or Windows, verify runtime health, and leave zero lingering processes. (**Live now (`v0.0.30`)**: signed single-file manifest verified offline against pinned release public keys + dual-floor anti-downgrade + strong-`ETag` HTTP Range resume (`206 Partial Content`) + whole-file SHA-256; **coming soon (next release)**: hardware-backed **Google Cloud & SSL.com** Windows `MYNDEER LLC` Authenticode + RFC 3161 timestamp, automatically enforced via native Win32 `WinVerifyTrust` once flipped on in the signed release manifest with zero client update required.)
 
 ---
 
@@ -66,7 +66,7 @@ After updating, confirm that CUDA runtime dependencies still match the active en
 
 1. **Matching PyTorch CUDA (`12.x` or `13.x`) installed:**
    - Ensure no duplicate CUDA `.so`/`.dll` files sit inside `<ENGINE_DIR>/<os>/<version>-<set>-cu<major>/`.
-   - If stale manually-copied CUDA sidecars are present inside the managed engine pair directory, remove **only** regular non-symlink files matching the strict allowlist (`libcudart.so.*`, `libcublas.so.*`, `libcublasLt.so.*`, `cudart64_*.dll`, `cublas64_*.dll`, `cublasLt64_*.dll`) — never modify `torch/lib` or system directories.
+   - If stale manually-copied auxiliary CUDA runtime files are present inside the managed engine pair directory, remove **only** regular non-symlink files matching the strict allowlist (`libcudart.so.*`, `libcublas.so.*`, `libcublasLt.so.*`, `cudart64_*.dll`, `cublas64_*.dll`, `cublasLt64_*.dll`) — never modify `torch/lib` or system directories.
 2. **No PyTorch CUDA / missing standalone CUDA libraries:**
    - Follow **Branch B** of [`skills/quantfunc_install/SKILL.md`](../quantfunc_install/SKILL.md) to verify and extract the exact 2–3 libraries using the authoritative official NVIDIA PyPI packages and SHA-256 digests:
      - Linux `cu13`: `nvidia-cuda-runtime==13.0.96` (`7f82250d7782aa23b6cfe765ecc7db554bd3c2870c43f3d1821f1d18aebf0548`, `nvidia/cu13/lib/libcudart.so.13`), `nvidia-cublas==13.1.0.3` (`ee8722c1f0145ab246bccb9e452153b5e0515fd094c3678df50b2a0888b8b171`, `nvidia/cu13/lib/libcublas.so.13`, `nvidia/cu13/lib/libcublasLt.so.13`)

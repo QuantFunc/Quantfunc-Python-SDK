@@ -24,6 +24,8 @@ import torch
 from conftest import FakeQFLib, _decode_cstr, _deref, _FakeSym, _ptr_int
 from test_minimax_h3_vae import _build_synthetic_vae_checkpoint
 
+from quantfunc.core import checkpoint as ckpt_mod
+from quantfunc.core import quant_ops as quant_ops_mod
 from quantfunc.models import minimax_h3_vae
 from quantfunc.models.minimax_h3_vae import (
     DEFAULT_LATENTS_MEAN,
@@ -131,7 +133,7 @@ class MockVaeEngineLib(FakeQFLib):
         vae_estimate_min_offload_bytes: int = 128 * (1 << 20),
         vae_estimate_floor_bytes: int = 64 * (1 << 20),
     ) -> None:
-        super().__init__()
+        super().__init__(include_vae_encode=False)
         self.oom_cb_rc = oom_cb_rc
         self.oom_cb_raise = oom_cb_raise
         self.oom_callbacks: list[tuple[Any, Any]] = []
@@ -1215,12 +1217,15 @@ def test_native_lifecycle_vram_to_cpu_del_errors_and_lazy_encode(
     with pytest.raises(RuntimeError, match="closed"):
         vae.decode(z)
 
-    # __del__ destroys handle on GC, and safely short-circuits when sys is None or sys.is_finalizing() is True
+    # __del__ enqueues handle non-blockingly on GC (drained at safe non-GC boundary), and short-circuits when finalizing
     vae_gc = QuantFuncMiniMaxH3VideoVAE.from_pretrained(ckpt, device="cuda", dtype="fp16")
     assert vae_gc.ensure() is True
     gc_hid = lib._next_vae_id
     del vae_gc
     gc.collect()
+    from quantfunc.native import handle as qf_handle
+
+    qf_handle._drain_deferred_raw_c_destroys(suppress_errors=True)
     assert gc_hid in lib.vae_destroyed
 
     vae_fin = QuantFuncMiniMaxH3VideoVAE.from_pretrained(ckpt, device="cuda", dtype="fp16")
@@ -1288,12 +1293,14 @@ def test_zero_forbidden_terms_in_modified_sdk_files() -> None:
         ("cloud client token", re.compile("QuantFunc" + "CloudClient")),
         ("comfy token", re.compile("comfy" + "ui", re.IGNORECASE)),
     )
+    from tests._source_map import resolve_logical_paths
+
     targets = (
         REPO_ROOT / "quantfunc" / "native" / "capi.py",
-        REPO_ROOT / "quantfunc" / "native" / "handle.py",
-        REPO_ROOT / "quantfunc" / "native" / "loader.py",
+        *resolve_logical_paths(REPO_ROOT, "quantfunc/native/handle.py"),
+        *resolve_logical_paths(REPO_ROOT, "quantfunc/native/loader.py"),
         REPO_ROOT / "quantfunc" / "core" / "config.py",
-        REPO_ROOT / "quantfunc" / "models" / "minimax_h3_vae.py",
+        *resolve_logical_paths(REPO_ROOT, "quantfunc/models/minimax_h3_vae.py"),
         REPO_ROOT / "quantfunc" / "pipelines" / "minimax_h3.py",
         REPO_ROOT / "quantfunc" / "pipelines" / "minimax_h3_image.py",
         REPO_ROOT / "tests" / "test_minimax_h3_vae_agile_loading.py",
@@ -1435,7 +1442,7 @@ def test_real_mutations_turn_red(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     # M6: Mutating QuantFuncMiniMaxH3VideoVAE.__del__ to bypass sys.is_finalizing() guard -> turns RED
     del_src = textwrap.dedent(inspect.getsource(QuantFuncMiniMaxH3VideoVAE.__del__))
     mut_del_src = del_src.replace(
-        'if _sys is None or getattr(_sys, "is_finalizing", lambda: True)():',
+        "if _sys is None or _sys.is_finalizing():",
         "if False:",
         1,
     )
@@ -1451,6 +1458,9 @@ def test_real_mutations_turn_red(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
         mp.setattr(QuantFuncMiniMaxH3VideoVAE, "__del__", ns_del["__del__"])
         mp.setattr(sys, "is_finalizing", lambda: True)
         vae_m6.__del__()
+        from quantfunc.native import handle as qf_handle
+
+        qf_handle._drain_deferred_raw_c_destroys(suppress_errors=True)
     with pytest.raises(AssertionError):
         assert m6_hid not in lib.vae_destroyed
 
@@ -1485,6 +1495,7 @@ def _build_sealed_h3_video_vae_ckpt(
     *,
     latent_channels: int = 24,
     extra_tensors: dict[str, tuple[str, list[int], bytes]] | None = None,
+    extra_meta: dict[str, Any] | None = None,
 ) -> Path:
     ch = 4
     specs: dict[str, tuple[str, list[int], bytes]] = {
@@ -1495,13 +1506,16 @@ def _build_sealed_h3_video_vae_ckpt(
     }
     if extra_tensors:
         specs.update(extra_tensors)
+    meta: dict[str, Any] = {
+        "quantfunc_metadata_kv": "1",
+        "quantfunc_model_id": "h3_video_vae_36l_sealed",
+    }
+    if extra_meta:
+        meta.update(extra_meta)
     return _write_raw_safetensors_file(
         path,
         specs,
-        metadata={
-            "quantfunc_metadata_kv": "1",
-            "quantfunc_model_id": "h3_video_vae_36l_sealed",
-        },
+        metadata=meta,
     )
 
 
@@ -2269,3 +2283,1451 @@ def test_unsealed_4bit_v3_int4_i8_scale2_nvfp4_inference_and_auto_auth(
                 assert lib_mut.vae_created[-1]["config"].get("api_key") == secret_key
         finally:
             v_mut.close()
+
+
+# ── 9. Track B SDK Alignment: attention_mode (U21/U22/U28) & untiled (U29) ───
+
+
+def test_vae_attention_mode_alignment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """U21 + U22: attention_mode allowlist, create_cfg passthrough, Python exact-SDPA fallback, fail-closed, and B5-M3 mutation."""
+    assert minimax_h3_vae._VALID_ATTENTION_MODES == frozenset(
+        {"auto", "sdpa", "fp16", "bf16", "int8", "i4xi8", "int4_pv8", "int4", "sparse"}
+    )
+
+    sol_int8, _ = _build_synthetic_vae_checkpoint(
+        tmp_path / "sol_attn.safetensors",
+        arch="sol",
+        num_layers=1,
+        dim=64,
+        heads=1,
+        ffn_dim=128,
+        quant="int8_convrot",
+        convrot_groupsize=64,
+    )
+    vit_int8, _ = _build_synthetic_vae_checkpoint(
+        tmp_path / "vit_attn.safetensors",
+        arch="vit3d",
+        num_layers=1,
+        dim=64,
+        heads=1,
+        ffn_dim=128,
+        quant="int8_convrot",
+        convrot_groupsize=64,
+        has_encoder=False,
+    )
+    sealed_24 = _build_sealed_h3_video_vae_ckpt(tmp_path / "sealed_attn.safetensors", latent_channels=24)
+    unsealed_i4 = _build_unsealed_4bit_h3_vae_ckpt(tmp_path / "i4_attn.safetensors", weight_suffix=".qw_i4_packed")
+    info_sol = minimax_h3_vae.detect_minimax_h3_vae_checkpoint(sol_int8)
+
+    lib = _H3EncodeMockVaeLib(latent_channels=24)
+    loader._bind(lib)
+    monkeypatch.delenv("QF_VAE_BACKEND", raising=False)
+    monkeypatch.setattr(minimax_h3_vae, "load_lib", lambda **_kw: lib)
+
+    # 1. Positive: "auto", "fp16", "sparse" forward verbatim into create_cfg["attention_mode"] across sealed/4-bit/INT8 VAEs
+    for ckpt in (sol_int8, vit_int8, sealed_24, unsealed_i4):
+        for mode in ("auto", "fp16", "sparse"):
+            vae = QuantFuncMiniMaxH3VideoVAE.from_pretrained(
+                ckpt, device="cuda", dtype="fp16", attention_mode=mode, lazy=False
+            )
+            try:
+                assert vae.backend == "native"
+                assert vae.attention_mode == mode
+                assert lib.vae_created[-1]["config"]["attention_mode"] == mode
+            finally:
+                vae.close()
+
+    # Lazy materialization also preserves attention_mode
+    vae_lazy = QuantFuncMiniMaxH3VideoVAE.from_pretrained(
+        sol_int8, device="cuda", dtype="fp16", attention_mode="sparse", lazy=True
+    )
+    try:
+        assert vae_lazy.ensure() is True
+        assert lib.vae_created[-1]["config"]["attention_mode"] == "sparse"
+    finally:
+        vae_lazy.close()
+
+    # 2. Negative: "sdpa" on requires_native / backend="native" fails closed with accurate OpSec-clean error
+    for req_ckpt in (sealed_24, unsealed_i4):
+        for bk in ("auto", "native"):
+            with pytest.raises(errors.UnsupportedError) as ei:
+                QuantFuncMiniMaxH3VideoVAE.from_pretrained(
+                    req_ckpt, device="cuda", attention_mode="sdpa", backend=bk
+                )
+            msg = str(ei.value)
+            assert "this checkpoint requires native execution" in msg
+            assert "attention_mode='sdpa' is not supported" in msg
+            assert "require native attention_mode='auto'" not in msg
+
+    with pytest.raises(RuntimeError, match="sdpa"):
+        QuantFuncMiniMaxH3VideoVAE.from_pretrained(
+            sol_int8, device="cuda", attention_mode="sdpa", backend="native"
+        )
+    with monkeypatch.context() as mp:
+        _patch_cuda_to_for_cpu_fallback(mp)
+        vae_sdpa_fb = QuantFuncMiniMaxH3VideoVAE.from_pretrained(
+            sol_int8, device="cuda", attention_mode="sdpa", backend="auto"
+        )
+        assert vae_sdpa_fb.backend == "python"
+        assert vae_sdpa_fb.attention_mode == "sdpa"
+
+    # 3. Negative: unsupported strings ("fp8", "invalid", "", "FP16") raise ValueError at entry
+    for bad_mode in ("fp8", "invalid", "", "FP16"):
+        with pytest.raises(ValueError, match="Unsupported attention_mode"):
+            QuantFuncMiniMaxH3VideoVAE.from_pretrained(sol_int8, device="cpu", attention_mode=bad_mode)
+        with pytest.raises(ValueError, match="Unsupported attention_mode"):
+            QuantFuncMiniMaxH3VideoVAE(info_sol, attention_mode=bad_mode)
+
+    # 4. Positive: Python fallback routes "fp16" / "sparse" / "sdpa" through exact SDPA (use_int8=False), unlike "auto"
+    recorded_use_int8: list[bool] = []
+
+    def _spy_fused_attn(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        use_int8: bool = True,
+        min_sq_for_int8: int = 0,
+        scale: float | None = None,
+    ) -> torch.Tensor:
+        del min_sq_for_int8
+        recorded_use_int8.append(bool(use_int8))
+        return torch.nn.functional.scaled_dot_product_attention(q, k, v, scale=scale)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(minimax_h3_vae, "fused_int8_attention", _spy_fused_attn)
+        z_py = torch.zeros((1, 24, 1, 2, 2), dtype=torch.float32)
+        for ckpt in (sol_int8, vit_int8):
+            recorded_use_int8.clear()
+            v_auto_py = QuantFuncMiniMaxH3VideoVAE.from_pretrained(
+                ckpt, device="cpu", dtype="fp32", attention_mode="auto", backend="python"
+            )
+            out_auto = v_auto_py.decode(z_py).sample
+            assert out_auto.shape == (1, 3, 1, 32, 32) and torch.isfinite(out_auto).all()
+            assert any(flag is True for flag in recorded_use_int8)
+
+            for exact_mode in ("sdpa", "fp16", "sparse"):
+                recorded_use_int8.clear()
+                v_ex_py = QuantFuncMiniMaxH3VideoVAE.from_pretrained(
+                    ckpt, device="cpu", dtype="fp32", attention_mode=exact_mode, backend="python"
+                )
+                out_ex = v_ex_py.decode(z_py).sample
+                assert out_ex.shape == (1, 3, 1, 32, 32) and torch.isfinite(out_ex).all()
+                assert recorded_use_int8 and all(flag is False for flag in recorded_use_int8)
+
+    # 5. Mutation U22 (B5-M3): reverting create_cfg["attention_mode"] to hardcoded "auto" turns "fp16"/"sparse" RED
+    try_src = textwrap.dedent(inspect.getsource(minimax_h3_vae._try_load_native_vae_handle))
+    mut_try_src = try_src.replace('"attention_mode": attention_mode,', '"attention_mode": "auto",', 1)
+    assert mut_try_src != try_src
+    ns_try: dict[str, Any] = {}
+    exec(mut_try_src, minimax_h3_vae.__dict__, ns_try)
+    with monkeypatch.context() as mp:
+        mp.setattr(minimax_h3_vae, "_try_load_native_vae_handle", ns_try["_try_load_native_vae_handle"])
+        for mode in ("fp16", "sparse"):
+            v_mut = QuantFuncMiniMaxH3VideoVAE.from_pretrained(
+                sol_int8, device="cuda", dtype="fp16", attention_mode=mode, lazy=False
+            )
+            try:
+                captured_cfg = lib.vae_created[-1]["config"]
+                with pytest.raises(AssertionError):
+                    assert captured_cfg["attention_mode"] == mode
+            finally:
+                v_mut.close()
+
+
+def test_vae_attention_mode_pipeline_passthrough(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """U28: from_pretrained, load_minimax_h3_pipeline, and load_minimax_h3_image_pipeline forward vae_attention_mode."""
+    from quantfunc.pipelines import minimax_h3 as h3_pipe_mod
+    from quantfunc.pipelines import minimax_h3_image as h3_img_pipe_mod
+
+    sealed_24 = _build_sealed_h3_video_vae_ckpt(tmp_path / "pipe_sealed.safetensors", latent_channels=24)
+    sol_256, _ = _build_synthetic_vae_checkpoint(
+        tmp_path / "pipe_sol.safetensors", arch="sol", num_layers=1, dim=256, heads=4, ffn_dim=512, convrot_groupsize=256
+    )
+
+    lib = _H3EncodeMockVaeLib(latent_channels=24)
+    loader._bind(lib)
+    monkeypatch.delenv("QF_VAE_BACKEND", raising=False)
+    monkeypatch.setattr(minimax_h3_vae, "load_lib", lambda **_kw: lib)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    class _FakeH3Pipe:
+        @classmethod
+        def from_pretrained(cls, _model_id: str, **kw: Any) -> Any:
+            return SimpleNamespace(**kw)
+
+    stub_xfm = SimpleNamespace(
+        device=torch.device("cuda", 0),
+        set_refs_speedup=lambda *_a, **_kw: None,
+        set_condition_select=lambda *_a, **_kw: None,
+        end_session_if_open=lambda: (False, True),
+    )
+
+    # 1. Positive: "auto", "fp16", "sparse" forwarded to qf_vae_create config_json["attention_mode"]
+    for mode in ("auto", "fp16", "sparse"):
+        v_direct = QuantFuncMiniMaxH3VideoVAE.from_pretrained(
+            sealed_24, device="cuda", dtype="fp16", attention_mode=mode, lazy=False
+        )
+        try:
+            assert lib.vae_created[-1]["config"]["attention_mode"] == mode
+        finally:
+            v_direct.close()
+
+        pipe_vid = h3_pipe_mod.load_minimax_h3_pipeline(
+            "MiniMaxAI/MiniMax-H3",
+            vae_path=sealed_24,
+            vae_attention_mode=mode,
+            vae_lazy=False,
+            transformer=stub_xfm,
+            pipeline_cls=_FakeH3Pipe,
+            attach_hooks=False,
+            scheduler=None,
+        )
+        try:
+            assert isinstance(pipe_vid.vae, QuantFuncMiniMaxH3VideoVAE)
+            assert pipe_vid.vae.attention_mode == mode
+            assert lib.vae_created[-1]["config"]["attention_mode"] == mode
+        finally:
+            pipe_vid.vae.close()
+
+        pipe_vid_sol = h3_pipe_mod.load_minimax_h3_pipeline(
+            "MiniMaxAI/MiniMax-H3",
+            vae_path=sol_256,
+            vae_attention_mode=mode,
+            vae_lazy=False,
+            devices=[0],
+            transformer=stub_xfm,
+            pipeline_cls=_FakeH3Pipe,
+            attach_hooks=False,
+            scheduler=None,
+        )
+        try:
+            assert pipe_vid_sol.vae.attention_mode == mode
+            assert lib.vae_created[-1]["config"]["attention_mode"] == mode
+        finally:
+            pipe_vid_sol.vae.close()
+
+        pipe_img = h3_img_pipe_mod.load_minimax_h3_image_pipeline(
+            "MiniMaxAI/MiniMax-H3-Image",
+            vae_path=sealed_24,
+            vae_attention_mode=mode,
+            vae_lazy=False,
+            transformer=stub_xfm,
+            pipeline_cls=_FakeH3Pipe,
+            attach_hooks=False,
+            scheduler=None,
+        )
+        try:
+            assert isinstance(pipe_img.vae, QuantFuncMiniMaxH3VideoVAE)
+            assert pipe_img.vae.attention_mode == mode
+            assert lib.vae_created[-1]["config"]["attention_mode"] == mode
+        finally:
+            pipe_img.vae.close()
+
+    # 2. Negative: invalid mode rejected at entry before qf_vae_create; "sdpa" on sealed fails closed
+    created_before = len(lib.vae_created)
+    for bad_mode in ("invalid", "fp8"):
+        with pytest.raises(ValueError, match="Unsupported attention_mode"):
+            QuantFuncMiniMaxH3VideoVAE.from_pretrained(sealed_24, device="cuda", attention_mode=bad_mode)
+        with pytest.raises(ValueError, match="Unsupported attention_mode"):
+            h3_pipe_mod.load_minimax_h3_pipeline(
+                "MiniMaxAI/MiniMax-H3",
+                vae_path=sealed_24,
+                vae_attention_mode=bad_mode,
+                transformer=stub_xfm,
+                pipeline_cls=_FakeH3Pipe,
+                attach_hooks=False,
+                scheduler=None,
+            )
+        with pytest.raises(ValueError, match="Unsupported attention_mode"):
+            h3_img_pipe_mod.load_minimax_h3_image_pipeline(
+                "MiniMaxAI/MiniMax-H3-Image",
+                vae_path=sealed_24,
+                vae_attention_mode=bad_mode,
+                transformer=stub_xfm,
+                pipeline_cls=_FakeH3Pipe,
+                attach_hooks=False,
+                scheduler=None,
+            )
+    with pytest.raises(errors.UnsupportedError, match="attention_mode='sdpa'"):
+        h3_pipe_mod.load_minimax_h3_pipeline(
+            "MiniMaxAI/MiniMax-H3",
+            vae_path=sealed_24,
+            vae_attention_mode="sdpa",
+            transformer=stub_xfm,
+            pipeline_cls=_FakeH3Pipe,
+            attach_hooks=False,
+            scheduler=None,
+        )
+    with pytest.raises(errors.UnsupportedError, match="attention_mode='sdpa'"):
+        h3_img_pipe_mod.load_minimax_h3_image_pipeline(
+            "MiniMaxAI/MiniMax-H3-Image",
+            vae_path=sealed_24,
+            vae_attention_mode="sdpa",
+            transformer=stub_xfm,
+            pipeline_cls=_FakeH3Pipe,
+            attach_hooks=False,
+            scheduler=None,
+        )
+    assert len(lib.vae_created) == created_before
+
+
+def test_decode_tiled_untiled_passthrough(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """U29: decode_tiled(tile_x=w_lat, tile_y=h_lat, overlap=0) forwards untiled bounds to QFVaeDecodeParams."""
+    vit_ckpt, _ = _build_synthetic_vae_checkpoint(
+        tmp_path / "vit_untiled.safetensors",
+        arch="vit3d",
+        num_layers=1,
+        dim=256,
+        heads=4,
+        ffn_dim=512,
+        convrot_groupsize=256,
+        has_encoder=False,
+    )
+    lib = MockVaeEngineLib(include_oom_cb=True, include_vae=True)
+    loader._bind(lib)
+    monkeypatch.delenv("QF_VAE_BACKEND", raising=False)
+    monkeypatch.setattr(minimax_h3_vae, "load_lib", lambda **_kw: lib)
+
+    vae = QuantFuncMiniMaxH3VideoVAE.from_pretrained(vit_ckpt, device="cuda", dtype="fp16", lazy=False)
+    try:
+        # 1. Non-square 480p latent grid (h_lat=30, w_lat=52): fixed-grid variant clamps oversized tiles to <= 16x16
+        z_480 = torch.zeros((1, 24, 1, 30, 52), dtype=torch.float16)
+        out_480 = vae.decode_tiled(z_480, tile_x=52, tile_y=30, overlap=0).sample
+        assert tuple(out_480.shape) == (1, 3, 1, 480, 832)
+        rec_480 = lib.vae_decode_records[-1]
+        assert (rec_480["tile_h"], rec_480["tile_w"], rec_480["tile_overlap"], rec_480["tile_t"]) == (16, 16, 0, 0)
+
+        # 2. Multi-frame non-square grid (t_lat=2, h_lat=12, w_lat=16): exact untiled forwarding vs default decode (0, 0, 0, 0)
+        z_vid = torch.zeros((1, 24, 2, 12, 16), dtype=torch.float16)
+        out_vid = vae.decode_tiled(z_vid, tile_x=16, tile_y=12, overlap=0).sample
+        assert tuple(out_vid.shape) == (1, 3, 5, 192, 256)
+        rec_vid = lib.vae_decode_records[-1]
+        assert (rec_vid["tile_h"], rec_vid["tile_w"], rec_vid["tile_overlap"], rec_vid["tile_t"]) == (12, 16, 0, 0)
+
+        vae.decode(z_vid)
+        rec_def = lib.vae_decode_records[-1]
+        assert (rec_def["tile_h"], rec_def["tile_w"], rec_def["tile_overlap"], rec_def["tile_t"]) == (0, 0, 0, 0)
+
+        # 3. Negative controls: invalid tile_x/tile_y/overlap fail closed before native decode
+        for bad_kw in (
+            {"tile_x": 0, "tile_y": 12, "overlap": 0},
+            {"tile_x": 16, "tile_y": 0, "overlap": 0},
+            {"tile_x": 16, "tile_y": 12, "overlap": -1},
+            {"tile_x": True, "tile_y": 12, "overlap": 0},
+            {"tile_x": 16, "tile_y": 12, "overlap": False},
+        ):
+            with pytest.raises(ValueError):
+                vae.decode_tiled(z_vid, **bad_kw)  # type: ignore[arg-type]
+    finally:
+        vae.close()
+
+
+# ── 10. Track B Orthogonal Precision x Sparsity & FP8 Detection (T30/T31/T33/T35/T37/T46) ─
+
+
+def _encode_scale_bytes(dtype_str: str, values: list[float]) -> bytes:
+    import struct as _st
+
+    if dtype_str == "F32":
+        return b"".join(_st.pack("<f", v) for v in values)
+    if dtype_str == "F16":
+        t = torch.tensor(values, dtype=torch.float16)
+        return bytes(t.view(torch.uint8).numpy().tobytes())
+    if dtype_str == "BF16":
+        t = torch.tensor(values, dtype=torch.bfloat16)
+        return bytes(t.view(torch.uint8).numpy().tobytes())
+    if dtype_str == "F64":
+        return b"".join(_st.pack("<d", v) for v in values)
+    raise ValueError(f"unsupported test scale dtype {dtype_str!r}")
+
+
+def _build_fp8_h3_vae_ckpt(
+    path: Path,
+    *,
+    latent_channels: int = 24,
+    weight_dtype: str = "F8_E4M3",
+    scale_suffix: str = ".weight_scale",
+    scale_dtype: str = "F16",
+    scale_shape_fn: Any | None = None,
+    scale_value: float = 0.5,
+    scale_override_values: list[float] | None = None,
+    omit_scale: bool = False,
+    include_input_scale: bool = False,
+    comfy_quant_entry: dict[str, Any] | None = None,
+    qmeta_entry: dict[str, Any] | None = None,
+    global_quant_config: dict[str, Any] | str | None = None,
+    extra_metadata: dict[str, str] | None = None,
+    mix_int8: bool = False,
+    mix_4bit: bool = False,
+    dim: int = 64,
+    ffn: int = 128,
+    extra_tensors: dict[str, tuple[str, list[int], bytes]] | None = None,
+) -> Path:
+    out_proj = 3 * 4 * 16 * 16
+    specs: dict[str, tuple[str, list[int], bytes]] = {
+        "decoder.x_embedder.weight": ("F16", [dim, latent_channels], _encode_scale_bytes("F16", [1.0] * (dim * latent_channels))),
+        "decoder.norm_out.weight": ("F16", [dim], _encode_scale_bytes("F16", [1.0] * dim)),
+        "decoder.proj_out.weight": ("F16", [out_proj, dim], _encode_scale_bytes("F16", [1.0] * (out_proj * dim))),
+        "decoder.blocks.0.norm1.weight": ("F16", [dim], _encode_scale_bytes("F16", [1.0] * dim)),
+        "decoder.blocks.0.norm2.weight": ("F16", [dim], _encode_scale_bytes("F16", [1.0] * dim)),
+        "decoder.blocks.0.scale1": ("F16", [dim], _encode_scale_bytes("F16", [1.0] * dim)),
+        "decoder.blocks.0.scale2": ("F16", [dim], _encode_scale_bytes("F16", [1.0] * dim)),
+    }
+    linears = (
+        ("attn.to_qkv", 3 * dim, dim),
+        ("attn.to_out", dim, dim),
+        ("ff.w1", 2 * ffn, dim),
+        ("ff.w2", dim, ffn),
+    )
+    qmeta_layers: dict[str, Any] = {}
+    for idx, (lin_name, out_f, in_f) in enumerate(linears):
+        base = f"decoder.blocks.0.{lin_name}"
+        if mix_int8 and idx == 1:
+            specs[f"{base}.weight"] = ("I8", [out_f, in_f], b"\x01" * (out_f * in_f))
+            specs[f"{base}.weight_scale"] = ("F16", [out_f], _encode_scale_bytes("F16", [0.25] * out_f))
+            continue
+        if mix_4bit and idx == 1:
+            specs[f"{base}.qw_i4_packed"] = ("U8", [out_f, in_f // 2], b"\x11" * (out_f * (in_f // 2)))
+            specs[f"{base}.weight_scale"] = ("F16", [out_f], _encode_scale_bytes("F16", [0.25] * out_f))
+            continue
+        if weight_dtype in ("F16", "BF16"):
+            w_raw = b"\x00\x3c" * (out_f * in_f)
+        elif weight_dtype == "F32":
+            w_raw = b"\x00\x00\x80\x3f" * (out_f * in_f)
+        else:
+            w_raw = b"\x38" * (out_f * in_f)
+        specs[f"{base}.weight"] = (weight_dtype, [out_f, in_f], w_raw)
+        if not omit_scale:
+            sh = list(scale_shape_fn(out_f, in_f)) if scale_shape_fn is not None else [out_f]
+            numel = 1
+            for d in sh:
+                numel *= d
+            if scale_override_values is not None and idx == 0:
+                vals = list(scale_override_values)
+                if len(vals) < numel:
+                    vals = vals + [scale_value] * (numel - len(vals))
+                vals = vals[:numel]
+            else:
+                vals = [scale_value] * numel
+            specs[f"{base}{scale_suffix}"] = (scale_dtype, sh, _encode_scale_bytes(scale_dtype, vals))
+        if include_input_scale:
+            specs[f"{base}.input_scale"] = ("F32", [1], _encode_scale_bytes("F32", [1.0]))
+        if comfy_quant_entry is not None and idx == 0:
+            raw_cq = json.dumps(comfy_quant_entry).encode("utf-8")
+            specs[f"{base}.comfy_quant"] = ("U8", [len(raw_cq)], raw_cq)
+        if qmeta_entry is not None and idx == 0:
+            qmeta_layers[base] = dict(qmeta_entry)
+    if extra_tensors:
+        specs.update(extra_tensors)
+    meta: dict[str, str] = {}
+    if qmeta_layers:
+        meta["_quantization_metadata"] = json.dumps({"layers": qmeta_layers})
+    if global_quant_config is not None:
+        meta["quantization_config"] = (
+            global_quant_config if isinstance(global_quant_config, str) else json.dumps(global_quant_config)
+        )
+    if extra_metadata:
+        meta.update(extra_metadata)
+    return _write_raw_safetensors_file(path, specs, metadata=meta or None)
+
+
+def test_sdk_fp8_h3_vae_detection_and_native_gate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T30 + T35 (O1-M2) + T37 (O1-M3): 1:1 FP8 F8_E4M3 detection, scale payload validation, 9/9 error copy, mutations."""
+    # 1. Positive: 24-ch & 36-ch bare F8_E4M3 checkpoints
+    for lat_c in (24, 36):
+        p = _build_fp8_h3_vae_ckpt(tmp_path / f"fp8_{lat_c}l.safetensors", latent_channels=lat_c)
+        info = minimax_h3_vae.detect_minimax_h3_vae_checkpoint(p)
+        assert info.is_fp8 is True
+        assert info.requires_native is True
+        assert info.is_sealed is False
+        assert info.is_4bit is False
+        assert info.latent_channels == lat_c
+
+    # 2. Positive: ALL 12 real FP8 scale suffixes (6 base + .weight.<suf>) and all 3 scale dtypes (F16, BF16, F32),
+    # paired with explicit weight_block_size=[32, 32] so every suffix MUST genuinely match (not fall through as bare FP8!)
+    base_suffixes = (".weight_scale", ".scale_weight", ".weight_scales", ".scales", ".weight_scale_inv", ".scale_inv")
+    assert base_suffixes == minimax_h3_vae._H3_FP8_SCALE_SUFFIXES
+    all_suffixes = base_suffixes + tuple(f".weight{s}" for s in base_suffixes)
+    for idx, suf in enumerate(all_suffixes):
+        sdt = ("F16", "BF16", "F32")[idx % 3]
+        p = _build_fp8_h3_vae_ckpt(
+            tmp_path / f"fp8_suf_{idx}.safetensors",
+            scale_suffix=suf,
+            scale_dtype=sdt,
+            scale_shape_fn=lambda n, k: [n // 32, k // 32],
+            global_quant_config={"quant_method": "fp8", "weight_block_size": [32, 32]},
+        )
+        info = minimax_h3_vae.detect_minimax_h3_vae_checkpoint(p)
+        assert info.is_fp8 is True and info.requires_native is True and info.is_sealed is False
+
+    # Negative control for suffixes: unrecognized suffix .w_scale MUST fail closed under weight_block_size=[32, 32]
+    p_bad_suf = _build_fp8_h3_vae_ckpt(
+        tmp_path / "fp8_bad_suf.safetensors",
+        scale_suffix=".w_scale",
+        scale_dtype="F16",
+        scale_shape_fn=lambda n, k: [n // 32, k // 32],
+        global_quant_config={"quant_method": "fp8", "weight_block_size": [32, 32]},
+    )
+    with pytest.raises(ValueError, match="without a companion scale"):
+        minimax_h3_vae.detect_minimax_h3_vae_checkpoint(p_bad_suf)
+
+    # Confirm NaN payload under newly-covered suffixes (.weight_scales / .scales / .scale_inv / .weight.scale_inv) is read & rejected
+    for suf_idx, suf in enumerate((".weight_scales", ".scales", ".scale_inv", ".weight.scale_inv")):
+        p_nan_suf = _build_fp8_h3_vae_ckpt(
+            tmp_path / f"fp8_nan_suf_{suf_idx}.safetensors",
+            scale_suffix=suf,
+            scale_dtype="F32",
+            scale_override_values=[float("nan")],
+        )
+        with pytest.raises(ValueError, match="finite and > 0"):
+            minimax_h3_vae.detect_minimax_h3_vae_checkpoint(p_nan_suf)
+
+    # 3. Positive: all 5 classifyFp8Scale2d scale shapes (Scalar, PerRow, PerCol, PerKGroup, Block2D)
+    shape_cases = [
+        ("scalar_0d", lambda _n, _k: []),
+        ("scalar_1d", lambda _n, _k: [1]),
+        ("scalar_2d", lambda _n, _k: [1, 1]),
+        ("per_row_1d", lambda n, _k: [n]),
+        ("per_row_2d", lambda n, _k: [n, 1]),
+        ("per_col_2d", lambda _n, k: [1, k]),
+        ("per_k_group", lambda n, k: [n, k // 32]),
+        ("block_2d_div", lambda n, k: [n // 32, k // 32]),
+    ]
+    for label, fn in shape_cases:
+        p = _build_fp8_h3_vae_ckpt(tmp_path / f"fp8_shape_{label}.safetensors", scale_shape_fn=fn)
+        info = minimax_h3_vae.detect_minimax_h3_vae_checkpoint(p)
+        assert info.is_fp8 is True
+
+    # 4. Positive: non-divisible Block2D via per-layer comfy_quant / _quantization_metadata & file-level quantization_config
+    p_cq_blk = _build_fp8_h3_vae_ckpt(
+        tmp_path / "fp8_cq_nondiv.safetensors",
+        dim=64,
+        ffn=128,
+        scale_shape_fn=lambda n, k: [(n + 47) // 48, (k + 47) // 48],
+        global_quant_config={"quant_method": "fp8", "weight_block_size": [48, 48]},
+    )
+    assert minimax_h3_vae.detect_minimax_h3_vae_checkpoint(p_cq_blk).is_fp8 is True
+
+    p_per_layer_blk = _build_fp8_h3_vae_ckpt(
+        tmp_path / "fp8_per_layer_blk.safetensors",
+        scale_shape_fn=lambda n, k: [n // 32, k // 32] if n != 192 else [5, 2],
+        comfy_quant_entry={"format": "float8_e4m3fn_blockwise", "weight_block_size": [40, 40]},
+    )
+    assert minimax_h3_vae.detect_minimax_h3_vae_checkpoint(p_per_layer_blk).is_fp8 is True
+
+    p_per_layer_grp = _build_fp8_h3_vae_ckpt(
+        tmp_path / "fp8_per_layer_grp.safetensors",
+        scale_shape_fn=lambda n, k: [n, (k + 47) // 48] if n == 192 else [n],
+        qmeta_entry={"format": "float8_e4m3fn", "group_size": 48},
+    )
+    assert minimax_h3_vae.detect_minimax_h3_vae_checkpoint(p_per_layer_grp).is_fp8 is True
+
+    # 4b. Dim 3 GAP 2 lock: per-layer group_size + file-level global weight_block_size matches native loader precedence
+    # (global weight_block_size fills missing per-layer block_size_n/k and takes precedence over group_size)
+    p_grp_plus_global_ok = _build_fp8_h3_vae_ckpt(
+        tmp_path / "fp8_grp_plus_global_ok.safetensors",
+        scale_shape_fn=lambda n, k: [n // 32, k // 32],
+        qmeta_entry={"format": "float8_e4m3fn", "group_size": 48},
+        global_quant_config={"quant_method": "fp8", "weight_block_size": [32, 32]},
+    )
+    info_gpg = minimax_h3_vae.detect_minimax_h3_vae_checkpoint(p_grp_plus_global_ok)
+    assert info_gpg.is_fp8 is True
+    q0 = info_gpg.layer_quant["decoder.blocks.0.attn.to_qkv"]
+    assert q0.block_size_n == 32 and q0.block_size_k == 32 and q0.group_size == 48
+
+    p_grp_plus_global_mismatch = _build_fp8_h3_vae_ckpt(
+        tmp_path / "fp8_grp_plus_global_mismatch.safetensors",
+        scale_shape_fn=lambda n, k: [n, (k + 47) // 48] if n == 192 else [n // 32, k // 32],
+        qmeta_entry={"format": "float8_e4m3fn", "group_size": 48},
+        global_quant_config={"quant_method": "fp8", "weight_block_size": [32, 32]},
+    )
+    with pytest.raises(ValueError, match="blockwise FP8 scale shape"):
+        minimax_h3_vae.detect_minimax_h3_vae_checkpoint(p_grp_plus_global_mismatch)
+
+    # 5. Positive: ALL 5 float8_e4m3fn* format names (incl. float8_e4m3fn_scaled), mixed I8+FP8, mixed 4bit+FP8, and .input_scale
+    for fmt in (
+        "float8_e4m3fn",
+        "float8_e4m3fn_scaled",
+        "float8_e4m3fn_blockwise",
+        "float8_e4m3fn_rowwise",
+        "fp8_e4m3fn",
+    ):
+        p_fmt = _build_fp8_h3_vae_ckpt(
+            tmp_path / f"fp8_fmt_{fmt}.safetensors",
+            comfy_quant_entry={"format": fmt},
+            include_input_scale=True,
+        )
+        assert minimax_h3_vae.detect_minimax_h3_vae_checkpoint(p_fmt).is_fp8 is True
+        # T30: parse_comfy_quant_entry(..., allow_fp8=False) and default allow_fp8 MUST reject all FP8 formats
+        with pytest.raises(ValueError, match="Unsupported quantization format"):
+            quant_ops_mod.parse_comfy_quant_entry({"format": fmt})
+        with pytest.raises(ValueError, match="Unsupported quantization format"):
+            quant_ops_mod.parse_comfy_quant_entry({"format": fmt}, allow_fp8=False)
+
+    p_mix_i8 = _build_fp8_h3_vae_ckpt(tmp_path / "fp8_mix_i8.safetensors", mix_int8=True)
+    info_mix_i8 = minimax_h3_vae.detect_minimax_h3_vae_checkpoint(p_mix_i8)
+    assert info_mix_i8.is_fp8 is True and info_mix_i8.requires_native is True and info_mix_i8.is_sealed is False
+
+    p_mix_4b = _build_fp8_h3_vae_ckpt(tmp_path / "fp8_mix_4b.safetensors", mix_4bit=True)
+    info_mix_4b = minimax_h3_vae.detect_minimax_h3_vae_checkpoint(p_mix_4b)
+    assert info_mix_4b.is_fp8 is True and info_mix_4b.is_4bit is True and info_mix_4b.requires_native is True
+
+    # 6. Negative: .input_scale alone is NOT a weight scale (blockwise FP8 with only .input_scale fails closed)
+    p_only_in = _build_fp8_h3_vae_ckpt(
+        tmp_path / "fp8_only_in.safetensors",
+        omit_scale=True,
+        include_input_scale=True,
+        global_quant_config={"quant_method": "fp8", "weight_block_size": [32, 32]},
+    )
+    with pytest.raises(ValueError, match="without a companion scale"):
+        minimax_h3_vae.detect_minimax_h3_vae_checkpoint(p_only_in)
+
+    # 7. Negative: F8_E5M2 rejected
+    p_e5m2 = _build_fp8_h3_vae_ckpt(tmp_path / "fp8_e5m2.safetensors", weight_dtype="F8_E5M2")
+    with pytest.raises(ValueError, match="F8_E5M2"):
+        minimax_h3_vae.detect_minimax_h3_vae_checkpoint(p_e5m2)
+
+    # 8. Negative: F64 scale rejected
+    p_f64 = _build_fp8_h3_vae_ckpt(tmp_path / "fp8_f64.safetensors", scale_dtype="F64")
+    with pytest.raises(ValueError, match="F64|scale dtype"):
+        minimax_h3_vae.detect_minimax_h3_vae_checkpoint(p_f64)
+
+    # 9. Negative: real NaN / +Inf / -Inf / 0.0 / -1.0 scale payloads rejected across F16/BF16/F32
+    bad_payloads = [
+        ("F16", [float("nan")]),
+        ("BF16", [float("inf")]),
+        ("F32", [float("-inf")]),
+        ("F16", [0.0]),
+        ("F32", [-1.0]),
+    ]
+    for b_idx, (sdt, bad_vals) in enumerate(bad_payloads):
+        p_bad_val = _build_fp8_h3_vae_ckpt(
+            tmp_path / f"fp8_badval_{b_idx}.safetensors",
+            scale_dtype=sdt,
+            scale_override_values=bad_vals,
+        )
+        with pytest.raises(ValueError, match="finite and > 0"):
+            minimax_h3_vae.detect_minimax_h3_vae_checkpoint(p_bad_val)
+
+    # 10. Negative: bad scale shapes (rank-3, wrong PerRow, non-divisible implicit Block2D without block_size)
+    for b_label, fn in (
+        ("rank3", lambda n, _k: [1, n, 1]),
+        ("wrong_row", lambda n, _k: [n + 1]),
+        ("nondiv_block2d", lambda _n, _k: [3, 3]),
+    ):
+        p_bsh = _build_fp8_h3_vae_ckpt(tmp_path / f"fp8_badsh_{b_label}.safetensors", scale_shape_fn=fn)
+        with pytest.raises(ValueError):
+            minimax_h3_vae.detect_minimax_h3_vae_checkpoint(p_bsh)
+
+    # 11. Negative: convrot=True on FP8, bool disguised as int, malformed quantization_config (bool / 0 / len!=2 / bad json / depth>16)
+    p_convrot = _build_fp8_h3_vae_ckpt(
+        tmp_path / "fp8_convrot.safetensors",
+        comfy_quant_entry={"format": "float8_e4m3fn", "convrot": True},
+    )
+    with pytest.raises(ValueError, match="convrot"):
+        minimax_h3_vae.detect_minimax_h3_vae_checkpoint(p_convrot)
+
+    p_bool_grp = _build_fp8_h3_vae_ckpt(
+        tmp_path / "fp8_bool_grp.safetensors",
+        comfy_quant_entry={"format": "float8_e4m3fn", "group_size": True},
+    )
+    with pytest.raises(ValueError):
+        minimax_h3_vae.detect_minimax_h3_vae_checkpoint(p_bool_grp)
+
+    # Invalid weight_block_size under valid quant_method=='fp8' MUST raise ValueError even with divisible scales
+    for qcfg_idx, bad_qcfg in enumerate(
+        (
+            {"quant_method": "fp8", "weight_block_size": [True, 128]},
+            {"quant_method": "fp8", "weight_block_size": [0, 128]},
+            {"quant_method": "fp8", "weight_block_size": [128]},
+            {"quant_method": "fp8", "weight_block_size": [1.5, 128]},
+            {"quant_method": "fp8", "weight_block_size": [4097, 128]},
+        )
+    ):
+        p_bq = _build_fp8_h3_vae_ckpt(
+            tmp_path / f"fp8_badqcfg_{qcfg_idx}.safetensors",
+            scale_shape_fn=lambda n, k: [n // 32, k // 32],
+            global_quant_config=bad_qcfg,
+        )
+        with pytest.raises(ValueError):
+            minimax_h3_vae.detect_minimax_h3_vae_checkpoint(p_bq)
+
+    # Malformed / deep-nested / null-byte / >16 MiB quantization_config MUST safely fall back to (0, 0)
+    oversize_qcfg = " " * (quant_ops_mod._FP8_QUANT_CONFIG_MAX_BYTES + 1)
+    for fb_idx, fallback_qcfg in enumerate(
+        (
+            "{not-valid-json",
+            "[" * 20 + "1" + "]" * 20,
+            "[" * 500 + "1" + "]" * 500,
+            '{"quant_method":"fp8",\x00"weight_block_size":[32,32]}',
+            oversize_qcfg,
+        )
+    ):
+        assert quant_ops_mod.parse_global_fp8_quant_config({"quantization_config": fallback_qcfg}) == (0, 0)
+        if fb_idx < 4:
+            # With divisible [n//32, k//32] scales, fallback (0, 0) accepts the checkpoint with block_size==(0, 0)
+            p_fb_div = _build_fp8_h3_vae_ckpt(
+                tmp_path / f"fp8_fb_div_{fb_idx}.safetensors",
+                scale_shape_fn=lambda n, k: [n // 32, k // 32],
+                global_quant_config=fallback_qcfg,
+            )
+            info_fb = minimax_h3_vae.detect_minimax_h3_vae_checkpoint(p_fb_div)
+            assert info_fb.is_fp8 is True
+            q_fb = info_fb.layer_quant["decoder.blocks.0.attn.to_qkv"]
+            assert q_fb.block_size_n == 0 and q_fb.block_size_k == 0
+
+            # With non-divisible block-48 scales, fallback (0, 0) fails implicit Block2D shape check
+            p_fb_nondiv = _build_fp8_h3_vae_ckpt(
+                tmp_path / f"fp8_fb_nondiv_{fb_idx}.safetensors",
+                scale_shape_fn=lambda n, k: [(n + 47) // 48, (k + 47) // 48],
+                global_quant_config=fallback_qcfg,
+            )
+            with pytest.raises(ValueError, match="Block2D"):
+                minimax_h3_vae.detect_minimax_h3_vae_checkpoint(p_fb_nondiv)
+
+    # 12. Negative: bidirectional metadata mismatch (4bit/INT8 meta on FP8, FP8 meta on dense BF16, I8, and packed 4-bit)
+    p_i8_meta_on_fp8 = _build_fp8_h3_vae_ckpt(
+        tmp_path / "fp8_with_i8_meta.safetensors",
+        qmeta_entry={"format": "int8_convrot"},
+    )
+    with pytest.raises(ValueError):
+        minimax_h3_vae.detect_minimax_h3_vae_checkpoint(p_i8_meta_on_fp8)
+
+    p_4b_meta_on_fp8 = _build_fp8_h3_vae_ckpt(
+        tmp_path / "fp8_with_4b_meta.safetensors",
+        qmeta_entry={"format": "nvfp4"},
+    )
+    with pytest.raises(ValueError):
+        minimax_h3_vae.detect_minimax_h3_vae_checkpoint(p_4b_meta_on_fp8)
+
+    # Dense BF16 linear with FP8 _quantization_metadata must be rejected (:1375 guard)
+    p_dense_fp8_meta = _build_fp8_h3_vae_ckpt(
+        tmp_path / "dense_fp8_meta.safetensors",
+        weight_dtype="BF16",
+        omit_scale=True,
+        qmeta_entry={"format": "float8_e4m3fn"},
+    )
+    with pytest.raises(ValueError, match="FP8 quantization"):
+        minimax_h3_vae.detect_minimax_h3_vae_checkpoint(p_dense_fp8_meta)
+
+    # I8 linear with FP8 _quantization_metadata must also be rejected (:1284 guard)
+    p_i8_fp8_meta = _build_fp8_h3_vae_ckpt(
+        tmp_path / "i8_fp8_meta.safetensors",
+        weight_dtype="I8",
+        qmeta_entry={"format": "float8_e4m3fn"},
+    )
+    with pytest.raises(ValueError, match="FP8 quantization"):
+        minimax_h3_vae.detect_minimax_h3_vae_checkpoint(p_i8_fp8_meta)
+
+    # Packed 4-bit linear (.qw_i4_packed) with FP8 metadata must be rejected (:1241 guard)
+    p_packed4_fp8_meta = _build_fp8_h3_vae_ckpt(
+        tmp_path / "packed4_fp8_meta.safetensors",
+        mix_4bit=True,
+        extra_metadata={
+            "_quantization_metadata": json.dumps(
+                {"layers": {"decoder.blocks.0.attn.to_out": {"format": "float8_e4m3fn"}}}
+            )
+        },
+    )
+    with pytest.raises(ValueError, match="packed 4-bit"):
+        minimax_h3_vae.detect_minimax_h3_vae_checkpoint(p_packed4_fp8_meta)
+
+    # 12b. T30: FP8 checkpoint has needs_auth == False (does NOT inject env QUANTFUNC_API_KEY / QF_SERVER_URL),
+    # unlike mixed 4-bit which has is_4bit == True -> needs_auth == True
+    p_fp8_auth = _build_fp8_h3_vae_ckpt(tmp_path / "fp8_no_auth.safetensors")
+    synth_test_key = "qf_" + ("a" * 64)
+    with monkeypatch.context() as mp:
+        mp.setenv("QUANTFUNC_API_KEY", synth_test_key)
+        mp.setenv("QF_SERVER_URL", "https://auth.example.invalid")
+        lib_auth = _H3EncodeMockVaeLib(latent_channels=24)
+        loader._bind(lib_auth)
+        mp.setattr(minimax_h3_vae, "load_lib", lambda **_kw: lib_auth)
+        vae_fp8_na = QuantFuncMiniMaxH3VideoVAE.from_pretrained(p_fp8_auth, device="cuda", dtype="fp16", lazy=False)
+        try:
+            fp8_cfg = lib_auth.vae_created[-1]["config"]
+            assert "api_key" not in fp8_cfg
+            assert "server_url" not in fp8_cfg
+        finally:
+            vae_fp8_na.close()
+        vae_4b_auth = QuantFuncMiniMaxH3VideoVAE.from_pretrained(p_mix_4b, device="cuda", dtype="fp16", lazy=False)
+        try:
+            b4_cfg = lib_auth.vae_created[-1]["config"]
+            assert b4_cfg.get("api_key") == synth_test_key
+            assert b4_cfg.get("server_url") == "https://auth.example.invalid"
+        finally:
+            vae_4b_auth.close()
+
+    # 12c. HF Hub symlink compatibility (default follow_symlinks=True) + explicit follow_symlinks=False O_NOFOLLOW,
+    # overlapping data_offsets rejection, cumulative max_total_bytes enforcement, and single-FD proof (zero double-open TOCTOU)
+    if hasattr(os, "symlink"):
+        sym_fp8 = tmp_path / "sym_fp8.safetensors"
+        sym_fp8.symlink_to(p_fp8_auth)
+        # Default follow_symlinks=True MUST support HuggingFace Hub snapshot->blob symlinks cleanly!
+        sym_spec = minimax_h3_vae.detect_minimax_h3_vae_checkpoint(sym_fp8)
+        assert sym_spec.is_fp8 is True and sym_spec.requires_native is True
+        sym_raw = ckpt_mod.read_safetensors_tensor_bytes(sym_fp8, ["decoder.blocks.0.attn.to_qkv.weight_scale"])
+        assert len(sym_raw["decoder.blocks.0.attn.to_qkv.weight_scale"]) > 0
+        # Explicit follow_symlinks=False enforces O_NOFOLLOW rejection!
+        with pytest.raises(ValueError, match="symlink"):
+            ckpt_mod.read_safetensors_tensor_bytes(
+                sym_fp8, ["decoder.blocks.0.attn.to_qkv.weight_scale"], follow_symlinks=False
+            )
+        with pytest.raises(ValueError, match="symlink"):
+            ckpt_mod.sniff_safetensors_header(sym_fp8, follow_symlinks=False)
+
+    import struct as _st_ov
+
+    ov_hdr = json.dumps(
+        {
+            "a": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]},
+            "b": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]},
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+    ov_path = tmp_path / "overlapping_offsets.safetensors"
+    ov_path.write_bytes(_st_ov.pack("<Q", len(ov_hdr)) + ov_hdr + b"\x00\x00\x80\x3f")
+    with pytest.raises(ValueError, match="Overlapping data_offsets"):
+        ckpt_mod.read_safetensors_tensor_bytes(ov_path, ["a", "b"])
+
+    with pytest.raises(ValueError, match="Cumulative"):
+        ckpt_mod.read_safetensors_tensor_bytes(
+            p_fp8_auth,
+            ["decoder.blocks.0.attn.to_qkv.weight_scale", "decoder.blocks.0.ff.w1.weight_scale"],
+            max_total_bytes=16,
+        )
+
+    # Multi-U8-slice cumulative limit boundary (== passes, < total raises Cumulative slice payload)
+    sl_hdr = json.dumps(
+        {
+            "s1.comfy_quant": {"dtype": "U8", "shape": [7], "data_offsets": [0, 7]},
+            "s2.comfy_quant": {"dtype": "U8", "shape": [7], "data_offsets": [7, 14]},
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+    sl_path = tmp_path / "multi_u8_slices.safetensors"
+    sl_path.write_bytes(_st_ov.pack("<Q", len(sl_hdr)) + sl_hdr + b'{"a":1}{"b":2}')
+    with ckpt_mod.open_safetensors_header_with_slices(
+        sl_path, lambda k: k.endswith(".comfy_quant"), max_total_slice_bytes=14
+    ) as (_p_sl, got_slices, _rt_sl):
+        assert got_slices == {"s1.comfy_quant": b'{"a":1}', "s2.comfy_quant": b'{"b":2}'}
+    with pytest.raises(ValueError, match="Cumulative slice payload"):
+        with ckpt_mod.open_safetensors_header_with_slices(
+            sl_path, lambda k: k.endswith(".comfy_quant"), max_total_slice_bytes=13
+        ):
+            pass
+
+    open_calls = {"n": 0}
+    orig_open_reg = ckpt_mod._open_regular_safetensors
+
+    def _counting_open(p_arg: str, **kw: Any) -> tuple[Any, int]:
+        open_calls["n"] += 1
+        return orig_open_reg(p_arg, **kw)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ckpt_mod, "_open_regular_safetensors", _counting_open)
+        assert minimax_h3_vae.detect_minimax_h3_vae_checkpoint(p_fp8_auth, validate_scales=True).is_fp8 is True
+    assert open_calls["n"] == 1, f"expected single FD open, got {open_calls['n']}"
+
+    # 13. All 9 SDK error paths on FP8 checkpoint raise UnsupportedError with ZERO stale "sealed or 4-bit" text
+    p_fp8 = _build_fp8_h3_vae_ckpt(tmp_path / "fp8_9paths.safetensors")
+    info_fp8 = minimax_h3_vae.detect_minimax_h3_vae_checkpoint(p_fp8)
+    monkeypatch.delenv("QF_VAE_BACKEND", raising=False)
+
+    def _assert_clean_err(exc_info: Any) -> None:
+        msg = str(exc_info.value)
+        assert "sealed or 4-bit" not in msg.lower(), f"stale error copy: {msg}"
+
+    # Path 1: backend="python"
+    with pytest.raises(errors.UnsupportedError) as ei1:
+        QuantFuncMiniMaxH3VideoVAE.from_pretrained(p_fp8, device="cuda", backend="python")
+    _assert_clean_err(ei1)
+
+    # Path 2: CPU device
+    with pytest.raises(errors.UnsupportedError) as ei2:
+        QuantFuncMiniMaxH3VideoVAE.from_pretrained(p_fp8, device="cpu", backend="auto")
+    _assert_clean_err(ei2)
+
+    # Path 3: attention_mode="sdpa" on requires_native
+    with pytest.raises(errors.UnsupportedError) as ei3:
+        QuantFuncMiniMaxH3VideoVAE.from_pretrained(p_fp8, device="cuda", attention_mode="sdpa")
+    _assert_clean_err(ei3)
+
+    # Path 4: load_lib returns None
+    with monkeypatch.context() as mp:
+        mp.setattr(minimax_h3_vae, "load_lib", lambda **_kw: None)
+        with pytest.raises(errors.UnsupportedError) as ei4:
+            QuantFuncMiniMaxH3VideoVAE.from_pretrained(p_fp8, device="cuda", lazy=False)
+        _assert_clean_err(ei4)
+
+    # Path 5: lib lacks qf_vae_* API
+    with monkeypatch.context() as mp:
+        lib_no_vae = MockVaeEngineLib(include_vae=False)
+        loader._bind(lib_no_vae)
+        mp.setattr(minimax_h3_vae, "load_lib", lambda **_kw: lib_no_vae)
+        with pytest.raises(errors.UnsupportedError) as ei5:
+            QuantFuncMiniMaxH3VideoVAE.from_pretrained(p_fp8, device="cuda", lazy=False)
+        _assert_clean_err(ei5)
+
+    # Path 6: engine version too old (simulated via _try_load_native_vae_handle checking version)
+    with monkeypatch.context() as mp:
+        lib_old = _H3EncodeMockVaeLib(engine_version=(0, 0, 26))
+        loader._bind(lib_old)
+        mp.setattr(minimax_h3_vae, "load_lib", lambda **_kw: lib_old)
+        with pytest.raises(errors.UnsupportedError) as ei6:
+            QuantFuncMiniMaxH3VideoVAE.from_pretrained(p_fp8, device="cuda", lazy=False)
+        _assert_clean_err(ei6)
+
+    # Path 7: direct __init__ with native_handle=None + decode/python-decoder/encoder fallback paths
+    with pytest.raises(errors.UnsupportedError) as ei7a:
+        QuantFuncMiniMaxH3VideoVAE(info_fp8, native_handle=None)
+    _assert_clean_err(ei7a)
+
+    with monkeypatch.context() as mp:
+        lib_ok = _H3EncodeMockVaeLib(latent_channels=24)
+        loader._bind(lib_ok)
+        mp.setattr(minimax_h3_vae, "load_lib", lambda **_kw: lib_ok)
+        vae_det = QuantFuncMiniMaxH3VideoVAE.from_pretrained(p_fp8, device="cuda", dtype="fp16", lazy=False)
+        orig_nh = vae_det._native_handle
+        try:
+            vae_det._native_handle = None
+            # Path 7b: decode with detached native handle
+            with pytest.raises(errors.UnsupportedError) as ei7b:
+                vae_det.decode(torch.zeros((1, 24, 1, 2, 2)))
+            _assert_clean_err(ei7b)
+
+            # Path 8: _load_python_decoder_from_checkpoint
+            with pytest.raises(errors.UnsupportedError) as ei8:
+                vae_det._load_python_decoder_from_checkpoint()
+            _assert_clean_err(ei8)
+
+            # Path 9a: _ensure_encoder without native encode API
+            with pytest.raises(errors.UnsupportedError) as ei9a:
+                vae_det._ensure_encoder()
+            _assert_clean_err(ei9a)
+        finally:
+            vae_det._native_handle = orig_nh
+            vae_det.close()
+
+    # Path 9b: from_pretrained when _try_load_native_vae_handle returns None
+    with monkeypatch.context() as mp:
+        mp.setattr(minimax_h3_vae, "_try_load_native_vae_handle", lambda *a, **kw: None)
+        with pytest.raises(errors.UnsupportedError) as ei9b:
+            QuantFuncMiniMaxH3VideoVAE.from_pretrained(p_fp8, device="cuda", lazy=False)
+        _assert_clean_err(ei9b)
+
+    # 14. T35 (O1-M2) mutation: relaxing F8_E5M2 check turns F8_E5M2 rejection RED
+    det_src = textwrap.dedent(inspect.getsource(minimax_h3_vae.detect_minimax_h3_vae_checkpoint))
+    mut_e5m2_src = det_src.replace('elif w_dt == "F8_E4M3":', 'elif w_dt in ("F8_E4M3", "F8_E5M2"):')
+    assert mut_e5m2_src != det_src
+    ns_e5m2: dict[str, Any] = {}
+    exec(mut_e5m2_src, minimax_h3_vae.__dict__, ns_e5m2)
+    with pytest.raises(AssertionError):
+        try:
+            ns_e5m2["detect_minimax_h3_vae_checkpoint"](p_e5m2)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("mutation unexpectedly accepted F8_E5M2")
+
+    # 15. T37 (O1-M3) mutation: skipping validate_scales payload read turns NaN scale rejection RED
+    p_nan = _build_fp8_h3_vae_ckpt(tmp_path / "fp8_nan_mut.safetensors", scale_dtype="F32", scale_override_values=[float("nan")])
+    with pytest.raises(ValueError, match="finite and > 0"):
+        minimax_h3_vae.detect_minimax_h3_vae_checkpoint(p_nan, validate_scales=True)
+    # Skipping scale payload validation accepts the NaN file -> proving the real payload check is load-bearing
+    assert minimax_h3_vae.detect_minimax_h3_vae_checkpoint(p_nan, validate_scales=False).is_fp8 is True
+
+
+def test_sdk_vae_orthogonal_attention_and_sparse(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T31 + T33 (O4-M4): all 9 attention_mode x sparse_attention matrix, omission of 'auto', conflicts, mutation."""
+    sol_int8, _ = _build_synthetic_vae_checkpoint(
+        tmp_path / "ortho_sol.safetensors",
+        arch="sol",
+        num_layers=1,
+        dim=64,
+        heads=1,
+        ffn_dim=128,
+        quant="int8_convrot",
+        convrot_groupsize=64,
+    )
+    fp8_ckpt = _build_fp8_h3_vae_ckpt(tmp_path / "ortho_fp8.safetensors")
+    lib = _H3EncodeMockVaeLib(latent_channels=24)
+    loader._bind(lib)
+    monkeypatch.delenv("QF_VAE_BACKEND", raising=False)
+    monkeypatch.setattr(minimax_h3_vae, "load_lib", lambda **_kw: lib)
+
+    native_modes = ("auto", "fp16", "bf16", "int8", "i4xi8", "int4_pv8", "int4", "sparse")
+    sparse_inputs: list[tuple[Any, str]] = [
+        ("auto", "auto"),
+        ("on", "on"),
+        ("true", "on"),
+        (True, "on"),
+        ("off", "off"),
+        ("false", "off"),
+        (False, "off"),
+    ]
+
+    # 1. Positive matrix across all 8 native attention_mode x all sparse_attention spellings
+    for ckpt in (sol_int8, fp8_ckpt):
+        for attn in native_modes:
+            for raw_sp, norm_sp in sparse_inputs:
+                if attn == "sparse" and norm_sp == "off":
+                    continue
+                vae = QuantFuncMiniMaxH3VideoVAE.from_pretrained(
+                    ckpt,
+                    device="cuda",
+                    dtype="fp16",
+                    attention_mode=attn,
+                    sparse_attention=raw_sp,
+                    lazy=False,
+                )
+                try:
+                    assert vae.backend == "native"
+                    assert vae.attention_mode == attn
+                    assert vae.sparse_attention == norm_sp
+                    cfg = lib.vae_created[-1]["config"]
+                    assert cfg["attention_mode"] == attn
+                    if norm_sp == "auto":
+                        assert "sparse_attention" not in cfg
+                    else:
+                        assert cfg["sparse_attention"] == norm_sp
+                finally:
+                    vae.close()
+
+    # 2. Lazy materialization preserves both attention_mode and sparse_attention
+    v_lazy = QuantFuncMiniMaxH3VideoVAE.from_pretrained(
+        fp8_ckpt,
+        device="cuda",
+        dtype="fp16",
+        attention_mode="int4_pv8",
+        sparse_attention=True,
+        lazy=True,
+    )
+    try:
+        assert v_lazy.attention_mode == "int4_pv8"
+        assert v_lazy.sparse_attention == "on"
+        assert v_lazy.ensure() is True
+        cfg = lib.vae_created[-1]["config"]
+        assert cfg["attention_mode"] == "int4_pv8"
+        assert cfg["sparse_attention"] == "on"
+    finally:
+        v_lazy.close()
+
+    # 3. Negative controls: conflicts, bad types (int 0/1, None, bad str), sdpa + sparse_attention="on", sdpa + fp8
+    for bad_sp in ("off", "false", False):
+        with pytest.raises(ValueError, match="Conflicting VAE options"):
+            QuantFuncMiniMaxH3VideoVAE.from_pretrained(
+                sol_int8, device="cuda", attention_mode="sparse", sparse_attention=bad_sp
+            )
+    for invalid_sp in (0, 1, None, "", "maybe", 2.0):
+        with pytest.raises(ValueError, match="Unsupported sparse_attention"):
+            QuantFuncMiniMaxH3VideoVAE.from_pretrained(
+                sol_int8, device="cuda", attention_mode="auto", sparse_attention=invalid_sp  # type: ignore[arg-type]
+            )
+    with pytest.raises(errors.UnsupportedError, match="attention_mode='sdpa'"):
+        QuantFuncMiniMaxH3VideoVAE.from_pretrained(fp8_ckpt, device="cuda", attention_mode="sdpa")
+    with pytest.raises(errors.UnsupportedError, match="attention_mode='sdpa'"):
+        QuantFuncMiniMaxH3VideoVAE.from_pretrained(
+            sol_int8, device="cuda", attention_mode="sdpa", sparse_attention="on"
+        )
+
+    # 4. T33 (O4-M4) mutation: dropping create_cfg["sparse_attention"] assignment turns assertion RED
+    try_src = textwrap.dedent(inspect.getsource(minimax_h3_vae._try_load_native_vae_handle))
+    mut_src = try_src.replace('create_cfg["sparse_attention"] = norm_sparse', "pass", 1)
+    assert mut_src != try_src
+    ns_mut: dict[str, Any] = {}
+    exec(mut_src, minimax_h3_vae.__dict__, ns_mut)
+    with monkeypatch.context() as mp:
+        mp.setattr(minimax_h3_vae, "_try_load_native_vae_handle", ns_mut["_try_load_native_vae_handle"])
+        v_mut = QuantFuncMiniMaxH3VideoVAE.from_pretrained(
+            sol_int8,
+            device="cuda",
+            dtype="fp16",
+            attention_mode="bf16",
+            sparse_attention="on",
+            lazy=False,
+        )
+        try:
+            with pytest.raises(AssertionError):
+                assert lib.vae_created[-1]["config"].get("sparse_attention") == "on"
+        finally:
+            v_mut.close()
+
+
+def test_sdk_python_fallback_orthogonal_contract(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """T46: Python fallback allows (bf16,auto)/(auto,off), rejects quantized & sparse_attention='on', preserves ('sparse','auto') + warn."""
+    sol_int8, _ = _build_synthetic_vae_checkpoint(
+        tmp_path / "py_ortho_sol.safetensors",
+        arch="sol",
+        num_layers=1,
+        dim=64,
+        heads=1,
+        ffn_dim=128,
+        quant="int8_convrot",
+        convrot_groupsize=64,
+    )
+    info_sol = minimax_h3_vae.detect_minimax_h3_vae_checkpoint(sol_int8)
+    monkeypatch.delenv("QF_VAE_BACKEND", raising=False)
+
+    recorded_use_int8: list[bool] = []
+
+    def _spy_fused_attn(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        *,
+        use_int8: bool = True,
+        min_sq_for_int8: int = 0,
+        scale: float | None = None,
+    ) -> torch.Tensor:
+        del min_sq_for_int8
+        recorded_use_int8.append(bool(use_int8))
+        return torch.nn.functional.scaled_dot_product_attention(q, k, v, scale=scale)
+
+    z_py = torch.zeros((1, 24, 1, 2, 2), dtype=torch.float32)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(minimax_h3_vae, "fused_int8_attention", _spy_fused_attn)
+
+        # 1. Positive: ("bf16", "auto") and ("auto", "off") run on Python fallback
+        recorded_use_int8.clear()
+        v_bf16 = QuantFuncMiniMaxH3VideoVAE.from_pretrained(
+            sol_int8, device="cpu", dtype="fp32", attention_mode="bf16", sparse_attention="auto", backend="python"
+        )
+        out_bf16 = v_bf16.decode(z_py).sample
+        assert out_bf16.shape == (1, 3, 1, 32, 32) and torch.isfinite(out_bf16).all()
+        assert recorded_use_int8 and all(flag is False for flag in recorded_use_int8)
+
+        recorded_use_int8.clear()
+        v_auto_off = QuantFuncMiniMaxH3VideoVAE.from_pretrained(
+            sol_int8, device="cpu", dtype="fp32", attention_mode="auto", sparse_attention="off", backend="python"
+        )
+        out_auto_off = v_auto_off.decode(z_py).sample
+        assert out_auto_off.shape == (1, 3, 1, 32, 32) and torch.isfinite(out_auto_off).all()
+        assert any(flag is True for flag in recorded_use_int8)
+
+        # 2. Legacy compat: ("sparse", "auto") runs exact SDPA on Python fallback and logs warning
+        recorded_use_int8.clear()
+        with caplog.at_level("WARNING", logger="quantfunc.models.minimax_h3_vae"):
+            v_legacy_sparse = QuantFuncMiniMaxH3VideoVAE.from_pretrained(
+                sol_int8,
+                device="cpu",
+                dtype="fp32",
+                attention_mode="sparse",
+                sparse_attention="auto",
+                backend="python",
+            )
+            out_leg = v_legacy_sparse.decode(z_py).sample
+        assert out_leg.shape == (1, 3, 1, 32, 32) and torch.isfinite(out_leg).all()
+        assert recorded_use_int8 and all(flag is False for flag in recorded_use_int8)
+        assert any("attention_mode='sparse'" in rec.message for rec in caplog.records)
+
+    # 3. Negative: quantized modes & explicit sparse_attention='on'/True fail closed on Python fallback & direct __init__
+    for q_mode in ("int8", "i4xi8", "int4_pv8", "int4"):
+        with pytest.raises(errors.UnsupportedError):
+            QuantFuncMiniMaxH3VideoVAE.from_pretrained(
+                sol_int8, device="cpu", dtype="fp32", attention_mode=q_mode, backend="python"
+            )
+        with pytest.raises(errors.UnsupportedError):
+            QuantFuncMiniMaxH3VideoVAE.from_pretrained(
+                sol_int8, device="cpu", dtype="fp32", attention_mode=q_mode, backend="auto"
+            )
+        with pytest.raises(errors.UnsupportedError):
+            QuantFuncMiniMaxH3VideoVAE(info_sol, attention_mode=q_mode, native_handle=None)
+
+    for sp_on in ("on", True, "true"):
+        with pytest.raises(errors.UnsupportedError):
+            QuantFuncMiniMaxH3VideoVAE.from_pretrained(
+                sol_int8, device="cpu", dtype="fp32", attention_mode="auto", sparse_attention=sp_on, backend="python"
+            )
+        with pytest.raises(errors.UnsupportedError):
+            QuantFuncMiniMaxH3VideoVAE.from_pretrained(
+                sol_int8, device="cpu", dtype="fp32", attention_mode="bf16", sparse_attention=sp_on, backend="auto"
+            )
+        with pytest.raises(errors.UnsupportedError):
+            QuantFuncMiniMaxH3VideoVAE(info_sol, attention_mode="auto", sparse_attention=sp_on, native_handle=None)
+
+
+def test_sealed_4bit_image_vae_detection_and_conflicts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FastVAE S4 + S5(g,h): 3-scope sealed 4-bit Image VAE detection, aliases, fallback enc_td, conflicts, & mutations."""
+    from quantfunc.models import vae as vae_mod
+
+    # 1. Classic 2-key video stub -> temporal_compression_ratio == 4 (bug-fix from 1 -> 4), is_video=True
+    vid_stub = _build_sealed_h3_video_vae_ckpt(tmp_path / "sealed_vid_2key.safetensors")
+    info_vid = minimax_h3_vae.detect_minimax_h3_vae_checkpoint(vid_stub)
+    assert info_vid.vae_ratio_t == 4 and info_vid.clip_length == 17 and info_vid.token_drop == 3
+    fast_vid = vae_mod.detect_fast_vae_checkpoint(vid_stub)
+    assert fast_vid.temporal_compression_ratio == 4 and fast_vid.is_video is True
+
+    # 2. All positive 3-scope & synonymous alias combinations resolve to image VAE (ratio_t=1, clip_length=1, token_drop=0)
+    pos_metas: list[tuple[str, dict[str, Any]]] = [
+        ("top_arch", {"vae_arch": "minimax_h3_image"}),
+        ("top_ratio", {"vae_ratio_t": "1"}),
+        ("top_not_video", {"not_video": "true"}),
+        ("top_ph3", {"vae_arch": "ph3_vit"}),
+        (
+            "synonym_scopes",
+            {
+                "vae_arch": "vit2d",
+                "minimax_h3_video_vae": json.dumps({"vae_arch": "minimax_h3_image", "source_config": {"vae_ratio_t": 1}}),
+            },
+        ),
+        (
+            "nested_meta",
+            {"minimax_h3_video_vae": json.dumps({"vae_ratio_t": 1, "not_video": True})},
+        ),
+        (
+            "nested_source_cfg",
+            {"minimax_h3_video_vae": json.dumps({"source_config": {"not_video": "1"}})},
+        ),
+    ]
+    for tag, extra_meta in pos_metas:
+        p_img = _build_sealed_h3_video_vae_ckpt(tmp_path / f"sealed_img_{tag}.safetensors", extra_meta=extra_meta)
+        info_i = minimax_h3_vae.detect_minimax_h3_vae_checkpoint(p_img)
+        assert info_i.vae_ratio_t == 1, tag
+        assert info_i.clip_length == 1 and info_i.token_drop == 0, tag
+        assert info_i.encoder_conv_in_ndim == 5, tag
+        assert info_i.encoder_time_down == (1, 1, 1, 1, 1, 1), tag
+        fast_i = vae_mod.detect_fast_vae_checkpoint(p_img)
+        assert fast_i.temporal_compression_ratio == 1 and fast_i.is_video is False, tag
+
+    # 3. Minimal sealed image stub hitting `except ValueError:` in _probe_encoder_config -> encoder_time_down == (1,)*6
+    min_stub = _build_sealed_h3_video_vae_ckpt(
+        tmp_path / "sealed_img_min_stub.safetensors",
+        extra_meta={"vae_arch": "minimax_h3_image"},
+        extra_tensors={"encoder.down.0.block.0.conv1.weight": ("BF16", [1, 1, 1, 1, 1], b"\x00\x3c")},
+    )
+    info_min = minimax_h3_vae.detect_minimax_h3_vae_checkpoint(min_stub)
+    assert info_min.vae_ratio_t == 1 and info_min.encoder_time_down == (1, 1, 1, 1, 1, 1)
+
+    # 4. Sealed image VAE live load: _is_image_vae=True, 4D decode works without STILL_FRAME_SINGLE, T=2 rejected
+    img_sealed_path = tmp_path / "sealed_img_top_arch.safetensors"
+    lib_s = _H3EncodeMockVaeLib(latent_channels=24)
+    loader._bind(lib_s)
+    with monkeypatch.context() as mp:
+        mp.setattr(minimax_h3_vae, "load_lib", lambda **_kw: lib_s)
+        v_simg = QuantFuncMiniMaxH3VideoVAE.from_pretrained(img_sealed_path, device="cuda", dtype="fp16")
+        try:
+            assert v_simg._is_image_vae is True
+            out_4d = v_simg.decode(torch.zeros((1, 24, 2, 2), dtype=torch.float16)).sample
+            assert tuple(out_4d.shape) == (1, 3, 32, 32)
+            assert (lib_s.vae_decode_records[-1]["flags"] & capi.QF_VAE_FLAG_STILL_FRAME_SINGLE) == 0
+            with pytest.raises(ValueError, match="T=1"):
+                v_simg.decode(torch.zeros((1, 24, 2, 2, 2), dtype=torch.float16))
+        finally:
+            v_simg.close()
+
+    # 5. Full fail-closed negative matrix (direct _resolve_sealed_h3_temporal_ratio + safetensors header)
+    neg_meta_cases: list[dict[str, Any]] = [
+        {"vae_arch": 123},
+        {"vae_arch": ""},
+        {"vae_arch": "   "},
+        {"vae_arch": "bogus_arch"},
+        {"minimax_h3_video_vae": 123},
+        {"minimax_h3_video_vae": None},
+        {"minimax_h3_video_vae": [1]},
+        {"minimax_h3_video_vae": True},
+        {"minimax_h3_video_vae": "[1, 2]"},
+        {"minimax_h3_video_vae": "{bad json"},
+        {"minimax_h3_video_vae": '{"vae_ratio_t": NaN}'},
+        {"minimax_h3_video_vae": '{"vae_ratio_t": Infinity}'},
+        {"minimax_h3_video_vae": '{"source_config": [1, 2]}'},
+        {"vae_arch": "minimax_h3_image", "minimax_h3_video_vae": json.dumps({"vae_arch": "minimax_ph3_image"})},
+        {"vae_arch": "minimax_h3_sol", "minimax_h3_video_vae": json.dumps({"vae_arch": "minimax_h3_native"})},
+        {"vae_ratio_t": "4", "minimax_h3_video_vae": json.dumps({"vae_ratio_t": 1})},
+        {"vae_ratio_t": "4", "minimax_h3_video_vae": json.dumps({"source_config": {"vae_ratio_t": 1}})},
+        {"vae_arch": "minimax_h3_image", "vae_ratio_t": "4"},
+        {"vae_ratio_t": True},
+        {"vae_ratio_t": 1.0},
+        {"vae_ratio_t": -1},
+        {"vae_ratio_t": 0},
+        {"vae_ratio_t": 8},
+        {"vae_ratio_t": "2"},
+        {"vae_ratio_t": "\u0661"},
+        {"vae_ratio_t": "\u00a01\u00a0"},
+        {"vae_ratio_t": "1\n"},
+        {"not_video": "maybe"},
+        {"not_video": 1},
+        {"not_video": None},
+    ]
+    for bad_m in neg_meta_cases:
+        with pytest.raises(ValueError, match=".*"):
+            minimax_h3_vae._resolve_sealed_h3_temporal_ratio(bad_m)
+
+    # Also test end-to-end safetensors header rejection for string metadata variants
+    for idx_b, bad_st_meta in enumerate(
+        (
+            {"vae_arch": ""},
+            {"vae_ratio_t": "\u0661"},
+            {"vae_arch": "minimax_h3_image", "vae_ratio_t": "4"},
+            {"minimax_h3_video_vae": '{"vae_ratio_t": NaN}'},
+            {"vae_arch": "minimax_h3_image", "minimax_h3_video_vae": json.dumps({"vae_arch": "minimax_ph3_image"})},
+        )
+    ):
+        p_bad = _build_sealed_h3_video_vae_ckpt(tmp_path / f"sealed_bad_{idx_b}.safetensors", extra_meta=bad_st_meta)
+        with pytest.raises(ValueError):
+            minimax_h3_vae.detect_minimax_h3_vae_checkpoint(p_bad)
+        with pytest.raises(ValueError):
+            vae_mod.detect_fast_vae_checkpoint(p_bad)
+
+    # 6. Mutation S5(g): reverting vae.py temporal_compression_ratio=1, is_video=True turns RED
+    src_dfv = textwrap.dedent(inspect.getsource(vae_mod.detect_fast_vae_checkpoint))
+    mut_g = src_dfv.replace(
+        "temporal_compression_ratio=int(ratio_t),\n                latent_dim=3,\n                is_video=(int(ratio_t) > 1),",
+        "temporal_compression_ratio=1,\n                latent_dim=3,\n                is_video=True,",
+        1,
+    )
+    assert mut_g != src_dfv
+    ns_g: dict[str, Any] = {}
+    exec(mut_g, vae_mod.__dict__, ns_g)
+    bad_vid_info = ns_g["detect_fast_vae_checkpoint"](vid_stub)
+    bad_img_info = ns_g["detect_fast_vae_checkpoint"](img_sealed_path)
+    with pytest.raises(AssertionError):
+        assert bad_vid_info.temporal_compression_ratio == 4
+    with pytest.raises(AssertionError):
+        assert bad_img_info.is_video is False
+
+    # 7. Mutation S5(h): reverting minimax_h3_vae.py sealed ratio_t / enc_td / clip_length turns RED
+    src_dh3 = textwrap.dedent(inspect.getsource(minimax_h3_vae.detect_minimax_h3_vae_checkpoint))
+    mut_h = src_dh3.replace("vae_ratio_t = int(ratio_t)", "vae_ratio_t = 4", 1)
+    assert mut_h != src_dh3
+    ns_h: dict[str, Any] = {}
+    exec(mut_h, minimax_h3_vae.__dict__, ns_h)
+    bad_h3_img = ns_h["detect_minimax_h3_vae_checkpoint"](img_sealed_path)
+    with pytest.raises(AssertionError):
+        assert bad_h3_img.vae_ratio_t == 1 and bad_h3_img.clip_length == 1 and bad_h3_img.token_drop == 0
+
+    mut_h_td = src_dh3.replace(
+        "enc_td = (1,) * len(enc_mult) if vae_ratio_t == 1 else _DEFAULT_ENCODER_TIME_DOWN",
+        "enc_td = _DEFAULT_ENCODER_TIME_DOWN",
+        1,
+    )
+    assert mut_h_td != src_dh3
+    ns_h_td: dict[str, Any] = {}
+    exec(mut_h_td, minimax_h3_vae.__dict__, ns_h_td)
+    bad_h3_td = ns_h_td["detect_minimax_h3_vae_checkpoint"](min_stub)
+    assert bad_h3_td.vae_ratio_t == 1
+    with pytest.raises(AssertionError):
+        assert bad_h3_td.encoder_time_down == (1, 1, 1, 1, 1, 1)
+
+
+def test_h3_vae_decode_tiled_defense_in_depth_16x16_tile_clamp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify <=16x16 latent tile & (edge-1)//2 overlap clamp for fixed-grid H3 variants (unclamped on unconstrained)."""
+    from quantfunc.models._h3_vae import header_probe as hp  # noqa: PLC0415
+
+    # 1. Verify sealed checkpoint preserves sealed_arch_hint
+    sol_sealed = _build_sealed_h3_video_vae_ckpt(
+        tmp_path / "sealed_sol_hint.safetensors", extra_meta={"vae_arch": "minimax_h3_sol"}
+    )
+    nat_sealed = _build_sealed_h3_video_vae_ckpt(
+        tmp_path / "sealed_nat_hint.safetensors", extra_meta={"vae_arch": "minimax_h3_native"}
+    )
+    assert minimax_h3_vae.detect_minimax_h3_vae_checkpoint(sol_sealed).sealed_arch_hint == "minimax_h3_sol"
+    assert minimax_h3_vae.detect_minimax_h3_vae_checkpoint(nat_sealed).sealed_arch_hint == "minimax_h3_native"
+
+    def _run_native_tiled(arch: str, *, ratio_t: int, sealed_hint: str | None, z: torch.Tensor, **kw: Any) -> dict[str, int]:
+        vae = object.__new__(QuantFuncMiniMaxH3VideoVAE)
+        torch.nn.Module.__init__(vae)
+        vae.arch = arch
+        vae.sealed_arch_hint = sealed_hint
+        vae.vae_ratio = 16
+        vae.vae_ratio_t = ratio_t
+        vae.tile_size = hp._DEFAULT_TILE_SIZE  # 256 -> 16 latent
+        vae.tile_overlap_min = hp._DEFAULT_TILE_OVERLAP_MIN
+        vae.latent_channels = 24
+        vae.out_channels = 3
+        vae._compute_dtype = torch.float16
+        vae._device = torch.device("cuda", 0)
+        vae._native_handle = object()
+        vae._require_native = True
+        vae._checkpoint_info = None
+        captured: list[dict[str, int]] = []
+        vae._check_compute_supported = lambda _caller: None
+        vae._ensure_native_or_fallback = lambda: True
+
+        def _fake_decode_native(z_in: torch.Tensor, **dkw: Any) -> torch.Tensor:
+            captured.append({
+                "tile_h": int(dkw["tile_h"]),
+                "tile_w": int(dkw["tile_w"]),
+                "tile_overlap": int(dkw["tile_overlap"]),
+                "tile_t": int(dkw["tile_t"]),
+            })
+            return torch.zeros((1, 3, 1, 16, 16), dtype=torch.float16)
+
+        vae._decode_native = _fake_decode_native
+        monkeypatch.setattr(type(vae), "device", property(lambda self: self._device))
+        vae.decode_tiled(z, **kw)
+        assert len(captured) == 1
+        return captured[0]
+
+    z_vid = torch.zeros((1, 24, 5, 48, 84), dtype=torch.float16)
+    z_img = torch.zeros((1, 24, 48, 84), dtype=torch.float16)
+    z_small = torch.zeros((1, 24, 2, 12, 12), dtype=torch.float16)
+
+    # 2. Fixed-grid variants clamp oversized requests to 16x16 with overlap <= (edge-1)//2 == 7
+    for arch, rt, hint, z_in in (
+        ("vit3d", 4, None, z_vid),
+        ("image_2d", 1, None, z_img),
+        ("ph3_image", 1, None, z_img),
+        ("sealed_h3", 4, "minimax_h3_native", z_vid),
+        ("sealed_h3", 1, "minimax_h3_image", z_img),
+        ("sealed_h3", 4, None, z_vid),
+    ):
+        rec = _run_native_tiled(arch, ratio_t=rt, sealed_hint=hint, z=z_in, tile_x=32, tile_y=32, overlap=16)
+        assert (rec["tile_h"], rec["tile_w"], rec["tile_overlap"]) == (16, 16, 7), (arch, hint, rec)
+
+    # Asymmetric tile_x=32, tile_y=None clamps BOTH axes to 16; small <=16x16 stays at latent dims; shrink <16 preserved
+    rec_asym = _run_native_tiled("vit3d", ratio_t=4, sealed_hint=None, z=z_vid, tile_x=32, tile_y=None, overlap=4)
+    assert (rec_asym["tile_h"], rec_asym["tile_w"], rec_asym["tile_overlap"]) == (16, 16, 4)
+    rec_sm = _run_native_tiled("vit3d", ratio_t=4, sealed_hint=None, z=z_small, tile_x=32, tile_y=32, overlap=4)
+    assert (rec_sm["tile_h"], rec_sm["tile_w"], rec_sm["tile_overlap"]) == (12, 12, 4)
+    rec_sh = _run_native_tiled("vit3d", ratio_t=4, sealed_hint=None, z=z_vid, tile_x=8, tile_y=8, overlap=6)
+    assert (rec_sh["tile_h"], rec_sh["tile_w"], rec_sh["tile_overlap"]) == (8, 8, 3)
+
+    # 3. Unconstrained decoder variants MUST NOT be clamped
+    for arch, hint in (("sol", None), ("sealed_h3", "minimax_h3_sol")):
+        rec_sol = _run_native_tiled(arch, ratio_t=4, sealed_hint=hint, z=z_vid, tile_x=32, tile_y=32, overlap=16)
+        assert (rec_sol["tile_h"], rec_sol["tile_w"], rec_sol["tile_overlap"]) == (32, 32, 16)
+
+    # 4. Python fallback path also clamps tile_size <= self.tile_size (256px)
+    vae_py = object.__new__(QuantFuncMiniMaxH3VideoVAE)
+    torch.nn.Module.__init__(vae_py)
+    vae_py.arch = "vit3d"
+    vae_py.sealed_arch_hint = None
+    vae_py.vae_ratio = 16
+    vae_py.vae_ratio_t = 4
+    vae_py.tile_size = 256
+    vae_py.tile_overlap_min = 64
+    vae_py.latent_channels = 24
+    vae_py.out_channels = 3
+    vae_py._compute_dtype = torch.float32
+    vae_py._device = torch.device("cpu")
+    vae_py._native_handle = None
+    vae_py._require_native = False
+    vae_py._checkpoint_info = None
+    py_calls: list[tuple[int, int]] = []
+    vae_py._check_compute_supported = lambda _caller: None
+    vae_py._ensure_decoder = lambda: None
+    vae_py._decode_vit3d = lambda z5, *, tile_size, overlap_min, force_tiling: (
+        py_calls.append((int(tile_size), int(overlap_min))) or torch.zeros((1, 3, 5, 16, 16))
+    )
+    vae_py.decode_tiled(z_vid, tile_x=32, tile_y=32, overlap=24)
+    assert py_calls == [(256, 240)]
+
+
+

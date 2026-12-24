@@ -608,8 +608,9 @@ def test_qwen_image_pipeline_ref_pixels_preservation_and_close(
     qi_pipe = QuantFuncQwenImagePipeline(transformer=qi_xfm, vae=_ClosableVae())
     attach_session_hooks(qi_pipe)
 
-    ref_lat = torch.randn(1, 16, 1, 8, 8, dtype=torch.bfloat16)
-    ref_pix = torch.rand(1, 3, 64, 64, dtype=torch.float32)
+    ref_lat = torch.randn(1, 16, 1, 20, 20, dtype=torch.bfloat16)
+    ref_pix = torch.zeros(1, 3, 320, 320, dtype=torch.float32)
+    ref_pix[..., :160, :160] = torch.rand(1, 3, 160, 160, dtype=torch.float32)
     pe = torch.randn(1, 6, 3584, dtype=torch.bfloat16)
 
     # 1. Pre-injected xfm.set_ref_pixels(...) MUST survive pipeline __call__ (not wiped by reset_request_state)
@@ -647,9 +648,10 @@ def test_qwen_image_pipeline_ref_pixels_preservation_and_close(
     assert "step_ref_keep_masks" in sess_opts_2 and "cond_select_schedule" in sess_opts_2
 
     # Explicit ref_keep_masks (all-True 16 tokens for 8x8 latent with patch_size=2 -> 4x4=16 tokens)
+    ref_lat_small = torch.randn(1, 16, 1, 8, 8, dtype=torch.bfloat16)
     qi_pipe(
         prompt_embeds=pe,
-        ref_latents=[ref_lat],
+        ref_latents=[ref_lat_small],
         ref_keep_masks=[[True] * 16],
         width=64,
         height=64,
@@ -1112,3 +1114,165 @@ def test_dual_expert_router_refine_atomic_and_no_sibling_erase(
                 assert hi._snapshot_refine_options() == (10.0, "last")
     finally:
         router.close()
+
+
+def test_qwen_image_and_wan_fp32_interstep_latents_and_precision(
+    fake_v027_lib: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S4: Qwen-Image and Wan keep inter-step latents FP32 (incl. Wan batched CFG lat_b2), cond/refs BF16, and fail closed."""
+    sigs_8 = [1.0 - i / 8.0 for i in range(9)]
+
+    # 1. Qwen-Image
+    p_qi = _write_mini_safetensors(tmp_path / "qi_fp32.safetensors", _qi_tensors())
+    qi_xfm = QuantFuncQwenImageTransformer2DModel.from_pretrained(
+        p_qi, lib=fake_v027_lib, api_key=_DUMMY_KEY, torch_dtype=torch.bfloat16
+    )
+    qi_pipe = QuantFuncQwenImagePipeline(transformer=qi_xfm)
+    qi_seen: list[dict[str, Any]] = []
+
+    def _spy_qi(hidden_states: torch.Tensor, prompt_embeds: torch.Tensor, **kw: Any) -> SimpleNamespace:
+        refs = kw.get("ref_latents")
+        qi_seen.append(
+            {
+                "x_dtype": hidden_states.dtype,
+                "ctx_dtype": prompt_embeds.dtype,
+                "ref_dtypes": [r.dtype for r in refs] if refs is not None else [],
+            }
+        )
+        return SimpleNamespace(sample=torch.full_like(hidden_states, 1e-3, dtype=torch.bfloat16))
+
+    monkeypatch.setattr(qi_xfm, "forward", _spy_qi)
+    qi_pos = torch.randn(1, 6, 3584, dtype=torch.bfloat16)
+    qi_neg = torch.randn(1, 6, 3584, dtype=torch.bfloat16)
+    qi_ref = torch.randn(1, 16, 1, 8, 8, dtype=torch.bfloat16)
+    try:
+        for init_lat in (
+            None,
+            torch.ones((1, 16, 1, 8, 8), dtype=torch.bfloat16),
+            torch.ones((1, 16, 1, 8, 8), dtype=torch.float32),
+        ):
+            cb_dtypes: list[torch.dtype] = []
+            qi_seen.clear()
+            out_qi = qi_pipe(
+                prompt_embeds=qi_pos,
+                negative_prompt_embeds=qi_neg,
+                ref_latents=[qi_ref],
+                latents=init_lat,
+                width=64,
+                height=64,
+                sigmas=sigs_8,
+                guidance_scale=3.0,
+                output_type="latent",
+                callback_on_step_end=lambda _i, _s, lat: cb_dtypes.append(lat.dtype),
+            )
+            assert out_qi.images.dtype == torch.float32
+            assert cb_dtypes == [torch.float32] * 8
+            assert len(qi_seen) == 16
+            assert all(c["x_dtype"] == torch.float32 for c in qi_seen)
+            assert all(c["ctx_dtype"] == torch.bfloat16 for c in qi_seen)
+            assert all(c["ref_dtypes"] == [torch.bfloat16] for c in qi_seen)
+            if init_lat is not None:
+                assert float((out_qi.images - 0.999).abs().max().item()) < 1e-5
+
+        for bad_lat in (
+            torch.zeros((1, 16, 1, 8, 8), dtype=torch.int64),
+            torch.zeros((1, 16, 1, 8, 8), dtype=torch.bool),
+            "bad",
+            [1.0],
+        ):
+            with pytest.raises(ValueError, match="floating-point"):
+                qi_pipe(
+                    prompt_embeds=qi_pos,
+                    latents=bad_lat,  # type: ignore[arg-type]
+                    width=64,
+                    height=64,
+                    num_inference_steps=2,
+                    output_type="latent",
+                )
+    finally:
+        qi_xfm.close()
+
+    # 2. Wan (both batched CFG lat_b2 and serial CFG paths)
+    p_wan = _write_mini_safetensors(
+        tmp_path / "wan_fp32.safetensors", _wan_tensors(dim=3072, in_dim=48, out_dim=48, ffn_dim=14336)
+    )
+    wan_xfm = QuantFuncWanTransformer3DModel.from_pretrained(
+        p_wan, lib=fake_v027_lib, api_key=_DUMMY_KEY, torch_dtype=torch.bfloat16
+    )
+    wan_pipe = QuantFuncWanPipeline(transformer=wan_xfm)
+    wan_seen: list[dict[str, Any]] = []
+
+    def _spy_wan(hidden_states: torch.Tensor, prompt_embeds: torch.Tensor, **kw: Any) -> SimpleNamespace:
+        concat_lat = kw.get("concat_latent_image")
+        wan_seen.append(
+            {
+                "b": int(hidden_states.shape[0]),
+                "x_dtype": hidden_states.dtype,
+                "ctx_dtype": prompt_embeds.dtype,
+                "concat_dtype": concat_lat.dtype if torch.is_tensor(concat_lat) else None,
+            }
+        )
+        return SimpleNamespace(sample=torch.full_like(hidden_states, 1e-3, dtype=torch.bfloat16))
+
+    monkeypatch.setattr(wan_xfm, "forward", _spy_wan)
+    wan_pos = torch.randn(1, 16, 4096, dtype=torch.bfloat16)
+    wan_neg = torch.randn(1, 16, 4096, dtype=torch.bfloat16)
+    wan_concat = torch.randn(1, 48, 3, 8, 10, dtype=torch.bfloat16)
+    try:
+        for allow_batch in (True, False):
+            with monkeypatch.context() as mp:
+                mp.setattr(wan_xfm, "can_batch_cfg_pair", lambda *_a, _v=allow_batch, **_kw: _v)
+                for init_lat in (
+                    None,
+                    torch.ones((1, 48, 3, 8, 10), dtype=torch.bfloat16),
+                    torch.ones((1, 48, 3, 8, 10), dtype=torch.float32),
+                ):
+                    cb_dtypes = []
+                    wan_seen.clear()
+                    out_wan = wan_pipe(
+                        prompt_embeds=wan_pos,
+                        negative_prompt_embeds=wan_neg,
+                        concat_latent_image=wan_concat,
+                        latents=init_lat,
+                        width=160,
+                        height=128,
+                        num_frames=9,
+                        sigmas=sigs_8,
+                        guidance_scale=5.0,
+                        output_type="latent",
+                        callback_on_step_end=lambda _i, _s, lat: cb_dtypes.append(lat.dtype),
+                    )
+                    assert out_wan.frames.dtype == torch.float32
+                    assert cb_dtypes == [torch.float32] * 8
+                    if allow_batch:
+                        assert len(wan_seen) == 8
+                        assert all(c["b"] == 2 for c in wan_seen)
+                    else:
+                        assert len(wan_seen) == 16
+                        assert all(c["b"] == 1 for c in wan_seen)
+                    assert all(
+                        c["x_dtype"] == (torch.bfloat16 if allow_batch else torch.float32) for c in wan_seen
+                    )
+                    assert all(c["ctx_dtype"] == torch.bfloat16 for c in wan_seen)
+                    assert all(c["concat_dtype"] == torch.bfloat16 for c in wan_seen)
+                    if init_lat is not None:
+                        assert float((out_wan.frames - 0.999).abs().max().item()) < 1e-5
+
+        for bad_lat in (
+            torch.zeros((1, 48, 3, 8, 10), dtype=torch.int64),
+            torch.zeros((1, 48, 3, 8, 10), dtype=torch.bool),
+            "bad",
+            [1.0],
+        ):
+            with pytest.raises(ValueError, match="floating-point"):
+                wan_pipe(
+                    prompt_embeds=wan_pos,
+                    latents=bad_lat,  # type: ignore[arg-type]
+                    width=160,
+                    height=128,
+                    num_frames=9,
+                    num_inference_steps=2,
+                    output_type="latent",
+                )
+    finally:
+        wan_xfm.close()

@@ -1336,6 +1336,846 @@ def test_m20_image_vae_mutations_turn_red(tmp_path: Path, monkeypatch: pytest.Mo
         assert torch.allclose(rope_t[0], torch.full_like(rope_t[0], exp_t), atol=1e-6)
 
 
+# ── FastVAE v2.1 SDK Tests (S1, S2, S3, S5) ─────────────────────────────────
+
+
+class _NumericH3EncodeMockVaeLib(MockVaeEngineLib):
+    """Numerical qf_vae_encode mock computing real RGB_01 ImageNet norm vs RAW identity."""
+
+    def __init__(
+        self,
+        *,
+        latent_channels: int = 24,
+        has_encoder_flag: bool = True,
+        include_vae_encode: bool = True,
+        encode_err_rc: int | None = None,
+        encode_err_msg: str = "",
+        latents_mean: tuple[float, ...] | None = None,
+        latents_std: tuple[float, ...] | None = None,
+        **kw: Any,
+    ) -> None:
+        super().__init__(**kw)
+        self._enc_latent_c = int(latent_channels)
+        self.has_encoder_flag = bool(has_encoder_flag)
+        self.encode_err_rc = encode_err_rc
+        self.encode_err_msg = encode_err_msg
+        self._lm = tuple(latents_mean or DEFAULT_LATENTS_MEAN[: self._enc_latent_c])
+        self._ls = tuple(latents_std or DEFAULT_LATENTS_STD[: self._enc_latent_c])
+        self.h3_encode_records: list[dict[str, Any]] = []
+        if include_vae_encode:
+            from test_minimax_h3_vae_native import _FakeSym
+
+            self.qf_default_vae_encode_params = _FakeSym(self._h3_default_encode_params)
+            self.qf_vae_has_encoder = _FakeSym(self._h3_has_encoder)
+            self.qf_vae_query_encode_output_shape = _FakeSym(self._h3_query_encode_output_shape)
+            self.qf_vae_encode = _FakeSym(self._h3_encode)
+
+    def _h3_default_encode_params(self) -> capi.QFVaeEncodeParams:
+        p = capi.QFVaeEncodeParams(struct_size=ctypes.sizeof(capi.QFVaeEncodeParams))
+        p.flags = capi.QF_VAE_ENC_FLAG_APPLY_LATENT_NORM
+        return p
+
+    def _h3_has_encoder(self, vae: Any, out_has_ptr: Any) -> int:
+        out_has = _deref(out_has_ptr)
+        if vae is None or out_has is None:
+            return self._fail(capi.QF_ERR_INVALID_ARG, "invalid args")
+        out_has.value = 1 if self.has_encoder_flag else 0
+        return self._ok()
+
+    def _h3_query_encode_output_shape(
+        self, vae: Any, params_ptr: Any, out_dims: Any, out_bytes_ptr: Any
+    ) -> int:
+        params = _deref(params_ptr)
+        if vae is None or params is None:
+            return self._fail(capi.QF_ERR_INVALID_ARG, "invalid args")
+        b, _c, t, h, w = (int(params.dims[i]) for i in range(5))
+        is_moments = (int(params.flags) & capi.QF_VAE_ENC_FLAG_RETURN_MOMENTS) != 0
+        out_c = (2 * self._enc_latent_c) if is_moments else self._enc_latent_c
+        od = [b, out_c, max(1, t), max(1, h // 16), max(1, w // 16)]
+        for i, v in enumerate(od):
+            out_dims[i] = v
+        out_b = _deref(out_bytes_ptr)
+        if out_b is not None:
+            elem = 4 if int(params.out_dtype) == capi.QF_DTYPE_FP32 else 2
+            out_b.value = math.prod(od) * elem
+        return self._ok()
+
+    def _h3_encode(self, vae: Any, params_ptr: Any) -> int:
+        params = _deref(params_ptr)
+        if vae is None or params is None:
+            return self._fail(capi.QF_ERR_INVALID_ARG, "invalid args")
+        if self.encode_err_rc is not None:
+            return self._fail(self.encode_err_rc, self.encode_err_msg or "injected encode error")
+        b, c, t, h, w = (int(params.dims[i]) for i in range(5))
+        in_dt = self._torch_dtype_for_qf(int(params.pixels_dtype))
+        out_dt = self._torch_dtype_for_qf(int(params.out_dtype))
+        in_buf = torch.empty((b, c, t, h, w), dtype=in_dt).contiguous()
+        in_nbytes = int(in_buf.numel()) * int(in_buf.element_size())
+        in_ptr = int(params.pixels_in or 0)
+        if in_ptr != 0:
+            ctypes.memmove(int(in_buf.data_ptr()), in_ptr, in_nbytes)
+        x_f = in_buf.float()
+        if int(params.color_space) == capi.QF_VAE_COLOR_RGB_01:
+            pm = torch.tensor(minimax_h3_vae.IMAGENET_MEAN, dtype=torch.float32).view(1, 3, 1, 1, 1)
+            ps = torch.tensor(minimax_h3_vae.IMAGENET_STD, dtype=torch.float32).view(1, 3, 1, 1, 1)
+            x_f = (x_f - pm) / ps
+        pooled = torch.nn.functional.avg_pool3d(x_f, kernel_size=(1, 16, 16), stride=(1, 16, 16))
+        # Deterministic 24-ch projection from 3ch RGB pooled features
+        ch_idx = torch.arange(self._enc_latent_c, dtype=torch.float32)
+        mean_lat = torch.stack(
+            [
+                pooled[:, int(k) % 3, :, :, :] * (1.0 + 0.05 * float(k))
+                for k in ch_idx
+            ],
+            dim=1,
+        )
+        is_moments = (int(params.flags) & capi.QF_VAE_ENC_FLAG_RETURN_MOMENTS) != 0
+        if is_moments:
+            out_t = torch.cat([mean_lat, torch.zeros_like(mean_lat)], dim=1).to(dtype=out_dt).contiguous()
+        else:
+            lm = torch.tensor(self._lm, dtype=torch.float32).view(1, self._enc_latent_c, 1, 1, 1)
+            ls = torch.tensor(self._ls, dtype=torch.float32).view(1, self._enc_latent_c, 1, 1, 1)
+            out_t = ((mean_lat - lm) / ls).to(dtype=out_dt).contiguous()
+        out_ptr = int(params.latent_out or 0)
+        if out_ptr != 0:
+            ctypes.memmove(out_ptr, int(out_t.data_ptr()), int(out_t.numel()) * int(out_t.element_size()))
+            self._keep_tensor_refs.append(out_t)
+        self.h3_encode_records.append(
+            {
+                "color_space": int(params.color_space),
+                "flags": int(params.flags),
+                "dims": [b, c, t, h, w],
+                "pixels_dtype": int(params.pixels_dtype),
+            }
+        )
+        return self._ok()
+
+
+def test_sdk_fp16_int8_native_encode_zero_pytorch_encoder_and_edge_cases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FastVAE S1: FP16/INT8 native encode(), fused RGB_01 numerical proof, edge cases, & _ensure_decoder() lifecycle."""
+    from quantfunc.pipelines.minimax_h3 import encode_h3_image_latent
+
+    fp16_ckpt = _build_image_vae_checkpoint(
+        tmp_path / "img_fp16_enc.safetensors",
+        variant="image_2d",
+        quant="dense",
+        dense_dtype=torch.float16,
+        has_encoder=True,
+        pqc_ndim=4,
+        qc_ndim=5,
+        enc_conv_ndim=5,
+    )
+    int8_ckpt = _build_image_vae_checkpoint(
+        tmp_path / "img_int8_enc.safetensors",
+        variant="image_2d",
+        quant="int8_convrot",
+        convrot_groupsize=64,
+        dense_dtype=torch.float16,
+        has_encoder=True,
+        pqc_ndim=4,
+        qc_ndim=5,
+        enc_conv_ndim=5,
+    )
+    sol_ckpt, _ = _build_synthetic_vae_checkpoint(
+        tmp_path / "sol_fp32_enc.safetensors",
+        arch="sol",
+        num_layers=1,
+        dim=64,
+        heads=1,
+        dim_head=64,
+        ffn_dim=128,
+        quant="dense",
+        has_encoder=True,
+        include_pqc=False,
+    )
+
+    # (1)-(3) FP16 & INT8 native encode() + fused RGB_01 + encode_h3_image_latent() + numerical parity
+    g = torch.Generator().manual_seed(77)
+    px_01 = torch.rand((1, 3, 1, 32, 32), generator=g, dtype=torch.float32)
+
+    for ckpt in (fp16_ckpt, int8_ckpt):
+        lib = _NumericH3EncodeMockVaeLib(latent_channels=24)
+        loader._bind(lib)
+        with monkeypatch.context() as mp:
+            mp.setattr(minimax_h3_vae, "load_lib", lambda _lib=lib, **_kw: _lib)
+            vae = QuantFuncMiniMaxH3VideoVAE.from_pretrained(ckpt, device="cuda", dtype="fp32")
+            try:
+                lib._lm = tuple(float(v) for v in vae.latents_mean.tolist())
+                lib._ls = tuple(float(v) for v in vae.latents_std.tolist())
+                assert vae.encoder is None and vae.quant_conv is None
+                # (1) vae.encode() -> RAW + RETURN_MOMENTS, zero PyTorch encoder load
+                px_norm = vae.normalize_pixels(px_01)
+                moments = vae.encode(px_norm).latent_dist.mode()
+                rec_enc = lib.h3_encode_records[-1]
+                assert rec_enc["color_space"] == capi.QF_VAE_COLOR_RAW
+                assert (rec_enc["flags"] & capi.QF_VAE_ENC_FLAG_RETURN_MOMENTS) != 0
+                assert (rec_enc["flags"] & capi.QF_VAE_ENC_FLAG_APPLY_LATENT_NORM) == 0
+                assert vae.encoder is None and vae.quant_conv is None
+                ref_norm_lat = vae.normalize_latents(moments)
+
+                # (2)-(3) encode_pixels_to_normalized_latents() -> RGB_01 + APPLY_LATENT_NORM, numerically equal!
+                lat_fused = vae.encode_pixels_to_normalized_latents(px_01, sample=False)
+                rec_fused = lib.h3_encode_records[-1]
+                assert rec_fused["color_space"] == capi.QF_VAE_COLOR_RGB_01
+                assert (rec_fused["flags"] & capi.QF_VAE_ENC_FLAG_APPLY_LATENT_NORM) != 0
+                assert (rec_fused["flags"] & capi.QF_VAE_ENC_FLAG_RETURN_MOMENTS) == 0
+                assert vae.encoder is None and vae.quant_conv is None
+                assert torch.allclose(lat_fused, ref_norm_lat, atol=1e-4)
+
+                # Contrast: raw unnormalized px_01 produces different values than RGB_01
+                raw_unnorm = vae.normalize_latents(vae.encode(px_01).latent_dist.mode())
+                assert not torch.allclose(lat_fused, raw_unnorm, atol=1e-2)
+
+                # encode_h3_image_latent() takes zero-roundtrip native RGB_01 + APPLY_LATENT_NORM fast path
+                cnt_before = len(lib.h3_encode_records)
+                lat_pipe = encode_h3_image_latent(vae, px_01.squeeze(2), 32, 32, device="cpu", dtype=torch.float32)
+                assert len(lib.h3_encode_records) == cnt_before + 1
+                rec_pipe = lib.h3_encode_records[-1]
+                assert rec_pipe["color_space"] == capi.QF_VAE_COLOR_RGB_01
+                assert (rec_pipe["flags"] & capi.QF_VAE_ENC_FLAG_APPLY_LATENT_NORM) != 0
+                assert vae.encoder is None and vae.quant_conv is None
+                assert torch.allclose(lat_pipe, ref_norm_lat, atol=1e-4)
+            finally:
+                vae.close()
+
+    # (4)-(6) Custom pixel_mean / NaN / instance override, uint8 & bad-ndim before cast, mutated latents_mean / override
+    lib_edge = _NumericH3EncodeMockVaeLib(latent_channels=24)
+    loader._bind(lib_edge)
+    with monkeypatch.context() as mp:
+        mp.setattr(minimax_h3_vae, "load_lib", lambda **_kw: lib_edge)
+        vae = QuantFuncMiniMaxH3VideoVAE.from_pretrained(fp16_ckpt, device="cuda", dtype="fp32")
+        try:
+            lib_edge._lm = tuple(float(v) for v in vae.latents_mean.tolist())
+            lib_edge._ls = tuple(float(v) for v in vae.latents_std.tolist())
+            # (5) uint8 [0..255] matches px.float()/255.0 numerically; 3D uint8 fails BEFORE float cast; int64/bool rejected
+            u8_img = torch.randint(0, 256, (1, 3, 1, 32, 32), generator=g, dtype=torch.uint8)
+            lat_u8 = vae.encode_pixels_to_normalized_latents(u8_img, sample=False)
+            lat_f = vae.encode_pixels_to_normalized_latents(u8_img.float() / 255.0, sample=False)
+            assert torch.allclose(lat_u8, lat_f, atol=1e-5)
+
+            bad_3d_u8 = torch.zeros((3, 32, 32), dtype=torch.uint8)
+            orig_float_method = torch.Tensor.float
+            float_called = False
+
+            def _guard_float(self_t: torch.Tensor) -> torch.Tensor:
+                nonlocal float_called
+                if self_t is bad_3d_u8:
+                    float_called = True
+                return orig_float_method(self_t)
+
+            with monkeypatch.context() as mp_fl:
+                mp_fl.setattr(torch.Tensor, "float", _guard_float)
+                with pytest.raises(ValueError, match="4D.*5D"):
+                    vae.encode_pixels_to_normalized_latents(bad_3d_u8, sample=False)
+            assert float_called is False
+
+            recs_before = len(lib_edge.h3_encode_records)
+            for bad_dt in (torch.int64, torch.bool):
+                with pytest.raises(ValueError, match="floating-point or uint8"):
+                    vae.encode_pixels_to_normalized_latents(
+                        torch.zeros((1, 3, 1, 32, 32), dtype=bad_dt), sample=False
+                    )
+            assert len(lib_edge.h3_encode_records) == recs_before
+
+            # (4a) Custom pixel_mean -> RAW + Python normalize_pixels, still 0 PyTorch encoder load
+            orig_pm = vae.pixel_mean.clone()
+            vae.pixel_mean.fill_(0.25)
+            assert vae._uses_default_pixel_norm() is False
+            lat_custom_pm = vae.encode_pixels_to_normalized_latents(px_01, sample=False)
+            assert lib_edge.h3_encode_records[-1]["color_space"] == capi.QF_VAE_COLOR_RAW
+            assert vae.encoder is None
+            exp_custom_pm = vae.normalize_latents(vae.encode(vae.normalize_pixels(px_01)).latent_dist.mode())
+            assert torch.allclose(lat_custom_pm, exp_custom_pm, atol=1e-4)
+
+            # (4b) NaN in pixel_mean -> _uses_default_pixel_norm() returns False cleanly without throwing
+            vae.pixel_mean.fill_(float("nan"))
+            assert vae._uses_default_pixel_norm() is False
+            vae.pixel_mean.copy_(orig_pm)
+            assert vae._uses_default_pixel_norm() is True
+
+            # (4c) Instance-level normalize_pixels override in __dict__ -> RAW path
+            inst_px_calls = 0
+
+            def _inst_norm_px(t: torch.Tensor) -> torch.Tensor:
+                nonlocal inst_px_calls
+                inst_px_calls += 1
+                return t * 2.0 - 1.0
+
+            vae.normalize_pixels = _inst_norm_px  # type: ignore[method-assign]
+            assert vae._uses_default_pixel_norm() is False
+            lat_inst_px = vae.encode_pixels_to_normalized_latents(px_01, sample=False)
+            assert inst_px_calls == 1
+            assert lib_edge.h3_encode_records[-1]["color_space"] == capi.QF_VAE_COLOR_RAW
+            assert torch.allclose(
+                lat_inst_px,
+                vae.normalize_latents(vae.encode(px_01 * 2.0 - 1.0).latent_dist.mode()),
+                atol=1e-4,
+            )
+            del vae.__dict__["normalize_pixels"]
+            assert vae._uses_default_pixel_norm() is True
+
+            # (4d) Custom normalize_pixels returning non-finite or wrong-ndim fails closed BEFORE native encode
+            recs_before_bad_np = len(lib_edge.h3_encode_records)
+            vae.normalize_pixels = lambda t: torch.full_like(t, float("nan"))  # type: ignore[method-assign]
+            with pytest.raises(ValueError, match="non-finite"):
+                vae.encode_pixels_to_normalized_latents(px_01, sample=False)
+            assert len(lib_edge.h3_encode_records) == recs_before_bad_np
+
+            vae.normalize_pixels = lambda t: t.squeeze(2)  # type: ignore[method-assign]
+            with pytest.raises(ValueError, match="4D or 5D"):
+                vae.encode_pixels_to_normalized_latents(px_01, sample=False)
+            assert len(lib_edge.h3_encode_records) == recs_before_bad_np
+
+            # (4e) Custom normalize_pixels + _try_encode_native Python fallback calls normalize_pixels ONCE (not twice!)
+            fb_np_calls = 0
+
+            def _fb_norm_px(t: torch.Tensor) -> torch.Tensor:
+                nonlocal fb_np_calls
+                fb_np_calls += 1
+                return t * 2.0 - 1.0
+
+            vae.normalize_pixels = _fb_norm_px  # type: ignore[method-assign]
+            with monkeypatch.context() as mp_fb_np:
+                mp_fb_np.setattr(vae, "_try_encode_native", lambda *_a, **_kw: (False, None))
+                out_fb_np = vae.encode_pixels_to_normalized_latents(px_01, sample=False)
+            assert fb_np_calls == 1
+            assert out_fb_np.ndim == 5 and torch.isfinite(out_fb_np).all()
+            del vae.__dict__["normalize_pixels"]
+            vae.encoder = None
+            vae.quant_conv = None
+            assert vae._uses_default_pixel_norm() is True
+
+            # (6a) Mutated latents_mean / NaN -> skips APPLY_LATENT_NORM (uses RETURN_MOMENTS + Python normalize_latents)
+            orig_lm = vae.latents_mean.clone()
+            vae.latents_mean.add_(0.5)
+            assert vae._uses_native_latents_stats() is False
+            lat_mut_lm = vae.encode_pixels_to_normalized_latents(px_01, sample=False)
+            rec_mut_lm = lib_edge.h3_encode_records[-1]
+            assert (rec_mut_lm["flags"] & capi.QF_VAE_ENC_FLAG_RETURN_MOMENTS) != 0
+            assert (rec_mut_lm["flags"] & capi.QF_VAE_ENC_FLAG_APPLY_LATENT_NORM) == 0
+            assert torch.allclose(lat_mut_lm, vae.normalize_latents(vae.encode(vae.normalize_pixels(px_01)).latent_dist.mode()), atol=1e-4)
+
+            vae.latents_mean.fill_(float("nan"))
+            assert vae._uses_native_latents_stats() is False
+            vae.latents_mean.copy_(orig_lm)
+            assert vae._uses_native_latents_stats() is True
+
+            # (6b) Instance-level normalize_latents override in __dict__ -> RETURN_MOMENTS + custom transform
+            inst_lat_calls = 0
+
+            def _inst_norm_lat(z: torch.Tensor) -> torch.Tensor:
+                nonlocal inst_lat_calls
+                inst_lat_calls += 1
+                return z * 3.0 + 1.0
+
+            vae.normalize_latents = _inst_norm_lat  # type: ignore[method-assign]
+            assert vae._uses_native_latents_stats() is False
+            lat_inst_norm = vae.encode_pixels_to_normalized_latents(px_01, sample=False)
+            assert inst_lat_calls == 1
+            assert (lib_edge.h3_encode_records[-1]["flags"] & capi.QF_VAE_ENC_FLAG_RETURN_MOMENTS) != 0
+            assert torch.allclose(
+                lat_inst_norm,
+                vae.encode(vae.normalize_pixels(px_01)).latent_dist.mode() * 3.0 + 1.0,
+                atol=1e-4,
+            )
+            del vae.__dict__["normalize_latents"]
+        finally:
+            vae.close()
+
+    # (7) Encode-first lazy-init UnsupportedError fallback leaves decoder=None; decode & decode_tiled succeed via _ensure_decoder()
+    # Tested on BOTH image_2d (post_quant_conv present) AND sol (post_quant_conv is None), plus rollback on mid-load error!
+    for ckpt_fb, is_sol in ((fp16_ckpt, False), (sol_ckpt, True)):
+        lib_unsup = _ImageAwareMockVaeEngineLib(
+            unsupported_arches=("minimax_h3_image", "minimax_h3_sol"),
+        )
+        loader._bind(lib_unsup)
+        with monkeypatch.context() as mp:
+            _patch_cuda_to_for_cpu_fallback(mp)
+            mp.setattr(minimax_h3_vae, "load_lib", lambda _l=lib_unsup, **_kw: _l)
+            v_fb = QuantFuncMiniMaxH3VideoVAE.from_pretrained(ckpt_fb, device="cuda", dtype="fp32", backend="auto", lazy=True)
+            assert v_fb.decoder is None
+            x_in = torch.zeros((1, 3, 1, 32, 32), dtype=torch.float32)
+            _ = v_fb.encode(x_in)
+            assert v_fb.backend == "python" and v_fb._native_handle is None
+            assert v_fb.decoder is None  # Encode-first fallback MUST NOT eagerly load 772 MiB decoder!
+
+            z_in = torch.zeros((1, 24, 2, 2), dtype=torch.float32) if not is_sol else torch.zeros((1, 24, 1, 2, 2), dtype=torch.float32)
+            dec1 = v_fb.decode(z_in).sample
+            assert v_fb.decoder is not None
+            if is_sol:
+                assert v_fb.post_quant_conv is None
+            assert torch.isfinite(dec1).all()
+
+            # Reset decoder to None and verify decode_tiled() also materializes via _ensure_decoder()
+            v_fb.decoder = None
+            v_fb.post_quant_conv = None
+            dec2 = v_fb.decode_tiled(z_in, tile_x=2, tile_y=2, overlap=0).sample
+            assert v_fb.decoder is not None and torch.isfinite(dec2).all()
+
+            # Direct _encode_native:4706 also uses load_decoder=False (no eager decoder load!)
+            v_direct = QuantFuncMiniMaxH3VideoVAE.from_pretrained(ckpt_fb, device="cuda", dtype="fp32", backend="auto", lazy=True)
+            with pytest.raises(minimax_h3_vae.UnsupportedError):
+                v_direct._encode_native(x_in, caller="direct_test()")
+            assert v_direct.backend == "python" and v_direct.decoder is None
+
+            # Mid-load exception inside _load_python_decoder_from_checkpoint rolls back decoder & post_quant_conv to None!
+            def _boom_load(_vd: Any = v_direct) -> None:
+                _vd.decoder = nn.Linear(1, 1)  # type: ignore[assignment]
+                _vd.post_quant_conv = nn.Conv3d(1, 1, 1)
+                raise RuntimeError("injected mid-load failure")
+
+            mp.setattr(v_direct, "_load_python_decoder_from_checkpoint", _boom_load)
+            with pytest.raises(RuntimeError, match="injected mid-load failure"):
+                v_direct._ensure_decoder()
+            assert v_direct.decoder is None and v_direct.post_quant_conv is None
+
+
+def test_sdk_native_encode_fallbacks_and_fail_closed_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FastVAE S2: All native encode fallbacks & fail-closed rejections (pre-validation before C-API, OOM not swallowed)."""
+    fp16_ckpt = _build_image_vae_checkpoint(
+        tmp_path / "img_s2.safetensors",
+        variant="image_2d",
+        dense_dtype=torch.float32,
+        has_encoder=True,
+        pqc_ndim=4,
+        qc_ndim=5,
+        enc_conv_ndim=5,
+    )
+    dec_only_ckpt = _build_image_vae_checkpoint(
+        tmp_path / "img_s2_deconly.safetensors",
+        variant="image_2d",
+        dense_dtype=torch.float32,
+        has_encoder=False,
+        pqc_ndim=4,
+    )
+    enc_4d_ckpt = _build_image_vae_checkpoint(
+        tmp_path / "img_s2_4denc.safetensors",
+        variant="image_2d",
+        dense_dtype=torch.float32,
+        has_encoder=True,
+        pqc_ndim=4,
+        qc_ndim=4,
+        enc_conv_ndim=4,
+    )
+    x_ok = torch.zeros((1, 3, 1, 32, 32), dtype=torch.float32)
+
+    # (a) Engine < 0.0.28 (missing qf_vae_encode) in auto -> PyTorch fallback succeeds
+    lib_no_enc = _NumericH3EncodeMockVaeLib(include_vae_encode=False)
+    loader._bind(lib_no_enc)
+    with monkeypatch.context() as mp:
+        _patch_cuda_to_for_cpu_fallback(mp)
+        mp.setattr(minimax_h3_vae, "load_lib", lambda **_kw: lib_no_enc)
+        v_auto = QuantFuncMiniMaxH3VideoVAE.from_pretrained(fp16_ckpt, device="cuda", dtype="fp32", backend="auto")
+        try:
+            out = v_auto.encode(x_ok).latent_dist.mode()
+            assert out.shape == (1, 24, 1, 2, 2) and v_auto.encoder is not None
+        finally:
+            v_auto.close()
+
+        # (b) backend="native" missing qf_vae_encode -> UnsupportedError
+        v_nat = QuantFuncMiniMaxH3VideoVAE.from_pretrained(fp16_ckpt, device="cuda", dtype="fp32", backend="native")
+        try:
+            with pytest.raises(minimax_h3_vae.UnsupportedError, match="qf_vae_encode"):
+                v_nat.encode(x_ok)
+        finally:
+            v_nat.close()
+
+    # (c)-(g) With qf_vae_encode present
+    lib_ok = _NumericH3EncodeMockVaeLib(latent_channels=24)
+    loader._bind(lib_ok)
+    with monkeypatch.context() as mp:
+        _patch_cuda_to_for_cpu_fallback(mp)
+        mp.setattr(minimax_h3_vae, "load_lib", lambda **_kw: lib_ok)
+
+        # (c) 4D encoder skips C-API in auto (falls back to _ensure_encoder) and fails UnsupportedError in native
+        v_4d_auto = QuantFuncMiniMaxH3VideoVAE.from_pretrained(enc_4d_ckpt, device="cuda", dtype="fp32", backend="auto")
+        try:
+            with pytest.raises(ValueError, match="Encoder parameter 'encoder\\.conv_in\\.weight'.*5D"):
+                v_4d_auto.encode(x_ok)
+            assert len(lib_ok.h3_encode_records) == 0
+        finally:
+            v_4d_auto.close()
+
+        v_4d_nat = QuantFuncMiniMaxH3VideoVAE.from_pretrained(enc_4d_ckpt, device="cuda", dtype="fp32", backend="native")
+        try:
+            with pytest.raises(minimax_h3_vae.UnsupportedError, match="5D encoder"):
+                v_4d_nat.encode(x_ok)
+            assert len(lib_ok.h3_encode_records) == 0
+        finally:
+            v_4d_nat.close()
+
+        # (d) .to("cpu") in auto -> CPU PyTorch fallback (0 C-API calls)
+        v_cpu_fb = QuantFuncMiniMaxH3VideoVAE.from_pretrained(fp16_ckpt, device="cuda", dtype="fp32", backend="auto")
+        try:
+            v_cpu_fb.to("cpu")
+            out_cpu = v_cpu_fb.encode(x_ok).latent_dist.mode()
+            assert out_cpu.shape == (1, 24, 1, 2, 2) and len(lib_ok.h3_encode_records) == 0
+        finally:
+            v_cpu_fb.close()
+
+        # (e) decoder-only -> RuntimeError("decoder-only")
+        v_dec = QuantFuncMiniMaxH3VideoVAE.from_pretrained(dec_only_ckpt, device="cuda", dtype="fp32")
+        try:
+            with pytest.raises(RuntimeError, match="decoder-only"):
+                v_dec.encode(x_ok)
+        finally:
+            v_dec.close()
+
+        # (f) closed handle (both lazy=True and lazy=False) -> RuntimeError("closed")
+        for lazy_flag in (True, False):
+            v_cl = QuantFuncMiniMaxH3VideoVAE.from_pretrained(
+                fp16_ckpt, device="cuda", dtype="fp32", lazy=lazy_flag
+            )
+            v_cl.close()
+            with pytest.raises(RuntimeError, match="closed"):
+                v_cl.encode(x_ok)
+
+        # (g) non-float / T=2 / non-mult-16 / NaN -> ValueError BEFORE C-API (0 calls)
+        v_val = QuantFuncMiniMaxH3VideoVAE.from_pretrained(fp16_ckpt, device="cuda", dtype="fp32")
+        try:
+            recs0 = len(lib_ok.h3_encode_records)
+            for bad_x in (
+                torch.zeros((1, 3, 1, 32, 32), dtype=torch.int64),
+                torch.zeros((1, 3, 1, 32, 32), dtype=torch.bool),
+                torch.zeros((1, 3, 2, 32, 32), dtype=torch.float32),
+                torch.zeros((1, 3, 1, 30, 32), dtype=torch.float32),
+                torch.full((1, 3, 1, 32, 32), float("nan"), dtype=torch.float32),
+            ):
+                with pytest.raises(ValueError):
+                    v_val.encode(bad_x)
+            assert len(lib_ok.h3_encode_records) == recs0
+        finally:
+            v_val.close()
+
+    # (h) OOM & InvalidArg from qf_vae_encode MUST NOT be swallowed in auto mode
+    from quantfunc.native.errors import InvalidArgError, OutOfMemoryError
+
+    for err_rc, exc_cls in (
+        (capi.QF_ERR_OOM, OutOfMemoryError),
+        (capi.QF_ERR_INVALID_ARG, InvalidArgError),
+    ):
+        lib_err = _NumericH3EncodeMockVaeLib(encode_err_rc=err_rc, encode_err_msg="hard failure")
+        loader._bind(lib_err)
+        with monkeypatch.context() as mp:
+            mp.setattr(minimax_h3_vae, "load_lib", lambda _l=lib_err, **_kw: _l)
+            v_err = QuantFuncMiniMaxH3VideoVAE.from_pretrained(fp16_ckpt, device="cuda", dtype="fp32", backend="auto")
+            try:
+                with pytest.raises(exc_cls):
+                    v_err.encode(x_ok)
+            finally:
+                v_err.close()
+
+
+def test_from_pretrained_device_none_auto_cuda_and_safe_cpu_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FastVAE S3: device=None auto-CUDA, clean CPU revert when .so missing, H3 pipelines isolation."""
+    from quantfunc.pipelines.minimax_h3 import load_minimax_h3_pipeline
+
+    fp16_ckpt = _build_image_vae_checkpoint(
+        tmp_path / "img_s3.safetensors",
+        variant="image_2d",
+        dense_dtype=torch.float16,
+        has_encoder=True,
+        pqc_ndim=4,
+        qc_ndim=5,
+        enc_conv_ndim=5,
+    )
+    lib = _NumericH3EncodeMockVaeLib(latent_channels=24)
+    loader._bind(lib)
+
+    # 1. device=None + cuda available + mock lib -> binds native CUDA handle
+    with monkeypatch.context() as mp:
+        mp.setattr(torch.cuda, "is_available", lambda: True)
+        mp.setattr(torch.cuda, "current_device", lambda: 0)
+        mp.setattr(minimax_h3_vae, "load_lib", lambda **_kw: lib)
+        v_cuda = QuantFuncMiniMaxH3VideoVAE.from_pretrained(fp16_ckpt, device=None)
+        try:
+            assert v_cuda.device.type == "cuda"
+            assert v_cuda._native_handle is not None
+        finally:
+            v_cuda.close()
+
+        # 2. attention_mode="sdpa" / backend="python" stay CPU even when CUDA & lib exist
+        v_sdpa = QuantFuncMiniMaxH3VideoVAE.from_pretrained(fp16_ckpt, device=None, attention_mode="sdpa")
+        assert v_sdpa.device.type == "cpu" and v_sdpa._native_handle is None
+        v_py = QuantFuncMiniMaxH3VideoVAE.from_pretrained(fp16_ckpt, device=None, backend="python")
+        assert v_py.device.type == "cpu" and v_py._native_handle is None
+
+        # 3. load_minimax_h3_pipeline(vae_path=fp16_ckpt) auto-binds CUDA when CUDA + lib available
+        class _FakePipe:
+            @classmethod
+            def from_pretrained(cls, _mid: str, transformer: Any, **kw: Any) -> Any:
+                return SimpleNamespace(transformer=transformer, vae=kw.get("vae"), scheduler=None)
+
+        pipe_h3 = load_minimax_h3_pipeline(
+            "MiniMaxAI/MiniMax-H3",
+            transformer=SimpleNamespace(_is_quantfunc_transformer=True, end_session_if_open=lambda: (False, True)),
+            vae_path=fp16_ckpt,
+            attach_hooks=False,
+            scheduler=None,
+            pipeline_cls=_FakePipe,
+        )
+        try:
+            assert pipe_h3.vae.device.type == "cuda" and pipe_h3.vae._native_handle is not None
+        finally:
+            pipe_h3.vae.close()
+
+        # 4. load_minimax_h3_image_pipeline(..., lib=FakeQFLib()) keeps VAE co-located on CPU (zero CDLL branch!)
+        xfm_ckpt = _make_h3_image_ckpt(tmp_path / "h3_img_s3_xfm.safetensors", pdd_steps=6)
+        fake_xfm_lib = FakeQFLib()
+        pipe_img = load_minimax_h3_image_pipeline(
+            xfm_ckpt,
+            vae_path=fp16_ckpt,
+            lib=fake_xfm_lib,
+            torch_dtype=torch.float32,
+        )
+        try:
+            assert pipe_img.vae.device.type == "cpu" and pipe_img.vae._native_handle is None
+        finally:
+            pipe_img.close()
+
+    # 5. device=None + cuda available + missing .so (auto) -> cleanly reverts to CPU & float32
+    def _missing_lib(**_kw: Any) -> Any:
+        raise FileNotFoundError("no engine binary")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(torch.cuda, "is_available", lambda: True)
+        mp.setattr(torch.cuda, "current_device", lambda: 0)
+        mp.setattr(minimax_h3_vae, "load_lib", _missing_lib)
+        v_revert = QuantFuncMiniMaxH3VideoVAE.from_pretrained(fp16_ckpt, device=None, dtype="auto")
+        assert v_revert.device.type == "cpu"
+        assert v_revert.dtype == torch.float32
+        assert v_revert._native_handle is None
+
+    # 6. cuda.is_available() == False -> stays CPU
+    with monkeypatch.context() as mp:
+        mp.setattr(torch.cuda, "is_available", lambda: False)
+        mp.setattr(minimax_h3_vae, "load_lib", lambda **_kw: lib)
+        v_nocuda = QuantFuncMiniMaxH3VideoVAE.from_pretrained(fp16_ckpt, device=None)
+        assert v_nocuda.device.type == "cpu" and v_nocuda._native_handle is None
+
+
+def test_fastvae_v21_s5_mutations_turn_red(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FastVAE S5 (M-S1 a..f, i..m): Every production mutation deterministically breaks assertions."""
+    from quantfunc.native.errors import OutOfMemoryError
+    from quantfunc.pipelines import minimax_h3 as h3_pipe_mod
+
+    fp16_ckpt = _build_image_vae_checkpoint(
+        tmp_path / "img_s5.safetensors",
+        variant="image_2d",
+        dense_dtype=torch.float32,
+        has_encoder=True,
+        pqc_ndim=4,
+        qc_ndim=5,
+        enc_conv_ndim=5,
+    )
+    enc_4d_ckpt = _build_image_vae_checkpoint(
+        tmp_path / "img_s5_4d.safetensors",
+        variant="image_2d",
+        dense_dtype=torch.float32,
+        has_encoder=True,
+        pqc_ndim=4,
+        qc_ndim=4,
+        enc_conv_ndim=4,
+    )
+    g = torch.Generator().manual_seed(91)
+    px = torch.rand((1, 3, 1, 32, 32), generator=g, dtype=torch.float32)
+
+    lib = _NumericH3EncodeMockVaeLib(latent_channels=24)
+    loader._bind(lib)
+    with monkeypatch.context() as mp:
+        mp.setattr(minimax_h3_vae, "load_lib", lambda **_kw: lib)
+        vae = QuantFuncMiniMaxH3VideoVAE.from_pretrained(fp16_ckpt, device="cuda", dtype="fp32")
+        try:
+            ref_lat = vae.normalize_latents(vae.encode(vae.normalize_pixels(px)).latent_dist.mode())
+
+            # (a) Re-gating _try_encode_native on requires_native skips native encode -> RED
+            with monkeypatch.context() as mp_a:
+                mp_a.setattr(vae, "_try_encode_native", lambda *_a, **_kw: (False, None))
+                cnt0 = len(lib.h3_encode_records)
+                _ = vae.encode(vae.normalize_pixels(px))
+                with pytest.raises(AssertionError):
+                    assert len(lib.h3_encode_records) == cnt0 + 1 and vae.encoder is None
+            vae.encoder = None
+            vae.quant_conv = None
+
+            # (b) Mutating QF_VAE_COLOR_RGB_01 -> QF_VAE_COLOR_RAW breaks numerical parity -> RED
+            src_ep = textwrap.dedent(inspect.getsource(QuantFuncMiniMaxH3VideoVAE.encode_pixels_to_normalized_latents))
+            mut_b = src_ep.replace("QF_VAE_COLOR_RGB_01", "QF_VAE_COLOR_RAW", 1)
+            assert mut_b != src_ep
+            ns_b: dict[str, Any] = {}
+            exec(mut_b, minimax_h3_vae.__dict__, ns_b)
+            with monkeypatch.context() as mp_b:
+                mp_b.setattr(QuantFuncMiniMaxH3VideoVAE, "encode_pixels_to_normalized_latents", ns_b["encode_pixels_to_normalized_latents"])
+                out_b = vae.encode_pixels_to_normalized_latents(px, sample=False)
+                with pytest.raises(AssertionError):
+                    assert lib.h3_encode_records[-1]["color_space"] == capi.QF_VAE_COLOR_RGB_01
+                with pytest.raises(AssertionError):
+                    assert torch.allclose(out_b, ref_lat, atol=1e-4)
+
+            # (c) Removing encoder_conv_in_ndim != 5 guard lets 4D encoder hit C-API -> RED
+            src_try = textwrap.dedent(inspect.getsource(QuantFuncMiniMaxH3VideoVAE._try_encode_native))
+            mut_c = src_try.replace("int(self._checkpoint_info.encoder_conv_in_ndim) != 5", "False", 1)
+            assert mut_c != src_try
+            ns_c: dict[str, Any] = {}
+            exec(mut_c, minimax_h3_vae.__dict__, ns_c)
+            v4d = QuantFuncMiniMaxH3VideoVAE.from_pretrained(enc_4d_ckpt, device="cuda", dtype="fp32", backend="auto")
+            try:
+                with monkeypatch.context() as mp_c:
+                    mp_c.setattr(QuantFuncMiniMaxH3VideoVAE, "_try_encode_native", ns_c["_try_encode_native"])
+                    cnt0 = len(lib.h3_encode_records)
+                    v4d.encode(px)
+                    with pytest.raises(AssertionError):
+                        assert len(lib.h3_encode_records) == cnt0
+            finally:
+                v4d.close()
+
+            # (d) Removing encode_h3_image_latent fast path emits RETURN_MOMENTS+RAW instead of RGB_01 -> RED
+            src_hl = textwrap.dedent(inspect.getsource(h3_pipe_mod.encode_h3_image_latent))
+            mut_d = src_hl.replace('getattr(vae, "_native_handle", None) is not None', "False", 1)
+            assert mut_d != src_hl
+            ns_d: dict[str, Any] = {}
+            g_d = dict(h3_pipe_mod.__dict__)
+            g_d["infer_module_device_dtype"] = lambda _m: (torch.device("cpu"), torch.float32)
+            exec(mut_d, g_d, ns_d)
+            ns_d["encode_h3_image_latent"](vae, px.squeeze(2), 32, 32, device="cpu", dtype=torch.float32)
+            with pytest.raises(AssertionError):
+                assert lib.h3_encode_records[-1]["color_space"] == capi.QF_VAE_COLOR_RGB_01
+
+            # (e) Swallowing OutOfMemoryError in _try_encode_native -> RED
+            mut_e = src_try.replace("except UnsupportedError as exc:", "except (UnsupportedError, OutOfMemoryError) as exc:", 1)
+            assert mut_e != src_try
+            ns_e: dict[str, Any] = {}
+            g_e = dict(minimax_h3_vae.__dict__)
+            g_e["OutOfMemoryError"] = OutOfMemoryError
+            exec(mut_e, g_e, ns_e)
+            lib_oom = _NumericH3EncodeMockVaeLib(encode_err_rc=capi.QF_ERR_OOM, encode_err_msg="oom")
+            loader._bind(lib_oom)
+            with monkeypatch.context() as mp_e:
+                mp_e.setattr(minimax_h3_vae, "load_lib", lambda **_kw: lib_oom)
+                mp_e.setattr(QuantFuncMiniMaxH3VideoVAE, "_try_encode_native", ns_e["_try_encode_native"])
+                v_oom = QuantFuncMiniMaxH3VideoVAE.from_pretrained(fp16_ckpt, device="cuda", dtype="fp32", backend="auto")
+                try:
+                    handled_e, _ = v_oom._try_encode_native(px, caller="encode()")
+                    with pytest.raises(AssertionError):
+                        assert handled_e is True
+                finally:
+                    v_oom.close()
+
+            # (f) Reverting device=None auto-CUDA leaves device == cpu -> RED
+            src_fp = textwrap.dedent(inspect.getsource(QuantFuncMiniMaxH3VideoVAE.from_pretrained))
+            mut_f = src_fp.replace(
+                'elif eff_backend == "auto" and attention_mode != "sdpa" and torch.cuda.is_available():',
+                "elif False:",
+                1,
+            )
+            assert mut_f != src_fp
+            ns_f: dict[str, Any] = {}
+            exec(mut_f, minimax_h3_vae.__dict__, ns_f)
+            with monkeypatch.context() as mp_f:
+                mp_f.setattr(torch.cuda, "is_available", lambda: True)
+                mp_f.setattr(torch.cuda, "current_device", lambda: 0)
+                mp_f.setattr(minimax_h3_vae, "load_lib", lambda **_kw: lib)
+                v_mut_f = ns_f["from_pretrained"].__func__(QuantFuncMiniMaxH3VideoVAE, fp16_ckpt, device=None)
+                with pytest.raises(AssertionError):
+                    assert v_mut_f.device.type == "cuda"
+
+            # (i) Forcing _uses_default_pixel_norm() -> True bypasses custom pixel_mean -> RED
+            orig_pm = vae.pixel_mean.clone()
+            vae.pixel_mean.fill_(0.25)
+            with monkeypatch.context() as mp_i:
+                mp_i.setattr(vae, "_uses_default_pixel_norm", lambda: True)
+                vae.encode_pixels_to_normalized_latents(px, sample=False)
+                with pytest.raises(AssertionError):
+                    assert lib.h3_encode_records[-1]["color_space"] == capi.QF_VAE_COLOR_RAW
+            vae.pixel_mean.copy_(orig_pm)
+
+            # (j) Forcing _uses_native_latents_stats() -> True bypasses mutated latents_mean -> RED
+            orig_lm = vae.latents_mean.clone()
+            vae.latents_mean.add_(1.0)
+            with monkeypatch.context() as mp_j:
+                mp_j.setattr(vae, "_uses_native_latents_stats", lambda: True)
+                vae.encode_pixels_to_normalized_latents(px, sample=False)
+                with pytest.raises(AssertionError):
+                    assert (lib.h3_encode_records[-1]["flags"] & capi.QF_VAE_ENC_FLAG_RETURN_MOMENTS) != 0
+            vae.latents_mean.copy_(orig_lm)
+
+            # (k) Dropping uint8 / 255.0 scaling breaks numerical parity -> RED
+            from quantfunc.models._h3_vae import video_vae as _h3_video_vae_mod
+
+            mut_k = src_ep.replace(
+                "pixels_f = pixels_0_1.float() / _hp._UINT8_MAX",
+                "pixels_f = pixels_0_1.float()",
+                1,
+            )
+            assert mut_k != src_ep
+            ns_k: dict[str, Any] = {}
+            exec(mut_k, _h3_video_vae_mod.__dict__, ns_k)
+            u8_px = torch.randint(50, 200, (1, 3, 1, 32, 32), generator=g, dtype=torch.uint8)
+            exp_u8 = vae.encode_pixels_to_normalized_latents(u8_px.float() / 255.0, sample=False)
+            with monkeypatch.context() as mp_k:
+                mp_k.setattr(QuantFuncMiniMaxH3VideoVAE, "encode_pixels_to_normalized_latents", ns_k["encode_pixels_to_normalized_latents"])
+                bad_u8 = vae.encode_pixels_to_normalized_latents(u8_px, sample=False)
+                with pytest.raises(AssertionError):
+                    assert torch.allclose(bad_u8, exp_u8, atol=1e-4)
+
+            # (l) Removing self._ensure_decoder() crashes BOTH decode() AND decode_tiled() when decoder is None -> RED
+            src_dec = textwrap.dedent(inspect.getsource(QuantFuncMiniMaxH3VideoVAE.decode))
+            mut_l = src_dec.replace("self._ensure_decoder()", "pass", 1)
+            assert mut_l != src_dec
+            ns_l: dict[str, Any] = {}
+            exec(mut_l, minimax_h3_vae.__dict__, ns_l)
+            v_py_nod = QuantFuncMiniMaxH3VideoVAE.from_pretrained(fp16_ckpt, device="cpu", backend="python")
+            v_py_nod.decoder = None
+            with monkeypatch.context() as mp_l:
+                mp_l.setattr(QuantFuncMiniMaxH3VideoVAE, "decode", ns_l["decode"])
+                with pytest.raises(AttributeError):
+                    v_py_nod.decode(torch.zeros((1, 24, 2, 2)))
+
+            # Verify unmutated decode_tiled() lazy-loads decoder when decoder is None, while mutated crashes -> RED
+            v_py_nod.decoder = None
+            tiled_ok = v_py_nod.decode_tiled(torch.zeros((1, 24, 2, 2))).sample
+            assert tuple(tiled_ok.shape) == (1, 3, 32, 32) and v_py_nod.decoder is not None
+
+            src_dec_tiled = textwrap.dedent(inspect.getsource(QuantFuncMiniMaxH3VideoVAE.decode_tiled))
+            mut_l_tiled = src_dec_tiled.replace("self._ensure_decoder()", "pass", 1)
+            assert mut_l_tiled != src_dec_tiled
+            ns_l_tiled: dict[str, Any] = {}
+            exec(mut_l_tiled, minimax_h3_vae.__dict__, ns_l_tiled)
+            v_py_nod.decoder = None
+            with monkeypatch.context() as mp_l_tiled:
+                mp_l_tiled.setattr(QuantFuncMiniMaxH3VideoVAE, "decode_tiled", ns_l_tiled["decode_tiled"])
+                with pytest.raises(AttributeError):
+                    v_py_nod.decode_tiled(torch.zeros((1, 24, 2, 2)))
+
+            # (m) Removing load_decoder=False from _encode_native eagerly loads decoder on fallback -> RED
+            src_en = textwrap.dedent(inspect.getsource(QuantFuncMiniMaxH3VideoVAE._encode_native))
+            mut_m = src_en.replace("self._ensure_native_or_fallback(load_decoder=False)", "self._ensure_native_or_fallback()", 1)
+            assert mut_m != src_en
+            ns_m: dict[str, Any] = {}
+            exec(mut_m, minimax_h3_vae.__dict__, ns_m)
+            lib_u = _ImageAwareMockVaeEngineLib(unsupported_arches=("minimax_h3_image",))
+            loader._bind(lib_u)
+            with monkeypatch.context() as mp_m:
+                _patch_cuda_to_for_cpu_fallback(mp_m)
+                mp_m.setattr(minimax_h3_vae, "load_lib", lambda **_kw: lib_u)
+                mp_m.setattr(QuantFuncMiniMaxH3VideoVAE, "_encode_native", ns_m["_encode_native"])
+                v_m = QuantFuncMiniMaxH3VideoVAE.from_pretrained(fp16_ckpt, device="cuda", dtype="fp32", backend="auto", lazy=True)
+                with pytest.raises(minimax_h3_vae.UnsupportedError):
+                    v_m._encode_native(px, caller="mut_m()")
+                with pytest.raises(AssertionError):
+                    assert v_m.decoder is None
+        finally:
+            vae.close()
+
+
 # ── Hygiene check on touched image-VAE files ─────────────────────────────────
 
 
@@ -1348,8 +2188,10 @@ def test_zero_forbidden_terms_in_w43_files() -> None:
         ("cloud client token", re.compile("QuantFunc" + "CloudClient")),
         ("comfy token", re.compile("comfy" + "ui", re.IGNORECASE)),
     )
+    from tests._source_map import resolve_logical_paths
+
     targets = (
-        REPO_ROOT / "quantfunc" / "models" / "minimax_h3_vae.py",
+        *resolve_logical_paths(REPO_ROOT, "quantfunc/models/minimax_h3_vae.py"),
         REPO_ROOT / "quantfunc" / "pipelines" / "minimax_h3_image.py",
         Path(__file__).resolve(),
     )

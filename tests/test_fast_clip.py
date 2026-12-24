@@ -293,8 +293,12 @@ def test_clip_capi_abi_layouts_and_legacy_loader_compat(monkeypatch: pytest.Monk
     assert capi.QF_CLIP_SPARSE_OFF == 0 and capi.QF_CLIP_SPARSE_BALANCED == 1 and capi.QF_CLIP_SPARSE_FAST == 2
     assert capi.QF_CLIP_FMT_UNKNOWN == 0 and capi.QF_CLIP_FMT_NVFP4 == 1
     assert capi.QF_CLIP_FMT_INT8_CONVROT == 2 and capi.QF_CLIP_FMT_A8W4 == 3
+    assert capi.QF_CLIP_FMT_MIXED == 4 and capi.QF_CLIP_FMT_CONVROT_W4A8 == 5
+    assert capi.QF_CLIP_FMT_SYM_INT4 == 6 and capi.QF_CLIP_FMT_FP8 == 7 and capi.QF_CLIP_FMT_DENSE == 8
     assert capi.QF_CLIP_ARCH_UNKNOWN == 0 and capi.QF_CLIP_ARCH_UMT5 == 6
-    assert capi.QF_CLIP_CFG_FLAG_KNOWN_MASK == 0x1
+    assert capi.QF_CLIP_CFG_FLAG_NVFP4_W4A16_EXEC == (1 << 1)
+    assert capi.QF_CLIP_CFG_FLAG_NVFP4_MXFP8_EXEC == (1 << 2)
+    assert capi.QF_CLIP_CFG_FLAG_KNOWN_MASK == 0x7
     assert capi.QF_CLIP_FLAG_KNOWN_MASK == 0x7F
 
     assert [f[0] for f in capi.QFClipConfig._fields_] == [
@@ -404,10 +408,10 @@ def test_fast_clip_probe_formats_sm120_nvfp4_and_lifecycle(monkeypatch: pytest.M
     assert lib.probe_cfgs[-1]["flags"] == 0
     assert lib.probe_cfgs[-1]["config_json"] == {"num_hidden_layers": 12}
 
-    # Default constructor MUST keep sparse_mode=OFF and attn_mode=AUTO (M06 check)
+    # Default constructor MUST keep sparse_mode=OFF and default attn_mode=INT8
     with load_fast_clip("qwen3.safetensors", lib=lib) as enc:
         assert lib.create_cfgs[-1]["sparse_mode"] == capi.QF_CLIP_SPARSE_OFF
-        assert lib.create_cfgs[-1]["attn_mode"] == capi.QF_CLIP_ATTN_AUTO
+        assert lib.create_cfgs[-1]["attn_mode"] == capi.QF_CLIP_ATTN_INT8
         assert enc.resident_vram_bytes() == 268435456
         stats = enc.stats()
         assert stats["encodes"] == 3 and stats["resident_vram_bytes"] == 268435456
@@ -984,4 +988,726 @@ def test_fast_clip_deepstack_embeds_dtype_cast_and_validation() -> None:
         assert len(rec16["ds_ptrs"]) == 1
         assert rec16["ds_ptrs"][0] != int(ds_bf16.data_ptr())
         assert rec16["ds_bytes"][0] == expected_fp16_bytes
+
+
+def test_clip_fmt_extended_and_nvfp4_exec_mode() -> None:
+    """Verify extended CLIP format enums (4..8), native re-exports, and nvfp4_exec_mode flag mapping."""
+    from quantfunc import native as qf_native
+    from quantfunc.models import clip
+    from quantfunc.native import capi
+
+    expected_fmts = {
+        capi.QF_CLIP_FMT_UNKNOWN: "unknown",
+        capi.QF_CLIP_FMT_NVFP4: "nvfp4",
+        capi.QF_CLIP_FMT_INT8_CONVROT: "int8_convrot",
+        capi.QF_CLIP_FMT_A8W4: "a8w4",
+        capi.QF_CLIP_FMT_MIXED: "mixed",
+        capi.QF_CLIP_FMT_CONVROT_W4A8: "convrot_w4a8",
+        capi.QF_CLIP_FMT_SYM_INT4: "sym_int4",
+        capi.QF_CLIP_FMT_FP8: "fp8",
+        capi.QF_CLIP_FMT_DENSE: "dense",
+    }
+    assert list(expected_fmts.keys()) == list(range(9))
+    assert clip.CLIP_WEIGHT_FMT_NAMES == expected_fmts
+
+    new_syms = (
+        "QF_CLIP_FMT_MIXED",
+        "QF_CLIP_FMT_CONVROT_W4A8",
+        "QF_CLIP_FMT_SYM_INT4",
+        "QF_CLIP_FMT_FP8",
+        "QF_CLIP_FMT_DENSE",
+        "QF_CLIP_CFG_FLAG_NVFP4_W4A16_EXEC",
+        "QF_CLIP_CFG_FLAG_NVFP4_MXFP8_EXEC",
+    )
+    for sym in new_syms:
+        assert sym in capi.__all__
+        assert sym in qf_native.__all__
+        assert getattr(qf_native, sym) == getattr(capi, sym)
+    assert set(capi.__all__).issubset(set(qf_native.__all__))
+    assert capi.QF_CLIP_CFG_FLAG_KNOWN_MASK == 0x7
+
+    lib = _MockClipLib(sm_arch=120)
+    for fmt_id, fmt_name in expected_fmts.items():
+        lib.info_fmt = fmt_id
+        assert clip.FastClipEncoder.probe("m.safetensors", lib=lib).weight_format == fmt_name
+
+    mode_expected = (
+        ("auto", 0),
+        ("fp4", 0),
+        ("mxfp8", capi.QF_CLIP_CFG_FLAG_NVFP4_MXFP8_EXEC),
+        ("w4a16", capi.QF_CLIP_CFG_FLAG_NVFP4_W4A16_EXEC),
+        (" W4A16 ", capi.QF_CLIP_CFG_FLAG_NVFP4_W4A16_EXEC),
+        ("respect_full_prec_mm", capi.QF_CLIP_CFG_FLAG_RESPECT_FULL_PREC_MM),
+    )
+    lib.info_fmt = capi.QF_CLIP_FMT_NVFP4
+    for mode_str, expected_flag in mode_expected:
+        clip.FastClipEncoder.probe("m.safetensors", nvfp4_exec_mode=mode_str, lib=lib)
+        assert lib.probe_cfgs[-1]["flags"] == expected_flag
+        with clip.load_fast_clip("m.safetensors", nvfp4_exec_mode=mode_str, lib=lib):
+            assert lib.create_cfgs[-1]["flags"] == expected_flag
+
+    # Combining legacy respect_full_prec_mm=True with auto/w4a16/mxfp8 preserves bit 0 (0x1, 0x3, 0x5)
+    for mode_str, expected_flag in (
+        ("auto", capi.QF_CLIP_CFG_FLAG_RESPECT_FULL_PREC_MM),
+        ("w4a16", capi.QF_CLIP_CFG_FLAG_RESPECT_FULL_PREC_MM | capi.QF_CLIP_CFG_FLAG_NVFP4_W4A16_EXEC),
+        ("mxfp8", capi.QF_CLIP_CFG_FLAG_RESPECT_FULL_PREC_MM | capi.QF_CLIP_CFG_FLAG_NVFP4_MXFP8_EXEC),
+    ):
+        clip.FastClipEncoder.probe("m.safetensors", respect_full_prec_mm=True, nvfp4_exec_mode=mode_str, lib=lib)
+        assert lib.probe_cfgs[-1]["flags"] == expected_flag
+        with clip.load_fast_clip("m.safetensors", respect_full_prec_mm=True, nvfp4_exec_mode=mode_str, lib=lib):
+            assert lib.create_cfgs[-1]["flags"] == expected_flag
+
+    # Negative: invalid strings/non-strings and non-bool respect_full_prec_mm fail closed BEFORE touching native lib
+    probes_before = len(lib.probe_cfgs)
+    creates_before = len(lib.create_cfgs)
+    for bad_mode in ("bogus", "", "int4", 123, None, True):
+        with pytest.raises(ValueError, match="nvfp4_exec_mode"):
+            clip.FastClipEncoder.probe("m.safetensors", nvfp4_exec_mode=bad_mode, lib=lib)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="nvfp4_exec_mode"):
+            clip.FastClipEncoder("m.safetensors", nvfp4_exec_mode=bad_mode, lib=lib)  # type: ignore[arg-type]
+    for bad_flag in ("false", "true", 1, 0, None):
+        with pytest.raises(ValueError, match="respect_full_prec_mm"):
+            clip.FastClipEncoder.probe("m.safetensors", respect_full_prec_mm=bad_flag, lib=lib)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="respect_full_prec_mm"):
+            clip.FastClipEncoder("m.safetensors", respect_full_prec_mm=bad_flag, lib=lib)  # type: ignore[arg-type]
+    assert len(lib.probe_cfgs) == probes_before
+    assert len(lib.create_cfgs) == creates_before
+
+
+def test_default_int8_attention_safe_downgrade_and_retries(tmp_path: Any) -> None:
+    """FastClipEncoder & H3 pipelines default to 'int8' and safely downgrade to 'auto' where unsupported."""
+    import inspect
+    import struct
+
+    import torch
+
+    from quantfunc.models import clip
+    from quantfunc.native import capi, errors
+    from quantfunc.pipelines import minimax_h3, minimax_h3_image
+
+    assert "ltxv" not in clip._INT8_UNSUPPORTED_ARCH_NAMES
+    assert "wan" not in clip._INT8_UNSUPPORTED_ARCH_NAMES
+
+    assert inspect.signature(clip.FastClipEncoder.__init__).parameters["attention_backend"].default == "int8"
+    assert inspect.signature(clip.FastClipEncoder.probe).parameters["attention_backend"].default == "int8"
+    assert inspect.signature(clip.load_fast_clip).parameters["attention_backend"].default == "int8"
+    assert (
+        inspect.signature(minimax_h3.load_minimax_h3_pipeline).parameters["text_encoder_attention_backend"].default
+        == "int8"
+    )
+    assert (
+        inspect.signature(minimax_h3_image.load_minimax_h3_image_pipeline)
+        .parameters["text_encoder_attention_backend"]
+        .default
+        == "int8"
+    )
+
+    def _write_hdr(name: str, header: dict[str, Any]) -> str:
+        p = tmp_path / name
+        hb = json.dumps(header, separators=(",", ":")).encode("utf-8")
+        p.write_bytes(struct.pack("<Q", len(hb)) + hb)
+        return str(p)
+
+    class _CapsClipLib(_MockClipLib):
+        def __init__(self, *, sm_arch: int = 89) -> None:
+            super().__init__(sm_arch=sm_arch)
+            self.probe_fail_once_msg: bytes | None = None
+            self.create_fail_once_msg: bytes | None = None
+            self.encode_fail_once_msg: bytes | None = None
+            self.info_head_dim: int = 128
+
+        def qf_device_query_caps(self, _dev: int, out_caps_ptr: Any) -> int:
+            out_caps_ptr._obj.arch_code = self.sm_arch
+            return capi.QF_OK
+
+        def _fill_info(self, out_info_ptr: Any) -> int:
+            rc = super()._fill_info(out_info_ptr)
+            out_info_ptr._obj.head_dim = self.info_head_dim
+            return rc
+
+        def qf_clip_probe(self, weights_path: bytes, cfg_ptr: Any, out_info_ptr: Any) -> int:
+            self.probe_cfgs.append(self._decode_cfg(cfg_ptr))
+            if self.probe_fail_once_msg is not None:
+                self.last_error_msg = self.probe_fail_once_msg
+                self.probe_fail_once_msg = None
+                return capi.QF_ERR_UNSUPPORTED
+            return self._fill_info(out_info_ptr)
+
+        def qf_clip_create(self, weights_path: bytes, cfg_ptr: Any, out_clip_ptr: Any) -> int:
+            self.create_cfgs.append(self._decode_cfg(cfg_ptr))
+            if self.create_fail_once_msg is not None:
+                self.last_error_msg = self.create_fail_once_msg
+                self.create_fail_once_msg = None
+                return capi.QF_ERR_UNSUPPORTED
+            hdl = self.next_handle
+            self.next_handle += 1
+            out_clip_ptr._obj.value = hdl
+            return capi.QF_OK
+
+        def qf_clip_encode(self, clip_h: Any, params_ptr: Any) -> int:
+            self.encode_calls.append({"clip": clip_h})
+            if self.encode_fail_once_msg is not None:
+                self.last_error_msg = self.encode_fail_once_msg
+                self.encode_fail_once_msg = None
+                return capi.QF_ERR_UNSUPPORTED
+            return capi.QF_OK
+
+    q3_p = _write_hdr("qwen3.safetensors", {"model.layers.0.self_attn.q_norm.weight": {"shape": [128]}})
+    g4_p = _write_hdr(
+        "gemma4.safetensors",
+        {
+            "model.layers.0.post_feedforward_layernorm.weight": {"shape": [256]},
+            "model.layers.0.self_attn.q_norm.weight": {"shape": [256]},
+            "model.layers.0.layer_scalar": {"shape": [1]},
+        },
+    )
+    umt5_p = _write_hdr(
+        "umt5.safetensors",
+        {
+            "shared.weight": {"shape": [64, 256]},
+            "encoder.block.0.layer.0.SelfAttention.relative_attention_bias.weight": {"shape": [32, 8]},
+        },
+    )
+    q25_p = _write_hdr("qwen25.safetensors", {"model.layers.0.self_attn.k_proj.bias": {"shape": [512]}})
+
+    # Qwen3 keeps INT8 on all 4 SMs
+    for sm in (75, 86, 89, 120):
+        lib = _CapsClipLib(sm_arch=sm)
+        clip.FastClipEncoder.probe(q3_p, lib=lib)
+        assert lib.probe_cfgs[-1]["attn_mode"] == capi.QF_CLIP_ATTN_INT8
+        with clip.FastClipEncoder(q3_p, lib=lib):
+            assert lib.create_cfgs[-1]["attn_mode"] == capi.QF_CLIP_ATTN_INT8
+
+    # Gemma-4, Gemma-3, UMT5, config_json head_dim>128 downgrade to AUTO on SM89/86
+    for path, arch, cfg_j in (
+        (g4_p, "auto", None),
+        (q3_p, "gemma4", None),
+        (q3_p, "gemma3", None),
+        (umt5_p, "auto", None),
+        (q3_p, "umt5", None),
+        (q3_p, "auto", {"head_dim": 256}),
+        (q3_p, "auto", {"model_type": "gemma4_text"}),
+    ):
+        for sm in (86, 89):
+            lib = _CapsClipLib(sm_arch=sm)
+            clip.FastClipEncoder.probe(path, arch=arch, config_json=cfg_j, lib=lib)
+            assert lib.probe_cfgs[-1]["attn_mode"] == capi.QF_CLIP_ATTN_AUTO
+            with clip.FastClipEncoder(path, arch=arch, config_json=cfg_j, lib=lib):
+                assert lib.create_cfgs[-1]["attn_mode"] == capi.QF_CLIP_ATTN_AUTO
+
+    # Track 3 v2.2: Qwen2.5-VL keeps INT8 across all SMs (no false k_proj.bias / non-SM89 downgrade)
+    for sm, expect in (
+        (75, capi.QF_CLIP_ATTN_INT8),
+        (86, capi.QF_CLIP_ATTN_INT8),
+        (120, capi.QF_CLIP_ATTN_INT8),
+        (0, capi.QF_CLIP_ATTN_INT8),
+        (89, capi.QF_CLIP_ATTN_INT8),
+    ):
+        lib = _CapsClipLib(sm_arch=sm)
+        with pytest.MonkeyPatch.context() as mp:
+            if sm == 0:
+                mp.setattr(torch.cuda, "is_available", lambda: False)
+            clip.FastClipEncoder.probe(q25_p, lib=lib)
+            assert lib.probe_cfgs[-1]["attn_mode"] == expect
+            with clip.FastClipEncoder(q25_p, lib=lib):
+                assert lib.create_cfgs[-1]["attn_mode"] == expect
+
+    # Probe / create / post-info / encode TE_ATTN_D & TE_ATTN_BIAS retry guards
+    lib_pr = _CapsClipLib(sm_arch=89)
+    lib_pr.probe_fail_once_msg = b"TE_ATTN_D: unsupported head_dim"
+    clip.FastClipEncoder.probe(q3_p, lib=lib_pr)
+    assert [c["attn_mode"] for c in lib_pr.probe_cfgs] == [capi.QF_CLIP_ATTN_INT8, capi.QF_CLIP_ATTN_AUTO]
+
+    lib_cr = _CapsClipLib(sm_arch=89)
+    lib_cr.create_fail_once_msg = b"TE_ATTN_BIAS: key_bias requires SM89"
+    with clip.FastClipEncoder(q3_p, lib=lib_cr):
+        assert [c["attn_mode"] for c in lib_cr.create_cfgs] == [capi.QF_CLIP_ATTN_INT8, capi.QF_CLIP_ATTN_AUTO]
+
+    lib_unrel = _CapsClipLib(sm_arch=89)
+    lib_unrel.create_fail_once_msg = b"TE_FMT_UNSUP: invalid format"
+    with pytest.raises(errors.UnsupportedError, match="TE_FMT_UNSUP"):
+        clip.FastClipEncoder(q3_p, lib=lib_unrel)
+    assert [c["attn_mode"] for c in lib_unrel.create_cfgs] == [capi.QF_CLIP_ATTN_INT8]
+
+    lib_post = _CapsClipLib(sm_arch=89)
+    lib_post.info_head_dim = 256
+    with clip.FastClipEncoder(q3_p, lib=lib_post):
+        assert lib_post.runtime_updates == [(capi.QF_CLIP_ATTN_AUTO, capi.QF_CLIP_SPARSE_OFF, 0, 0)]
+
+    lib_enc = _CapsClipLib(sm_arch=86)
+    lib_enc.encode_fail_once_msg = b"TE_ATTN_BIAS: key_bias requires SM89"
+    with clip.FastClipEncoder(q3_p, lib=lib_enc) as enc:
+        enc.encode(
+            torch.tensor([[1, 2, 0, 0]], dtype=torch.int32),
+            attention_mask=torch.tensor([[1, 1, 0, 0]], dtype=torch.int32),
+        )
+        assert len(lib_enc.encode_calls) == 2
+        assert lib_enc.runtime_updates == [(capi.QF_CLIP_ATTN_AUTO, capi.QF_CLIP_SPARSE_OFF, 0, 0)]
+
+
+def _write_st_hdr(tmp_path: Any, name: str, raw_header: dict[str, Any] | bytes) -> str:
+    import struct
+
+    p = tmp_path / name
+    hb = raw_header if isinstance(raw_header, bytes) else json.dumps(raw_header, separators=(",", ":")).encode("utf-8")
+    p.write_bytes(struct.pack("<Q", len(hb)) + hb)
+    return str(p)
+
+
+class _R4CapsClipLib(_MockClipLib):
+    def __init__(self, *, sm_arch: int = 89, expose_caps: bool = True) -> None:
+        super().__init__(sm_arch=sm_arch)
+        self._expose_caps = expose_caps
+        self.probe_failures: list[tuple[int, bytes]] = []
+        self.create_failures: list[tuple[int, bytes, int | None]] = []
+        self.create_null_on_success: bool = False
+        self.encode_failures: list[tuple[int, bytes]] = []
+        self.opt_error_rc: int | None = None
+        self.opt_error_msg: bytes = b""
+        self.opt_exc: BaseException | None = None
+        self.info_head_dim: int = 128
+
+    def __getattribute__(self, name: str) -> Any:
+        if name == "qf_device_query_caps" and not object.__getattribute__(self, "_expose_caps"):
+            raise AttributeError(name)
+        return super().__getattribute__(name)
+
+    def qf_device_query_caps(self, _dev: int, out_caps_ptr: Any) -> int:
+        from quantfunc.native import capi
+
+        out_caps_ptr._obj.arch_code = self.sm_arch
+        return capi.QF_OK
+
+    def _fill_info(self, out_info_ptr: Any) -> int:
+        rc = super()._fill_info(out_info_ptr)
+        out_info_ptr._obj.head_dim = self.info_head_dim
+        return rc
+
+    def qf_clip_probe(self, weights_path: bytes, cfg_ptr: Any, out_info_ptr: Any) -> int:
+        self.probe_cfgs.append(self._decode_cfg(cfg_ptr))
+        if self.probe_failures:
+            rc, msg = self.probe_failures.pop(0)
+            self.last_error_msg = msg
+            return rc
+        return self._fill_info(out_info_ptr)
+
+    def qf_clip_create(self, weights_path: bytes, cfg_ptr: Any, out_clip_ptr: Any) -> int:
+        from quantfunc.native import capi
+
+        self.create_cfgs.append(self._decode_cfg(cfg_ptr))
+        if self.create_failures:
+            rc, msg, stale_hdl = self.create_failures.pop(0)
+            self.last_error_msg = msg
+            if stale_hdl is not None:
+                out_clip_ptr._obj.value = stale_hdl
+            return rc
+        if self.create_null_on_success:
+            return capi.QF_OK
+        hdl = self.next_handle
+        self.next_handle += 1
+        out_clip_ptr._obj.value = hdl
+        return capi.QF_OK
+
+    def qf_clip_encode(self, clip_h: Any, params_ptr: Any) -> int:
+        from quantfunc.native import capi
+
+        self.encode_calls.append({"clip": clip_h})
+        if self.encode_failures:
+            rc, msg = self.encode_failures.pop(0)
+            self.last_error_msg = msg
+            return rc
+        return capi.QF_OK
+
+    def qf_clip_set_runtime_options(
+        self, _clip: Any, attn: int, sparse: int, graph: int, budget: int
+    ) -> int:
+        from quantfunc.native import capi
+
+        self.runtime_updates.append((int(attn), int(sparse), int(graph), int(budget)))
+        if self.opt_exc is not None:
+            exc = self.opt_exc
+            self.opt_exc = None
+            raise exc
+        if self.opt_error_rc is not None:
+            self.last_error_msg = self.opt_error_msg
+            return self.opt_error_rc
+        return capi.QF_OK
+
+
+def test_int8_attn_header_config_and_cache_guards(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Header/config downgrade edges, RecursionError safety, warm cache reuse, and pipeline pass-through."""
+    import os
+
+    import torch
+
+    from quantfunc.core import checkpoint
+    from quantfunc.models import clip
+    from quantfunc.native import capi
+    from quantfunc.pipelines import minimax_h3, minimax_h3_image
+
+    # Non-Gemma q_norm head_dim > 128 downgrades; head_dim == 128 boundary keeps INT8
+    non_gemma_256 = _write_st_hdr(
+        tmp_path, "nongemma_256.safetensors", {"model.layers.0.self_attn.q_norm.weight": {"shape": [256]}}
+    )
+    non_gemma_128 = _write_st_hdr(
+        tmp_path, "nongemma_128.safetensors", {"model.layers.0.self_attn.q_norm.weight": {"shape": [128]}}
+    )
+    assert clip._resolve_effective_clip_attn_backend("int8", weights_path=non_gemma_256, lib=_R4CapsClipLib()) == "auto"
+    assert clip._resolve_effective_clip_attn_backend("int8", weights_path=non_gemma_128, lib=_R4CapsClipLib()) == "int8"
+
+    # Visual tower q_norm shape=[256] must NOT trigger downgrade
+    vis_keys = (
+        "visual.blocks.0.self_attn.q_norm.weight",
+        "model.visual.blocks.0.self_attn.q_norm.weight",
+        "vision_model.layers.0.self_attn.q_norm.weight",
+        "model.vision_model.layers.0.self_attn.q_norm.weight",
+        "vision_tower.layers.0.self_attn.q_norm.weight",
+        "model.vision_tower.layers.0.self_attn.q_norm.weight",
+        "backbone.vision_tower.0.self_attn.q_norm.weight",
+        "backbone.vision_model.0.self_attn.q_norm.weight",
+        "backbone.visual.0.self_attn.q_norm.weight",
+    )
+    vis_p = _write_st_hdr(tmp_path, "vision_256.safetensors", {k: {"shape": [256]} for k in vis_keys})
+    lib_vis = _R4CapsClipLib(sm_arch=86)
+    clip.FastClipEncoder.probe(vis_p, lib=lib_vis)
+    assert lib_vis.probe_cfgs[-1]["attn_mode"] == capi.QF_CLIP_ATTN_INT8
+
+    # config_json string, global_head_dim, bool guard, nested text_config, qwen2_5_vl, and RecursionError safety
+    q3_p = _write_st_hdr(tmp_path, "q3_r4.safetensors", {"model.layers.0.self_attn.q_norm.weight": {"shape": [128]}})
+    assert clip._resolve_effective_clip_attn_backend("int8", weights_path=q3_p, config_json='{"head_dim": 256}') == "auto"
+    assert clip._resolve_effective_clip_attn_backend("int8", weights_path=q3_p, config_json={"global_head_dim": 256}) == "auto"
+    assert clip._resolve_effective_clip_attn_backend("int8", weights_path=q3_p, config_json={"head_dim": True}) == "int8"
+    assert (
+        clip._resolve_effective_clip_attn_backend(
+            "int8", weights_path=q3_p, config_json={"model_type": "multimodal", "text_config": {"model_type": "gemma3_text"}}
+        )
+        == "auto"
+    )
+    assert (
+        clip._resolve_effective_clip_attn_backend(
+            "int8", weights_path=q3_p, config_json={"text_config": {"head_dim": 256}}
+        )
+        == "auto"
+    )
+    assert (
+        clip._resolve_effective_clip_attn_backend(
+            "int8", weights_path=q3_p, config_json={"text_config": {"global_head_dim": 256}}
+        )
+        == "auto"
+    )
+    assert (
+        clip._resolve_effective_clip_attn_backend(
+            "int8", weights_path=q3_p, config_json={"model_type": "qwen2_5_vl"}, lib=_R4CapsClipLib(sm_arch=86)
+        )
+        == "int8"
+    )
+    assert (
+        clip._resolve_effective_clip_attn_backend(
+            "int8", weights_path=q3_p, config_json={"model_type": "qwen2_5_vl"}, lib=_R4CapsClipLib(sm_arch=89)
+        )
+        == "int8"
+    )
+    assert (
+        clip._resolve_effective_clip_attn_backend(
+            "int8",
+            weights_path=q3_p,
+            config_json={"model_type": "multimodal", "text_config": {"model_type": "qwen2_5_vl"}},
+            lib=_R4CapsClipLib(sm_arch=86),
+        )
+        == "int8"
+    )
+    assert (
+        clip._resolve_effective_clip_attn_backend(
+            "int8",
+            weights_path=q3_p,
+            config_json={"model_type": "multimodal", "text_config": {"model_type": "qwen2_5_vl"}},
+            lib=_R4CapsClipLib(sm_arch=89),
+        )
+        == "int8"
+    )
+    deep_nested_json = b"[" * 2500 + b"]" * 2500
+    assert clip._parse_config_json_dict(deep_nested_json.decode("ascii")) is None
+
+    # Track 3 v2.2: Qwen2.5-VL k_proj.bias stays INT8 across SM89 and SM120 even without caps symbol
+    q25_p = _write_st_hdr(tmp_path, "q25_r4.safetensors", {"model.layers.0.self_attn.k_proj.bias": {"shape": [512]}})
+    lib_nocaps = _R4CapsClipLib(sm_arch=86, expose_caps=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (8, 9))
+    assert clip._resolve_effective_clip_attn_backend("int8", weights_path=q25_p, lib=lib_nocaps) == "int8"
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (12, 0))
+    assert clip._resolve_effective_clip_attn_backend("int8", weights_path=q25_p, lib=lib_nocaps) == "int8"
+
+    # Deeply nested JSON header in safetensors, missing path, and directory fail gracefully ({})
+    deep_p = _write_st_hdr(tmp_path, "deep.safetensors", deep_nested_json)
+    assert clip._inspect_clip_header_for_attn(deep_p) == {}
+    assert clip._inspect_clip_header_for_attn(str(tmp_path / "does_not_exist.safetensors")) == {}
+    assert clip._inspect_clip_header_for_attn(str(tmp_path)) == {}
+    assert clip._inspect_clip_header_for_attn(None) == {}
+    lib_deep = _R4CapsClipLib(sm_arch=89)
+    clip.FastClipEncoder.probe(deep_p, lib=lib_deep)
+    assert lib_deep.probe_cfgs[-1]["attn_mode"] == capi.QF_CLIP_ATTN_INT8
+
+    # _ST_HEADER_CACHE warm-cache reuse across probe() + FastClipEncoder(): exactly 1 open/json.loads
+    cache_p = _write_st_hdr(tmp_path, "cached_q3.safetensors", {"model.layers.0.self_attn.q_norm.weight": {"shape": [128]}})
+    checkpoint.clear_safetensors_header_cache()
+    orig_open_ctx = checkpoint.open_safetensors_header_with_slices
+    orig_os_open = os.open
+    orig_json_loads = json.loads
+    counts = {"ctx": 0, "os_open": 0, "json_loads": 0}
+
+    def _spy_ctx(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if os.fspath(path) == cache_p:
+            counts["ctx"] += 1
+        return orig_open_ctx(path, *args, **kwargs)
+
+    def _spy_os_open(path: Any, *args: Any, **kwargs: Any) -> int:
+        if os.fspath(path) == cache_p:
+            counts["os_open"] += 1
+        return orig_os_open(path, *args, **kwargs)
+
+    def _spy_json_loads(s: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(s, str) and "q_norm.weight" in s:
+            counts["json_loads"] += 1
+        return orig_json_loads(s, *args, **kwargs)
+
+    monkeypatch.setattr(checkpoint, "open_safetensors_header_with_slices", _spy_ctx)
+    monkeypatch.setattr(os, "open", _spy_os_open)
+    monkeypatch.setattr(json, "loads", _spy_json_loads)
+    lib_cache = _R4CapsClipLib(sm_arch=89)
+    clip.FastClipEncoder.probe(cache_p, lib=lib_cache)
+    with clip.FastClipEncoder(cache_p, lib=lib_cache):
+        pass
+    assert counts == {"ctx": 1, "os_open": 1, "json_loads": 1}
+
+    # Runtime pass-through of default 'int8' (and explicit override) in both H3 pipeline loaders
+    captured_attn: list[str] = []
+
+    class _SpyEncoder:
+        def __init__(self, _path: Any, **kwargs: Any) -> None:
+            captured_attn.append(kwargs["attention_backend"])
+            self.info = SimpleNamespace(hidden_size=64, num_layers=2, vocab_size=128, act_dtype_id=2)
+            self.device_id = 0
+            self.is_closed = False
+
+        def close(self) -> None:
+            self.is_closed = True
+
+    class _FakePipe:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+
+        @classmethod
+        def from_pretrained(cls, _model_id: str, **kwargs: Any) -> _FakePipe:
+            return cls(**kwargs)
+
+    monkeypatch.setattr(clip, "FastClipEncoder", _SpyEncoder)
+    monkeypatch.setattr(minimax_h3, "finalize_pipeline_load", lambda pipe, **_kw: pipe)
+    monkeypatch.setattr(minimax_h3_image, "finalize_pipeline_load", lambda pipe, **_kw: pipe)
+    monkeypatch.setattr(minimax_h3_image, "attach_pipeline_face_refine", lambda pipe, *_a, **_kw: pipe)
+    dummy_xfm = SimpleNamespace(_device_id=0, device=torch.device("cpu"))
+
+    minimax_h3.load_minimax_h3_pipeline(
+        "dummy/model",
+        transformer=dummy_xfm,
+        text_encoder_path=q3_p,
+        pipeline_cls=_FakePipe,
+        attach_hooks=False,
+        scheduler=None,
+    )
+    minimax_h3.load_minimax_h3_pipeline(
+        "dummy/model",
+        transformer=dummy_xfm,
+        text_encoder_path=q3_p,
+        text_encoder_attention_backend="fp16",
+        pipeline_cls=_FakePipe,
+        attach_hooks=False,
+        scheduler=None,
+    )
+    minimax_h3_image.load_minimax_h3_image_pipeline(
+        "dummy/model",
+        transformer=dummy_xfm,
+        text_encoder_path=q3_p,
+        pipeline_cls=_FakePipe,
+        attach_hooks=False,
+        scheduler=None,
+    )
+    minimax_h3_image.load_minimax_h3_image_pipeline(
+        "dummy/model",
+        transformer=dummy_xfm,
+        text_encoder_path=q3_p,
+        text_encoder_attention_backend="auto",
+        pipeline_cls=_FakePipe,
+        attach_hooks=False,
+        scheduler=None,
+    )
+    assert captured_attn == ["int8", "fp16", "int8", "auto"]
+
+
+def test_int8_attn_retry_bounds_cleanup_and_mutations(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Retry error preservation, exhaustion bound, steady state, explicit opt-outs, cleanup, and mutations."""
+    import torch
+
+    from quantfunc.models import clip
+    from quantfunc.native import capi, errors
+
+    q3_p = _write_st_hdr(tmp_path, "q3_retry.safetensors", {"model.layers.0.self_attn.q_norm.weight": {"shape": [128]}})
+    g4_p = _write_st_hdr(
+        tmp_path,
+        "g4_retry.safetensors",
+        {"model.layers.0.post_feedforward_layernorm.weight": {"shape": [256]}},
+    )
+    q25_p = _write_st_hdr(tmp_path, "q25_retry.safetensors", {"model.layers.0.self_attn.k_proj.bias": {"shape": [512]}})
+    ids = torch.tensor([[1, 2, 0, 0]], dtype=torch.int32)
+    mask = torch.tensor([[1, 1, 0, 0]], dtype=torch.int32)
+
+    # (a) set_runtime_options failure overwriting qf_last_error preserves original error & does not retry/mutate
+    lib_opt_fail = _R4CapsClipLib(sm_arch=86)
+    lib_opt_fail.encode_failures = [(capi.QF_ERR_UNSUPPORTED, b"TE_ATTN_D: original encode err")]
+    lib_opt_fail.opt_error_rc = capi.QF_ERR_BACKEND
+    lib_opt_fail.opt_error_msg = b"OPT_ERR: overwritten last error"
+    with clip.FastClipEncoder(q3_p, lib=lib_opt_fail) as enc:
+        with pytest.raises(errors.UnsupportedError, match="TE_ATTN_D: original encode err") as exc_info:
+            enc.encode(ids, attention_mask=mask)
+        assert "OPT_ERR" not in str(exc_info.value)
+        assert len(lib_opt_fail.encode_calls) == 1
+        assert enc._attn_mode == capi.QF_CLIP_ATTN_INT8
+
+    # (b) _is_unsupported_int8_attn_diag rejects non-QF_ERR_UNSUPPORTED codes even with matching marker text
+    for bad_rc in (capi.QF_ERR_BACKEND, capi.QF_ERR_INVALID_ARG, capi.QF_ERR_OOM, capi.QF_OK):
+        assert not clip._is_unsupported_int8_attn_diag(bad_rc, "TE_ATTN_D")
+        assert not clip._is_unsupported_int8_attn_diag(bad_rc, "TE_ATTN_BIAS")
+    assert not clip._is_unsupported_int8_attn_diag(capi.QF_ERR_UNSUPPORTED, "TE_FMT_UNSUP")
+    assert clip._is_unsupported_int8_attn_diag(capi.QF_ERR_UNSUPPORTED, "TE_ATTN_D: bad dim")
+    assert clip._is_unsupported_int8_attn_diag(capi.QF_ERR_UNSUPPORTED, "TE_ATTN_BIAS: bias")
+
+    lib_bad_rc = _R4CapsClipLib(sm_arch=89)
+    lib_bad_rc.create_failures = [(capi.QF_ERR_BACKEND, b"TE_ATTN_BIAS: backend fault", None)]
+    with pytest.raises(errors.BackendError, match="TE_ATTN_BIAS: backend fault"):
+        clip.FastClipEncoder(q3_p, lib=lib_bad_rc)
+    assert [c["attn_mode"] for c in lib_bad_rc.create_cfgs] == [capi.QF_CLIP_ATTN_INT8]
+
+    lib_enc_bad_rc = _R4CapsClipLib(sm_arch=89)
+    lib_enc_bad_rc.encode_failures = [(capi.QF_ERR_BACKEND, b"TE_ATTN_D: backend fault")]
+    with clip.FastClipEncoder(q3_p, lib=lib_enc_bad_rc) as enc:
+        with pytest.raises(errors.BackendError, match="TE_ATTN_D: backend fault"):
+            enc.encode(ids, attention_mask=mask)
+        assert len(lib_enc_bad_rc.encode_calls) == 1
+        assert lib_enc_bad_rc.runtime_updates == []
+        assert enc._attn_mode == capi.QF_CLIP_ATTN_INT8
+
+    # (c1) Single-retry exhaustion bound: fails twice -> 2 calls, raises 2nd error, finally still unloads
+    lib_twice = _R4CapsClipLib(sm_arch=86)
+    lib_twice.encode_failures = [
+        (capi.QF_ERR_UNSUPPORTED, b"TE_ATTN_BIAS: first"),
+        (capi.QF_ERR_UNSUPPORTED, b"TE_ATTN_D: second"),
+    ]
+    with clip.FastClipEncoder(q3_p, unload_after_encode=True, lib=lib_twice) as enc:
+        with pytest.raises(errors.UnsupportedError, match="TE_ATTN_D: second"):
+            enc.encode(ids, attention_mask=mask)
+        assert len(lib_twice.encode_calls) == 2
+        assert lib_twice.unload_calls == 1
+        assert enc._attn_mode == capi.QF_CLIP_ATTN_AUTO
+
+    # (c2) Post-downgrade steady state: 2nd encode() does NOT retry or re-downgrade
+    lib_steady = _R4CapsClipLib(sm_arch=86)
+    lib_steady.encode_failures = [(capi.QF_ERR_UNSUPPORTED, b"TE_ATTN_BIAS: first")]
+    with clip.FastClipEncoder(q3_p, lib=lib_steady) as enc:
+        enc.encode(ids, attention_mask=mask)
+        assert len(lib_steady.encode_calls) == 2
+        assert len(lib_steady.runtime_updates) == 1
+        lib_steady.encode_failures = [(capi.QF_ERR_UNSUPPORTED, b"TE_ATTN_BIAS: later")]
+        with pytest.raises(errors.UnsupportedError, match="TE_ATTN_BIAS: later"):
+            enc.encode(ids, attention_mask=mask)
+        assert len(lib_steady.encode_calls) == 3
+        assert len(lib_steady.runtime_updates) == 1
+
+    # (c3) Explicit auto/fp16/int4 NEVER auto-downgrade or retry
+    for req_mode, req_id in (
+        ("auto", capi.QF_CLIP_ATTN_AUTO),
+        ("fp16", capi.QF_CLIP_ATTN_FP16),
+        ("int4", capi.QF_CLIP_ATTN_INT4),
+    ):
+        lib_exp = _R4CapsClipLib(sm_arch=86)
+        lib_exp.info_arch = capi.QF_CLIP_ARCH_GEMMA4
+        lib_exp.info_head_dim = 256
+        clip.FastClipEncoder.probe(g4_p, attention_backend=req_mode, lib=lib_exp)
+        assert lib_exp.probe_cfgs[-1]["attn_mode"] == req_id
+        with clip.FastClipEncoder(g4_p, attention_backend=req_mode, lib=lib_exp) as enc:
+            assert lib_exp.create_cfgs[-1]["attn_mode"] == req_id
+            assert lib_exp.runtime_updates == []
+            lib_exp.encode_failures = [(capi.QF_ERR_UNSUPPORTED, b"TE_ATTN_BIAS: explicit mode")]
+            with pytest.raises(errors.UnsupportedError, match="TE_ATTN_BIAS: explicit mode"):
+                enc.encode(ids, attention_mask=mask)
+            assert len(lib_exp.encode_calls) == 1
+            assert lib_exp.runtime_updates == []
+
+    # (d1) Post-get_info() downgrade for GEMMA3, GEMMA4, UMT5 (QWEN25_VL keeps INT8 across all SMs in v2.2)
+    for arch_id, sm_arch, expect_downgrade in (
+        (capi.QF_CLIP_ARCH_GEMMA3, 89, True),
+        (capi.QF_CLIP_ARCH_GEMMA4, 89, True),
+        (capi.QF_CLIP_ARCH_UMT5, 89, True),
+        (capi.QF_CLIP_ARCH_QWEN25_VL, 86, False),
+        (capi.QF_CLIP_ARCH_QWEN25_VL, 89, False),
+    ):
+        lib_pi = _R4CapsClipLib(sm_arch=sm_arch)
+        lib_pi.info_arch = arch_id
+        with clip.FastClipEncoder(q3_p, lib=lib_pi):
+            if expect_downgrade:
+                assert lib_pi.runtime_updates == [(capi.QF_CLIP_ATTN_AUTO, capi.QF_CLIP_SPARSE_OFF, 0, 0)]
+            else:
+                assert lib_pi.runtime_updates == []
+
+    # (d2) __init__ cleanup (close()) on Exception and KeyboardInterrupt from set_runtime_options
+    for exc_obj in (RuntimeError("opt boom"), KeyboardInterrupt()):
+        lib_clean = _R4CapsClipLib(sm_arch=86)
+        lib_clean.info_arch = capi.QF_CLIP_ARCH_GEMMA4
+        lib_clean.opt_exc = exc_obj
+        with pytest.raises(type(exc_obj)):
+            clip.FastClipEncoder(q3_p, lib=lib_clean)
+        assert lib_clean.destroyed_handles == [0x9001]
+
+    # (d3) __init__ retry resets out_handle so stale non-null handle from failed 1st create is discarded
+    lib_stale = _R4CapsClipLib(sm_arch=89)
+    lib_stale.create_failures = [(capi.QF_ERR_UNSUPPORTED, b"TE_ATTN_D: retry", 0xDEAD)]
+    lib_stale.create_null_on_success = True
+    with pytest.raises(errors.InternalEngineError, match="null handle"):
+        clip.FastClipEncoder(q3_p, lib=lib_stale)
+    assert [c["attn_mode"] for c in lib_stale.create_cfgs] == [capi.QF_CLIP_ATTN_INT8, capi.QF_CLIP_ATTN_AUTO]
+
+    # (f) Mutation-style assertions proving every guard/threshold is load-bearing
+    non_gemma_256 = _write_st_hdr(
+        tmp_path, "mut_256.safetensors", {"model.layers.0.self_attn.q_norm.weight": {"shape": [256]}}
+    )
+    assert clip._resolve_effective_clip_attn_backend("int8", weights_path=non_gemma_256, lib=_R4CapsClipLib()) == "auto"
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(clip, "_INT8_ATTN_MAX_HEAD_DIM", 256)
+        assert clip._resolve_effective_clip_attn_backend("int8", weights_path=non_gemma_256, lib=_R4CapsClipLib()) == "int8"
+
+    assert clip._resolve_effective_clip_attn_backend("int8", arch="gemma4", lib=_R4CapsClipLib()) == "auto"
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(clip, "_INT8_UNSUPPORTED_ARCH_IDS", frozenset())
+        mp.setattr(clip, "_INT8_UNSUPPORTED_ARCH_NAMES", frozenset())
+        assert clip._resolve_effective_clip_attn_backend("int8", arch="gemma4", lib=_R4CapsClipLib()) == "int8"
+
+    # Track 3 v2.2: Qwen2.5-VL stays INT8 across SM86/SM89/SM120 unless #95 probe reports default_clip_attn_backend='auto'
+    assert clip._resolve_effective_clip_attn_backend("int8", weights_path=q25_p, lib=_R4CapsClipLib(sm_arch=86)) == "int8"
+    assert clip._resolve_effective_clip_attn_backend("int8", weights_path=q25_p, lib=_R4CapsClipLib(sm_arch=89)) == "int8"
+    assert clip._resolve_effective_clip_attn_backend("int8", weights_path=q25_p, lib=_R4CapsClipLib(sm_arch=120)) == "int8"
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(
+            clip.handle,
+            "probe_checkpoint_capabilities",
+            lambda _lib, _path, **_kw: {"default_clip_attn_backend": "auto"},
+        )
+        assert clip._resolve_effective_clip_attn_backend("int8", weights_path=q25_p, lib=_R4CapsClipLib(sm_arch=89)) == "auto"
+
+    lib_mut_retry = _R4CapsClipLib(sm_arch=86)
+    lib_mut_retry.encode_failures = [(capi.QF_ERR_UNSUPPORTED, b"TE_ATTN_BIAS: bias")]
+    monkeypatch.setattr(clip, "_is_unsupported_int8_attn_diag", lambda _s, _d: False)
+    with clip.FastClipEncoder(q3_p, lib=lib_mut_retry) as enc:
+        with pytest.raises(errors.UnsupportedError, match="TE_ATTN_BIAS: bias"):
+            enc.encode(ids, attention_mask=mask)
+        assert len(lib_mut_retry.encode_calls) == 1
+        assert lib_mut_retry.runtime_updates == []
+
 

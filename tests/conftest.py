@@ -12,10 +12,22 @@ from typing import Any
 
 import pytest
 
-# Ensure repo root is importable even before `pip install -e .`
-_REPO_ROOT = Path(__file__).resolve().parent.parent
+# Ensure repo root and local tests/ win over any unrelated site-packages `tests` module
+_TESTS_DIR = Path(__file__).resolve().parent
+_REPO_ROOT = _TESTS_DIR.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
+if str(_TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_TESTS_DIR))
+if "tests" not in sys.modules or not str(getattr(sys.modules["tests"], "__file__", "") or "").startswith(
+    str(_TESTS_DIR)
+):
+    import types as _types
+
+    _tests_pkg = _types.ModuleType("tests")
+    _tests_pkg.__path__ = [str(_TESTS_DIR)]
+    _tests_pkg.__package__ = "tests"
+    sys.modules["tests"] = _tests_pkg
 
 from quantfunc.native.capi import (  # noqa: E402
     QF_ATTN_CAP_FP16,
@@ -49,17 +61,21 @@ from quantfunc.native.capi import (  # noqa: E402
     QFXfmCreateParams,
 )
 from quantfunc.native.handle import (  # noqa: E402
+    CFG_CONTEXT_PAIR_SUBKEY_ALLOWLIST,
     CREATE_CONFIG_ALLOWLIST,
     FLUX2_REF_LATENTS_METHODS,
     FLUX3_REF_LATENTS_METHODS,
     FORBIDDEN_CREATE_KEYS,
     MAX_API_JSON_DEPTH,
+    MAX_CFG_CONTEXT_PAIRS,
     MAX_CREATE_JSON_BYTES,
     MAX_SESSION_JSON_BYTES,
+    MIN_ENGINE_VERSION_FOR_V030_FEATURES,
     QWEN_IMAGE_REF_LATENTS_METHODS,
     REJECTED_LEGACY_OPTION_KEYS,
     SESSION_OPTIONS_ALLOWLIST,
     SPARSE_SUBKEY_ALLOWLIST,
+    V030_SESSION_KEYS,
     VALID_KEEP_HOST_BACKUP_POLICIES,
     VALID_PEER_POLICIES,
     WAN_ROPE_OPTION_SUBKEYS,
@@ -140,6 +156,7 @@ _COND_SELECT_ARCHES = frozenset(
     {
         "minimax_h3",
         "minimax_h3_image",
+        "ltx25",
         "qwenimage21",
         "moss_image",
         "flux2",
@@ -169,6 +186,7 @@ _WAN_OUT_CHANNELS = 16
 _PSSR_IN_CHANNELS = 32
 _STEP_REFS_SUPPORTED_ARCHES = frozenset(
     {
+        "ltx25",
         "qwenimage21",
         "moss_image",
         "flux2",
@@ -542,6 +560,7 @@ class FakeQFLib:
                 "cache_dir": _decode_cstr(cfg.cache_dir),
                 "device_id": int(cfg.device_id),
                 "plugin_promo_code": _decode_cstr(cfg.plugin_promo_code),
+                "fallback_endpoints": _decode_cstr(cfg.fallback_endpoints),
             }
         )
         return self._ok()
@@ -771,6 +790,22 @@ class FakeQFLib:
 
     # ── 21..25: Session & Denoise Steps ──
 
+    def _effective_engine_version(self) -> tuple[int, int, int]:
+        return self._qf_engine_version if self._qf_engine_version is not None else (0, 0, 28)
+
+    def _is_v030_enabled(self) -> bool:
+        return (not self.legacy_v0024) and self._effective_engine_version() >= MIN_ENGINE_VERSION_FOR_V030_FEATURES
+
+    def _is_session_distributed(self, sess_rec: dict[str, Any]) -> bool:
+        if self.legacy_v0024:
+            return False
+        xfm_rec = self._live_xfms.get(sess_rec["xfm"])
+        par = (xfm_rec or {}).get("config", {}).get("parallel")
+        return isinstance(par, dict) and len(par.get("devices") or []) >= 2
+
+    def _is_session_cfg_parallel(self, sess_rec: dict[str, Any]) -> bool:
+        return self._is_v030_enabled() and self._is_session_distributed(sess_rec)
+
     def _session_arch(self, sess_rec: dict[str, Any]) -> str:
         xfm_rec = self._live_xfms.get(sess_rec["xfm"])
         return str(xfm_rec["model_arch"]) if xfm_rec is not None else "auto"
@@ -793,11 +828,24 @@ class FakeQFLib:
             return None, QF_ERR_INVALID_ARG, "options_json must be a JSON object"
         if _json_depth(parsed) > MAX_API_JSON_DEPTH:
             return None, QF_ERR_INVALID_ARG, "options_json exceeds max depth 16"
-        allowed_keys = (
-            (SESSION_OPTIONS_ALLOWLIST - _TRACK2_IMAGE_SESSION_KEYS - _COND_SELECT_SESSION_KEYS)
-            if self.legacy_v0024
-            else (SESSION_OPTIONS_ALLOWLIST | _TRACK2_IMAGE_SESSION_KEYS | _COND_SELECT_SESSION_KEYS)
-        )
+        if self.legacy_v0024:
+            allowed_keys = (
+                SESSION_OPTIONS_ALLOWLIST
+                - _TRACK2_IMAGE_SESSION_KEYS
+                - _COND_SELECT_SESSION_KEYS
+                - V030_SESSION_KEYS
+            )
+        elif not self._is_v030_enabled():
+            allowed_keys = (
+                SESSION_OPTIONS_ALLOWLIST | _TRACK2_IMAGE_SESSION_KEYS | _COND_SELECT_SESSION_KEYS
+            ) - V030_SESSION_KEYS
+        else:
+            allowed_keys = (
+                SESSION_OPTIONS_ALLOWLIST
+                | _TRACK2_IMAGE_SESSION_KEYS
+                | _COND_SELECT_SESSION_KEYS
+                | V030_SESSION_KEYS
+            )
         for k, v in parsed.items():
             if k in REJECTED_LEGACY_OPTION_KEYS:
                 return None, QF_ERR_INVALID_ARG, f"removed legacy option key: {k}"
@@ -855,20 +903,54 @@ class FakeQFLib:
                     if "keep_mask_b64" in item and item.get("kind") == "audio":
                         return None, QF_ERR_INVALID_ARG, "av_conds audio entry cannot have keep_mask_b64"
                     if "audio_keep_mask_b64" in item:
-                        if model_arch not in ("minimax_h3", "auto"):
+                        if model_arch not in ("minimax_h3", "ltx25", "auto"):
                             return (
                                 None,
                                 QF_ERR_INVALID_ARG,
                                 f"CA_AVC_AKM_ARCH: audio_keep_mask_b64 refused on {model_arch}",
                             )
-                        if item.get("kind") not in ("audio", "video_audio"):
+                        if model_arch == "ltx25":
+                            if item.get("kind") != "audio":
+                                return (
+                                    None,
+                                    QF_ERR_INVALID_ARG,
+                                    f"CA_AVC_AKM_KIND: audio_keep_mask_b64 invalid for ltx25 kind={item.get('kind')!r}",
+                                )
+                        elif item.get("kind") not in ("audio", "video_audio"):
                             return (
                                 None,
                                 QF_ERR_INVALID_ARG,
                                 f"CA_AVC_AKM_KIND: audio_keep_mask_b64 invalid for kind={item.get('kind')!r}",
                             )
                         adims = item.get("audio_latent_dims")
-                        if (
+                        if model_arch == "ltx25":
+                            dims_ok = (
+                                "audio_latent_ptr" in item
+                                and isinstance(adims, list)
+                                and (
+                                    (len(adims) == 3 and adims[0] == 1 and adims[2] == 128)
+                                    or (len(adims) == 4 and adims[0] == 1 and adims[1] == 8 and adims[3] == 16)
+                                )
+                            )
+                            if not dims_ok:
+                                return (
+                                    None,
+                                    QF_ERR_INVALID_ARG,
+                                    "CA_AVC_AKM_LAT: ltx25 audio_keep_mask_b64 requires 3D [1,R,128] or 4D [1,8,R,16] audio_latent_ptr/dims",
+                                )
+                        elif model_arch == "auto":
+                            dims_ok = (
+                                "audio_latent_ptr" in item
+                                and isinstance(adims, list)
+                                and len(adims) in (3, 4)
+                            )
+                            if not dims_ok:
+                                return (
+                                    None,
+                                    QF_ERR_INVALID_ARG,
+                                    "CA_AVC_AKM_LAT: audio_keep_mask_b64 requires 3D/4D audio_latent_ptr/dims",
+                                )
+                        elif (
                             "audio_latent_ptr" not in item
                             or not isinstance(adims, list)
                             or len(adims) != 4
@@ -995,6 +1077,36 @@ class FakeQFLib:
                                 QF_ERR_INVALID_ARG,
                                 "context_attention_biases.bias element must be finite float32",
                             )
+            if k == "cfg_context_pairs" and v is not None:
+                if not isinstance(v, list) or not (1 <= len(v) <= MAX_CFG_CONTEXT_PAIRS):
+                    return (
+                        None,
+                        QF_ERR_INVALID_ARG,
+                        f"CA_OPT_CFGPAIR: cfg_context_pairs must be array of 1..{MAX_CFG_CONTEXT_PAIRS} objects",
+                    )
+                seen_pair_keys: set[int] = set()
+                for item in v:
+                    if not isinstance(item, dict) or set(item.keys()) != CFG_CONTEXT_PAIR_SUBKEY_ALLOWLIST:
+                        return (
+                            None,
+                            QF_ERR_INVALID_ARG,
+                            "CA_OPT_CFGPAIR: cfg_context_pairs item must have exact keys "
+                            "{pair_key, seq0, seq1, key_b0, key_b1}",
+                        )
+                    pk = item["pair_key"]
+                    if isinstance(pk, bool) or not isinstance(pk, int) or pk <= 0 or pk > _QF_UINT64_MAX:
+                        return None, QF_ERR_INVALID_ARG, "CA_OPT_CFGPAIR: pair_key must be uint64 > 0"
+                    if pk in seen_pair_keys:
+                        return None, QF_ERR_INVALID_ARG, "CA_OPT_CFGPAIR: duplicate pair_key in cfg_context_pairs"
+                    seen_pair_keys.add(pk)
+                    for sf in ("seq0", "seq1"):
+                        sv = item[sf]
+                        if isinstance(sv, bool) or not isinstance(sv, int) or sv <= 0 or sv > 0x7FFFFFFF:
+                            return None, QF_ERR_INVALID_ARG, f"CA_OPT_CFGPAIR: {sf} must be int32 > 0"
+                    for kf in ("key_b0", "key_b1"):
+                        kv = item[kf]
+                        if isinstance(kv, bool) or not isinstance(kv, int) or kv < 0 or kv > _QF_UINT64_MAX:
+                            return None, QF_ERR_INVALID_ARG, f"CA_OPT_CFGPAIR: {kf} must be uint64 >= 0"
         return parsed, QF_OK, ""
 
     def _qf_xfm_session_begin(self, xfm: Any, params_ptr: Any, out_session_ptr: Any) -> int:
@@ -1029,6 +1141,24 @@ class FakeQFLib:
                     f32 for el in entry["bias"] if (f32 := _to_f32_finite(el)) is not None
                 ]
 
+        cfg_pairs: dict[int, dict[str, int]] = {}
+        raw_pairs = opts.get("cfg_context_pairs")
+        if isinstance(raw_pairs, list):
+            if int(params.max_context_dims[0]) != 1 or int(params.max_context_dims[1]) <= 0 or int(params.max_context_dims[2]) <= 0:
+                return self._fail(
+                    QF_ERR_INVALID_ARG,
+                    "CA_SB_CTX: max_context_dims must be [1, >0, >0] when cfg_context_pairs is set",
+                )
+            for item in raw_pairs:
+                pk = int(item["pair_key"])
+                cfg_pairs[pk] = {
+                    "pair_key": pk,
+                    "seq0": int(item["seq0"]),
+                    "seq1": int(item["seq1"]),
+                    "key_b0": int(item["key_b0"]),
+                    "key_b1": int(item["key_b1"]),
+                }
+
         self._next_session_id += 1
         sid = self._next_session_id
         sess_rec = {
@@ -1042,6 +1172,7 @@ class FakeQFLib:
             "producer_stream": int(params.producer_stream),
             "options": dict(opts),
             "context_biases": context_biases,
+            "cfg_context_pairs": cfg_pairs,
             "ended": False,
         }
         self._active_sessions[sid] = sess_rec
@@ -1071,20 +1202,34 @@ class FakeQFLib:
         if dims is None:
             return None, QF_ERR_INVALID_ARG, "step: invalid latent dims"
         model_arch = self._session_arch(sess_rec)
+        cfg_par_ok = self._is_session_cfg_parallel(sess_rec)
+        dist_ok = self._is_session_distributed(sess_rec)
+        if model_arch in ("fibo2", "wan"):
+            allowed_batches = (1, 2) if not self.legacy_v0024 else (1,)
+        elif model_arch in ("minimax_h3", "ltx25"):
+            allowed_batches = (1, 2) if (cfg_par_ok or dist_ok) else (1,)
+        else:
+            allowed_batches = (1, 2) if cfg_par_ok else (1,)
         if model_arch == "moss_image":
-            if len(dims) != 4 or dims[0] != 1 or dims[1] not in _MOSS_ALLOWED_IN_CHANNELS:
+            if len(dims) != 4 or dims[0] not in allowed_batches or dims[1] not in _MOSS_ALLOWED_IN_CHANNELS:
                 return (
                     None,
                     QF_ERR_INVALID_ARG,
-                    f"step: moss_image latent_in must be [1, 128|256|384|512, H, W], got {dims}",
+                    f"step: moss_image latent_in must be [1|2, 128|256|384|512, H, W], got {dims}",
                 )
         elif model_arch == "minimax_h3_image":
-            if len(dims) != 5 or dims[0] != 1 or dims[1] != _H3_IMAGE_LATENT_CHANNELS or dims[2] != 1:
+            if len(dims) != 5 or dims[0] not in allowed_batches or dims[1] != _H3_IMAGE_LATENT_CHANNELS or dims[2] != 1:
                 return (
                     None,
                     QF_ERR_INVALID_ARG,
-                    f"step: minimax_h3_image latent_in must be [1, 24, 1, H, W], got {dims}",
+                    f"step: minimax_h3_image latent_in must be [1|2, 24, 1, H, W], got {dims}",
                 )
+        elif dims[0] not in allowed_batches:
+            return (
+                None,
+                QF_ERR_INVALID_ARG,
+                f"step: {model_arch} batch {dims[0]} not allowed (allowed={allowed_batches})",
+            )
 
         out_dims = _output_dims_for_step(model_arch, dims)
         out_numel = math.prod(out_dims)
@@ -1099,26 +1244,54 @@ class FakeQFLib:
         max_ctx = sess_rec["max_context_dims"]
         expect_ctx = max_ctx[0] > 0 and max_ctx[1] > 0 and max_ctx[2] > 0
         c_dims = [int(base.context_dims[i]) for i in range(3)]
+        cfg_pairs = sess_rec.get("cfg_context_pairs") or {}
+        ck = int(base.cfg_context_key)
+        pair = cfg_pairs.get(ck) if ck > 0 else None
+        context_biases = sess_rec.get("context_biases") or {}
+
         if expect_ctx:
             if _ptr_int(base.context) == 0:
                 return None, QF_ERR_INVALID_ARG, "step: null context when session expects conditioning"
             if int(base.context_dtype) != int(sess_rec["cond_dtype"]):
                 return None, QF_ERR_INVALID_ARG, "step: context_dtype mismatch"
-            if c_dims[0] != 1 or c_dims[1] <= 0 or c_dims[1] > max_ctx[1] or c_dims[2] != max_ctx[2]:
+            allowed_ctx_b = (1, 2) if ((cfg_par_ok or self._is_session_distributed(sess_rec)) and dims[0] == 2) else (1,)
+            if c_dims[0] not in allowed_ctx_b or c_dims[1] <= 0 or c_dims[1] > max_ctx[1] or c_dims[2] != max_ctx[2]:
                 return None, QF_ERR_INVALID_ARG, f"step: context_dims {c_dims} exceeds max {max_ctx}"
-        else:
-            if _ptr_int(base.context) != 0 or any(d != 0 for d in c_dims):
-                return None, QF_ERR_INVALID_ARG, "step: unexpected context when max_context_dims is zero"
-
-        context_biases = sess_rec.get("context_biases") or {}
-        if context_biases:
-            bias = context_biases.get(int(base.cfg_context_key))
-            if bias is not None and (not expect_ctx or len(bias) != c_dims[1]):
+            if pair is not None:
+                seq0 = int(pair["seq0"])
+                seq1 = int(pair["seq1"])
+                if c_dims[0] == 2:
+                    if seq0 != c_dims[1] or seq1 != c_dims[1]:
+                        return None, QF_ERR_INVALID_ARG, "CA_ST_CDIM: [2, S, D] requires pair seq0 == seq1 == S"
+                elif seq0 + seq1 != c_dims[1]:
+                    return (
+                        None,
+                        QF_ERR_INVALID_ARG,
+                        f"CA_ST_CDIM: [1, S0+S1, D] mismatch ({seq0} + {seq1} != {c_dims[1]})",
+                    )
+                for b_key, b_seq in ((int(pair["key_b0"]), seq0), (int(pair["key_b1"]), seq1)):
+                    bias = context_biases.get(b_key)
+                    if bias is not None and len(bias) != b_seq:
+                        return None, QF_ERR_INVALID_ARG, "CA_ST_BIAS_LEN: branch bias length mismatch"
+            elif dims[0] == 2 and cfg_pairs:
                 return (
                     None,
                     QF_ERR_INVALID_ARG,
-                    "step: context_attention_bias length does not match context_dims[1]",
+                    f"CA_ST_CDIM: unregistered cfg_context_key {ck} for B=2 context {c_dims}",
                 )
+            elif context_biases:
+                bias = context_biases.get(ck)
+                if bias is not None and len(bias) != c_dims[1]:
+                    return (
+                        None,
+                        QF_ERR_INVALID_ARG,
+                        "step: context_attention_bias length does not match context_dims[1]",
+                    )
+        else:
+            if pair is not None:
+                return None, QF_ERR_INVALID_ARG, "step: unexpected cfg_context_pairs when max_context_dims is zero"
+            if _ptr_int(base.context) != 0 or any(d != 0 for d in c_dims):
+                return None, QF_ERR_INVALID_ARG, "step: unexpected context when max_context_dims is zero"
 
         return dims, QF_OK, ""
 
@@ -1248,7 +1421,10 @@ class FakeQFLib:
         if not params.ref_latents or not params.ref_dims or (not is_slotless_refs and not params.image_slots):
             return self._fail(QF_ERR_INVALID_ARG, "qf_xfm_step_refs: null ref_latents/ref_dims/image_slots")
 
-        txt_len = int(params.base.context_dims[1])
+        cfg_par_ok = self._is_session_cfg_parallel(sess_rec)
+        allowed_ref_b = (1, 2) if (cfg_par_ok and dims[0] == 2) else (1,)
+        pair = (sess_rec.get("cfg_context_pairs") or {}).get(int(params.base.cfg_context_key))
+        max_slot = min(int(pair["seq0"]), int(pair["seq1"])) if pair is not None else int(params.base.context_dims[1])
         ref_dims_list: list[list[int]] = []
         slots_list: list[int] = []
         total_area = 0
@@ -1259,8 +1435,8 @@ class FakeQFLib:
             if rptr == 0:
                 return self._fail(QF_ERR_INVALID_ARG, f"qf_xfm_step_refs: null ref_latents[{i}]")
             rd = [int(params.ref_dims[4 * i + j]) for j in range(4)]
-            if rd[0] != 1 or any(v <= 0 for v in rd):
-                return self._fail(QF_ERR_INVALID_ARG, f"qf_xfm_step_refs: invalid ref_dims[{i}]={rd}")
+            if rd[0] not in allowed_ref_b or any(v <= 0 for v in rd):
+                return self._fail(QF_ERR_INVALID_ARG, f"CA_SRF_DIM: qf_xfm_step_refs invalid ref_dims[{i}]={rd}")
             if is_moss_refs and rd[1] != dims[1]:
                 return self._fail(
                     QF_ERR_INVALID_ARG,
@@ -1278,8 +1454,8 @@ class FakeQFLib:
                     )
             else:
                 slot = int(params.image_slots[i])
-                if slot < prev_slot or slot > txt_len:
-                    return self._fail(QF_ERR_INVALID_ARG, f"qf_xfm_step_refs: invalid image_slot {slot}")
+                if slot < prev_slot or slot > max_slot:
+                    return self._fail(QF_ERR_INVALID_ARG, f"CA_SRF_SLT: qf_xfm_step_refs invalid image_slot {slot}")
                 prev_slot = slot
             ref_dims_list.append(rd)
             slots_list.append(slot)

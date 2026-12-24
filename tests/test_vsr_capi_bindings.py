@@ -45,7 +45,8 @@ def test_abi17_vsr_struct_layouts_and_flags() -> None:
     # Capability & flag bits
     assert mvsr.K_ATTN_CAP_WINDOW_2D3D == (1 << 13)
     assert mvsr.K_ATTN_CAP_FP16_COMPACT_SPARSE == (1 << 18)
-    assert mvsr.QF_VSR_STEP_FLAGS_KNOWN_MASK == 0x07
+    assert mvsr.QF_VSR_STEP_FLAG_FINAL_STREAM_CHUNK == (1 << 3)
+    assert mvsr.QF_VSR_STEP_FLAGS_KNOWN_MASK == 0x0F
     assert mvsr.QF_VAE_COND_FLAGS_KNOWN_MASK == 0x07
     assert mvsr.QF_VSR_COLOR_FLAGS_KNOWN_MASK == 0x0F
     assert mvsr.QF_UPSCALE_TILE_FLAGS_KNOWN_MASK == 0x01
@@ -59,8 +60,8 @@ def test_abi17_vsr_struct_layouts_and_flags() -> None:
 
 
 def test_abi17_allowlists_and_forbidden_key_guards() -> None:
-    assert len(mvsr.VSR_CREATE_CONFIG_ALLOWLIST) == 22
-    assert len(mvsr.VSR_SESSION_OPTIONS_ALLOWLIST) == 43
+    assert len(mvsr.VSR_CREATE_CONFIG_ALLOWLIST) == 23
+    assert len(mvsr.VSR_SESSION_OPTIONS_ALLOWLIST) == 48
 
     ok_create = mvsr.validate_vsr_create_config(
         {
@@ -908,7 +909,13 @@ def test_native_capi_bind_version_gate_and_mock_step(tmp_path: Path) -> None:
 
     dit_f = tmp_path / "flashvsr_dit_full.safetensors"
     wan_v = tmp_path / "Wan2.1_VAE.safetensors"
-    _write_safetensors(dit_f, {"patch_embedding.weight": ("BF16", [1536, 16, 1, 2, 2])})
+    _write_safetensors(
+        dit_f,
+        {
+            "patch_embedding.weight": ("BF16", [1536, 16, 1, 2, 2]),
+            "positive_conditioning": ("BF16", [1, 8, 64]),
+        },
+    )
     _write_safetensors(wan_v, {"decoder.conv1.weight": ("BF16", [16, 16, 3, 3, 3])})
     from quantfunc.models import vae as _mvae
 

@@ -690,8 +690,9 @@ def test_decode_encode_batch_rgba_and_m18_no_double_scale(
         vae.encode(torch.zeros((1, 3, 24, 32)))
     with pytest.raises(ValueError, match="channel count"):
         vae.encode(torch.zeros((1, 4, 32, 32)))
-    with pytest.raises(ValueError, match="multiple of 16"):
-        vae.encode_tiled(px, tile_x=24, tile_y=16)
+    # Track 3 v2.2: encode_tiled auto-aligns unaligned tile_x=24 up to ceil multiple of r_s=16 (32)
+    enc_aligned = vae.encode_tiled(px, tile_x=24, tile_y=16)
+    assert tuple(enc_aligned.latent_dist.mode().shape) == (1, 128, 2, 2)
 
     # 2. Qwen-Image 2.1 4ch RGBA accepts both 4ch RGBA and 3ch RGB (pad_channel_value=1.0)
     vae_q21 = load_vae(p_q21, device="cuda:0")
@@ -1172,17 +1173,30 @@ def test_detect_and_load_vae_h3_sealed_and_4bit_forwarding(tmp_path: Path, monke
     info_i4 = detect_fast_vae_checkpoint(p_unsealed_i4)
     assert info_i4.arch == "minimax_h3"
 
-    # Negative: H3 checkpoint with an actual F8_E4M3 .weight tensor OR non-H3 checkpoint with FP8 scale -> VF_REJ_FP8
+    # Positive: H3 checkpoint with an F8_E4M3 .weight tensor routes as minimax_h3 (O1 parity)
     p_h3_fp8_weight = _write_safetensors(
         tmp_path / "h3_fp8_weight.safetensors",
         tensors={
             "decoder.blocks.0.attn.to_qkv.weight": ("F8_E4M3", [24, 8]),
+            "decoder.blocks.0.attn.to_qkv.weight_scale": ("F16", [24]),
+            "decoder.conv_in.weight": ("BF16", [8, 24, 3, 3, 3]),
+        },
+        metadata={"format": "pt"},
+    )
+    info_h3_fp8 = detect_fast_vae_checkpoint(p_h3_fp8_weight)
+    assert info_h3_fp8.arch == "minimax_h3"
+
+    # Negative: H3 checkpoint with F8_E5M2 .weight OR non-H3 checkpoint with FP8 scale -> VF_REJ_FP8
+    p_h3_fp8_e5m2 = _write_safetensors(
+        tmp_path / "h3_fp8_e5m2.safetensors",
+        tensors={
+            "decoder.blocks.0.attn.to_qkv.weight": ("F8_E5M2", [24, 8]),
             "decoder.conv_in.weight": ("BF16", [8, 24, 3, 3, 3]),
         },
         metadata={"format": "pt"},
     )
     with pytest.raises(UnsupportedError, match="VF_REJ_FP8"):
-        detect_fast_vae_checkpoint(p_h3_fp8_weight)
+        detect_fast_vae_checkpoint(p_h3_fp8_e5m2)
 
     p_non_h3_fp8_srel = _write_safetensors(
         tmp_path / "non_h3_fp8_srel.safetensors",

@@ -14,9 +14,15 @@ from typing import Any
 
 import torch
 
-from quantfunc.core.checkpoint import PresetMetadata, bundled_preset_dir, sniff_safetensors_header
+from quantfunc.core.checkpoint import (
+    PresetMetadata,
+    bundled_preset_dir,
+    probe_or_verify_sealed_family_header,
+    sniff_safetensors_header,
+)
 from quantfunc.core.config import DEFAULT_MAX_CONTEXT_SEQ
 from quantfunc.core.lora import LoRACompatibilityPolicy
+from quantfunc.core.memory import validate_unload_bytes, validate_unload_mode
 from quantfunc.core.registry import register_model
 from quantfunc.core.sol import SolConfig
 from quantfunc.models.base import (
@@ -217,6 +223,7 @@ def validate_wan22_checkpoint(
     weights_path: str | None,
     *,
     config: Mapping[str, Any] | None = None,
+    lib: Any = None,
 ) -> dict[str, Any]:
     """Fail-closed header check: accepts ONLY Wan 2.2 (ComfyUI & Diffusers naming), rejects Wan 2.1/extensions."""
     preset_doc = load_wan_preset_doc()
@@ -241,6 +248,28 @@ def validate_wan22_checkpoint(
                 "Wan 2.1 1.3B and non-Wan-2.2 configurations are refused fail-closed"
             )
         matched["naming"] = "comfy"
+        return matched
+
+    probe = probe_or_verify_sealed_family_header(
+        weights_path,
+        "wan",
+        lib=lib,
+        accepted_family_aliases=("wan22",),
+    )
+    if probe["is_sealed"]:
+        cfg = config or {}
+        dim = int(cfg.get("dim", geoms[0]["dim"]))
+        in_dim = int(cfg.get("in_dim", geoms[0]["in_dim"]))
+        out_dim = int(cfg.get("out_dim", geoms[0]["out_dim"]))
+        matched = _match_wan22_geometry(preset_doc, dim=dim, in_dim=in_dim, out_dim=out_dim)
+        if matched is None:
+            raise ValueError(
+                f"Wan 2.2 unsupported geometry (dim={dim}, in_dim={in_dim}, out_dim={out_dim}); "
+                "Wan 2.1 1.3B and non-Wan-2.2 configurations are refused fail-closed"
+            )
+        matched["naming"] = "comfy"
+        matched["sealed"] = True
+        matched["tier"] = probe["tier"]
         return matched
 
     header = sniff_safetensors_header(weights_path)
@@ -423,6 +452,8 @@ def _build_wan_lora_policy(weights_path: str | None) -> LoRACompatibilityPolicy:
     pipeline_classes=("WanPipeline", "WanImageToVideoPipeline", "QuantFuncWanPipeline"),
     transformer_classes=("WanTransformer3DModel", "QuantFuncWanTransformer3DModel"),
     engine_arch="wan",
+    supports_vae_path=True,
+    supports_rope_scale=True,
 )
 class QuantFuncWanTransformer3DModel(QuantFuncBaseTransformer):
     """Drop-in Wan 2.2 ONLY 5D video transformer (A14B T2V/I2V High/Low & TI2V-5B)."""
@@ -438,7 +469,7 @@ class QuantFuncWanTransformer3DModel(QuantFuncBaseTransformer):
     ) -> None:
         validated_rope = validate_wan_rope_options(default_rope_options)
         super().__init__(**kwargs)
-        info = validate_wan22_checkpoint(self._weights_path, config=self.config)
+        info = validate_wan22_checkpoint(self._weights_path, config=self.config, lib=self._lib)
         self._variant_val: str = str(info["variant"])
         self._dim_val: int = int(info["dim"])
         self._in_channels_val: int = int(info["in_dim"])
@@ -451,9 +482,7 @@ class QuantFuncWanTransformer3DModel(QuantFuncBaseTransformer):
 
         self._default_rope_options: dict[str, float] | None = validated_rope
         self._req_rope_options: dict[str, float] | None = None
-        self._session_ctx_keepalive: dict[int, torch.Tensor] = {}
         self._packed_b2_ctx_cache: dict[tuple[Any, ...], torch.Tensor] = {}
-        self._session_tracker._on_session_reset = self._clear_session_ctx_caches
         self._lora_manager._compatibility_policy = _build_wan_lora_policy(self._weights_path)
 
     @property
@@ -490,8 +519,14 @@ class QuantFuncWanTransformer3DModel(QuantFuncBaseTransformer):
     def set_rope_options(self, rope_options: Mapping[str, float] | None) -> None:
         self._req_rope_options = validate_wan_rope_options(rope_options)
 
+    def _clear_session_bind_caches(self) -> None:
+        super()._clear_session_bind_caches()
+        self._packed_b2_ctx_cache.clear()
+
     def _clear_session_ctx_caches(self) -> None:
-        self._session_ctx_keepalive.clear()
+        self._clear_session_bind_caches()
+
+    def _clear_subclass_vram_caches(self) -> None:
         self._packed_b2_ctx_cache.clear()
 
     def _can_use_batched_cfg_b2(self, device: torch.device) -> bool:
@@ -558,7 +593,7 @@ class QuantFuncWanTransformer3DModel(QuantFuncBaseTransformer):
     ) -> dict[str, Any]:
         _ = (config_path, preset, kwargs)
         _resolve_positive_int(config, "text_dim")
-        info = validate_wan22_checkpoint(weights_path, config=config)
+        info = validate_wan22_checkpoint(weights_path, config=config, lib=kwargs.get("_native_lib"))
         if isinstance(config, dict):
             config["dim"] = int(info["dim"])
             config["in_dim"] = int(info["in_dim"])
@@ -592,6 +627,11 @@ class QuantFuncWanTransformer3DModel(QuantFuncBaseTransformer):
         **extra_kwargs: Any,
     ) -> Transformer2DModelOutput | tuple[torch.Tensor]:
         """Run one Wan 2.2 video denoising step (A14B T2V, A14B I2V 36->16ch, or TI2V-5B 48->48ch)."""
+        raw_attn_mask = extra_kwargs.pop("attention_mask", None)
+        if raw_attn_mask is None:
+            raw_attn_mask = extra_kwargs.pop("encoder_attention_mask", None)
+        else:
+            extra_kwargs.pop("encoder_attention_mask", None)
         for k in _DISALLOWED_KWARGS:
             val = extra_kwargs.pop(k, None)
             if val is not None and (not isinstance(val, list | tuple) or len(val) > 0):
@@ -703,9 +743,74 @@ class QuantFuncWanTransformer3DModel(QuantFuncBaseTransformer):
         # Native B=2 CFG batched dispatch when VRAM headroom & geometry allow;
         # automatically falls back to serial B=1x2 on tight/6/8/10 GB VRAM or mismatched sigmas.
         explicit_sess = tracker.explicit_session
+        eff_b2_parallel = self._can_attempt_cfg_parallel_b2(
+            batch=batch,
+            sigmas=sigmas,
+            sigma_eps=_SIGMA_UPJUMP_TOL,
+        )
+        b2_parallel_attempted = False
+        if eff_b2_parallel:
+            b2_parallel_attempted = True
+            c0_slice, c1_slice = self._slice_b2_cfg_contexts(ctx_in, attention_mask=raw_attn_mask)
+            sig0 = float(sigmas[0])
+            idx1 = 1 if cb > 1 else 0
+            mask_t = raw_attn_mask if isinstance(raw_attn_mask, torch.Tensor) else None
+            fp0 = (self._context_fingerprint((encoder_hidden_states, mask_t), 0), int(c0_slice.shape[1]))
+            fp1 = (self._context_fingerprint((encoder_hidden_states, mask_t), idx1), int(c1_slice.shape[1]))
+            opts = self._build_base_session_options(
+                has_refs=False,
+                batch=batch,
+                single_cond_group=False,
+            )
+            opts["num_frames"] = int(num_frames)
+            if eff_rope:
+                opts["rope_options"] = dict(eff_rope)
+            if eff_frame_scales is not None:
+                opts["frame_t_scales"] = list(eff_frame_scales)
+            sample_geom_key = geom_key + (batch,)
+
+            def _exec_wan_b2(step_idx: int, total_steps: int, ctx_key: int, packed_ctx: torch.Tensor) -> None:
+                if extra_concat is not None:
+                    ec_t = extra_concat.to(device=dev, dtype=act_dtype)
+                    if int(ec_t.shape[0]) == 1:
+                        ec_t = ec_t.expand(batch, -1, -1, -1, -1)
+                    x_b2 = torch.cat([x_in, ec_t], dim=1).contiguous()
+                else:
+                    x_b2 = x_in.contiguous()
+                self._run_step(
+                    latent_in=x_b2,
+                    velocity_out=out5d,
+                    sigma=sig0,
+                    step_index=step_idx,
+                    total_steps=total_steps,
+                    context=packed_ctx,
+                    cfg_context_key=ctx_key,
+                    producer_stream=stream_ptr,
+                )
+
+            b2_handled = self._run_cfg_parallel_b2(
+                c0=c0_slice,
+                c1=c1_slice,
+                sig0_id=fp0,
+                sig1_id=fp1,
+                sigma=sig0,
+                opts=opts,
+                geometry_key=sample_geom_key,
+                width=pixel_w,
+                height=pixel_h,
+                producer_stream=stream_ptr,
+                prepare_and_run=_exec_wan_b2,
+            )
+            if b2_handled:
+                sample = out5d.to(dtype=orig_dtype)
+                if return_dict:
+                    return Transformer2DModelOutput(sample=sample)
+                return (sample,)
+
         packed_seq = txt_len + txt_len
         can_dispatch_b2 = (
-            batch == _CFG_B2_MAX_BATCH
+            not b2_parallel_attempted
+            and batch == _CFG_B2_MAX_BATCH
             and self._can_use_batched_cfg_b2(dev)
             and abs(float(sigmas[0]) - float(sigmas[1])) <= _SIGMA_UPJUMP_TOL
         )
@@ -1086,13 +1191,44 @@ class Wan22DualExpertRouter:
         self.high_noise_transformer.reset_request_state()
         self.low_noise_transformer.reset_request_state()
 
-    def unload_vram(self) -> None:
-        self.high_noise_transformer.unload_vram()
-        self.low_noise_transformer.unload_vram()
+    def unload_vram(
+        self,
+        bytes_requested: int | None = None,
+        *,
+        mode: str = "offload_to_ram",
+        nonblocking: bool = False,
+    ) -> int:
+        eff_mode = validate_unload_mode(mode)
+        req = validate_unload_bytes(bytes_requested)
+        first_err: BaseException | None = None
+        total_freed = 0
+        for comp in (self.high_noise_transformer, self.low_noise_transformer):
+            if comp is None:
+                continue
+            try:
+                if nonblocking:
+                    total_freed += int(comp.unload_vram(req, mode=eff_mode, nonblocking=True) or 0)
+                else:
+                    total_freed += int(comp.unload_vram(req, mode=eff_mode) or 0)
+            except BaseException as exc:  # noqa: BLE001
+                if first_err is None:
+                    first_err = exc
+        if first_err is not None:
+            raise first_err
+        return total_freed
 
     def close(self) -> None:
-        self.high_noise_transformer.close()
-        self.low_noise_transformer.close()
+        first_err: BaseException | None = None
+        for comp in (self.high_noise_transformer, self.low_noise_transformer):
+            if comp is None:
+                continue
+            try:
+                comp.close()
+            except BaseException as exc:  # noqa: BLE001
+                if first_err is None:
+                    first_err = exc
+        if first_err is not None:
+            raise first_err
 
 
 __all__ = [

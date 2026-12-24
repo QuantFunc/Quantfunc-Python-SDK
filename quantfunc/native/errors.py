@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from .capi import (
     QF_ERR_AUTH,
     QF_ERR_BACKEND,
+    QF_ERR_BUFFER_TOO_SMALL,
     QF_ERR_BUSY,
     QF_ERR_CANCELLED,
     QF_ERR_INTERNAL,
@@ -90,6 +91,12 @@ _DEFAULT_UPGRADE_URL = "https://www.quantfunc.com/#pricing"
 _DEFAULT_ACCOUNT_URL = "https://www.quantfunc.com/account"
 _DEFAULT_BILLING_URL = "https://www.quantfunc.com/account?tab=billing"
 _DEFAULT_INSTALL_URL = "https://www.quantfunc.com/install"
+LORA_CONVERT_URL: str = "https://www.quantfunc.com/docs/lora-convert"
+LORA_DOCS_HINT: str = f"See {LORA_CONVERT_URL}."
+LORA_CONVERT_HINT: str = (
+    f"See {LORA_CONVERT_URL} or run "
+    "`quantfunc convert-lora --in <input.safetensors> --out <output.safetensors>`."
+)
 
 _ALLOWED_GUIDANCE_HOSTS: frozenset[str] = frozenset({"www.quantfunc.com", "quantfunc.com"})
 _SAFE_URL_SUFFIX_RE = re.compile(r"[A-Za-z0-9._~/?#=&-]+", re.ASCII)
@@ -370,6 +377,12 @@ class CancelledError(QuantFuncError):
     default_status_code = QF_ERR_CANCELLED
 
 
+class BufferTooSmallError(QuantFuncError):
+    """Status 10 (QF_ERR_BUFFER_TOO_SMALL): caller-provided output buffer is too small."""
+
+    default_status_code = QF_ERR_BUFFER_TOO_SMALL
+
+
 class EngineNotInstallable(RuntimeError):
     """Raised when the current machine/platform cannot install a published engine build."""
 
@@ -384,6 +397,7 @@ STATUS_EXCEPTION_MAP: dict[int, type[QuantFuncError]] = {
     QF_ERR_AUTH: AuthError,
     QF_ERR_UNSUPPORTED: UnsupportedError,
     QF_ERR_CANCELLED: CancelledError,
+    QF_ERR_BUFFER_TOO_SMALL: BufferTooSmallError,
 }
 
 
@@ -447,9 +461,13 @@ __all__ = [
     "parse_auth_guidance",
     "UnsupportedError",
     "CancelledError",
+    "BufferTooSmallError",
     "EngineNotInstallable",
     "STATUS_EXCEPTION_MAP",
     "status_to_exception",
     "raise_for_status",
     "console_safe",
+    "LORA_CONVERT_URL",
+    "LORA_DOCS_HINT",
+    "LORA_CONVERT_HINT",
 ]

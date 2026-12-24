@@ -10,13 +10,7 @@ from typing import Any
 
 import torch
 
-from quantfunc.accelerate.hooks import pipe_session
-from quantfunc.accelerate.serving import (
-    apply_runtime_overrides,
-    restore_runtime_overrides,
-    snapshot_cache,
-    snapshot_loras,
-)
+from quantfunc.core.protocols import get_stage_resource_coordinator, get_step_observer
 from quantfunc.core.overrides import RuntimeOverrides
 from quantfunc.sampling.bundle import LatentBundle
 from quantfunc.sampling.sigmas import build_linear_sigmas
@@ -97,15 +91,19 @@ def _default_extract_bundle(output: Any) -> LatentBundle:
     return LatentBundle(video_or_image=output, audio=audio)
 
 
-_snapshot_cache = snapshot_cache
-_snapshot_loras = snapshot_loras
+def _snapshot_cache(transformer: Any) -> Any:
+    return get_stage_resource_coordinator().snapshot_cache(transformer)
+
+
+def _snapshot_loras(transformer: Any) -> Any:
+    return get_stage_resource_coordinator().snapshot_loras(transformer)
 
 
 def _apply_transformer_overrides(
     pipe: Any,
     overrides: RuntimeOverrides | Mapping[str, Any] | None,
 ) -> list[tuple[Any, list[tuple[str, Any]]]]:
-    return apply_runtime_overrides(
+    return get_stage_resource_coordinator().apply_runtime_overrides(
         pipe,
         overrides,
         sticky_loras=False,
@@ -117,7 +115,7 @@ def _apply_transformer_overrides(
 def _restore_transformer_overrides(
     saved_records: list[tuple[Any, list[tuple[str, Any]]]],
 ) -> None:
-    restore_runtime_overrides(saved_records)
+    get_stage_resource_coordinator().restore_runtime_overrides(saved_records)
 
 
 def _resolve_stage_transformer(pipe: Any, stage: StageSpec) -> Any:
@@ -235,7 +233,7 @@ class MultiStageRunner:
 
             saved_overrides = _apply_transformer_overrides(pipe, stage.transformer_overrides)
             try:
-                with handoff_cm, pipe_session(pipe):
+                with handoff_cm, get_step_observer().pipe_session(pipe):
                     if stage.stage_call_adapter is not None:
                         output = stage.stage_call_adapter(pipe, stage, bundle, call_kwargs)
                     else:

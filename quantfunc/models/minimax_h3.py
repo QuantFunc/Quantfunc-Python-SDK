@@ -366,13 +366,17 @@ def _normalize_single_audio_keep_mask(
     pipeline_classes=("MiniMaxH3ModularPipeline", "MiniMaxH3Pipeline"),
     transformer_classes=("MiniMaxH3Transformer3DModel",),
     engine_arch="minimax_h3",
+    supports_vae_path=True,
+    supports_refs_speedup=True,
 )
 class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
     """Drop-in MiniMax-H3 joint AV transformer with packed-row stripping, sign inversion, and av_conds."""
 
     model_arch: str = "minimax_h3"
     _supports_condition_select: bool = True
+    _supports_stage_split_odd_world: bool = True
     _refs_speedup_adaptive_schedule: bool = True
+    _ENGINE_HAS_DEFAULT_REFINE: bool = True
 
     def __init__(
         self,
@@ -915,12 +919,14 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
 
         if pixel_tasks and eff_cfg is not None and eff_cfg.enabled:
             computed_plan = compute_condition_masks_parallel(pixel_tasks, config=eff_cfg)
-            for (kind_tag, pos, vis_slot), ent in zip(pixel_targets, computed_plan.entries, strict=True):
-                target_rec = validated_kf[pos] if kind_tag == "kf" else validated_refs[pos]
-                target_rec["keep_mask_b64"] = ent.keep_mask_b64
-                if is_auto:
-                    target_rec["_auto_keep_mask"] = True
-                vlm_masks[vis_slot] = ent.vlm_keep_mask
+            guarded_plan = self._apply_auto_bind_plan_guards(computed_plan, is_auto=is_auto)
+            if guarded_plan is not None:
+                for (kind_tag, pos, vis_slot), ent in zip(pixel_targets, guarded_plan.entries, strict=True):
+                    target_rec = validated_kf[pos] if kind_tag == "kf" else validated_refs[pos]
+                    target_rec["keep_mask_b64"] = ent.keep_mask_b64
+                    if is_auto:
+                        target_rec["_auto_keep_mask"] = True
+                    vlm_masks[vis_slot] = ent.vlm_keep_mask
 
         if (
             audio_tasks
@@ -1134,7 +1140,7 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
         if self._handle is None:
             raise RuntimeError("Cannot create rank-pinned view on a closed MiniMax-H3 transformer")
 
-        from quantfunc.core.session import AutoSessionTracker  # noqa: PLC0415
+        from quantfunc.core.session import AutoSessionTracker, _make_weak_method_callback  # noqa: PLC0415
 
         view = object.__new__(type(self))
         torch.nn.Module.__init__(view)
@@ -1156,10 +1162,15 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
             "_non_persistent_buffers_set",
             "_is_full_backward_hook",
             "training",
+            "_instance_lock",
+            "_session_cond",
+            "_active_session_owner_tid",
+            "_in_session_op_depth",
         }
         for k, v in self.__dict__.items():
             if k not in skip_keys:
                 setattr(view, k, v)
+        view._init_instance_locking()
         view.training = self.training
         eff_dtype = self._qf_device_anchor.dtype if hasattr(self, "_qf_device_anchor") else torch.bfloat16
         parent_anchor_dev = (
@@ -1183,10 +1194,12 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
         view._parallel_rank_pin = int(rank)
         view._handle = self._handle.fork_rank_view(rank, device_id=eff_dev_id)
         view._session_ctx_keepalive = {}
+        view._active_cfg_context_pairs = {}
+        view._active_cfg_biases = {}
         view._session_tracker = AutoSessionTracker(
             view._handle,
             default_steps=view._default_steps,
-            on_session_reset=view._session_ctx_keepalive.clear,
+            on_session_reset=_make_weak_method_callback(view._clear_session_bind_caches),
         )
         view._scratch = {}
         view._step_ref_select_cache = None
@@ -1210,22 +1223,27 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
         super().reset_request_state()
         self.clear_av_conditions()
 
-    def _end_session_if_open(self) -> tuple[bool, bool]:
+    def _end_session_if_open(self, *, preserve_cursor: bool = False) -> tuple[bool, bool]:
         for k in [k for k in self._av_cond_device_cache if len(k) >= 2 and k[1] == "explicit"]:
             self._av_cond_device_cache.pop(k, None)
-        return super()._end_session_if_open()
+        return super()._end_session_if_open(preserve_cursor=preserve_cursor)
 
     def close(self) -> None:
         """Close any active session, clear cached condition tensors, and destroy the engine handle."""
-        self._av_cond_device_cache.clear()
         super().close()
 
-    def unload_vram(self, bytes_requested: int | None = None) -> int:
-        """Release cached device condition tensors and unload engine GPU memory."""
+    def _clear_subclass_vram_caches(self) -> None:
         self._av_cond_device_cache.clear()
-        if bytes_requested is None:
-            return super().unload_vram()
-        return super().unload_vram(bytes_requested)
+
+    def unload_vram(
+        self,
+        bytes_requested: int | None = None,
+        *,
+        mode: str = "offload_to_ram",
+        nonblocking: bool = False,
+    ) -> int:
+        """Release cached device condition tensors and unload engine GPU memory."""
+        return super().unload_vram(bytes_requested, mode=mode, nonblocking=nonblocking)
 
     def to(self, *args: Any, **kwargs: Any) -> QuantFuncMiniMaxH3Transformer3DModel:
         """Move/cast transformer and release device-cached AV conditions on CPU/meta or cross-GPU migration."""
@@ -1979,7 +1997,11 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
             self._bound_av_full_sig = tmpl_full_sig
             self._bound_audio_cond_noise_aug = eff_aug
 
-        def _is_cfg_parallel_symmetric() -> bool:
+        raw_attn_mask = kwargs.get("attention_mask")
+        if raw_attn_mask is None:
+            raw_attn_mask = kwargs.get("encoder_attention_mask")
+
+        def _is_cfg_parallel_base_eligible() -> bool:
             if (
                 batch != 2
                 or not self.supports_cfg_parallel()
@@ -1992,9 +2014,11 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
             if self._av_cond_branches is not None and len(self._av_cond_branches) == batch:
                 if _av_condition_sigs(self._av_cond_branches[0]) != _av_condition_sigs(self._av_cond_branches[1]):
                     return False
-            attn_mask = kwargs.get("attention_mask")
-            if isinstance(attn_mask, torch.Tensor) and attn_mask.ndim >= 2 and int(attn_mask.shape[0]) == batch:
-                if not torch.equal(attn_mask[0].ne(0), attn_mask[1].ne(0)):
+            return True
+
+        def _has_symmetric_legacy_context() -> bool:
+            if isinstance(raw_attn_mask, torch.Tensor) and raw_attn_mask.ndim >= 2 and int(raw_attn_mask.shape[0]) == batch:
+                if not torch.equal(raw_attn_mask[0].ne(0), raw_attn_mask[1].ne(0)):
                     return False
             elif ctx_in.device.type == "cpu":
                 active0 = int(ctx_in[0].ne(0).any(dim=-1).sum().item())
@@ -2029,57 +2053,130 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
                 opts["cond_select_schedule"] = dict(spec_cps)
             return opts
 
-        if _is_cfg_parallel_symmetric():
-            with self._step_error_cleanup():
-                vi = vid_in.contiguous()
-                vo = self._ensure_scratch("h3_vid_out", tuple(vi.shape), vi.dtype, dev)
-                ci = ctx_in.contiguous()
+        b2_dispatched = False
+        if _is_cfg_parallel_base_eligible():
+            idx1 = 1 if int(encoder_hidden_states.shape[0]) > 1 else 0
+            mask_t = raw_attn_mask if isinstance(raw_attn_mask, torch.Tensor) else None
+            supports_pairs = self._engine_supports_cfg_context_pairs()
+            if supports_pairs:
+                c0_slice, c1_slice = self._slice_b2_cfg_contexts(ctx_in, attention_mask=raw_attn_mask)
+                seq0 = int(c0_slice.shape[1])
+                seq1 = int(c1_slice.shape[1])
                 sig_i = engine_sigmas[0]
                 opts = _prepare_step_opts(2, False)
-                step_idx, total_steps, ctx_key = self._ensure_session_step(
+                fp0 = (self._context_fingerprint((encoder_hidden_states, mask_t), 0), seq0)
+                fp1 = (self._context_fingerprint((encoder_hidden_states, mask_t), idx1), seq1)
+
+                def _exec_h3_b2(step_idx: int, total_steps: int, ctx_key: int, ci_b2: torch.Tensor) -> None:
+                    vi = vid_in.contiguous()
+                    vo = self._ensure_scratch("h3_vid_out", tuple(vi.shape), vi.dtype, dev)
+                    if aud_gen is not None and out_aud_gen is not None:
+                        ai = aud_gen.to(device=dev, dtype=torch.float32).contiguous()
+                        ao = self._ensure_scratch("h3_aud_out", tuple(ai.shape), torch.float32, dev)
+                        eff_ref_active = 1 if (self._session_audio_ref_gating and per_batch_has_audio[0]) else 0
+                        self._run_step_av(
+                            latent_in=vi,
+                            velocity_out=vo,
+                            audio_latent_in=ai,
+                            audio_velocity_out=ao,
+                            sigma=sig_i,
+                            step_index=step_idx,
+                            total_steps=total_steps,
+                            context=ci_b2,
+                            cfg_context_key=ctx_key,
+                            audio_scale=eff_audio_scale,
+                            audio_reference_active=eff_ref_active,
+                            producer_stream=stream_ptr,
+                        )
+                        out_aud_gen.copy_(ao)
+                    else:
+                        self._run_step(
+                            latent_in=vi,
+                            velocity_out=vo,
+                            sigma=sig_i,
+                            step_index=step_idx,
+                            total_steps=total_steps,
+                            context=ci_b2,
+                            cfg_context_key=ctx_key,
+                            producer_stream=stream_ptr,
+                        )
+                    out_vid_gen.copy_(vo)
+
+                b2_dispatched = self._run_cfg_parallel_b2(
+                    c0=c0_slice,
+                    c1=c1_slice,
+                    sig0_id=fp0,
+                    sig1_id=fp1,
+                    sigma=sig_i,
+                    opts=opts,
+                    geometry_key=geom_key,
                     width=pixel_w,
                     height=pixel_h,
-                    sigma=sig_i,
-                    max_context_dims=self._max_context_dims_for(ci),
-                    cond_dtype=cond_qf_dtype,
-                    options=opts,
-                    geometry_key=geom_key,
-                    ctx_identity_factory=lambda: self._context_fingerprint(encoder_hidden_states, 0),
                     producer_stream=stream_ptr,
+                    prepare_and_run=_exec_h3_b2,
+                    use_ctx_identity_factory=True,
                     after_begin=_after_h3_session_begin,
                 )
-                if aud_gen is not None and out_aud_gen is not None:
-                    ai = aud_gen.to(device=dev, dtype=torch.float32).contiguous()
-                    ao = self._ensure_scratch("h3_aud_out", tuple(ai.shape), torch.float32, dev)
-                    eff_ref_active = 1 if (self._session_audio_ref_gating and per_batch_has_audio[0]) else 0
-                    self._run_step_av(
-                        latent_in=vi,
-                        velocity_out=vo,
-                        audio_latent_in=ai,
-                        audio_velocity_out=ao,
+            elif _has_symmetric_legacy_context():
+                b2_dispatched = True
+                legacy_seq = int(ctx_in.shape[1])
+                with self._step_error_cleanup():
+                    vi = vid_in.contiguous()
+                    vo = self._ensure_scratch("h3_vid_out", tuple(vi.shape), vi.dtype, dev)
+                    ci = ctx_in.contiguous()
+                    sig_i = engine_sigmas[0]
+                    opts = _prepare_step_opts(2, False)
+                    step_idx, total_steps, ctx_key = self._ensure_session_step(
+                        width=pixel_w,
+                        height=pixel_h,
                         sigma=sig_i,
-                        step_index=step_idx,
-                        total_steps=total_steps,
-                        context=ci,
-                        cfg_context_key=ctx_key,
-                        audio_scale=eff_audio_scale,
-                        audio_reference_active=eff_ref_active,
+                        max_context_dims=self._max_context_dims_for(ci),
+                        cond_dtype=cond_qf_dtype,
+                        options=opts,
+                        geometry_key=geom_key,
+                        ctx_identity_factory=lambda: (
+                            "b2_cfg",
+                            self._context_fingerprint((encoder_hidden_states, mask_t), 0),
+                            self._context_fingerprint((encoder_hidden_states, mask_t), idx1),
+                            legacy_seq,
+                            legacy_seq,
+                        ),
                         producer_stream=stream_ptr,
+                        after_begin=_after_h3_session_begin,
                     )
-                    out_aud_gen.copy_(ao)
-                else:
-                    self._run_step(
-                        latent_in=vi,
-                        velocity_out=vo,
-                        sigma=sig_i,
-                        step_index=step_idx,
-                        total_steps=total_steps,
-                        context=ci,
-                        cfg_context_key=ctx_key,
-                        producer_stream=stream_ptr,
-                    )
-            out_vid_gen.copy_(vo)
-        else:
+                    if aud_gen is not None and out_aud_gen is not None:
+                        ai = aud_gen.to(device=dev, dtype=torch.float32).contiguous()
+                        ao = self._ensure_scratch("h3_aud_out", tuple(ai.shape), torch.float32, dev)
+                        eff_ref_active = 1 if (self._session_audio_ref_gating and per_batch_has_audio[0]) else 0
+                        self._run_step_av(
+                            latent_in=vi,
+                            velocity_out=vo,
+                            audio_latent_in=ai,
+                            audio_velocity_out=ao,
+                            sigma=sig_i,
+                            step_index=step_idx,
+                            total_steps=total_steps,
+                            context=ci,
+                            cfg_context_key=ctx_key,
+                            audio_scale=eff_audio_scale,
+                            audio_reference_active=eff_ref_active,
+                            producer_stream=stream_ptr,
+                        )
+                        out_aud_gen.copy_(ao)
+                    else:
+                        self._run_step(
+                            latent_in=vi,
+                            velocity_out=vo,
+                            sigma=sig_i,
+                            step_index=step_idx,
+                            total_steps=total_steps,
+                            context=ci,
+                            cfg_context_key=ctx_key,
+                            producer_stream=stream_ptr,
+                        )
+                out_vid_gen.copy_(vo)
+
+        if not b2_dispatched:
             for i in range(batch):
                 with self._step_error_cleanup():
                     vi = vid_in[i : i + 1].contiguous()

@@ -45,7 +45,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Denoising steps (default 6 for Lightning LoRA workflows; use 20-25 without LoRA).",
     )
     parser.add_argument("--guidance-scale", type=float, default=None, help="Optional CFG scale override (e.g. 1.0 with Lightning LoRA).")
-    parser.add_argument("--attention-backend", default="auto", help="Attention backend (auto/i4xi8, int8 for sharpest edges, fp16).")
+    parser.add_argument("--attention-backend", default="auto", help="Attention backend (auto, int8, fp16).")
     parser.add_argument(
         "--sol-profile",
         choices=("off", "balanced", "quality", "fast"),
@@ -54,7 +54,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--seed", type=int, default=123)
     parser.add_argument("--use-pre-norm", action="store_true", help="Extract Qwen3-VL pre-norm hidden states.")
-    parser.add_argument("--quality-enhance", action="store_true", default=True)
+    parser.add_argument("--quality-enhance", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--offload", choices=("none", "model", "low_vram"), default="model")
     parser.add_argument("--output", default="qwen_image21_t2i.png")
     return parser.parse_args(list(argv) if argv is not None else None)

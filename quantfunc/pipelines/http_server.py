@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import importlib.util
+import inspect
 import json
 import os
 import stat
@@ -19,7 +21,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any, Literal
 
 import quantfunc
-from quantfunc.core.overrides import UNSET, RuntimeOverrides
+from quantfunc.core.overrides import RUNTIME_OVERRIDE_HTTP_KEYS, UNSET, RuntimeOverrides
 from quantfunc.native.errors import (
     EngineBusyError,
     InvalidArgError,
@@ -32,21 +34,7 @@ from quantfunc.sampling.runner import MultiStageRunner, StageResult, StageSpec
 DEFAULT_MAX_MEDIA_BYTES: int = 16 * 1024 * 1024  # 16 MiB
 DEFAULT_MAX_HTTP_BODY_BYTES: int = 32 * 1024 * 1024  # 32 MiB
 
-_OVERRIDE_KEYS: frozenset[str] = frozenset(
-    {
-        "quality_enhance",
-        "block_cache",
-        "fbcache",
-        "step_cache",
-        "stepcache",
-        "sol",
-        "refs_speedup",
-        "condition_select",
-        "attention_backend",
-        "loras",
-        "default_steps",
-    }
-)
+_OVERRIDE_KEYS: frozenset[str] = RUNTIME_OVERRIDE_HTTP_KEYS
 
 _MEDIA_KEYS: frozenset[str] = frozenset({"image", "video", "audio", "mask"})
 
@@ -202,6 +190,8 @@ def _get_generate_request_cls() -> Any:
         attention_backend: Any = None
         loras: Any = None
         default_steps: Any = None
+        refine_steps: Any = None
+        refine_step_anchor: Any = None
         sampler: Literal["res_multistep", "euler", "lcm"] | None = None
         mode: str | None = "single"
         stages: list[dict[str, Any]] | None = None
@@ -452,6 +442,16 @@ class ServingHTTPController:
         self.allowed_media_roots = tuple(allowed_media_roots) if allowed_media_roots is not None else None
         self.max_media_bytes = int(max_media_bytes)
 
+    def close(self) -> None:
+        """Idempotently close the backing ``ServingPipeline``."""
+        self.server.close()
+
+    def __enter__(self) -> ServingHTTPController:
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        self.close()
+
     def health(self) -> tuple[int, dict[str, Any], dict[str, str]]:
         st = self.server.status()
         code = 200 if st["ready"] else 503
@@ -598,8 +598,11 @@ def build_app(
     stage_builders: Mapping[str, Callable[[Mapping[str, Any]], MultiStageRunner | Sequence[StageSpec]]] | None = None,
     allowed_media_roots: Sequence[str | os.PathLike[str]] | None = None,
     max_media_bytes: int = DEFAULT_MAX_MEDIA_BYTES,
+    close_on_shutdown: bool = False,
 ) -> Any:
     """Build an async FastAPI ASGI app backed by ``ServingPipeline`` (requires optional ``fastapi``)."""
+    if not isinstance(close_on_shutdown, bool):
+        raise ValueError(f"close_on_shutdown must be a bool, got {close_on_shutdown!r}")
     if not _has_fastapi():
         raise ImportError(
             "FastAPI is not installed. Install optional serving dependencies with "
@@ -628,7 +631,31 @@ def build_app(
         max_media_bytes=max_media_bytes,
     )
 
-    app = FastAPI(title="QuantFunc Online Serving API", version=quantfunc.__version__)
+    fastapi_kwargs: dict[str, Any] = {
+        "title": "QuantFunc Online Serving API",
+        "version": quantfunc.__version__,
+    }
+    use_shutdown_event = False
+    if close_on_shutdown:
+        try:
+            supports_lifespan = "lifespan" in inspect.signature(FastAPI.__init__).parameters
+        except (TypeError, ValueError):
+            supports_lifespan = False
+        if supports_lifespan:
+            @contextlib.asynccontextmanager
+            async def _lifespan(_app: Any) -> Any:
+                try:
+                    yield
+                finally:
+                    controller.close()
+
+            fastapi_kwargs["lifespan"] = _lifespan
+        else:
+            use_shutdown_event = True
+
+    app = FastAPI(**fastapi_kwargs)
+    if use_shutdown_event:
+        app.add_event_handler("shutdown", controller.close)
 
     @app.get("/health")
     async def health_endpoint() -> Any:
@@ -725,8 +752,11 @@ def build_stdlib_server(
     stage_builders: Mapping[str, Callable[[Mapping[str, Any]], MultiStageRunner | Sequence[StageSpec]]] | None = None,
     allowed_media_roots: Sequence[str | os.PathLike[str]] | None = None,
     max_media_bytes: int = DEFAULT_MAX_MEDIA_BYTES,
+    close_on_shutdown: bool = False,
 ) -> ThreadingHTTPServer:
     """Create a multi-threaded stdlib HTTP server backed by ``ServingPipeline``."""
+    if not isinstance(close_on_shutdown, bool):
+        raise ValueError(f"close_on_shutdown must be a bool, got {close_on_shutdown!r}")
     controller = ServingHTTPController(
         server,
         stage_builders=stage_builders,
@@ -734,7 +764,17 @@ def build_stdlib_server(
         max_media_bytes=max_media_bytes,
     )
     handler_cls = make_stdlib_handler(controller)
-    return ThreadingHTTPServer((host, int(port)), handler_cls)
+    if not close_on_shutdown:
+        return ThreadingHTTPServer((host, int(port)), handler_cls)
+
+    class _ClosingThreadingHTTPServer(ThreadingHTTPServer):
+        def server_close(self) -> None:
+            try:
+                super().server_close()
+            finally:
+                controller.close()
+
+    return _ClosingThreadingHTTPServer((host, int(port)), handler_cls)
 
 
 __all__ = [

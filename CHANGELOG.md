@@ -5,6 +5,46 @@ All notable changes to **QuantFunc Python SDK** are documented in this file.
 
 ---
 
+## [0.1.12] - 2026-12-24 (Engine 0.0.30)
+
+> Release tag: `v0.1.12-engine-0.0.30` · Package version: `0.1.12` · Engine: `0.0.30` · C-API ABI: `17` (`96` symbols)
+
+### English
+
+- **Variable-Length Multi-GPU CFG Parallelism (`cfg_context_pairs`):**
+  - Added `"cfg_context_pairs"` (`SESSION_OPTIONS_ALLOWLIST` `43 -> 44`) and per-branch context identity / bias packaging across `QuantFuncBaseTransformer` (`_pack_cfg_parallel_b2`) with Engine `>= 0.0.30` version gating and safe serial fallback on `0.0.29`, enabling single-step `B=2` execution across all 3 video families (`Wan 2.2`, `MiniMax-H3`, `LTX-2.5`) and all 10 image transformer models (`FIBO 2.0`, `MOSS-Image`, `FLUX.2`, `FLUX.3`, `Ideogram 4.6`, `Z-Image`, `Qwen-Image`, `Qwen-Image-2.1`, `Krea-2`, `MiniMax-H3-Image`).
+- **Top-Level VRAM Management API (`quantfunc.unload_vram` & `VALID_UNLOAD_MODES`):**
+  - Added top-level `quantfunc.unload_vram` and `VALID_UNLOAD_MODES` (`"offload_to_ram"`, `"release_all"`) for unified per-target or global GPU memory offload and release across transformers, native VAEs, text encoders, and pipelines with transparent next-call recovery.
+- **MiniMax-H3-Image Native FastVAE Encode/Decode & Auto-Detection:**
+  - Enabled native FastVAE `encode()` / `decode()` and fused `encode_pixels_to_normalized_latents()` for `MiniMax-H3-Image`, `device=None` auto-CUDA placement with lazy Python fallback lifecycle, and automatic sealed Image VAE checkpoint detection.
+- **Automatic `refs_speedup` / `condition_select` Across Edit & Video Pipelines:**
+  - Extended automatic `refs_speedup` and `condition_select` support across all edit-capable pipelines: `Qwen-Image-2.1` Edit, `Qwen-Image` Edit and Layered, `LTX-2.5` Reference Audio and frozen-prefix video (including CLI `--refs-speedup` for `ltx25`), and `MiniMax-H3-Image` per-call `condition_select` overrides.
+- **Pipeline Parallel / License Forwarding & Fail-Closed Strategy Guards:**
+  - Updated all 10 image pipeline loaders and video/VSR loaders (`LTX-2.5`, `Wan 2.2`, `VSR`, `PS-SR`, `OpenH3-Regenerate`) to forward `parallel`, `devices`, and `license_path` cleanly to native DiT and native VAE components without leaking extra arguments into Diffusers VAEs or audio VAEs; normalized `VSR` and `PS-SR` parallel payloads via canonical `ParallelConfig` while rejecting unsupported `ulysses_sp` and `stage_split` strategies and preserving non-zero single-GPU `_primary_device` during lazy loading.
+- **MiniMax-H3 Defaults & Version Pin:**
+  - Converged `make_minimax_h3_two_stage_stages` default `schedule` to `"standard"` and `load_minimax_h3_pipeline` / `quantfunc serve` / `quantfunc render` default MiniMax-H3 `scheduler` to `"lcm"` (preserving explicit CLI/API overrides); updated `QF_SDK_EXPECTED_ENGINE_VERSION` to `"0.0.30"`.
+- **FastCLIP Default INT8 Attention (`attention_backend="int8"`):**
+  - Switched default `attention_backend` in `FastClipEncoder` / `load_fast_clip` and `text_encoder_attention_backend` in `load_minimax_h3_pipeline` / `load_minimax_h3_image_pipeline` to `"int8"`, with automatic safe fallback to `"auto"` for unsupported architectures, head dimensions (`> 128`), or non-SM89 bias paths while preserving explicit backend overrides.
+
+### 简体中文
+
+- **全家族多卡不等长 `CFG Parallel`（`cfg_context_pairs`）：**
+  - 在 `SESSION_OPTIONS_ALLOWLIST`（`43 -> 44`）新增 `"cfg_context_pairs"`，并在 `QuantFuncBaseTransformer` 实现 `_pack_cfg_parallel_b2` 与 `>= 0.0.30` 版本门控，为全部 3 大视频架构与全部 10 个图像模型解锁单步 `B=2` 推理及独立分支 `attention_mask` bias / 上下文键（旧引擎自动安全回落）。
+- **顶层显存管理接口（`quantfunc.unload_vram` 与 `VALID_UNLOAD_MODES`）：**
+  - 新增顶层 `quantfunc.unload_vram` 与 `VALID_UNLOAD_MODES`（`"offload_to_ram"`、`"release_all"`），支持按目标或全局统一卸载与释放 DiT、原生 VAE、文本编码器及整条管线的显存，并在下次推理调用时透明恢复。
+- **`MiniMax-H3-Image` 原生 FastVAE 编解码与自动检测：**
+  - 为 `MiniMax-H3-Image` 启用原生 FastVAE `encode()` / `decode()` 与融合 `encode_pixels_to_normalized_latents()`，支持 `device=None` 自动 CUDA 放置与延迟回退生命周期，以及密封图像 VAE 检查点的自动识别。
+- **全编辑与视频管线自动 `refs_speedup` / `condition_select`：**
+  - 全面补齐编辑与参考管线的 `refs_speedup` / `condition_select` 自动加速支持：涵盖 `Qwen-Image-2.1` Edit、`Qwen-Image` Edit/Layered、`LTX-2.5` 参考音频与首帧冻结视频（含 `ltx25` CLI `--refs-speedup`），以及 `MiniMax-H3-Image` 单次调用 `condition_select` 覆盖。
+- **管线并行与许可透传及多卡策略守卫：**
+  - 为全部 10 个图像管线加载器与视频/超分管线（`LTX-2.5`、`Wan 2.2`、`VSR`、`PS-SR`、`OpenH3-Regenerate`）精确补齐 `parallel`、`devices`、`license_path` 对原生 DiT 与原生 VAE 的透传（避免误传 Diffusers VAE 或音频 VAE）；通过规范 `ParallelConfig` 统一 `VSR` 与 `PS-SR` 并行配置并拒绝不支持的 `ulysses_sp`/`stage_split` 策略（`OpenH3-Regenerate` 完整支持多卡策略），同时修复 `VSR` 单卡非零 GPU 延迟加载时的主卡保留。
+- **MiniMax-H3 默认参数收敛与版本升级：**
+  - 统一 `make_minimax_h3_two_stage_stages` 默认 `schedule="standard"` 及 `load_minimax_h3_pipeline` / `quantfunc serve` / `quantfunc render` 默认 `"lcm"`（保留显式覆盖），并将 `QF_SDK_EXPECTED_ENGINE_VERSION` 升级至 `"0.0.30"`。
+- **FastCLIP 默认启用 INT8 注意力（`attention_backend="int8"`）：**
+  - 将 `FastClipEncoder` / `load_fast_clip` 的默认 `attention_backend` 及 `load_minimax_h3_pipeline` / `load_minimax_h3_image_pipeline` 的默认 `text_encoder_attention_backend` 切换为 `"int8"`；对暂不支持的架构、头维度（`> 128`）或非 SM89 偏置路径自动安全回退至 `"auto"`，并保留显式参数覆盖。
+
+---
+
 ## [0.1.11] - 2026-12-18 (Engine 0.0.29)
 
 > Release tag: `v0.1.11-engine-0.0.29` · Package version: `0.1.11` · Engine: `0.0.29` · C-API ABI: `17` (`94` symbols)

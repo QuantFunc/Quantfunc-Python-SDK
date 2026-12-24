@@ -1,9 +1,9 @@
 """Qwen-Image-2.1 transparent RGBA image generation preserving the alpha channel.
 
 Step semantics (aligned with ComfyUI-QuantFunc transparent-PNG workflow):
-- Defaults to ``--steps 25`` intentionally **without** the 4-step Lightning
-  LoRA, because the distilled LoRA degrades text-to-image RGBA alpha mattes.
-- Keeps ``quality_enhance=True`` for crisp foreground edges and clean alpha.
+- Defaults to ``--steps 4`` and ``--guidance-scale 1.0`` for distilled transparent RGBA generation.
+- Keeps ``--quality-enhance`` enabled by default (disable with ``--no-quality-enhance``).
+- Fails closed if the decoded image is not ``RGBA``.
 """
 
 from __future__ import annotations
@@ -20,6 +20,7 @@ from quantfunc import (
     apply_sol_on_pipe,
     enable_offload,
     load_qwenimage21_pipeline,
+    load_vae,
 )
 
 
@@ -27,6 +28,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Qwen-Image-2.1 transparent RGBA generation example.")
     parser.add_argument("--model-id", default="Qwen/Qwen-Image-2.1")
     parser.add_argument("--transformer", required=True, help="Path to QuantFunc Qwen-Image-2.1 .safetensors.")
+    parser.add_argument("--vae", default=None, help="Optional path to QuantFunc 4-channel RGBA FastVAE .safetensors.")
     parser.add_argument(
         "--prompt",
         default="a hand-painted ceramic teacup isolated on a transparent background, clean edges",
@@ -36,11 +38,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--steps",
         type=int,
-        default=25,
-        help="Denoising steps (default 25 without Lightning LoRA for clean RGBA alpha mattes).",
+        default=4,
+        help="Denoising steps (default 4 for distilled Qwen-Image-2.1 transparent RGBA generation).",
     )
-    parser.add_argument("--attention-backend", default="auto", help="Attention backend (auto/i4xi8, int8 for sharpest alpha edges, fp16).")
-    parser.add_argument("--quality-enhance", action="store_true", default=True)
+    parser.add_argument("--guidance-scale", type=float, default=1.0, help="CFG scale (default 1.0).")
+    parser.add_argument("--attention-backend", default="auto", help="Attention backend (auto, int8, fp16).")
+    parser.add_argument("--quality-enhance", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument(
         "--sol-profile",
         choices=("off", "balanced", "quality", "fast"),
@@ -64,11 +67,17 @@ def main() -> None:
         api_key=api_key,
     )
     transformer.set_quality_enhance(bool(getattr(args, "quality_enhance", True)))
+    pipe_kwargs: dict[str, object] = {
+        "transformer": transformer,
+        "torch_dtype": torch.bfloat16,
+        "attach_hooks": True,
+    }
+    vae_path = getattr(args, "vae", None)
+    if vae_path:
+        pipe_kwargs["vae"] = load_vae(vae_path, torch_dtype=torch.bfloat16)
     pipe = load_qwenimage21_pipeline(
         args.model_id,
-        transformer=transformer,
-        torch_dtype=torch.bfloat16,
-        attach_hooks=True,
+        **pipe_kwargs,
     )
     sol_profile = getattr(args, "sol_profile", "off")
     if sol_profile and sol_profile != "off":
@@ -82,11 +91,15 @@ def main() -> None:
         width=args.width,
         height=args.height,
         num_inference_steps=args.steps,
+        guidance_scale=float(getattr(args, "guidance_scale", 1.0)),
         generator=generator,
     )
     image = result.images[0]
     if image.mode != "RGBA":
-        image = image.convert("RGBA")
+        raise RuntimeError(
+            f"Expected RGBA output from transparent Qwen-Image-2.1 pipeline, got mode={image.mode!r}. "
+            "Pass a 4-channel RGBA VAE via --vae."
+        )
 
     out_path = Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)

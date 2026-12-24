@@ -558,8 +558,8 @@ def test_l4_fibo2_pipeline_dev_text_render_edit_turbo_and_multiref_speedup(
         auto_install=False,
         torch_dtype=torch.bfloat16,
     )
-    ref_img1 = _make_textured_rgb(64, 64, seed=21)
-    ref_img2 = _make_textured_rgb(96, 64, seed=22)
+    ref_img1 = _make_textured_rgb(320, 320, seed=21)
+    ref_img2 = _make_textured_rgb(320, 288, seed=22)
     res_turbo = pipe_turbo(
         prompt_embeds=base_emb,
         image=[ref_img1, ref_img2],
@@ -579,7 +579,7 @@ def test_l4_fibo2_pipeline_dev_text_render_edit_turbo_and_multiref_speedup(
     assert len(fake_v027_lib.sessions[-1]["options"]["step_ref_keep_masks"]) == 2
 
     # Flux2 VAE encode/decode round-trip helper check
-    lat = encode_fibo2_latent(vae, ref_img1, latent_channels=128)
+    lat = encode_fibo2_latent(vae, _make_textured_rgb(64, 64, seed=21), latent_channels=128)
     assert lat.shape == (1, 128, 4, 4)
     dec = decode_fibo2_latent(vae, lat)
     assert dec.shape == (1, 3, 64, 64)
@@ -1014,3 +1014,161 @@ def test_fibo2_batched_and_split_cfg_cache_context_switch_and_mutation(
     assert split_keys[0] != split_keys[4]  # cond != cond_tr
     assert split_keys[1] == split_keys[5]  # uncond stable across switch
     pipe_split.close()
+
+
+def test_fibo2_pipeline_fp32_interstep_lat_b2_prompt_dtype_and_euler_fallback(
+    fake_v027_lib: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S4: FIBO 2.0 keeps sample_latents FP32, casts lat_b2/model_latents to exec_dtype, preserves :719 prompt dtype, and keeps manual Euler FP32."""
+    ckpt = _write_mini_safetensors(tmp_path / "fibo2_fp32.safetensors", _fibo2_repacked_tensors())
+    vae = _FakeFlux2VAE()
+    pipe = load_fibo2_pipeline(
+        transformer_path=ckpt,
+        vae=vae,
+        variant="dev",
+        lib=fake_v027_lib,
+        api_key=_DUMMY_KEY,
+        auto_install=False,
+        torch_dtype=torch.bfloat16,
+    )
+    seen_calls: list[dict[str, Any]] = []
+
+    def _spy_fibo(hidden_states: torch.Tensor, **kw: Any) -> tuple[torch.Tensor]:
+        refs = kw.get("ref_latents")
+        seen_calls.append(
+            {
+                "b": int(hidden_states.shape[0]),
+                "x_dtype": hidden_states.dtype,
+                "ctx_dtype": kw["encoder_hidden_states"].dtype,
+                "ref_dtypes": [r.dtype for r in refs] if refs is not None else [],
+            }
+        )
+        return (torch.full_like(hidden_states, 1e-3, dtype=hidden_states.dtype),)
+
+    monkeypatch.setattr(pipe.transformer, "forward", _spy_fibo)
+    pos = torch.randn(1, 24, 46080, dtype=torch.bfloat16)
+    pos_tr = torch.randn(1, 24, 46080, dtype=torch.bfloat16)
+    neg = torch.randn(1, 24, 46080, dtype=torch.bfloat16)
+    img_ref = torch.rand(1, 3, 64, 64, dtype=torch.float32)
+    sigs_8 = [1.0 - i / 8.0 for i in range(9)]
+
+    try:
+        # 1. Batched CFG lat_b2 (:914) receives BF16 while output_type="latent" stays FP32 with err < 1e-5
+        with monkeypatch.context() as mp:
+            mp.setattr(pipe.transformer, "can_batch_cfg_pair", lambda *_a, **_kw: True)
+            for init_lat in (
+                None,
+                torch.ones((1, 128, 4, 4), dtype=torch.bfloat16),
+                torch.ones((1, 128, 4, 4), dtype=torch.float32),
+            ):
+                seen_calls.clear()
+                out = pipe(
+                    prompt_embeds=pos,
+                    negative_prompt_embeds=neg,
+                    image=img_ref,
+                    latents=init_lat,
+                    width=64,
+                    height=64,
+                    sigmas=sigs_8,
+                    guidance_scale=FIBO2_DEV_DEFAULT_GUIDANCE_SCALE,
+                    output_type="latent",
+                )
+                assert out.images.dtype == torch.float32
+                assert len(seen_calls) == 8
+                assert all(c["b"] == 2 for c in seen_calls)
+                assert all(c["x_dtype"] == torch.bfloat16 for c in seen_calls)
+                assert all(c["ctx_dtype"] == torch.bfloat16 for c in seen_calls)
+                assert all(c["ref_dtypes"] == [torch.bfloat16] for c in seen_calls)
+                if init_lat is not None:
+                    assert float((out.images - 0.999).abs().max().item()) < 1e-5
+
+        # 2. Serial CFG + non-CFG (with and without text_render) all cast model_latents to BF16
+        with monkeypatch.context() as mp:
+            mp.setattr(pipe.transformer, "can_batch_cfg_pair", lambda *_a, **_kw: False)
+            for tr_emb, cfg_s, expected_n in ((None, 3.0, 16), (pos_tr, 1.0, 8), (None, 1.0, 8)):
+                seen_calls.clear()
+                out = pipe(
+                    prompt_embeds=pos,
+                    text_render_prompt_embeds=tr_emb,
+                    negative_prompt_embeds=neg,
+                    latents=torch.ones((1, 128, 4, 4), dtype=torch.float32),
+                    width=64,
+                    height=64,
+                    sigmas=sigs_8,
+                    guidance_scale=cfg_s,
+                    output_type="latent",
+                )
+                assert out.images.dtype == torch.float32
+                assert len(seen_calls) == expected_n
+                assert all(c["x_dtype"] == torch.bfloat16 for c in seen_calls)
+                assert float((out.images - 0.999).abs().max().item()) < 1e-5
+
+        # 3. :719 priority — non-default float16 prompt_embeds keeps exec_dtype=float16 even with FP32 latents
+        seen_calls.clear()
+        out_fp16 = pipe(
+            prompt_embeds=pos.to(dtype=torch.float16),
+            latents=torch.ones((1, 128, 4, 4), dtype=torch.float32),
+            width=64,
+            height=64,
+            sigmas=sigs_8,
+            guidance_scale=1.0,
+            output_type="latent",
+        )
+        assert out_fp16.images.dtype == torch.float32
+        assert all(c["x_dtype"] == torch.float16 and c["ctx_dtype"] == torch.float16 for c in seen_calls)
+
+        # 4. :982-983 manual Euler fallback (scheduler without .step) stays FP32 with err < 1e-5
+        with monkeypatch.context() as mp:
+            mp.setattr(pipe, "_prepare_scheduler", lambda *_a, **_kw: SimpleNamespace())
+            seen_calls.clear()
+            out_euler = pipe(
+                prompt_embeds=pos,
+                latents=torch.ones((1, 128, 4, 4), dtype=torch.float32),
+                width=64,
+                height=64,
+                sigmas=sigs_8,
+                guidance_scale=1.0,
+                output_type="latent",
+            )
+            assert out_euler.images.dtype == torch.float32
+            assert all(c["x_dtype"] == torch.bfloat16 for c in seen_calls)
+            assert float((out_euler.images - 0.999).abs().max().item()) < 1e-5
+
+        # 5. Real diffusers.FlowMatchEulerDiscreteScheduler with BF16 pred stays FP32 with err < 1e-5
+        diffusers_mod = pytest.importorskip("diffusers")
+        pipe_df = QuantFuncFibo2Pipeline(
+            transformer=pipe.transformer, vae=vae, scheduler=diffusers_mod.FlowMatchEulerDiscreteScheduler()
+        )
+        seen_calls.clear()
+        out_df = pipe_df(
+            prompt_embeds=pos,
+            latents=torch.ones((1, 128, 4, 4), dtype=torch.float32),
+            width=64,
+            height=64,
+            sigmas=sigs_8,
+            guidance_scale=1.0,
+            output_type="latent",
+        )
+        assert out_df.images.dtype == torch.float32
+        assert all(c["x_dtype"] == torch.bfloat16 for c in seen_calls)
+        assert float((out_df.images - 0.999).abs().max().item()) < 1e-5
+
+        # 6. Non-floating / bool / non-tensor latents rejected fail-closed
+        for bad_lat in (
+            torch.zeros((1, 128, 4, 4), dtype=torch.int64),
+            torch.zeros((1, 128, 4, 4), dtype=torch.bool),
+            "bad",
+            [1.0],
+        ):
+            with pytest.raises(ValueError):
+                pipe(
+                    prompt_embeds=pos,
+                    latents=bad_lat,  # type: ignore[arg-type]
+                    width=64,
+                    height=64,
+                    num_inference_steps=2,
+                    guidance_scale=1.0,
+                    output_type="latent",
+                )
+    finally:
+        pipe.close()

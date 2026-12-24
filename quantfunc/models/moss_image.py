@@ -6,6 +6,7 @@ import logging
 import math
 import os
 import struct
+import weakref
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -239,6 +240,7 @@ def _normalize_step_bias_tensor(
     *,
     batch: int,
     seq_lens: Sequence[int],
+    padded_seq_len: int | None = None,
 ) -> list[tuple[list[float], bytes]] | None:
     if bias is None:
         return None
@@ -263,12 +265,19 @@ def _normalize_step_bias_tensor(
         raise ValueError(
             f"MOSS-Image context_attention_bias length ({s_len}) must be in [1, {MAX_CONTEXT_BIAS_LEN}]"
         )
-    for b_idx, txt_len in enumerate(seq_lens):
-        if s_len != txt_len:
-            raise ValueError(
-                f"MOSS-Image context_attention_bias length ({s_len}) must match "
-                f"encoder_hidden_states[{b_idx}] sequence length ({txt_len})"
-            )
+    crop_to_seq_lens = (
+        padded_seq_len is not None
+        and s_len == padded_seq_len
+        and all(1 <= txt_len <= s_len for txt_len in seq_lens)
+        and any(s_len != txt_len for txt_len in seq_lens)
+    )
+    if not crop_to_seq_lens:
+        for b_idx, txt_len in enumerate(seq_lens):
+            if s_len != txt_len:
+                raise ValueError(
+                    f"MOSS-Image context_attention_bias length ({s_len}) must match "
+                    f"encoder_hidden_states[{b_idx}] sequence length ({txt_len})"
+                )
 
     cpu_f32 = bias.detach().to(device="cpu", dtype=torch.float32).contiguous()
     if not bool(torch.isfinite(cpu_f32).all().item()):
@@ -277,6 +286,8 @@ def _normalize_step_bias_tensor(
     out: list[tuple[list[float], bytes]] = []
     for i in range(batch):
         row = cpu_f32 if cpu_f32.ndim == _RANK_1D else (cpu_f32[i] if cpu_f32.shape[0] > 1 else cpu_f32[0])
+        if crop_to_seq_lens:
+            row = row[: seq_lens[i]]
         vals = [0.0 if float(x) == 0.0 else float(x) for x in row.tolist()]
         out.append((vals, struct.pack(f"<{len(vals)}f", *vals)))
     return out
@@ -352,6 +363,10 @@ def _normalize_bias_mapping_or_list(raw: Any) -> dict[int, tuple[list[float], by
     pipeline_classes=("QuantFuncMOSSImagePipeline", "MOSSImagePipeline"),
     transformer_classes=("QuantFuncMOSSImageTransformer2DModel", "MOSSImageTransformer2DModel"),
     engine_arch="moss_image",
+    supports_vae_path=True,
+    supports_refs_speedup=True,
+    supports_ref_latents_method=True,
+    supports_rope_scale=True,
 )
 class QuantFuncMOSSImageTransformer2DModel(QuantFuncBaseTransformer):
     """Drop-in 4D MOSS-Image transformer with dynamic control width, RoPE scaling, refs, and CA bias."""
@@ -604,6 +619,7 @@ class QuantFuncMOSSImageTransformer2DModel(QuantFuncBaseTransformer):
                 else:
                     opt_copy.pop("context_attention_biases", None)
             merged_opts.update(opt_copy)
+        self._validate_cond_select_wire_options(merged_opts)
 
         raw_wire_biases = merged_opts.get("context_attention_biases")
         parsed_bound = _normalize_bias_mapping_or_list(raw_wire_biases)
@@ -619,14 +635,20 @@ class QuantFuncMOSSImageTransformer2DModel(QuantFuncBaseTransformer):
         self._bound_session_bias_digests = bound_digests
         self._bound_session_biases_wire = bound_wire
 
+        self_ref = weakref.ref(self)
+        entered = [False]
+
         def _on_explicit_session_end() -> None:
-            self._session_ctx_keepalive.clear()
+            owner = self_ref()
+            if owner is None:
+                return
+            owner._clear_session_bind_caches()
             # SamplingSession.__enter__ runs on_session_end once before opening; keep bound state until exit/abort.
-            if getattr(sess, "_moss_entered", False):
-                self._bound_session_bias_digests = None
-                self._bound_session_biases_wire = None
+            if entered[0]:
+                owner._bound_session_bias_digests = None
+                owner._bound_session_biases_wire = None
             else:
-                sess._moss_entered = True
+                entered[0] = True
 
         eff_mcd = tuple(int(d) for d in max_context_dims)
         if eff_mcd == (0, 0, 0):
@@ -648,6 +670,9 @@ class QuantFuncMOSSImageTransformer2DModel(QuantFuncBaseTransformer):
         sess._moss_bound_bias_digests = bound_digests
         sess._moss_bound_biases_wire = bound_wire
         return sess
+
+    def _clear_subclass_vram_caches(self) -> None:
+        self._active_ref_latents = None
 
     # ── Validation helpers ────────────────────────────────────────────────
 
@@ -889,11 +914,19 @@ class QuantFuncMOSSImageTransformer2DModel(QuantFuncBaseTransformer):
             condition_keep_plan=condition_keep_plan,
             condition_select=condition_select,
         )
-        biases_per_sample = _normalize_step_bias_tensor(
-            context_attention_bias,
-            batch=batch,
-            seq_lens=sample_seq_lens,
-        )
+        if encoder_attention_mask is not None:
+            biases_per_sample = _normalize_step_bias_tensor(
+                context_attention_bias,
+                batch=batch,
+                seq_lens=sample_seq_lens,
+                padded_seq_len=ctx_s,
+            )
+        else:
+            biases_per_sample = _normalize_step_bias_tensor(
+                context_attention_bias,
+                batch=batch,
+                seq_lens=sample_seq_lens,
+            )
 
         # 4. Prepare execution dtype/device & output buffer [B, latent_ch, lat_h, lat_w].
         orig_dtype = hidden_states.dtype
@@ -924,7 +957,109 @@ class QuantFuncMOSSImageTransformer2DModel(QuantFuncBaseTransformer):
         geom_key = (pixel_h, pixel_w, in_ch, len(refs_seq), ref_geom_key, rope_key, select_sig, sched_sig)
         stream_ptr = self._producer_stream_ptr(hidden_states)
 
-        # 5. Per-sample B=1 dispatch to PC Engine.
+        # 5. Distributed B=2 CFG parallel dispatch (>= 0.0.30) or per-sample B=1 fallback.
+        if self._can_attempt_cfg_parallel_b2(
+            batch=batch,
+            sigmas=sigmas,
+            sigma_eps=_SIGMA_UPJUMP_TOL,
+            allow_explicit_session=False,
+        ):
+            sig0 = float(sigmas[0])
+            idx1 = 1 if ctx_b > 1 else 0
+            c0 = encoder_hidden_states[0:1, : sample_seq_lens[0], :].to(device=dev, dtype=act_torch_dtype)
+            c1 = encoder_hidden_states[idx1 : idx1 + 1, : sample_seq_lens[1], :].to(device=dev, dtype=act_torch_dtype)
+            fp0 = self._context_fingerprint(encoder_hidden_states, 0)
+            fp1 = self._context_fingerprint(encoder_hidden_states, idx1)
+            if encoder_attention_mask is not None and sample_seq_lens[0] != ctx_s:
+                fp0 = (fp0, sample_seq_lens[0])
+            if encoder_attention_mask is not None and sample_seq_lens[1] != ctx_s:
+                fp1 = (fp1, sample_seq_lens[1])
+            bias0 = biases_per_sample[0] if biases_per_sample is not None else None
+            bias1 = biases_per_sample[1] if biases_per_sample is not None else None
+            opts = self._build_base_session_options(
+                has_refs=has_refs,
+                batch=batch,
+                single_cond_group=False,
+            )
+            if eff_rope:
+                opts["rope_options"] = dict(eff_rope)
+            if eff_ref_method is not None:
+                opts["ref_latents_method"] = eff_ref_method
+            if step_ref_keep_masks is not None:
+                opts["step_ref_keep_masks"] = [
+                    (dict(m) if m is not None else None) for m in step_ref_keep_masks
+                ]
+            if cond_select_schedule is not None:
+                opts["cond_select_schedule"] = dict(cond_select_schedule)
+            cond_qf_dtype = _torch_dtype_to_qf(c0.dtype)
+            sample_geom_key = geom_key + (cond_qf_dtype,)
+
+            def _exec_moss_b2(step_idx: int, total_steps: int, ctx_key: int, packed_ctx: torch.Tensor) -> None:
+                x_base = hidden_states.to(device=dev, dtype=act_torch_dtype)
+                if ctrl is not None:
+                    c_ctrl = ctrl.to(device=dev, dtype=act_torch_dtype)
+                    if int(c_ctrl.shape[0]) == 1:
+                        c_ctrl = c_ctrl.expand(batch, -1, -1, -1)
+                    x_b2 = torch.cat([x_base, c_ctrl], dim=1).contiguous()
+                else:
+                    x_b2 = x_base.contiguous()
+                if has_refs:
+                    ref_b2: list[torch.Tensor] = []
+                    for r in refs_seq:
+                        ri = r.to(device=dev, dtype=act_torch_dtype)
+                        rc = int(ri.shape[1])
+                        if rc < in_ch:
+                            pad = torch.zeros(
+                                (int(ri.shape[0]), in_ch - rc, int(ri.shape[2]), int(ri.shape[3])),
+                                dtype=act_torch_dtype,
+                                device=dev,
+                            )
+                            ri = torch.cat([ri, pad], dim=1)
+                        ref_b2.append(ri.contiguous())
+                    self._run_step_refs(
+                        latent_in=x_b2,
+                        velocity_out=out_latent,
+                        sigma=sig0,
+                        step_index=step_idx,
+                        total_steps=total_steps,
+                        context=packed_ctx,
+                        ref_latents=ref_b2,
+                        image_slots=[0] * len(ref_b2),
+                        cfg_context_key=ctx_key,
+                        producer_stream=stream_ptr,
+                    )
+                else:
+                    self._run_step(
+                        latent_in=x_b2,
+                        velocity_out=out_latent,
+                        sigma=sig0,
+                        step_index=step_idx,
+                        total_steps=total_steps,
+                        context=packed_ctx,
+                        cfg_context_key=ctx_key,
+                        producer_stream=stream_ptr,
+                    )
+
+            if self._run_cfg_parallel_b2(
+                c0=c0,
+                c1=c1,
+                sig0_id=fp0,
+                sig1_id=fp1,
+                sigma=sig0,
+                opts=opts,
+                geometry_key=sample_geom_key,
+                width=pixel_w,
+                height=pixel_h,
+                producer_stream=stream_ptr,
+                prepare_and_run=_exec_moss_b2,
+                bias0=bias0,
+                bias1=bias1,
+            ):
+                sample = out_latent.to(dtype=orig_dtype)
+                if return_dict:
+                    return Transformer2DModelOutput(sample=sample)
+                return (sample,)
+
         for i in range(batch):
             sig_i = float(sigmas[i])
             xi_base = hidden_states[i : i + 1].to(device=dev, dtype=act_torch_dtype)

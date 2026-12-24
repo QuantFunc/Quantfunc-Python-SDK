@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ctypes
 import hashlib
 import json
 import os
@@ -296,15 +295,23 @@ def test_portable_command_quoting_and_phase2_allowlist_bridge() -> None:
     assert shlex.split(posix_cmd)[0] == "/opt/My Env/O'Connor 张三/bin/python3"
     assert shlex.split(posix_cmd)[1:] == ["-m", "quantfunc.cli", "install-engine"]
 
-    # Phase 1 baseline (13/33) or Phase 2 unlocked (22/43) allowlists must both stay consistent
+    # Phase 1 baseline (13/33) or Phase 2/v0.0.30 unlocked (22..23 / 43..48) allowlists must stay consistent
     create_n = len(qf_handle.CREATE_CONFIG_ALLOWLIST)
     session_n = len(qf_handle.SESSION_OPTIONS_ALLOWLIST)
-    assert create_n in (13, 22), f"unexpected CREATE_CONFIG_ALLOWLIST count {create_n}"
-    assert session_n in (33, 43), f"unexpected SESSION_OPTIONS_ALLOWLIST count {session_n}"
-    if create_n == 22:
+    assert create_n in (13, 22, 23), f"unexpected CREATE_CONFIG_ALLOWLIST count {create_n}"
+    assert session_n in (33, 43, 44, 48), f"unexpected SESSION_OPTIONS_ALLOWLIST count {session_n}"
+    if create_n >= 22:
         assert "license_path" in qf_handle.CREATE_CONFIG_ALLOWLIST
-    if session_n == 43:
+    if create_n >= 23:
+        assert "weight_bit_mode" in qf_handle.CREATE_CONFIG_ALLOWLIST
+    if session_n >= 43:
         assert {"refine_step_pct", "refine_algo", "refine_step_anchor"}.issubset(qf_handle.SESSION_OPTIONS_ALLOWLIST)
+    if session_n >= 44:
+        assert "cfg_context_pairs" in qf_handle.SESSION_OPTIONS_ALLOWLIST
+    if session_n >= 48:
+        assert {"refine_steps", "prefix_2x", "cuda_graph_mode", "allow_empty_ref_step"}.issubset(
+            qf_handle.SESSION_OPTIONS_ALLOWLIST
+        )
 
 
 def test_cli_doctor_print_gpu_id_license_lifecycle_and_409_dynamic_slots(

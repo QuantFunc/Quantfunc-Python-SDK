@@ -6,13 +6,22 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
+import threading
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from quantfunc.native.installer import (
+    _canon_cache_path,
+    _open_regular_ro_nonblock,
+    _stat4,
+)
+
+from . import checkpoint as _ckpt
 from .checkpoint import (
     PresetMetadata,
     bundled_preset_dir,
@@ -20,6 +29,38 @@ from .checkpoint import (
     name_matches_hints,
     sniff_safetensors_header,
 )
+
+
+@dataclass(frozen=True)
+class ModelCapabilities:
+    """Zero-heavy-import capability bits mirrored 1:1 with built-in ``@register_model`` specs."""
+
+    supports_vae_path: bool = False
+    supports_refs_speedup: bool = False
+    supports_ref_latents_method: bool = False
+    supports_rope_scale: bool = False
+
+    def __post_init__(self) -> None:
+        _validate_capability_bool("supports_vae_path", self.supports_vae_path)
+        _validate_capability_bool("supports_refs_speedup", self.supports_refs_speedup)
+        _validate_capability_bool("supports_ref_latents_method", self.supports_ref_latents_method)
+        _validate_capability_bool("supports_rope_scale", self.supports_rope_scale)
+
+
+_CAPABILITY_ATTRS: frozenset[str] = frozenset(
+    {
+        "supports_vae_path",
+        "supports_refs_speedup",
+        "supports_ref_latents_method",
+        "supports_rope_scale",
+    }
+)
+
+
+def _validate_capability_bool(name: str, value: Any) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{name} must be a bool, got {value!r}")
+    return value
 
 
 @dataclass(frozen=True)
@@ -33,9 +74,37 @@ class ModelSpec:
     file_hints: tuple[str, ...] = ()
     default_config_path: Path | None = None
     engine_arch: str = "auto"
+    supports_vae_path: bool = False
+    supports_refs_speedup: bool = False
+    supports_ref_latents_method: bool = False
+    supports_rope_scale: bool = False
+
+    def __post_init__(self) -> None:
+        _validate_capability_bool("supports_vae_path", self.supports_vae_path)
+        _validate_capability_bool("supports_refs_speedup", self.supports_refs_speedup)
+        _validate_capability_bool("supports_ref_latents_method", self.supports_ref_latents_method)
+        _validate_capability_bool("supports_rope_scale", self.supports_rope_scale)
 
 
+_REGISTRY_LOCK = threading.RLock()
 _REGISTRY: dict[str, ModelSpec] = {}
+_BUILTIN_CAPABILITIES: dict[str, ModelCapabilities] = {}
+_UNREGISTERED_BUILTINS: set[str] = set()
+
+
+def register_builtin_capabilities(capabilities: Mapping[str, ModelCapabilities]) -> None:
+    """Register a model-layer static capability table for zero-heavy-import lookups."""
+    normalized: dict[str, ModelCapabilities] = {}
+    for arch, caps in capabilities.items():
+        if not isinstance(arch, str) or not arch.strip():
+            raise ValueError(f"arch must be a non-empty string, got {arch!r}")
+        if not isinstance(caps, ModelCapabilities):
+            raise ValueError(f"capabilities[{arch!r}] must be ModelCapabilities, got {caps!r}")
+        normalized[arch.strip().lower()] = caps
+    with _REGISTRY_LOCK:
+        _BUILTIN_CAPABILITIES.clear()
+        _BUILTIN_CAPABILITIES.update(normalized)
+        _UNREGISTERED_BUILTINS.intersection_update(_BUILTIN_CAPABILITIES)
 
 
 def register_model(
@@ -47,6 +116,10 @@ def register_model(
     file_hints: Sequence[str] = (),
     default_config_path: str | os.PathLike[str] | None = None,
     engine_arch: str = "auto",
+    supports_vae_path: bool = False,
+    supports_refs_speedup: bool = False,
+    supports_ref_latents_method: bool = False,
+    supports_rope_scale: bool = False,
 ) -> Any:
     """Register a transformer model class (usable both as ``@register_model(...)`` and direct call)."""
     if not isinstance(arch, str) or not arch.strip():
@@ -54,6 +127,10 @@ def register_model(
     norm_arch = arch.strip().lower()
     if not isinstance(engine_arch, str) or not engine_arch.strip():
         raise ValueError(f"engine_arch must be a non-empty string, got {engine_arch!r}")
+    vae_path_ok = _validate_capability_bool("supports_vae_path", supports_vae_path)
+    refs_speedup_ok = _validate_capability_bool("supports_refs_speedup", supports_refs_speedup)
+    ref_latents_ok = _validate_capability_bool("supports_ref_latents_method", supports_ref_latents_method)
+    rope_scale_ok = _validate_capability_bool("supports_rope_scale", supports_rope_scale)
     cfg_path = Path(os.path.expanduser(os.fspath(default_config_path))) if default_config_path is not None else None
 
     def _register(target_cls: type) -> type:
@@ -65,8 +142,14 @@ def register_model(
             file_hints=tuple(str(x) for x in file_hints),
             default_config_path=cfg_path,
             engine_arch=engine_arch.strip(),
+            supports_vae_path=vae_path_ok,
+            supports_refs_speedup=refs_speedup_ok,
+            supports_ref_latents_method=ref_latents_ok,
+            supports_rope_scale=rope_scale_ok,
         )
-        _REGISTRY[norm_arch] = spec
+        with _REGISTRY_LOCK:
+            _REGISTRY[norm_arch] = spec
+            _UNREGISTERED_BUILTINS.discard(norm_arch)
         return target_cls
 
     if cls is not None:
@@ -76,15 +159,20 @@ def register_model(
 
 def unregister_model(arch: str) -> None:
     """Remove a registered architecture (primarily for test isolation)."""
-    _REGISTRY.pop(arch.strip().lower(), None)
+    key = arch.strip().lower()
+    with _REGISTRY_LOCK:
+        _REGISTRY.pop(key, None)
+        if not _BUILTIN_CAPABILITIES or key in _BUILTIN_CAPABILITIES:
+            _UNREGISTERED_BUILTINS.add(key)
 
 
 def get_model_spec(arch: str) -> ModelSpec:
     """Return the registered ``ModelSpec`` for ``arch``."""
     key = arch.strip().lower()
-    if key not in _REGISTRY:
-        raise KeyError(f"Unknown model architecture {arch!r}; registered: {sorted(_REGISTRY)}")
-    return _REGISTRY[key]
+    with _REGISTRY_LOCK:
+        if key not in _REGISTRY:
+            raise KeyError(f"Unknown model architecture {arch!r}; registered: {sorted(_REGISTRY)}")
+        return _REGISTRY[key]
 
 
 def get_model_class(arch: str) -> type:
@@ -94,7 +182,35 @@ def get_model_class(arch: str) -> type:
 
 def list_registered_models() -> dict[str, ModelSpec]:
     """Return a shallow copy of registered ``arch -> ModelSpec`` entries."""
-    return dict(_REGISTRY)
+    with _REGISTRY_LOCK:
+        return dict(_REGISTRY)
+
+
+def models_with_capability(
+    attr: str,
+    *,
+    builtin_capabilities: Mapping[str, ModelCapabilities] | None = None,
+    extra: Sequence[str] | frozenset[str] = (),
+) -> frozenset[str]:
+    """Return architectures supporting ``attr`` from static builtins + live registry (zero heavy imports)."""
+    if attr not in _CAPABILITY_ATTRS:
+        raise ValueError(f"Unknown capability attribute {attr!r}; expected one of {sorted(_CAPABILITY_ATTRS)}")
+    with _REGISTRY_LOCK:
+        live = dict(_REGISTRY)
+        builtins = dict(builtin_capabilities) if builtin_capabilities is not None else dict(_BUILTIN_CAPABILITIES)
+        unreg = set(_UNREGISTERED_BUILTINS)
+    matched: set[str] = set()
+    for arch, caps in builtins.items():
+        if arch in live or arch in unreg:
+            continue
+        if getattr(caps, attr, False):
+            matched.add(arch)
+    for arch, spec in live.items():
+        if getattr(spec, attr, False):
+            matched.add(arch)
+    if extra:
+        matched.update(extra)
+    return frozenset(matched)
 
 
 _MAX_META_CONFIG_BYTES = 64 * 1024
@@ -137,29 +253,119 @@ def _parse_metadata_config_json(raw_cfg: str) -> dict[str, Any] | None:
     return parsed
 
 
+_BUNDLED_PRESETS_CACHE_LOCK = threading.Lock()
+_BUNDLED_PRESETS_CACHE_KEY: tuple[str, tuple[Any, ...]] | None = None
+_BUNDLED_PRESETS_CACHE_VAL: list[tuple[PresetMetadata, dict[str, Any]]] | None = None
+
+
+def clear_bundled_presets_cache() -> None:
+    """Clear the process-local bundled presets metadata cache."""
+    global _BUNDLED_PRESETS_CACHE_KEY, _BUNDLED_PRESETS_CACHE_VAL
+    with _BUNDLED_PRESETS_CACHE_LOCK:
+        _BUNDLED_PRESETS_CACHE_KEY = None
+        _BUNDLED_PRESETS_CACHE_VAL = None
+
+
+def _clone_preset_entry(
+    meta: PresetMetadata,
+    cfg: dict[str, Any],
+) -> tuple[PresetMetadata, dict[str, Any]]:
+    cloned_meta = (
+        replace(meta, frame_grid=dict(meta.frame_grid))
+        if meta.frame_grid is not None
+        else meta
+    )
+    return (cloned_meta, copy.deepcopy(cfg))
+
+
+def _read_json_verified(
+    path: Path,
+    st_pre: os.stat_result | None,
+) -> tuple[Any, bool]:
+    fh, fst_pre = _open_regular_ro_nonblock(path, nofollow=False)
+    with fh:
+        raw = fh.read()
+        fst_post = os.fstat(fh.fileno())
+    parsed = json.loads(raw.decode("utf-8"))
+    fst_pre_s4 = _stat4(fst_pre)
+    ok = (
+        st_pre is not None
+        and fst_pre.st_ino != 0
+        and _stat4(st_pre) == fst_pre_s4 == _stat4(fst_post)
+        and len(raw) == fst_pre.st_size
+    )
+    return parsed, ok
+
+
 def _iter_bundled_presets() -> list[tuple[PresetMetadata, dict[str, Any]]]:
-    out: list[tuple[PresetMetadata, dict[str, Any]]] = []
-    for arch in list_bundled_presets():
+    global _BUNDLED_PRESETS_CACHE_KEY, _BUNDLED_PRESETS_CACHE_VAL
+    root = _ckpt.bundled_presets_root()
+    canon_root = _canon_cache_path(root)
+    arches = list_bundled_presets()
+    sig_items: list[tuple[str, tuple[int, int, int, int], tuple[int, int, int, int] | None]] = []
+    entries: list[tuple[str, Path, os.stat_result, Path, os.stat_result | None]] = []
+    cacheable = True
+    for arch in arches:
         try:
             pdir = bundled_preset_dir(arch)
-            meta = PresetMetadata.from_file(pdir / "preset.json")
+            preset_file = pdir / "preset.json"
+            p_st = os.stat(preset_file)
+            if p_st.st_ino == 0:
+                cacheable = False
             cfg_file = pdir / "transformer" / "config.json"
-            cfg: dict[str, Any] = {}
+            c_st: os.stat_result | None = None
+            c_sig: tuple[int, int, int, int] | None = None
             if cfg_file.is_file():
-                with open(cfg_file, encoding="utf-8") as fh:
-                    loaded = json.load(fh)
+                c_st = os.stat(cfg_file)
+                if c_st.st_ino == 0:
+                    cacheable = False
+                c_sig = _stat4(c_st)
+            sig_items.append((arch, _stat4(p_st), c_sig))
+            entries.append((arch, preset_file, p_st, cfg_file, c_st))
+        except OSError:
+            cacheable = False
+            continue
+    cache_key = (canon_root, tuple(sig_items)) if cacheable else None
+    if cache_key is not None:
+        with _BUNDLED_PRESETS_CACHE_LOCK:
+            if _BUNDLED_PRESETS_CACHE_KEY == cache_key and _BUNDLED_PRESETS_CACHE_VAL is not None:
+                return [_clone_preset_entry(meta, cfg) for meta, cfg in _BUNDLED_PRESETS_CACHE_VAL]
+
+    out: list[tuple[PresetMetadata, dict[str, Any]]] = []
+    for _arch, preset_file, p_st, cfg_file, c_st in entries:
+        try:
+            raw_preset, p_ok = _read_json_verified(preset_file, p_st)
+            if not p_ok:
+                cacheable = False
+            meta = PresetMetadata._from_mapping(raw_preset, preset_file)
+            cfg: dict[str, Any] = {}
+            if c_st is not None:
+                try:
+                    loaded, c_ok = _read_json_verified(cfg_file, c_st)
+                    if not c_ok:
+                        cacheable = False
                     if isinstance(loaded, dict):
                         cfg = loaded
+                except Exception:  # noqa: BLE001
+                    cacheable = False
             out.append((meta, cfg))
         except Exception:  # noqa: BLE001
+            cacheable = False
             continue
     out.sort(key=lambda item: (-item[0].detect_priority, item[0].arch.lower()))
-    return out
+    if cacheable and cache_key is not None:
+        stored = [_clone_preset_entry(meta, cfg) for meta, cfg in out]
+        with _BUNDLED_PRESETS_CACHE_LOCK:
+            _BUNDLED_PRESETS_CACHE_KEY = cache_key
+            _BUNDLED_PRESETS_CACHE_VAL = stored
+    return [_clone_preset_entry(meta, cfg) for meta, cfg in out]
 
 
 def _detect_from_mapping(cfg: Mapping[str, Any]) -> str | None:
     bundled = _iter_bundled_presets()
-    known_arches = set(_REGISTRY.keys()) | {m.arch.lower() for m, _ in bundled}
+    with _REGISTRY_LOCK:
+        reg_items = list(_REGISTRY.items())
+    known_arches = {arch for arch, _ in reg_items} | {m.arch.lower() for m, _ in bundled}
 
     for key in ("model_arch", "arch"):
         val = cfg.get(key)
@@ -178,7 +384,7 @@ def _detect_from_mapping(cfg: Mapping[str, Any]) -> str | None:
     class_name = cfg.get("_class_name") or cfg.get("transformer_class")
     if isinstance(class_name, str) and class_name.strip():
         cname = class_name.strip()
-        for arch, spec in _REGISTRY.items():
+        for arch, spec in reg_items:
             if cname in spec.transformer_classes or cname in spec.pipeline_classes:
                 return arch
         for meta, pcfg in bundled:
@@ -192,7 +398,7 @@ def _detect_from_mapping(cfg: Mapping[str, Any]) -> str | None:
     pipe_name = cfg.get("_pipeline_class") or cfg.get("pipeline_class")
     if isinstance(pipe_name, str) and pipe_name.strip():
         pname = pipe_name.strip()
-        for arch, spec in _REGISTRY.items():
+        for arch, spec in reg_items:
             if pname in spec.pipeline_classes:
                 return arch
         for meta, _ in bundled:
@@ -205,9 +411,11 @@ def _detect_from_mapping(cfg: Mapping[str, Any]) -> str | None:
 def _detect_from_filename(path_str: str) -> str | None:
     bundled = _iter_bundled_presets()
     bundled_by_arch = {meta.arch.lower(): meta for meta, _ in bundled}
+    with _REGISTRY_LOCK:
+        reg_items = list(_REGISTRY.items())
     candidates: list[tuple[int, str, tuple[str, ...], tuple[str, ...]]] = []
     seen: set[str] = set()
-    for arch, spec in _REGISTRY.items():
+    for arch, spec in reg_items:
         meta = bundled_by_arch.get(arch)
         prio = meta.detect_priority if meta is not None else 0
         hints = spec.file_hints or (meta.file_hints if meta is not None else ())
@@ -365,11 +573,13 @@ def detect_model_arch(path_or_config: str | os.PathLike[str] | Mapping[str, Any]
 
 
 __all__ = [
+    "ModelCapabilities",
     "ModelSpec",
     "register_model",
     "unregister_model",
     "get_model_spec",
     "get_model_class",
     "list_registered_models",
+    "models_with_capability",
     "detect_model_arch",
 ]

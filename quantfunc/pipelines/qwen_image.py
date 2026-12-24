@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+import warnings
 from collections.abc import Callable, Mapping, Sequence
 from types import SimpleNamespace
 from typing import Any
@@ -11,6 +12,7 @@ from typing import Any
 import torch
 
 from quantfunc.core.cond_select import ConditionKeepPlan, ConditionSelectConfig
+from quantfunc.core.config import ParallelConfig
 from quantfunc.core.sol import SolConfig
 from quantfunc.enhance import (
     FaceRefineConfig,
@@ -22,14 +24,16 @@ from quantfunc.models.qwen_image import (
     QuantFuncQwenImageTransformer2DModel,
     validate_qwen_image_ref_latents_method,
 )
+from quantfunc.pipelines.base_pipeline import BaseQuantFuncPipeline
 from quantfunc.pipelines._common import (
     _callable_accepts_kwarg,
     apply_loader_accel_options,
     apply_loader_cond_select_options,
     apply_loader_refine_options,
+    resolve_pipeline_parallel_args,
     apply_optional_face_refine,
+    attach_diffusers_edit_ref_pixels_wrapper,
     attach_pipeline_face_refine,
-    close_pipeline_components,
     finalize_pipeline_load,
     import_diffusers_class,
     infer_module_device_dtype,
@@ -37,6 +41,7 @@ from quantfunc.pipelines._common import (
     make_2d_serial_refine_backend,
     normalize_anchor_latent_4d,
     normalize_pixels_to_neg1_1,
+    normalize_ref_pixels_01,
     resolve_pipeline_execution_device,
     resolve_refine_prompt_context,
     tensor_to_pil_list,
@@ -226,7 +231,7 @@ def decode_qwen_image_latent(pipe_or_vae: Any, latents: torch.Tensor) -> torch.T
         return dec
 
 
-class QuantFuncQwenImagePipeline:
+class QuantFuncQwenImagePipeline(BaseQuantFuncPipeline):
     """Native Qwen-Image 60L pipeline covering T2I (2512), Edit (2509/2511), and Layered."""
 
     def __init__(
@@ -251,6 +256,7 @@ class QuantFuncQwenImagePipeline:
                 sampler_mode="euler",
             )
         )
+        self._warned_missing_ref_pixels: bool = False
 
     @property
     def components(self) -> dict[str, Any]:
@@ -268,9 +274,6 @@ class QuantFuncQwenImagePipeline:
             if comp is not None and callable(getattr(comp, "to", None)):
                 comp.to(*args, **kwargs)
         return self
-
-    def close(self) -> None:
-        close_pipeline_components(self.transformer, self.vae)
 
     def _build_refine_backend(
         self,
@@ -323,6 +326,7 @@ class QuantFuncQwenImagePipeline:
         negative_prompt_embeds: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
         negative_attention_mask: torch.Tensor | None = None,
+        image: Any = None,
         ref_latents: Sequence[torch.Tensor] | torch.Tensor | None = None,
         ref_latents_method: str | None = None,
         ref_pixels: Sequence[Any] | None = None,
@@ -356,6 +360,17 @@ class QuantFuncQwenImagePipeline:
         validate_qwen_image_ref_latents_method(ref_latents_method)
         if layers < 0 or isinstance(layers, bool):
             raise ValueError(f"layers must be a non-negative int, got {layers!r}")
+        norm_cs_override: ConditionSelectConfig | None = None
+        if condition_select is not None:
+            if isinstance(condition_select, ConditionSelectConfig):
+                norm_cs_override = condition_select
+            elif isinstance(condition_select, Mapping):
+                norm_cs_override = ConditionSelectConfig.from_dict(condition_select)
+            else:
+                raise TypeError(
+                    "QuantFuncQwenImagePipeline condition_select must be ConditionSelectConfig, "
+                    f"Mapping, or None, got {type(condition_select).__name__}"
+                )
 
         scale = self.transformer._spatial_scale()
         lat_h = max(1, int(height) // scale)
@@ -378,18 +393,103 @@ class QuantFuncQwenImagePipeline:
             negative_attention_mask = negative_attention_mask.to(device=dev)
         if torch.is_tensor(additional_t_cond):
             additional_t_cond = additional_t_cond.to(device=dev)
-        if torch.is_tensor(ref_latents):
-            ref_latents = ref_latents.to(device=dev, dtype=act_dtype)
-        elif isinstance(ref_latents, Sequence) and not isinstance(ref_latents, str | bytes | bytearray):
-            ref_latents = [r.to(device=dev, dtype=act_dtype) if torch.is_tensor(r) else r for r in ref_latents]
+
+        image_list: list[Any] = []
+        if image is not None:
+            if (
+                isinstance(image, Sequence)
+                and not isinstance(image, str | bytes | bytearray)
+                and not torch.is_tensor(image)
+            ):
+                seq_im = list(image)
+                if (
+                    len(seq_im) == 1
+                    and isinstance(seq_im[0], Sequence)
+                    and not isinstance(seq_im[0], str | bytes | bytearray)
+                    and not torch.is_tensor(seq_im[0])
+                ):
+                    seq_im = list(seq_im[0])
+                image_list = [im for im in seq_im if im is not None]
+            else:
+                image_list = [image]
+
+        eff_ref_latents = ref_latents
+        if eff_ref_latents is None and image_list:
+            if self.vae is None or not callable(getattr(self.vae, "encode", None)):
+                raise RuntimeError(
+                    "QuantFuncQwenImagePipeline image encoding requires a loaded VAE with encode()."
+                )
+            eff_ref_latents = [
+                encode_qwen_image_latent(self, im, device=dev, dtype=act_dtype)
+                for im in image_list
+            ]
+
+        if torch.is_tensor(eff_ref_latents):
+            eff_ref_latents = eff_ref_latents.to(device=dev, dtype=act_dtype)
+        elif isinstance(eff_ref_latents, Sequence) and not isinstance(
+            eff_ref_latents, str | bytes | bytearray
+        ):
+            eff_ref_latents = [
+                r.to(device=dev, dtype=act_dtype) if torch.is_tensor(r) else r
+                for r in eff_ref_latents
+            ]
+
+        if norm_cs_override is not None:
+            eff_cs_cfg: ConditionSelectConfig | None = norm_cs_override
+        else:
+            eff_cs_fn = getattr(self.transformer, "effective_condition_select", None)
+            eff_cs_cfg = eff_cs_fn() if callable(eff_cs_fn) else None
+
+        select_auto_pixels = bool(
+            eff_cs_cfg is not None
+            and eff_cs_cfg.enabled
+            and eff_cs_cfg.provider != "custom_mask"
+        )
+        eff_ref_pixels = ref_pixels
+        if eff_ref_pixels is None and image_list and select_auto_pixels:
+            eff_ref_pixels = [
+                normalize_ref_pixels_01(im, label="QuantFuncQwenImagePipeline")
+                for im in image_list
+            ]
+
+        has_any_ref_latents = torch.is_tensor(eff_ref_latents) or (
+            isinstance(eff_ref_latents, Sequence)
+            and not isinstance(eff_ref_latents, str | bytes | bytearray)
+            and len(eff_ref_latents) > 0
+        )
+        has_pixel_or_mask_source = (
+            eff_ref_pixels is not None
+            or ref_keep_masks is not None
+            or condition_keep_plan is not None
+            or getattr(self.transformer, "_active_ref_pixels", None) is not None
+            or getattr(self.transformer, "_active_ref_keep_masks", None) is not None
+            or getattr(self.transformer, "_active_condition_keep_plan", None) is not None
+        )
+        if has_any_ref_latents and select_auto_pixels and not has_pixel_or_mask_source:
+            if not self._warned_missing_ref_pixels:
+                self._warned_missing_ref_pixels = True
+                warnings.warn(
+                    "QuantFuncQwenImagePipeline: refs_speedup/condition_select is enabled, "
+                    "but bare ref_latents were provided without image, ref_pixels, "
+                    "ref_keep_masks, or condition_keep_plan; keeping all reference tokens.",
+                    UserWarning,
+                    stacklevel=2,
+                )
 
         sched_sigmas = list(sigmas) if sigmas is not None else build_qwen_image_sigmas(num_inference_steps, shift=shift)
         active_sigmas = sched_sigmas[:-1] if (len(sched_sigmas) >= 2 and sched_sigmas[-1] == 0.0) else sched_sigmas
         if latents is None:
             shape = (batch, self.transformer.latent_channels, lat_t, lat_h, lat_w)
-            latents = torch.randn(shape, generator=generator, device="cpu", dtype=torch.float32).to(device=dev, dtype=act_dtype)
+            latents = torch.randn(shape, generator=generator, device="cpu", dtype=torch.float32).to(
+                device=dev, dtype=torch.float32
+            )
         else:
-            latents = latents.to(device=dev, dtype=act_dtype)
+            if not torch.is_tensor(latents) or not latents.is_floating_point():
+                raise ValueError(
+                    f"Qwen-Image latents must be a floating-point Tensor, got "
+                    f"{latents.dtype if torch.is_tensor(latents) else type(latents).__name__}"
+                )
+            latents = latents.to(device=dev, dtype=torch.float32)
 
         do_cfg = float(guidance_scale) > 1.0 and negative_prompt_embeds is not None
 
@@ -399,7 +499,7 @@ class QuantFuncQwenImagePipeline:
         saved_ref_keep_masks = getattr(self.transformer, "_active_ref_keep_masks", None)
         saved_keep_plan = getattr(self.transformer, "_active_condition_keep_plan", None)
         self.transformer.reset_request_state()
-        if ref_pixels is None and saved_ref_pixels is not None:
+        if eff_ref_pixels is None and saved_ref_pixels is not None:
             self.transformer._active_ref_pixels = saved_ref_pixels
         if ref_keep_masks is None and saved_ref_keep_masks is not None:
             self.transformer._active_ref_keep_masks = saved_ref_keep_masks
@@ -410,12 +510,12 @@ class QuantFuncQwenImagePipeline:
             self.scheduler.set_timesteps(sigmas=active_sigmas, device=dev)
 
         cond_kw: dict[str, Any] = {
-            "ref_latents": ref_latents,
+            "ref_latents": eff_ref_latents,
             "ref_latents_method": ref_latents_method,
-            "ref_pixels": ref_pixels,
+            "ref_pixels": eff_ref_pixels,
             "ref_keep_masks": ref_keep_masks,
             "condition_keep_plan": condition_keep_plan,
-            "condition_select": condition_select,
+            "condition_select": norm_cs_override,
             "additional_t_cond": additional_t_cond,
             "return_dict": True,
         }
@@ -448,7 +548,7 @@ class QuantFuncQwenImagePipeline:
                         **cond_kw,
                     ).sample
                 sig_next = sched_sigmas[step_idx + 1] if step_idx + 1 < len(sched_sigmas) else 0.0
-                latents = (latents.float() + (float(sig_next) - float(sig_val)) * pred.float()).to(dtype=act_dtype)
+                latents = latents.float() + (float(sig_next) - float(sig_val)) * pred.float()
                 if callback_on_step_end is not None:
                     callback_on_step_end(step_idx, float(sig_val), latents)
         finally:
@@ -597,7 +697,14 @@ def load_qwen_image_pipeline(
     refine_steps: int | None = None,
     refine_step_pct: float | None = None,
     refine_step_anchor: str | None = None,
+    parallel: ParallelConfig | Mapping[str, Any] | None = None,
+    devices: int | Sequence[int] | str | None = None,
+    license_path: str | os.PathLike[str] | None = None,
+    weight_bit_mode: str = "auto",
+    prefix_2x: str | None = None,
+    cuda_graph_mode: str | None = None,
     pipeline_cls: Any | None = None,
+    gpu_devices: int | Sequence[int] | str | None = None,
     **kwargs: Any,
 ) -> Any:
     """Load a Qwen-Image 60L T2I, Edit, or Layered pipeline with a QuantFunc transformer."""
@@ -623,6 +730,7 @@ def load_qwen_image_pipeline(
         raise ValueError(f"Unsupported Qwen-Image variant {variant!r}; expected 't2i', 'edit', or 'layered'.")
     if kwargs.get("vae") is not None and vae_path is not None:
         raise ValueError("Cannot pass both 'vae' and 'vae_path' to load_qwen_image_pipeline().")
+    eff_parallel, eff_devices = resolve_pipeline_parallel_args(parallel, devices, gpu_devices)
 
     if pipeline_cls is not None:
         cls = pipeline_cls
@@ -662,6 +770,12 @@ def load_qwen_image_pipeline(
             refine_steps=refine_steps,
             refine_step_pct=refine_step_pct,
             refine_step_anchor=refine_step_anchor,
+            parallel=eff_parallel,
+            devices=eff_devices,
+            license_path=license_path,
+            weight_bit_mode=weight_bit_mode,
+            prefix_2x=prefix_2x,
+            cuda_graph_mode=cuda_graph_mode,
         )
     else:
         apply_loader_accel_options(
@@ -690,7 +804,13 @@ def load_qwen_image_pipeline(
     if vae_path is not None:
         from quantfunc.models.vae import load_vae
 
-        pipe_kwargs["vae"] = load_vae(vae_path, torch_dtype=torch_dtype)
+        pipe_kwargs["vae"] = load_vae(
+            vae_path,
+            torch_dtype=torch_dtype,
+            parallel=eff_parallel,
+            devices=eff_devices,
+            license_path=license_path,
+        )
     if torch_dtype is not None:
         pipe_kwargs["torch_dtype"] = torch_dtype
     pipe = cls.from_pretrained(model_id_or_path, transformer=transformer, **pipe_kwargs)
@@ -700,12 +820,18 @@ def load_qwen_image_pipeline(
         offload=offload_mode,
         scheduler=scheduler,
     )
-    return attach_pipeline_face_refine(
+    pipe = attach_pipeline_face_refine(
         pipe,
         build_qwen_image_refine_backend,
         is_video=False,
         label="QwenImagePipeline",
     )
+    if variant in ("edit", "layered"):
+        pipe = attach_diffusers_edit_ref_pixels_wrapper(
+            pipe,
+            label="QwenImageEditPipeline",
+        )
+    return pipe
 
 
 __all__ = [

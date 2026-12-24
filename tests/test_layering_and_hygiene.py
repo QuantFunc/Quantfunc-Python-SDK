@@ -77,17 +77,27 @@ _SUSPECT_GEOMETRY_INTS: frozenset[int] = frozenset(
 )
 
 
+_CANONICAL_SUBPKG_MAP: dict[str, str] = {
+    "_native": "native",
+    "_native.py": "native",
+    "_enhance": "enhance",
+    "enhance.py": "enhance",
+    "_cli": "cli",
+    "cli.py": "cli",
+}
+
+
+def _canonical_subpkg(token: str) -> str:
+    return _CANONICAL_SUBPKG_MAP.get(token, token)
+
+
 def _subpkg_of(rel_path: Path) -> str | None:
     parts = rel_path.parts
     if len(parts) < 2 or parts[0] != "quantfunc":
         return None
     if parts[1] == "__init__.py":
         return None
-    if parts[1] == "cli.py":
-        return "cli"
-    if parts[1] == "enhance.py":
-        return "enhance"
-    return parts[1]
+    return _canonical_subpkg(parts[1])
 
 
 def _resolve_import_target(node: ast.AST, current_module: str) -> list[str]:
@@ -146,7 +156,7 @@ def check_layering_dag(repo_root: Path) -> list[str]:
                     parts = target.split(".")
                     if len(parts) < 2:
                         continue
-                    dst_subpkg = parts[1]
+                    dst_subpkg = _canonical_subpkg(parts[1])
                     if dst_subpkg not in _LAYER_RANK:
                         continue
                     dst_rank = _LAYER_RANK[dst_subpkg]
@@ -157,6 +167,48 @@ def check_layering_dag(repo_root: Path) -> list[str]:
                         )
                     if dst_subpkg != src_subpkg:
                         subpkg_edges[src_subpkg].add(dst_subpkg)
+            elif isinstance(node, ast.Call):
+                callee = node.func
+                is_dyn_import = (
+                    (isinstance(callee, ast.Attribute) and callee.attr == "import_module")
+                    or (isinstance(callee, ast.Name) and callee.id in ("import_module", "__import__"))
+                )
+                if is_dyn_import:
+                    name_node: ast.AST | None = node.args[0] if node.args else None
+                    pkg_node: ast.AST | None = node.args[1] if len(node.args) >= 2 else None
+                    for kw in node.keywords:
+                        if kw.arg == "name" and name_node is None:
+                            name_node = kw.value
+                        elif kw.arg == "package" and pkg_node is None:
+                            pkg_node = kw.value
+                    if isinstance(name_node, ast.Constant) and isinstance(name_node.value, str):
+                        raw_target = name_node.value
+                        target = raw_target
+                        if raw_target.startswith("."):
+                            pkg_str: str | None = None
+                            if isinstance(pkg_node, ast.Constant) and isinstance(pkg_node.value, str):
+                                pkg_str = pkg_node.value
+                            else:
+                                pkg_str = ".".join(current_module.split(".")[:-1])
+                            if pkg_str:
+                                dots = len(raw_target) - len(raw_target.lstrip("."))
+                                suffix = raw_target[dots:]
+                                pkg_parts = pkg_str.split(".")
+                                base_parts = pkg_parts[: len(pkg_parts) - (dots - 1)] if dots > 1 else pkg_parts
+                                target = ".".join([*base_parts, suffix]) if suffix else ".".join(base_parts)
+                        if target.startswith("quantfunc."):
+                            parts = target.split(".")
+                            if len(parts) >= 2:
+                                dst_subpkg = _canonical_subpkg(parts[1])
+                                if dst_subpkg in _LAYER_RANK:
+                                    dst_rank = _LAYER_RANK[dst_subpkg]
+                                    if dst_rank > src_rank:
+                                        errors.append(
+                                            f"Upward dynamic import violation in {rel}:{node.lineno}: "
+                                            f"{src_subpkg}(L{src_rank}) -> {dst_subpkg}(L{dst_rank}) via '{target}'"
+                                        )
+                                    if dst_subpkg != src_subpkg:
+                                        subpkg_edges[src_subpkg].add(dst_subpkg)
 
             # Enforce zero model names inside model-agnostic layers (L1 core, L3 sampling/accelerate)
             if src_subpkg in _MODEL_AGNOSTIC_SUBPKGS:
@@ -197,14 +249,15 @@ def check_layering_dag(repo_root: Path) -> list[str]:
 
 
 def check_no_hardcoded_model_geometry(repo_root: Path) -> list[str]:
-    """Scan quantfunc/models/*.py for hardcoded spatial/channel geometry constants in math."""
+    """Scan quantfunc/models/**/*.py for hardcoded spatial/channel geometry constants in math."""
     errors: list[str] = []
     models_dir = repo_root / "quantfunc" / "models"
     if not models_dir.is_dir():
         return [f"Missing models directory: {models_dir}"]
 
-    for py_file in sorted(models_dir.glob("*.py")):
-        if py_file.name in ("__init__.py", "base.py", "auto.py"):
+    for py_file in sorted(models_dir.rglob("*.py")):
+        rel_m = py_file.relative_to(models_dir)
+        if rel_m.name in ("__init__.py", "base.py", "auto.py") or rel_m.parts[0] == "_base":
             continue
         rel = py_file.relative_to(repo_root)
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(rel))
@@ -1447,7 +1500,7 @@ def _check_public_opsec_ip_hygiene_with_policy(
         else:
             skill_text = skill_path.read_text(encoding="utf-8")
             for req in (
-                "0.1.11",
+                "0.1.12",
                 "QuantFunc INT4",
                 "convert-checkpoint",
                 "QF_AUTO_UPDATE=0",
@@ -1703,7 +1756,7 @@ import quantfunc
 import quantfunc.native.installer
 import quantfunc.native.loader
 
-assert quantfunc.__version__ == "0.1.11"
+assert quantfunc.__version__ == "0.1.12"
 assert quantfunc.SPARSE_PROFILES == ("off", "balanced", "quality", "fast")
 assert callable(quantfunc.set_plugin_code)
 assert callable(quantfunc.get_plugin_code)
@@ -1852,9 +1905,10 @@ for mod in BLOCKED:
     )
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
 
-    # (2) Model-agnostic check on L3a accelerate/serving.py and L4a serving/http_server/media
+    # (2) Model-agnostic check on L1/L3a accelerate/serving.py (+ L1 _pipe_serving.py) and L4a serving/http_server/media
     for rel_path in (
         "quantfunc/accelerate/serving.py",
+        "quantfunc/core/_pipe_serving.py",
         "quantfunc/pipelines/serving.py",
         "quantfunc/pipelines/http_server.py",
         "quantfunc/pipelines/media.py",
@@ -1869,25 +1923,37 @@ for mod in BLOCKED:
             elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
                 assert not _MODEL_NAME_PATTERN.search(node.name), f"Model name leak in {rel_path}: {node.name!r}"
 
-    # Verify accelerate/serving.py NEVER imports quantfunc.sampling
-    acc_serving_src = (REPO_ROOT / "quantfunc" / "accelerate" / "serving.py").read_text(encoding="utf-8")
-    acc_tree = ast.parse(acc_serving_src, filename="quantfunc/accelerate/serving.py")
-    for node in ast.walk(acc_tree):
-        if isinstance(node, ast.Import | ast.ImportFrom):
-            for target in _resolve_import_target(node, "quantfunc.accelerate.serving"):
-                assert not target.startswith("quantfunc.sampling"), (
-                    f"Illegal L3a->L3b import in quantfunc/accelerate/serving.py: {target}"
-                )
+    # Verify ZERO bidirectional cross-imports between L3 sampling and L3 accelerate
+    for src_dir, forbidden_prefix in (
+        ("accelerate", "quantfunc.sampling"),
+        ("sampling", "quantfunc.accelerate"),
+    ):
+        for py_f in sorted((REPO_ROOT / "quantfunc" / src_dir).rglob("*.py")):
+            rel_f = py_f.relative_to(REPO_ROOT)
+            mod_name = ".".join(rel_f.with_suffix("").parts)
+            t = ast.parse(py_f.read_text(encoding="utf-8"), filename=str(rel_f))
+            for node in ast.walk(t):
+                if isinstance(node, ast.Import | ast.ImportFrom):
+                    for target in _resolve_import_target(node, mod_name):
+                        assert not target.startswith(forbidden_prefix), (
+                            f"Illegal bidirectional L3 cross-import in {rel_f}: {target}"
+                        )
 
-    # (3) Mutation arm: injecting accelerate -> sampling cycle into accelerate/serving.py MUST turn RED!
+    # (3) Mutation arm: injecting sampling <-> accelerate cycle MUST turn RED!
     copy_root = tmp_path / "cycle_copy"
     shutil.copytree(REPO_ROOT / "quantfunc", copy_root / "quantfunc")
     assert check_layering_dag(copy_root) == []
 
     serving_copy = copy_root / "quantfunc" / "accelerate" / "serving.py"
+    runner_copy = copy_root / "quantfunc" / "sampling" / "runner.py"
     orig_serving = serving_copy.read_text(encoding="utf-8")
+    orig_runner = runner_copy.read_text(encoding="utf-8")
     serving_copy.write_text(
         orig_serving + "\ndef _bad_cycle():\n    from quantfunc.sampling.runner import MultiStageRunner\n    return MultiStageRunner\n",
+        encoding="utf-8",
+    )
+    runner_copy.write_text(
+        orig_runner + "\ndef _bad_cycle_back():\n    from quantfunc.accelerate.serving import request_scope\n    return request_scope\n",
         encoding="utf-8",
     )
     cycle_errs = check_layering_dag(copy_root)
@@ -1895,6 +1961,7 @@ for mod in BLOCKED:
         f"Expected subpackage import cycle detection, got {cycle_errs}"
     )
     serving_copy.write_text(orig_serving, encoding="utf-8")
+    runner_copy.write_text(orig_runner, encoding="utf-8")
 
 
 # ── Mutation Arm M6: Every static gate MUST turn RED on injected violation ──
@@ -1926,6 +1993,31 @@ def test_mutation_m6_static_gates(tmp_path: Path) -> None:
     assert any("Upward import violation" in e for e in l1_errs), f"Expected L1->L2 failure, got {l1_errs}"
     sol_path.write_text(orig_sol, encoding="utf-8")
 
+    # (1b) Inject L1 -> L3 (_enhance internal subpkg) upward import inside quantfunc/core/sol.py
+    sol_path.write_text(
+        orig_sol + "\ndef _bad_enh():\n    from quantfunc._enhance.region_refine import refine_regions\n    return refine_regions\n",
+        encoding="utf-8",
+    )
+    l1_enh_errs = check_layering_dag(copy_root)
+    assert any("Upward import violation" in e for e in l1_enh_errs), (
+        f"Expected L1->L3(_enhance) failure, got {l1_enh_errs}"
+    )
+    sol_path.write_text(orig_sol, encoding="utf-8")
+
+    # (1c) Inject dynamic upward imports (positional, name= kwarg, and package= relative) in quantfunc/core/sol.py
+    for dyn_label, dyn_snippet in (
+        ("positional", 'import importlib\ndef _d1(): return importlib.import_module("quantfunc.accelerate.serving")\n'),
+        ("kwarg", 'import importlib\ndef _d2(): return importlib.import_module(name="quantfunc.accelerate.serving")\n'),
+        ("relative", 'import importlib\ndef _d3(): return importlib.import_module(".accelerate.serving", package="quantfunc")\n'),
+        ("dunder", 'def _d4(): return __import__("quantfunc.models.base")\n'),
+    ):
+        sol_path.write_text(orig_sol + "\n" + dyn_snippet, encoding="utf-8")
+        dyn_errs = check_layering_dag(copy_root)
+        assert any("Upward dynamic import violation" in e for e in dyn_errs), (
+            f"Expected upward dynamic import ({dyn_label}) detection, got {dyn_errs}"
+        )
+    sol_path.write_text(orig_sol, encoding="utf-8")
+
     # (2) Inject model name inside L3 quantfunc/sampling/runner.py
     runner_path = copy_root / "quantfunc" / "sampling" / "runner.py"
     orig_runner = runner_path.read_text(encoding="utf-8")
@@ -1937,7 +2029,7 @@ def test_mutation_m6_static_gates(tmp_path: Path) -> None:
     assert any("Model-name leak" in e for e in leak_errs), f"Expected model-name leak, got {leak_errs}"
     runner_path.write_text(orig_runner, encoding="utf-8")
 
-    # (2b) S06: Inject L3->L4 upward import & model-name leak inside quantfunc/enhance.py
+    # (2b) S06: Inject L3->L4 upward import & model-name leak inside quantfunc/enhance.py & _enhance/region_refine.py
     enhance_path = copy_root / "quantfunc" / "enhance.py"
     orig_enhance = enhance_path.read_text(encoding="utf-8")
     enhance_path.write_text(
@@ -1954,6 +2046,15 @@ def test_mutation_m6_static_gates(tmp_path: Path) -> None:
         f"Expected model-name leak in enhance.py, got {enh_leak_errs}"
     )
     enhance_path.write_text(orig_enhance, encoding="utf-8")
+
+    rr_path = copy_root / "quantfunc" / "_enhance" / "region_refine.py"
+    orig_rr = rr_path.read_text(encoding="utf-8")
+    rr_path.write_text(orig_rr + "\n_LEAK_RR = 'flux2'\n", encoding="utf-8")
+    rr_leak_errs = check_layering_dag(copy_root)
+    assert any("Model-name leak" in e and "region_refine.py" in e for e in rr_leak_errs), (
+        f"Expected model-name leak in _enhance/region_refine.py, got {rr_leak_errs}"
+    )
+    rr_path.write_text(orig_rr, encoding="utf-8")
 
     # (3) Inject synthetic API key literal ("qf_" + "a" * 64)
     secret_file = copy_root / "examples" / "leaked_sample.py"
@@ -2050,7 +2151,7 @@ def test_mutation_m6_static_gates(tmp_path: Path) -> None:
 def test_version_and_packaging_metadata_parity() -> None:
     import quantfunc
 
-    assert quantfunc.__version__ == "0.1.11"
+    assert quantfunc.__version__ == "0.1.12"
 
     pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
     if sys.version_info >= (3, 11):
@@ -2058,7 +2159,7 @@ def test_version_and_packaging_metadata_parity() -> None:
 
         meta = tomllib.loads(pyproject_text)
         project = meta["project"]
-        assert project["version"] == "0.1.11"
+        assert project["version"] == "0.1.12"
         assert "Programming Language :: Python :: 3.13" in project["classifiers"]
         opt = project["optional-dependencies"]
         for extra in ("serve", "video", "all"):
@@ -2066,23 +2167,35 @@ def test_version_and_packaging_metadata_parity() -> None:
         assert set(opt["serve"]).issubset(set(opt["all"]))
         assert set(opt["video"]).issubset(set(opt["all"]))
     else:
-        assert 'version = "0.1.11"' in pyproject_text
+        assert 'version = "0.1.12"' in pyproject_text
         assert "Programming Language :: Python :: 3.13" in pyproject_text
         for extra in ("serve =", "video =", "all ="):
             assert extra in pyproject_text
 
     req_text = (REPO_ROOT / "requirements.txt").read_text(encoding="utf-8")
-    assert "0.1.11" in req_text
+    assert "0.1.12" in req_text
     assert "0.1.2" not in req_text
     assert "0.1.03" not in req_text
 
     for doc_name in ("README.md", "README_zh.md"):
         doc_text = (REPO_ROOT / doc_name).read_text(encoding="utf-8")
-        assert "0.1.11" in doc_text
+        assert "0.1.12" in doc_text
         assert "0.1.03" not in doc_text
 
     skill_text = (REPO_ROOT / "skills" / "quantfunc" / "SKILL.md").read_text(encoding="utf-8")
-    assert "0.1.11" in skill_text
+    assert "0.1.12" in skill_text
+    assert "Engine 0.0.30" in skill_text
+    assert "CREATE_CONFIG_ALLOWLIST=23" in skill_text
+    assert "SESSION_OPTIONS_ALLOWLIST=48" in skill_text
+
+    for extra_doc in (
+        "skills/quantfunc_install/SKILL.md",
+        "skills/quantfunc_update/SKILL.md",
+        "docs/RUNTIME_DEPS_INSTALL.md",
+    ):
+        extra_text = (REPO_ROOT / extra_doc).read_text(encoding="utf-8")
+        assert "0.1.12" in extra_text, f"{extra_doc} missing 0.1.12"
+        assert "0.0.30" in extra_text, f"{extra_doc} missing 0.0.30"
 
     http_src = (REPO_ROOT / "quantfunc" / "pipelines" / "http_server.py").read_text(encoding="utf-8")
     assert '"0.1.2"' not in http_src
@@ -2208,10 +2321,10 @@ def test_public_opsec_ip_hygiene() -> None:
     errors = check_public_opsec_ip_hygiene(REPO_ROOT)
     assert errors == [], "\n".join(errors)
 
-    # B02: SKILL.md (0.1.11) positive contract preserved
+    # B02: SKILL.md (0.1.12) positive contract preserved
     skill_text = (REPO_ROOT / "skills" / "quantfunc" / "SKILL.md").read_text(encoding="utf-8")
     for tok in (
-        "0.1.11",
+        "0.1.12",
         "QuantFunc INT4",
         "convert-checkpoint",
         "QF_AUTO_UPDATE=0",
@@ -2843,3 +2956,163 @@ def test_v23_layering_exports_cli_help_and_stdout_opsec_and_mutations(tmp_path: 
     # M-S3 negative control: restoring banned strings trips banned_cli_pat
     for canary in ("Epoch / Seq", "lease_seq=7", "QF-MACHINE-GPU-V1", "QF-LIC-V2", ".qf_license", "account uid"):
         assert banned_cli_pat.search(canary) is not None
+
+
+# ── Track 3 v2.2 Permanent Static AST Arms (L-PIPE-NO-LIB / L-GC-NONBLOCKING / L-NO-DUP-VAE-HANDLE) ──
+
+_ALLOWED_DEL_CALLS: frozenset[str] = frozenset(
+    {
+        "getattr",
+        "globals",
+        "is_finalizing",
+        "get",
+        "destroy_nonblocking",
+        "_run_destroy_scope",
+    }
+)
+
+
+def check_pipeline_no_lib_or_ctypes(repo_root: Path) -> list[str]:
+    """Arm L-PIPE-NO-LIB: zero ``import ctypes``, zero ``._lib``, and zero ``nn.Module`` in L4 pipelines."""
+    errors: list[str] = []
+    pipe_dir = repo_root / "quantfunc" / "pipelines"
+    if not pipe_dir.is_dir():
+        return [f"Missing pipelines directory: {pipe_dir}"]
+    for py_file in sorted(pipe_dir.rglob("*.py")):
+        rel = py_file.relative_to(repo_root)
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(rel))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import) and any(a.name == "ctypes" for a in node.names):
+                errors.append(f"L-PIPE-NO-LIB: import ctypes in {rel}:{node.lineno}")
+            elif isinstance(node, ast.ImportFrom) and node.module == "ctypes":
+                errors.append(f"L-PIPE-NO-LIB: from ctypes import in {rel}:{node.lineno}")
+            elif isinstance(node, ast.Attribute) and node.attr == "_lib":
+                errors.append(f"L-PIPE-NO-LIB: direct ._lib access in {rel}:{node.lineno}")
+            elif isinstance(node, ast.ClassDef) and any("Module" in ast.unparse(b) for b in node.bases):
+                errors.append(f"L-PIPE-NO-LIB: nn.Module subclass {node.name} in {rel}:{node.lineno}")
+    return errors
+
+
+def check_gc_del_nonblocking(repo_root: Path) -> list[str]:
+    """Arm L-GC-NONBLOCKING: every ``def __del__`` checks ``is_finalizing`` and uses whitelisted calls only."""
+    errors: list[str] = []
+    pkg_dir = repo_root / "quantfunc"
+    for py_file in sorted(pkg_dir.rglob("*.py")):
+        rel = py_file.relative_to(repo_root)
+        src = py_file.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=str(rel))
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.FunctionDef) and node.name == "__del__"):
+                continue
+            seg = ast.get_source_segment(src, node) or ""
+            if "is_finalizing" not in seg:
+                errors.append(f"L-GC-NONBLOCKING: __del__ missing is_finalizing guard in {rel}:{node.lineno}")
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Call):
+                    if isinstance(sub.func, ast.Name):
+                        cname = sub.func.id
+                    elif isinstance(sub.func, ast.Attribute):
+                        cname = sub.func.attr
+                    else:
+                        errors.append(
+                            f"L-GC-NONBLOCKING: non-whitelisted indirect call in __del__ at {rel}:{sub.lineno}"
+                        )
+                        continue
+                    if cname not in _ALLOWED_DEL_CALLS:
+                        errors.append(
+                            f"L-GC-NONBLOCKING: forbidden call {cname!r} in __del__ at {rel}:{sub.lineno}"
+                        )
+                    elif cname == "_run_destroy_scope":
+                        has_nb = any(
+                            kw.arg == "nonblocking"
+                            and isinstance(kw.value, ast.Constant)
+                            and kw.value.value is True
+                            for kw in sub.keywords
+                        )
+                        if not has_nb:
+                            errors.append(
+                                f"L-GC-NONBLOCKING: _run_destroy_scope missing nonblocking=True at {rel}:{sub.lineno}"
+                            )
+    return errors
+
+
+def check_no_duplicate_vae_handle(repo_root: Path) -> list[str]:
+    """Arm L-NO-DUP-VAE-HANDLE: zero duplicate ``class _NativeVaeHandle`` / ``_LazyNativeVaeHandle`` defs."""
+    errors: list[str] = []
+    targets: list[Path] = [repo_root / "quantfunc" / "models" / "minimax_h3_vae.py"]
+    h3_pkg = repo_root / "quantfunc" / "models" / "_h3_vae"
+    if h3_pkg.is_dir():
+        targets.extend(sorted(h3_pkg.rglob("*.py")))
+    for py_file in targets:
+        if not py_file.is_file():
+            continue
+        rel = py_file.relative_to(repo_root)
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(rel))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef) and node.name in ("_NativeVaeHandle", "_LazyNativeVaeHandle"):
+                errors.append(f"L-NO-DUP-VAE-HANDLE: duplicate class {node.name} in {rel}:{node.lineno}")
+    return errors
+
+
+def test_v030_static_ast_arms_and_mutations(tmp_path: Path) -> None:
+    """Verify Arm L-PIPE-NO-LIB, Arm L-GC-NONBLOCKING, Arm L-NO-DUP-VAE-HANDLE + RED mutation probes."""
+    assert check_pipeline_no_lib_or_ctypes(REPO_ROOT) == []
+    assert check_gc_del_nonblocking(REPO_ROOT) == []
+    assert check_no_duplicate_vae_handle(REPO_ROOT) == []
+
+    # Mutation probes on isolated copy MUST all turn RED!
+    copy_root = tmp_path / "ast_arms_copy"
+    shutil.copytree(REPO_ROOT / "quantfunc", copy_root / "quantfunc")
+
+    # (1) L-PIPE-NO-LIB mutation: inject ._lib and import ctypes into a pipeline file
+    p_vsr = copy_root / "quantfunc" / "pipelines" / "vsr.py"
+    orig_vsr = p_vsr.read_text(encoding="utf-8")
+    p_vsr.write_text(orig_vsr + "\nimport ctypes\ndef _bad(x):\n    return x._lib\n", encoding="utf-8")
+    pipe_errs = check_pipeline_no_lib_or_ctypes(copy_root)
+    assert any("import ctypes" in e for e in pipe_errs) and any("._lib" in e for e in pipe_errs), pipe_errs
+    p_vsr.write_text(orig_vsr, encoding="utf-8")
+
+    # (2) L-GC-NONBLOCKING mutation: inject blocking nh.destroy() into QuantFuncVAE.__del__
+    p_vae = copy_root / "quantfunc" / "models" / "vae.py"
+    orig_vae = p_vae.read_text(encoding="utf-8")
+    p_vae.write_text(orig_vae.replace("nh.destroy_nonblocking()", "nh.destroy()", 1), encoding="utf-8")
+    gc_errs = check_gc_del_nonblocking(copy_root)
+    assert any("forbidden call 'destroy'" in e for e in gc_errs), gc_errs
+    p_vae.write_text(orig_vae, encoding="utf-8")
+
+    # (3) L-NO-DUP-VAE-HANDLE mutation: re-inject duplicate class _NativeVaeHandle in _h3_vae/audio_vae.py
+    p_h3a = copy_root / "quantfunc" / "models" / "_h3_vae" / "audio_vae.py"
+    orig_h3a = p_h3a.read_text(encoding="utf-8")
+    p_h3a.write_text(orig_h3a + "\nclass _NativeVaeHandle:\n    pass\n", encoding="utf-8")
+    dup_errs = check_no_duplicate_vae_handle(copy_root)
+    assert any("L-NO-DUP-VAE-HANDLE" in e for e in dup_errs), dup_errs
+    p_h3a.write_text(orig_h3a, encoding="utf-8")
+
+    # (4) Dynamic upward import mutation: inject importlib.import_module("quantfunc.accelerate.serving") into L1 protocols.py
+    p_proto = copy_root / "quantfunc" / "core" / "protocols.py"
+    orig_proto = p_proto.read_text(encoding="utf-8")
+    p_proto.write_text(
+        orig_proto + '\nimport importlib\ndef _bad_dyn():\n    return importlib.import_module("quantfunc.accelerate.serving")\n',
+        encoding="utf-8",
+    )
+    dyn_errs = check_layering_dag(copy_root)
+    assert any("Upward dynamic import violation" in e for e in dyn_errs), dyn_errs
+    p_proto.write_text(orig_proto, encoding="utf-8")
+
+
+def test_source_map_logical_sources_compile_cleanly() -> None:
+    """Every logical legacy module aggregated by tests/_source_map.py must compile with __future__ intact."""
+    import sys
+
+    tests_dir = str(Path(__file__).resolve().parent)
+    if tests_dir not in sys.path:
+        sys.path.insert(0, tests_dir)
+    import _source_map
+
+    assert len(_source_map.LEGACY_TO_SUBMODULES) >= 6
+    for logical_rel in sorted(_source_map.LEGACY_TO_SUBMODULES):
+        merged = _source_map.read_logical_source(REPO_ROOT, logical_rel)
+        assert merged.strip(), f"Empty logical source for {logical_rel}"
+        compile(merged, logical_rel, "exec")
+
+

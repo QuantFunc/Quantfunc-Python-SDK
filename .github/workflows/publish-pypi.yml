@@ -2,8 +2,13 @@ name: Publish QuantFunc Python SDK to PyPI
 
 on:
   push:
+    branches:
+      - "main"
     tags:
       - "v*"
+  pull_request:
+    branches:
+      - "main"
   workflow_dispatch:
 
 permissions:
@@ -21,20 +26,51 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install Build & Test Tooling
+      - name: Install Full CPU Test & Audit Dependencies
         run: |
-          python3 -m pip install --upgrade pip build pytest numpy "safetensors>=0.4.0"
+          python3 -m pip install --upgrade pip build
           python3 -m pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.4"
+          python3 -m pip install pytest numpy "safetensors>=0.4.0" Pillow fastapi pydantic httpx "av>=12.0.0" "diffusers>=0.30.0" transformers "accelerate>=0.30.0"
 
       - name: Build Pure-Python Wheel & Source Distribution
         run: |
           python3 -m build --sdist --wheel --outdir dist
 
-      - name: Run Compliance, Manifest & Wheel Audit Gates
+      - name: Run Full SDK L0-L4 Suite & Enforce Zero-Escape Skip Budget
         env:
           QF_AUDIT_WHEEL_DIR: dist
+          CUDA_VISIBLE_DEVICES: ""
         run: |
-          pytest -q tests/test_layering_and_hygiene.py tests/test_manifest_and_mirror.py tests/test_license_cli_and_gpu_id.py tests/test_pypi_compliance.py
+          pytest -q tests/test_pypi_compliance.py
+          pytest -q -rs --junitxml=pytest-cpu-report.xml tests/
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          root = ET.parse("pytest-cpu-report.xml").getroot()
+          ZERO_SKIP_SUITES = {
+              "test_pypi_compliance",
+              "test_schema_append_only_lock",
+              "test_engine_python_policy_parity",
+              "test_workflows_and_examples_semantic_lint",
+              "test_layering_and_hygiene",
+          }
+          executed_per_gate = {g: 0 for g in ZERO_SKIP_SUITES}
+          total_skips = 0
+          for tc in root.iter("testcase"):
+              cls = tc.attrib.get("classname", "")
+              if tc.find("skipped") is not None:
+                  total_skips += 1
+                  assert not any(g in cls for g in ZERO_SKIP_SUITES), (
+                      f"Forbidden skip in gate {cls}.{tc.attrib.get('name')}"
+                  )
+              else:
+                  for g in ZERO_SKIP_SUITES:
+                      if g in cls:
+                          executed_per_gate[g] += 1
+          for g, cnt in sorted(executed_per_gate.items()):
+              assert cnt >= 1, f"Permanent gate suite {g!r} executed 0 tests!"
+          assert total_skips <= 8, f"CPU CI skip budget exceeded: {total_skips} > 8"
+          print(f"Skip budget verified: {total_skips} CUDA-only skips (0 gate skips, gates={executed_per_gate}).")
+          PY
 
       - name: Upload Distribution Artifacts
         uses: actions/upload-artifact@v4

@@ -1189,10 +1189,53 @@ def test_cli_v027_seven_new_models_and_aliases() -> None:
         assert cli._normalize_cli_model(ns.model) == expected_canon
         assert expected_canon in cli._SUPPORTED_CLI_MODELS
     assert len(cli._SUPPORTED_CLI_MODELS) == 18
-    assert len(cli._REFS_SPEEDUP_SUPPORTED_MODELS) == 10
+    assert len(cli._REFS_SPEEDUP_SUPPORTED_MODELS) == 11
+    assert "ltx25" in cli._REFS_SPEEDUP_SUPPORTED_MODELS
     # Legacy negative-test invariant preserved: ltx25/krea2/qwenimage21 remain excluded from --vae-path
     for excluded in ("ltx25", "krea2", "qwenimage21"):
         assert excluded not in cli._VAE_PATH_SUPPORTED_MODELS
+
+    # S5 CLI arm: --model ltx25 --refs-speedup forwards refs_speedup=True into load_ltx25_pipeline
+    ltx_cli_calls: list[dict[str, Any]] = []
+    from quantfunc.pipelines import ltx25 as ltx25_pipe_mod
+
+    orig_load_ltx25 = ltx25_pipe_mod.load_ltx25_pipeline
+
+    def _spy_load_ltx25(model_id: str, **kw: Any) -> Any:
+        ltx_cli_calls.append({"model_id": model_id, **kw})
+        return SimpleNamespace(model_id=model_id, **kw)
+
+    ltx25_pipe_mod.load_ltx25_pipeline = _spy_load_ltx25  # type: ignore[assignment]
+    try:
+        ns_ltx = cli.build_parser().parse_args([
+            "render",
+            "--model",
+            "ltx25",
+            "--model-id",
+            "dummy/ltx25",
+            "--transformer-path",
+            "dummy_ltx.safetensors",
+            "--prompt",
+            "hi",
+            "--refs-speedup",
+        ])
+        assert ns_ltx.refs_speedup is True
+        cli._load_cli_pipeline(
+            "ltx25",
+            model_id="dummy/ltx25",
+            transformer_path="dummy_ltx.safetensors",
+            connectors_path=None,
+            attention_backend="auto",
+            offload="none",
+            dtype_name="float16",
+            sampler="res_multistep",
+            sol_profile=None,
+            refs_speedup=True,
+        )
+    finally:
+        ltx25_pipe_mod.load_ltx25_pipeline = orig_load_ltx25  # type: ignore[assignment]
+    assert len(ltx_cli_calls) == 1
+    assert ltx_cli_calls[0].get("refs_speedup") is True
 
 
 def test_cli_dry_run_all_three_subcommands_unmocked_engine_choice(
@@ -3967,6 +4010,1134 @@ def test_cli_format_engine_check_text_all_statuses() -> None:
         }
     )
     assert "up to date" in txt_ok
+
+
+def test_h3_video_te_mutual_excl_cleanup_and_pipe_close(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify H3 video loader text_encoder_path mounting, validation, cleanup, close ownership, and M13 mutation."""
+    import inspect
+    import textwrap
+
+    import quantfunc.models.clip as clip_mod
+    import quantfunc.models.minimax_h3_vae as vae_mod
+    import quantfunc.pipelines.minimax_h3 as h3_pipe_mod
+
+    close_events: list[str] = []
+    created_encoders: list[Any] = []
+    created_vaes: list[Any] = []
+    created_xfms: list[Any] = []
+
+    class _SpyFastClip:
+        def __init__(self, weights_path: Any, **kw: Any) -> None:
+            self.weights_path = str(weights_path)
+            self.init_kwargs = dict(kw)
+            self.device_id = int(kw.get("device_id", 0))
+            self.info = SimpleNamespace(hidden_size=5120, num_layers=50, vocab_size=151936, act_dtype_id=2)
+            self.encode_calls: list[dict[str, Any]] = []
+            self.close_calls = 0
+            self._closed = False
+            created_encoders.append(self)
+
+        @property
+        def is_closed(self) -> bool:
+            return self._closed
+
+        def _resolve_output_device(self, _torch_mod: Any) -> torch.device:
+            return torch.device("cpu")
+
+        def encode(self, input_ids: Any = None, **kw: Any) -> torch.Tensor:
+            self.encode_calls.append({"input_ids": input_ids, **kw})
+            seq = int(input_ids.shape[1]) if torch.is_tensor(input_ids) else 4
+            return torch.ones((1, seq, 5120), dtype=torch.float32) * 0.25
+
+        def close(self) -> None:
+            self.close_calls += 1
+            self._closed = True
+            close_events.append("te")
+
+    class _SpyVae:
+        def __init__(self) -> None:
+            self.close_calls = 0
+
+        def close(self) -> None:
+            self.close_calls += 1
+            close_events.append("vae")
+
+    class _SpyXfm:
+        _is_quantfunc_transformer = True
+
+        def __init__(self) -> None:
+            self.close_calls = 0
+
+        def close(self) -> None:
+            self.close_calls += 1
+            close_events.append("xfm")
+
+    class _ExtPipeWithClose:
+        def __init__(self, *, transformer: Any, vae: Any = None, text_encoder: Any = None, **_kw: Any) -> None:
+            self.transformer = transformer
+            self.vae = vae
+            self.text_encoder = text_encoder
+            self.ext_close_calls = 0
+
+        @classmethod
+        def from_pretrained(cls, *_a: Any, **kw: Any) -> Any:
+            return cls(**kw)
+
+        def close(self) -> None:
+            self.ext_close_calls += 1
+            close_events.append("ext_pipe")
+
+    class _ExtPipeNoClose:
+        def __init__(self, *, transformer: Any, vae: Any = None, text_encoder: Any = None, **_kw: Any) -> None:
+            self.transformer = transformer
+            self.vae = vae
+            self.text_encoder = text_encoder
+
+        @classmethod
+        def from_pretrained(cls, *_a: Any, **kw: Any) -> Any:
+            return cls(**kw)
+
+    class _BoomPipe:
+        @classmethod
+        def from_pretrained(cls, *_a: Any, **_kw: Any) -> Any:
+            raise RuntimeError("boom h3")
+
+    monkeypatch.setattr(clip_mod, "FastClipEncoder", _SpyFastClip)
+    monkeypatch.setattr(
+        vae_mod.QuantFuncMiniMaxH3VideoVAE,
+        "from_pretrained",
+        classmethod(lambda cls, *_a, **_kw: (created_vaes.append(_SpyVae()) or created_vaes[-1])),
+    )
+    monkeypatch.setattr(
+        QuantFuncMiniMaxH3Transformer3DModel,
+        "from_pretrained",
+        classmethod(lambda cls, *_a, **_kw: (created_xfms.append(_SpyXfm()) or created_xfms[-1])),
+    )
+
+    # 1. Positive: text_encoder_path mounts _DiffusersFastClipAdapter and chains external close() idempotently
+    ext_xfm = _SpyXfm()
+    ext_vae = _SpyVae()
+    pipe = load_minimax_h3_pipeline(
+        "dummy/h3",
+        transformer=ext_xfm,
+        vae=ext_vae,
+        text_encoder_path="clip_nvfp4.safetensors",
+        text_encoder_attention_backend="int8",
+        text_encoder_sparse_attn="balanced",
+        text_encoder_offload_mode="resident",
+        text_encoder_vram_budget_mb=8192,
+        text_encoder_unload_after_encode=True,
+        text_encoder_nvfp4_exec_mode="w4a16",
+        devices=[1],
+        pipeline_cls=_ExtPipeWithClose,
+        attach_hooks=False,
+        scheduler=None,
+    )
+    assert isinstance(pipe.text_encoder, h3_pipe_mod._DiffusersFastClipAdapter)
+    assert isinstance(pipe, _ExtPipeWithClose)
+    te_spy = created_encoders[-1]
+    assert te_spy.init_kwargs == {
+        "device_id": 1,
+        "attention_backend": "int8",
+        "sparse_attn": "balanced",
+        "offload_mode": "resident",
+        "vram_budget_mb": 8192,
+        "unload_after_encode": True,
+        "nvfp4_exec_mode": "w4a16",
+    }
+    assert pipe.text_encoder.eval() is pipe.text_encoder
+    assert pipe.text_encoder.to("cpu") is pipe.text_encoder
+    assert pipe.text_encoder.config.hidden_size == 5120
+    ids = torch.ones((1, 5), dtype=torch.int32)
+    mask = torch.ones((1, 5), dtype=torch.int32)
+    out = pipe.text_encoder(input_ids=ids, attention_mask=mask, output_hidden_states=True)
+    assert out.last_hidden_state.shape == (1, 5, 5120)
+    assert len(out.hidden_states) == 1
+    out_tuple = pipe.text_encoder.forward(input_ids=ids, return_dict=False, output_hidden_states=True)
+    assert isinstance(out_tuple, tuple) and out_tuple[0].shape == (1, 5, 5120)
+
+    close_events.clear()
+    assert pipe._owned_components == (pipe.text_encoder,)
+    pipe.close()
+    pipe.close()
+    assert pipe.ext_close_calls == 1
+    assert te_spy.close_calls == 1
+    assert pipe.text_encoder.is_closed is True
+    assert ext_xfm.close_calls == 0
+    assert ext_vae.close_calls == 0
+    assert close_events == ["ext_pipe", "te"]
+
+    # Context manager works on external pipeline_cls without __enter__/__exit__ when owning components
+    ext_xfm2 = _SpyXfm()
+    with load_minimax_h3_pipeline(
+        "dummy/h3",
+        transformer=ext_xfm2,
+        text_encoder_path="clip_ctx.safetensors",
+        pipeline_cls=_ExtPipeNoClose,
+        attach_hooks=False,
+        scheduler=None,
+    ) as pipe_ctx:
+        assert isinstance(pipe_ctx, _ExtPipeNoClose)
+        te_ctx = created_encoders[-1]
+    assert te_ctx.close_calls == 1
+    assert ext_xfm2.close_calls == 0
+
+    # External-only components: type(pipe) unchanged and close() touches zero external objects
+    ext_te_only = _SpyXfm()
+    ext_xfm_only = _SpyXfm()
+    pipe_ext = load_minimax_h3_pipeline(
+        "dummy/h3",
+        transformer=ext_xfm_only,
+        text_encoder=ext_te_only,
+        pipeline_cls=_ExtPipeNoClose,
+        attach_hooks=False,
+        scheduler=None,
+    )
+    assert type(pipe_ext) is _ExtPipeNoClose
+    assert pipe_ext._owned_components == ()
+    pipe_ext.close()
+    assert ext_te_only.close_calls == 0 and ext_xfm_only.close_calls == 0
+
+    # External close() raising still closes owned components and propagates first error
+    class _ExtPipeBoomClose(_ExtPipeWithClose):
+        def close(self) -> None:
+            self.ext_close_calls += 1
+            raise RuntimeError("ext close boom")
+
+    pipe_boom_close = load_minimax_h3_pipeline(
+        "dummy/h3",
+        transformer=_SpyXfm(),
+        text_encoder_path="clip_boom_close.safetensors",
+        pipeline_cls=_ExtPipeBoomClose,
+        attach_hooks=False,
+        scheduler=None,
+    )
+    te_boom_close = created_encoders[-1]
+    with pytest.raises(RuntimeError, match="ext close boom"):
+        pipe_boom_close.close()
+    assert te_boom_close.close_calls == 1
+    assert pipe_boom_close.transformer.close_calls == 0
+
+    # 2. Negative: mutual exclusion & invalid text_encoder_* args fail before creating any component
+    enc_before = len(created_encoders)
+    with pytest.raises(ValueError, match="text_encoder.*text_encoder_path"):
+        load_minimax_h3_pipeline(
+            "dummy/h3",
+            transformer=ext_xfm,
+            text_encoder=object(),
+            text_encoder_path="clip.safetensors",
+            pipeline_cls=_ExtPipeNoClose,
+            attach_hooks=False,
+            scheduler=None,
+        )
+    for bad_kw in (
+        {"text_encoder_nvfp4_exec_mode": "bogus"},
+        {"text_encoder_attention_backend": "fp8"},
+        {"text_encoder_sparse_attn": "ultra"},
+        {"text_encoder_offload_mode": "disk"},
+        {"text_encoder_vram_budget_mb": -1},
+        {"text_encoder_vram_budget_mb": True},
+        {"text_encoder_unload_after_encode": "yes"},
+        {"text_encoder_path": ""},
+        {"text_encoder_path": "bad\x00.safetensors"},
+    ):
+        with pytest.raises(ValueError):
+            load_minimax_h3_pipeline(
+                "dummy/h3",
+                transformer=ext_xfm,
+                pipeline_cls=_ExtPipeNoClose,
+                attach_hooks=False,
+                scheduler=None,
+                **bad_kw,  # type: ignore[arg-type]
+            )
+    assert len(created_encoders) == enc_before
+
+    # 3. Negative: failure mid-construction closes owned components in reverse order (te, vae, xfm)
+    close_events.clear()
+    with pytest.raises(RuntimeError, match="boom h3"):
+        load_minimax_h3_pipeline(
+            "dummy/h3",
+            vae_path="vae.safetensors",
+            text_encoder_path="clip_fail.safetensors",
+            pipeline_cls=_BoomPipe,
+            attach_hooks=False,
+            scheduler=None,
+        )
+    assert close_events == ["te", "vae", "xfm"]
+    assert created_encoders[-1].close_calls == 1
+    assert created_vaes[-1].close_calls == 1
+    assert created_xfms[-1].close_calls == 1
+
+    # 4. Mutation M13 (video): dropping created_text_encoder from except cleanup turns leak assertion RED
+    src = textwrap.dedent(inspect.getsource(h3_pipe_mod.load_minimax_h3_pipeline))
+    mut_src = src.replace("for obj in (created_text_encoder, created_vae, created_transformer):", "for obj in (created_vae, created_transformer):", 1)
+    assert mut_src != src
+    ns_mut: dict[str, Any] = {}
+    exec(mut_src, h3_pipe_mod.__dict__, ns_mut)
+    with pytest.raises(RuntimeError, match="boom h3"):
+        ns_mut["load_minimax_h3_pipeline"](
+            "dummy/h3",
+            vae_path="vae.safetensors",
+            text_encoder_path="clip_mut.safetensors",
+            pipeline_cls=_BoomPipe,
+            attach_hooks=False,
+            scheduler=None,
+        )
+    with pytest.raises(AssertionError):
+        assert created_encoders[-1].close_calls == 1
+
+    # Mutation M13 (video close ownership): dropping owned closing turns ownership assertion RED
+    own_src = textwrap.dedent(inspect.getsource(h3_pipe_mod._attach_pipeline_close_ownership))
+    mut_own_src = own_src.replace("close_pipeline_components(*owned)", "pass", 1)
+    assert mut_own_src != own_src
+    ns_own: dict[str, Any] = {}
+    exec(mut_own_src, h3_pipe_mod.__dict__, ns_own)
+    with monkeypatch.context() as mp:
+        mp.setattr(h3_pipe_mod, "_attach_pipeline_close_ownership", ns_own["_attach_pipeline_close_ownership"])
+        p_mut = load_minimax_h3_pipeline(
+            "dummy/h3",
+            transformer=_SpyXfm(),
+            text_encoder_path="clip_mut2.safetensors",
+            pipeline_cls=_ExtPipeNoClose,
+            attach_hooks=False,
+            scheduler=None,
+        )
+        p_mut.close()
+        with pytest.raises(AssertionError):
+            assert created_encoders[-1].close_calls == 1
+
+
+def test_h3_adapter_contracts_device_resolution_and_close_lifecycle(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _DiffusersFastClipAdapter contracts, multi-GPU te_device_id priority, and leak/cycle-free ownership."""
+    import gc
+    import weakref
+    from collections import namedtuple
+
+    import quantfunc.models.clip as clip_mod
+    import quantfunc.pipelines.minimax_h3 as h3_pipe_mod
+    from quantfunc.core.config import ParallelConfig
+    from quantfunc.native import capi
+
+    # 1. _DiffusersFastClipAdapter contracts (.dtype, __enter__/__exit__, tuple raw_out, return_dict=False, device)
+    close_count = 0
+
+    class _ContractEncoder:
+        def __init__(self, *, act_dtype_id: int = capi.QF_DTYPE_FP16, raw_tuple: bool = False, dev_err: Exception | None = None) -> None:
+            self.info = SimpleNamespace(hidden_size=16, num_layers=2, vocab_size=100, act_dtype_id=act_dtype_id)
+            self._raw_tuple = raw_tuple
+            self._dev_err = dev_err
+            self._closed = False
+
+        @property
+        def is_closed(self) -> bool:
+            return self._closed
+
+        def _resolve_output_device(self, _torch_mod: Any) -> torch.device:
+            if self._dev_err is not None:
+                raise self._dev_err
+            return torch.device("cpu")
+
+        def encode(self, input_ids: Any = None, **_kw: Any) -> Any:
+            h = torch.ones((1, int(input_ids.shape[1]), 16), dtype=torch.float32)
+            return (h, {"extra": True}) if self._raw_tuple else h
+
+        def close(self) -> None:
+            nonlocal close_count
+            close_count += 1
+            self._closed = True
+
+    enc_fp16 = _ContractEncoder(act_dtype_id=capi.QF_DTYPE_FP16, raw_tuple=True)
+    with h3_pipe_mod._DiffusersFastClipAdapter(enc_fp16) as adapter:
+        assert adapter._accepts_host_tokens is True
+        assert adapter.dtype == torch.float16
+        ids = torch.ones((1, 3), dtype=torch.int32)
+        out_dict = adapter(input_ids=ids, return_dict=True, output_hidden_states=False)
+        assert out_dict.last_hidden_state.shape == (1, 3, 16)
+        assert out_dict.hidden_states is None
+        out_t1 = adapter(input_ids=ids, return_dict=False, output_hidden_states=False)
+        assert isinstance(out_t1, tuple) and len(out_t1) == 1 and out_t1[0].shape == (1, 3, 16)
+        out_t2 = adapter(input_ids=ids, return_dict=False, output_hidden_states=True)
+        assert isinstance(out_t2, tuple) and len(out_t2) == 2
+        assert out_t2[1] == (out_t2[0],)
+    assert close_count == 1
+    assert enc_fp16.is_closed is True
+
+    adapter_no_info = h3_pipe_mod._DiffusersFastClipAdapter(SimpleNamespace())
+    assert adapter_no_info.dtype == torch.bfloat16
+    assert adapter_no_info.device == torch.device("cpu")
+
+    adapter_rt_err = h3_pipe_mod._DiffusersFastClipAdapter(
+        _ContractEncoder(dev_err=RuntimeError("device_id=9 unavailable"))
+    )
+    with pytest.raises(RuntimeError, match="device_id=9 unavailable"):
+        _ = adapter_rt_err.device
+
+    adapter_attr_err = h3_pipe_mod._DiffusersFastClipAdapter(
+        _ContractEncoder(dev_err=AttributeError("no cuda attr"))
+    )
+    assert adapter_attr_err.device == torch.device("cpu")
+
+    # 2. Multi-GPU te_device_id resolution & loader passthrough
+    created_tes: list[Any] = []
+
+    class _DevSpyClip:
+        def __init__(self, _w: Any, **kw: Any) -> None:
+            self.init_kwargs = dict(kw)
+            self.info = SimpleNamespace(hidden_size=16, num_layers=2, vocab_size=100, act_dtype_id=capi.QF_DTYPE_BF16)
+            created_tes.append(self)
+
+        def close(self) -> None:
+            pass
+
+    class _MinimalExtPipe:
+        def __init__(self, **kw: Any) -> None:
+            for k, v in kw.items():
+                setattr(self, k, v)
+
+        @classmethod
+        def from_pretrained(cls, *_a: Any, **kw: Any) -> Any:
+            return cls(**kw)
+
+    monkeypatch.setattr(clip_mod, "FastClipEncoder", _DevSpyClip)
+    for kw, expected_dev in (
+        ({"parallel": ParallelConfig(devices=(1, 2)), "devices": [3]}, 3),
+        ({"parallel": {"devices": [2, 3]}, "devices": [4]}, 4),
+        ({"device_id": 1, "devices": [3], "parallel": {"devices": [2, 3]}}, 1),
+        ({"parallel": ParallelConfig(devices=()), "devices": [3]}, 3),
+        ({"devices": "1"}, 1),
+        ({"devices": "1,2"}, 1),
+        ({"transformer": SimpleNamespace(device=torch.device("cuda:1"))}, 1),
+        ({"transformer": SimpleNamespace(_device_id=2)}, 2),
+    ):
+        p_dev = load_minimax_h3_pipeline(
+            "dummy/h3",
+            transformer=kw.pop("transformer", _MiniTransformer()),
+            text_encoder_path="clip.safetensors",
+            pipeline_cls=_MinimalExtPipe,
+            attach_hooks=False,
+            scheduler=None,
+            **kw,
+        )
+        assert created_tes[-1].init_kwargs["device_id"] == expected_dev
+        p_dev.close()
+
+    te_before = len(created_tes)
+    for bad_kw in (
+        {"device_id": True},
+        {"device_id": -1},
+        {"devices": [True]},
+        {"devices": ""},
+        {"devices": "bogus"},
+        {"devices": "1\n"},
+        {"devices": "01"},
+        {"devices": "0,0"},
+        {"parallel": {"devices": [False]}},
+        {"parallel": SimpleNamespace(primary_device=True)},
+    ):
+        with pytest.raises(ValueError):
+            load_minimax_h3_pipeline(
+                "dummy/h3",
+                transformer=_MiniTransformer(),
+                text_encoder_path="clip.safetensors",
+                pipeline_cls=_MinimalExtPipe,
+                attach_hooks=False,
+                scheduler=None,
+                **bad_kw,  # type: ignore[arg-type]
+            )
+    assert len(created_tes) == te_before
+
+    # 3. _attach_pipeline_close_ownership lifecycle: zero class leak, zero ref cycle, fragile class safety
+    class _Comp:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def close(self) -> None:
+            self.calls += 1
+
+    # (a) DynamicPipe class is GC'd after del p, DynamicPipe; gc.collect() (no permanent cache leak)
+    def _make_and_drop_dynamic() -> weakref.ReferenceType[type[Any]]:
+        class _DynamicPipe:
+            pass
+
+        ref_cls = weakref.ref(_DynamicPipe)
+        c1 = _Comp()
+        c2 = _Comp()
+        p1 = h3_pipe_mod._attach_pipeline_close_ownership(_DynamicPipe(), (c1,))
+        p2 = h3_pipe_mod._attach_pipeline_close_ownership(_DynamicPipe(), (c2,))
+        assert isinstance(p1, _DynamicPipe) and type(p1) is type(p2)
+        assert _DynamicPipe in h3_pipe_mod._MANAGED_CTX_SUBCLASSES
+        del p1, p2, _DynamicPipe
+        return ref_cls
+
+    dyn_cls_ref = _make_and_drop_dynamic()
+    gc.collect()
+    assert dyn_cls_ref() is None
+
+    # (b) Zero strong reference cycle: del p drops refcount to 0 immediately BEFORE gc.collect()
+    class _CycleCheckPipe:
+        def __init__(self) -> None:
+            self.ext_calls = 0
+
+        def close(self) -> None:
+            self.ext_calls += 1
+
+    comp_cyc = _Comp()
+    p_cyc = h3_pipe_mod._attach_pipeline_close_ownership(_CycleCheckPipe(), (comp_cyc,))
+    p_cyc_ref = weakref.ref(p_cyc)
+    del p_cyc
+    assert p_cyc_ref() is None
+    assert comp_cyc.calls == 0
+
+    # Also verify bound method stored directly in instance __dict__ creates zero cycle
+    class _InstBoundPipe:
+        def _do_close(self) -> None:
+            pass
+
+    inst_bound = _InstBoundPipe()
+    inst_bound.close = inst_bound._do_close  # type: ignore[attr-defined]
+    p_bound = h3_pipe_mod._attach_pipeline_close_ownership(inst_bound, (_Comp(),))
+    p_bound_ref = weakref.ref(p_bound)
+    del inst_bound, p_bound
+    assert p_bound_ref() is None
+
+    # (c) SimpleNamespace wraps safely, provides context manager, and chains instance close()
+    sn_events: list[str] = []
+    sn_comp = _Comp()
+    sn = SimpleNamespace(close=lambda: sn_events.append("sn"))
+    p_sn = h3_pipe_mod._attach_pipeline_close_ownership(sn, (sn_comp,))
+    assert isinstance(p_sn, h3_pipe_mod._OwnedPipelineWrapper)
+    with p_sn:
+        pass
+    assert sn_events == ["sn"] and sn_comp.calls == 1
+
+    # (d) EmptySlotsPipe, namedtuple, and DictNoWeak safely fall back to wrapper and close owned
+    class _EmptySlotsPipe:
+        __slots__ = ()
+
+    slots_comp = _Comp()
+    with h3_pipe_mod._attach_pipeline_close_ownership(_EmptySlotsPipe(), (slots_comp,)) as p_slots:
+        assert p_slots._owned_components == (slots_comp,)
+    assert slots_comp.calls == 1
+
+    # (d2) Read-only @property close (both with and without ctx) rolls back pipe.__class__ and closes external once
+    class _PropClosePipeCtx:
+        def __init__(self, log: list[str]) -> None:
+            self._log = log
+
+        def __enter__(self) -> _PropClosePipeCtx:
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            self._log.append("orig_exit")
+
+        @property
+        def close(self) -> Any:
+            return lambda: self._log.append("prop_close")
+
+    class _PropClosePipeNoCtx:
+        def __init__(self, log: list[str]) -> None:
+            self._log = log
+
+        @property
+        def close(self) -> Any:
+            return lambda: self._log.append("prop_close")
+
+    for has_ctx_ro, prop_cls in ((False, _PropClosePipeNoCtx), (True, _PropClosePipeCtx)):
+        ro_log: list[str] = []
+        ro_orig = prop_cls(ro_log)
+        ro_comp = _Comp()
+        wrapped_ro = h3_pipe_mod._attach_pipeline_close_ownership(ro_orig, (ro_comp,))
+        assert type(ro_orig) is prop_cls
+        with wrapped_ro:
+            pass
+        expected_log = ["orig_exit", "prop_close"] if has_ctx_ro else ["prop_close"]
+        assert ro_log == expected_log and ro_comp.calls == 1
+
+    _TuplePipe = namedtuple("_TuplePipe", ["tag"])
+    tup_comp = _Comp()
+    p_tup = h3_pipe_mod._attach_pipeline_close_ownership(_TuplePipe("x"), (tup_comp,))
+    assert p_tup.tag == "x"
+    p_tup.close()
+    assert tup_comp.calls == 1
+
+    class _DictNoWeakPipe:
+        __slots__ = ("__dict__",)
+
+        def __init__(self) -> None:
+            self.ext_calls = 0
+
+        def close(self) -> None:
+            self.ext_calls += 1
+
+    dnw_comp = _Comp()
+    p_dnw = h3_pipe_mod._attach_pipeline_close_ownership(_DictNoWeakPipe(), (dnw_comp,))
+    p_dnw.close()
+    assert p_dnw.ext_calls == 1 and dnw_comp.calls == 1
+
+    # (e) __init_subclass__ raising & FinalLike metaclass wrap safely and provide context manager + close()
+    class _InitSubBase:
+        def __init_subclass__(cls, **_kw: Any) -> None:
+            if cls.__name__.endswith("OwnedCtx"):
+                raise RuntimeError("forbid owned subclass")
+
+    class _InitSubChild(_InitSubBase):
+        pass
+
+    init_comp = _Comp()
+    p_init = h3_pipe_mod._attach_pipeline_close_ownership(_InitSubChild(), (init_comp,))
+    assert isinstance(p_init, h3_pipe_mod._OwnedPipelineWrapper)
+    with p_init:
+        pass
+    assert init_comp.calls == 1
+
+    class _FinalMeta(type):
+        def __new__(mcls, name: str, bases: tuple[type[Any], ...], ns: dict[str, Any]) -> type[Any]:
+            if bases:
+                raise TypeError("final class")
+            return super().__new__(mcls, name, bases, ns)
+
+    class _FinalLike(metaclass=_FinalMeta):
+        pass
+
+    final_comp = _Comp()
+    p_final = h3_pipe_mod._attach_pipeline_close_ownership(_FinalLike(), (final_comp,))
+    assert isinstance(p_final, h3_pipe_mod._OwnedPipelineWrapper)
+    with p_final:
+        pass
+    assert final_comp.calls == 1
+
+    # (f) NoCloseCtxPipe: __exit__ chains original __exit__ and closes owned components in finally
+    class _NoCloseCtxPipe:
+        def __init__(self) -> None:
+            self.exited = False
+
+        def __enter__(self) -> Any:
+            return self
+
+        def __exit__(self, _et: Any, _e: Any, _tb: Any) -> bool:
+            self.exited = True
+            return False
+
+    ctx_comp = _Comp()
+    with h3_pipe_mod._attach_pipeline_close_ownership(_NoCloseCtxPipe(), (ctx_comp,)) as p_ctx:
+        assert isinstance(p_ctx, _NoCloseCtxPipe)
+    assert p_ctx.exited is True and ctx_comp.calls == 1
+
+    class _NoCloseCtxSuppress(_NoCloseCtxPipe):
+        def __exit__(self, _et: Any, _e: Any, _tb: Any) -> bool:
+            self.exited = True
+            return True
+
+    sup_comp = _Comp()
+    with h3_pipe_mod._attach_pipeline_close_ownership(_NoCloseCtxSuppress(), (sup_comp,)) as p_sup:
+        raise ValueError("suppressed")
+    assert p_sup.exited is True and sup_comp.calls == 1
+
+    class _NoCloseCtxBoom(_NoCloseCtxPipe):
+        def __exit__(self, _et: Any, _e: Any, _tb: Any) -> bool:
+            self.exited = True
+            raise RuntimeError("exit boom")
+
+    boom_comp = _Comp()
+    with pytest.raises(RuntimeError, match="exit boom"):
+        with h3_pipe_mod._attach_pipeline_close_ownership(_NoCloseCtxBoom(), (boom_comp,)):
+            pass
+    assert boom_comp.calls == 1
+
+    class _NoCloseCtxFinal(metaclass=_FinalMeta):
+        def __init__(self) -> None:
+            self.exited = False
+
+        def __enter__(self) -> Any:
+            return self
+
+        def __exit__(self, _et: Any, _e: Any, _tb: Any) -> bool:
+            self.exited = True
+            return False
+
+    ctx_final_comp = _Comp()
+    with h3_pipe_mod._attach_pipeline_close_ownership(_NoCloseCtxFinal(), (ctx_final_comp,)) as p_cf:
+        pass
+    assert p_cf.exited is True and ctx_final_comp.calls == 1
+
+
+def test_minimax_h3_pipelines_vae_orthogonal_sparse(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T32 + T34 (O4-M5): load_minimax_h3_pipeline & load_minimax_h3_image_pipeline forward vae_sparse_attention + mutation."""
+    import inspect
+    import textwrap
+
+    import quantfunc.models.minimax_h3_vae as h3_vae_mod
+    import quantfunc.pipelines.minimax_h3 as h3_pipe_mod
+    import quantfunc.pipelines.minimax_h3_image as h3_img_pipe_mod
+
+    seen_vae_kw: list[dict[str, Any]] = []
+
+    class _FakeVaeObj:
+        def __init__(self, **kw: Any) -> None:
+            self.kw = kw
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    def _fake_vae_from_pretrained(cls: Any, path: Any, **kw: Any) -> _FakeVaeObj:
+        del cls
+        seen_vae_kw.append({"path": str(path), **kw})
+        return _FakeVaeObj(**kw)
+
+    monkeypatch.setattr(
+        h3_vae_mod.QuantFuncMiniMaxH3VideoVAE,
+        "from_pretrained",
+        classmethod(_fake_vae_from_pretrained),
+    )
+
+    class _FakeClassicPipe:
+        @classmethod
+        def from_pretrained(cls, model_id: str, **kw: Any) -> Any:
+            return SimpleNamespace(model_id=model_id, **kw)
+
+    stub_xfm = SimpleNamespace(_is_quantfunc_transformer=True)
+    fake_vae_file = tmp_path / "h3_vae.safetensors"
+    fake_vae_file.write_bytes(b"placeholder")
+
+    # 1. Positive matrix: both pipelines forward vae_attention_mode and normalized vae_sparse_attention
+    cases = [
+        ("int4_pv8", True, "on"),
+        ("bf16", False, "off"),
+        ("int8", "on", "on"),
+        ("auto", "auto", "auto"),
+    ]
+    for attn_mode, sp_in, sp_norm in cases:
+        seen_vae_kw.clear()
+        p_vid = h3_pipe_mod.load_minimax_h3_pipeline(
+            "MiniMaxAI/MiniMax-H3",
+            vae_path=fake_vae_file,
+            vae_attention_mode=attn_mode,
+            vae_sparse_attention=sp_in,
+            transformer=stub_xfm,
+            pipeline_cls=_FakeClassicPipe,
+            attach_hooks=False,
+            scheduler=None,
+        )
+        try:
+            assert len(seen_vae_kw) == 1
+            assert seen_vae_kw[0]["attention_mode"] == attn_mode
+            assert seen_vae_kw[0]["sparse_attention"] == sp_norm
+        finally:
+            p_vid.close()
+
+        seen_vae_kw.clear()
+        p_img = h3_img_pipe_mod.load_minimax_h3_image_pipeline(
+            "MiniMaxAI/MiniMax-H3-Image",
+            vae_path=fake_vae_file,
+            vae_attention_mode=attn_mode,
+            vae_sparse_attention=sp_in,
+            transformer=stub_xfm,
+            pipeline_cls=_FakeClassicPipe,
+            attach_hooks=False,
+            scheduler=None,
+        )
+        try:
+            assert len(seen_vae_kw) == 1
+            assert seen_vae_kw[0]["attention_mode"] == attn_mode
+            assert seen_vae_kw[0]["sparse_attention"] == sp_norm
+        finally:
+            p_img.close()
+
+    # 2. Negative: conflicting ("sparse", False) & bad sparse value fail closed BEFORE calling VAE from_pretrained
+    seen_vae_kw.clear()
+    for bad_pair in (("sparse", False), ("sparse", "off"), ("auto", 1), ("auto", "maybe")):
+        for loader_fn in (h3_pipe_mod.load_minimax_h3_pipeline, h3_img_pipe_mod.load_minimax_h3_image_pipeline):
+            with pytest.raises(ValueError):
+                loader_fn(
+                    "MiniMaxAI/MiniMax-H3",
+                    vae_path=fake_vae_file,
+                    vae_attention_mode=bad_pair[0],
+                    vae_sparse_attention=bad_pair[1],  # type: ignore[arg-type]
+                    transformer=stub_xfm,
+                    pipeline_cls=_FakeClassicPipe,
+                    attach_hooks=False,
+                    scheduler=None,
+                )
+    assert seen_vae_kw == []
+
+    # 3. T34 (O4-M5) mutation: dropping sparse_attention forwarding in load_minimax_h3_pipeline turns test RED
+    src = textwrap.dedent(inspect.getsource(h3_pipe_mod.load_minimax_h3_pipeline))
+    mut_src = src.replace("sparse_attention=vae_sparse_attention,", "", 1)
+    assert mut_src != src
+    ns_mut: dict[str, Any] = {}
+    exec(mut_src, h3_pipe_mod.__dict__, ns_mut)
+    seen_vae_kw.clear()
+    p_mut = ns_mut["load_minimax_h3_pipeline"](
+        "MiniMaxAI/MiniMax-H3",
+        vae_path=fake_vae_file,
+        vae_attention_mode="bf16",
+        vae_sparse_attention="on",
+        transformer=stub_xfm,
+        pipeline_cls=_FakeClassicPipe,
+        attach_hooks=False,
+        scheduler=None,
+    )
+    try:
+        with pytest.raises(AssertionError):
+            assert seen_vae_kw[0].get("sparse_attention") == "on"
+    finally:
+        p_mut.close()
+
+
+def test_load_minimax_h3_pipeline_modular_diffusers_043_compat(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Package 4: diffusers >= 0.43 ModularPipeline init/load_components/update_components, no transformer_ref, cleanup & mutations."""
+    import inspect
+    import textwrap
+
+    import torch
+
+    import quantfunc.models.minimax_h3_vae as h3_vae_mod
+    import quantfunc.pipelines.minimax_h3 as h3_pipe_mod
+    from quantfunc.models.minimax_h3 import QuantFuncMiniMaxH3Transformer3DModel
+
+    # 1. Positive (classic DiffusionPipeline mock): exact legacy from_pretrained(model_id, transformer=..., **pipe_kwargs) path unchanged
+    classic_calls: list[dict[str, Any]] = []
+
+    class _ClassicDiffusionPipe:
+        @classmethod
+        def from_pretrained(cls, model_id: str, **kw: Any) -> Any:
+            classic_calls.append({"model_id": model_id, **kw})
+            return SimpleNamespace(model_id=model_id, **kw)
+
+    stub_xfm = SimpleNamespace(_is_quantfunc_transformer=True)
+    p_classic = h3_pipe_mod.load_minimax_h3_pipeline(
+        "MiniMaxAI/MiniMax-H3",
+        transformer=stub_xfm,
+        torch_dtype=torch.bfloat16,
+        pipeline_cls=_ClassicDiffusionPipe,
+        attach_hooks=False,
+        scheduler=None,
+        trust_remote_code=True,
+    )
+    assert len(classic_calls) == 1
+    assert classic_calls[0]["transformer"] is stub_xfm
+    assert classic_calls[0]["torch_dtype"] == torch.bfloat16
+    assert classic_calls[0]["trust_remote_code"] is True
+    assert p_classic.transformer is stub_xfm
+
+    # 2. Positive (diffusers 0.43 ModularPipeline mock): strict init_kwargs whitelist, excludes transformer_ref & supplied components
+    def _make_modular_cls(*, fail_component: str | None = None) -> tuple[type[Any], dict[str, Any]]:
+        records: dict[str, Any] = {
+            "init_kwargs": None,
+            "load_calls": [],
+            "update_calls": [],
+        }
+
+        class _Spec:
+            def __init__(self, creation: str = "from_pretrained", repo: str | None = "MiniMaxAI/MiniMax-H3") -> None:
+                self.default_creation_method = creation
+                self.pretrained_model_name_or_path = repo
+
+        class _FakeModularPipe:
+            def __init__(self) -> None:
+                self._component_specs = {
+                    "transformer": _Spec(),
+                    "transformer_ref": _Spec(),
+                    "vae": _Spec(),
+                    "text_encoder": _Spec(),
+                    "audio_vae": _Spec(),
+                    "tokenizer": _Spec(),
+                    "scheduler": _Spec(),
+                    "audio_scheduler": _Spec(),
+                    "guider": _Spec(creation="from_config", repo=None),
+                }
+                for name in self._component_specs:
+                    setattr(self, name, None)
+                self.guider = SimpleNamespace(name="guider")
+
+            @classmethod
+            def from_pretrained(cls, model_id: str, **kw: Any) -> _FakeModularPipe:
+                # Real diffusers 0.43 ModularPipeline.from_pretrained rejects unknown component/dtype kwargs
+                allowed = {
+                    "trust_remote_code",
+                    "components_manager",
+                    "collection",
+                    "workflow",
+                    "cache_dir",
+                    "force_download",
+                    "proxies",
+                    "token",
+                    "local_files_only",
+                    "revision",
+                }
+                bad = set(kw.keys()) - allowed
+                if bad:
+                    raise TypeError(f"ModularPipeline.from_pretrained got unexpected kwargs: {sorted(bad)}")
+                records["model_id"] = model_id
+                records["init_kwargs"] = dict(kw)
+                return cls()
+
+            def load_components(self, *, names: list[str] | None = None, **kw: Any) -> None:
+                # Real diffusers 0.43 ModularPipeline.load_components raises ValueError if both names & workflow passed
+                if names is not None and "workflow" in kw:
+                    raise ValueError("Cannot pass both 'names' and 'workflow' to load_components")
+                records["load_calls"].append({"names": list(names or ()), "kwargs": dict(kw)})
+                for name in names or ():
+                    if name == fail_component:
+                        # Real diffusers swallows exceptions and leaves the component as None
+                        setattr(self, name, None)
+                    else:
+                        comp = SimpleNamespace(loaded_name=name)
+                        comp.close = lambda _n=name: records.setdefault("closed_pipe_comps", []).append(_n)
+                        setattr(self, name, comp)
+                records["pipe_instance"] = self
+
+            @property
+            def components(self) -> dict[str, Any]:
+                return {name: getattr(self, name, None) for name in self._component_specs}
+
+            def update_components(self, **kw: Any) -> None:
+                records["update_calls"].append(dict(kw))
+                for k, v in kw.items():
+                    setattr(self, k, v)
+
+        return _FakeModularPipe, records
+
+    mod_cls, rec = _make_modular_cls()
+    stub_vae = SimpleNamespace(tag="supplied_vae")
+    stub_te = SimpleNamespace(tag="supplied_te")
+    p_mod = h3_pipe_mod.load_minimax_h3_pipeline(
+        "MiniMaxAI/MiniMax-H3",
+        transformer=stub_xfm,
+        vae=stub_vae,
+        text_encoder=stub_te,
+        torch_dtype=torch.bfloat16,
+        trust_remote_code=True,
+        workflow="t2v",
+        local_files_only=True,
+        revision="main",
+        token="tok_placeholder",
+        device_id=0,
+        pipeline_cls=mod_cls,
+        attach_hooks=False,
+        scheduler=None,
+    )
+    assert rec["init_kwargs"] == {
+        "trust_remote_code": True,
+        "workflow": "t2v",
+        "local_files_only": True,
+        "revision": "main",
+        "token": "tok_placeholder",
+    }
+    assert len(rec["load_calls"]) == 1
+    loaded_names = rec["load_calls"][0]["names"]
+    loaded_kw = rec["load_calls"][0]["kwargs"]
+    # NEVER download 61.7 GB BF16 transformer_ref, nor supplied transformer/vae/text_encoder, nor non-pretrained guider
+    assert "transformer" not in loaded_names
+    assert "transformer_ref" not in loaded_names
+    assert "vae" not in loaded_names
+    assert "text_encoder" not in loaded_names
+    assert "guider" not in loaded_names
+    assert set(loaded_names) == {"audio_vae", "tokenizer", "scheduler", "audio_scheduler"}
+    assert "workflow" not in loaded_kw
+    assert "device_id" not in loaded_kw
+    assert loaded_kw["dtype"] == torch.bfloat16
+    assert loaded_kw["local_files_only"] is True
+    assert loaded_kw["revision"] == "main"
+    assert loaded_kw["token"] == "tok_placeholder"
+    assert len(rec["update_calls"]) == 1
+    assert rec["update_calls"][0] == {
+        "transformer": stub_xfm,
+        "vae": stub_vae,
+        "text_encoder": stub_te,
+    }
+    assert p_mod.transformer is stub_xfm and p_mod.vae is stub_vae and p_mod.text_encoder is stub_te
+    assert p_mod.audio_vae.loaded_name == "audio_vae"
+
+    # 3. Positive: supplying transformer_ref without transformer excludes transformer and does NOT auto-load QuantFunc transformer
+    mod_ref_cls, rec_ref = _make_modular_cls()
+    stub_ref_xfm = SimpleNamespace(_is_quantfunc_transformer=True, tag="ref")
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            QuantFuncMiniMaxH3Transformer3DModel,
+            "from_pretrained",
+            classmethod(lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should not auto-create transformer"))),
+        )
+        p_ref = h3_pipe_mod.load_minimax_h3_pipeline(
+            "MiniMaxAI/MiniMax-H3",
+            transformer_ref=stub_ref_xfm,
+            pipeline_cls=mod_ref_cls,
+            attach_hooks=False,
+            scheduler=None,
+        )
+    assert "transformer" not in rec_ref["load_calls"][0]["names"]
+    assert "transformer_ref" not in rec_ref["load_calls"][0]["names"]
+    assert rec_ref["update_calls"][0] == {"transformer_ref": stub_ref_xfm}
+    assert p_ref.transformer_ref is stub_ref_xfm
+
+    # 4. Negative + Cleanup: load_components silently leaving a required component None raises RuntimeError AND closes created components
+    closed_tags: list[str] = []
+
+    class _ClosableComp:
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+            self._is_quantfunc_transformer = tag == "xfm"
+
+        def close(self) -> None:
+            closed_tags.append(self.tag)
+
+    mod_fail_cls, _rec_fail = _make_modular_cls(fail_component="audio_vae")
+    fake_vae = tmp_path / "m_vae.safetensors"
+    fake_te = tmp_path / "m_te.safetensors"
+    fake_vae.write_bytes(b"v")
+    fake_te.write_bytes(b"t")
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            h3_vae_mod.QuantFuncMiniMaxH3VideoVAE,
+            "from_pretrained",
+            classmethod(lambda *_a, **_kw: _ClosableComp("vae")),
+        )
+        mp.setattr(
+            QuantFuncMiniMaxH3Transformer3DModel,
+            "from_pretrained",
+            classmethod(lambda *_a, **_kw: _ClosableComp("xfm")),
+        )
+        mp.setattr(
+            h3_pipe_mod,
+            "_load_h3_fast_clip_adapter",
+            lambda *_a, **_kw: _ClosableComp("te"),
+        )
+        with pytest.raises(RuntimeError, match="audio_vae"):
+            h3_pipe_mod.load_minimax_h3_pipeline(
+                "MiniMaxAI/MiniMax-H3",
+                vae_path=fake_vae,
+                text_encoder_path=fake_te,
+                pipeline_cls=mod_fail_cls,
+                attach_hooks=False,
+                scheduler=None,
+            )
+    assert set(closed_tags) == {"vae", "xfm", "te"}
+    # Dim 4 GAP 1: partially instantiated pipe components before silent-None error are ALSO closed & detached
+    failed_pipe = _rec_fail["pipe_instance"]
+    assert set(_rec_fail.get("closed_pipe_comps", [])) >= {"tokenizer", "scheduler", "audio_scheduler"}
+    assert failed_pipe.tokenizer is None and failed_pipe.scheduler is None and failed_pipe.audio_scheduler is None
+
+    # 4b. Dim 2 DEFECT 7: pretrained_component_names fallback branch (when _component_specs is missing/empty)
+    fb_records: dict[str, Any] = {"load_calls": [], "update_calls": []}
+
+    class _FallbackModularPipe:
+        pretrained_component_names = ("transformer", "transformer_ref", "vae", "audio_vae", "tokenizer", "scheduler")
+
+        def __init__(self) -> None:
+            self._component_specs: dict[str, Any] = {}
+            for cname in self.pretrained_component_names:
+                setattr(self, cname, None)
+            self.tokenizer = SimpleNamespace(preloaded=True)
+
+        @classmethod
+        def from_pretrained(cls, _model_id: str, **_kw: Any) -> _FallbackModularPipe:
+            return cls()
+
+        def load_components(self, *, names: list[str] | None = None, **kw: Any) -> None:
+            fb_records["load_calls"].append({"names": list(names or ()), "kwargs": dict(kw)})
+            for cname in names or ():
+                setattr(self, cname, SimpleNamespace(loaded_name=cname))
+
+        def update_components(self, **kw: Any) -> None:
+            fb_records["update_calls"].append(dict(kw))
+            for k, v in kw.items():
+                setattr(self, k, v)
+
+    p_fb = h3_pipe_mod.load_minimax_h3_pipeline(
+        "MiniMaxAI/MiniMax-H3",
+        transformer=stub_xfm,
+        vae=stub_vae,
+        pipeline_cls=_FallbackModularPipe,
+        attach_hooks=False,
+        scheduler=None,
+    )
+    assert set(fb_records["load_calls"][0]["names"]) == {"audio_vae", "scheduler"}
+    assert "transformer_ref" not in fb_records["load_calls"][0]["names"]
+    assert "tokenizer" not in fb_records["load_calls"][0]["names"]
+    assert p_fb.transformer is stub_xfm and p_fb.vae is stub_vae and p_fb.audio_vae.loaded_name == "audio_vae"
+
+    # 4c. Dim 3 GAP 1: attach_hooks=True binds session hooks cleanly on modular pipe (both transformer and transformer_ref)
+    from quantfunc.accelerate.hooks import discover_transformers
+
+    class _HookableSched:
+        def __init__(self) -> None:
+            self.timesteps = None
+            self.sigmas = None
+
+        def set_timesteps(self, num_inference_steps: int, **_kw: Any) -> None:
+            self.timesteps = list(range(num_inference_steps))
+            self.sigmas = [1.0 - (i / max(1, num_inference_steps)) for i in range(num_inference_steps)] + [0.0]
+
+    for role_kw in ({"transformer": stub_xfm}, {"transformer_ref": stub_ref_xfm}):
+        hook_cls, _hook_rec = _make_modular_cls()
+        orig_load = hook_cls.load_components
+
+        def _load_with_sched(self: Any, *, names: list[str] | None = None, _orig: Any = orig_load, **kw: Any) -> None:
+            _orig(self, names=names, **kw)
+            if "scheduler" in (names or ()):
+                self.scheduler = _HookableSched()
+
+        hook_cls.load_components = _load_with_sched  # type: ignore[method-assign]
+        with monkeypatch.context() as mp:
+            if "transformer_ref" in role_kw:
+                mp.setattr(
+                    QuantFuncMiniMaxH3Transformer3DModel,
+                    "from_pretrained",
+                    classmethod(lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should not auto-create"))),
+                )
+            p_hooked = h3_pipe_mod.load_minimax_h3_pipeline(
+                "MiniMaxAI/MiniMax-H3",
+                pipeline_cls=hook_cls,
+                attach_hooks=True,
+                scheduler=None,
+                **role_kw,
+            )
+        discovered = discover_transformers(p_hooked)
+        expected_xfm = next(iter(role_kw.values()))
+        assert discovered == [expected_xfm]
+        p_hooked.scheduler.set_timesteps(6)
+        assert getattr(p_hooked, "_qf_hook_state", None) is not None
+
+    # 5. Mutations: (a) dropping transformer_ref exclusion loads transformer_ref -> RED; (b) dropping silent-None check swallows audio_vae=None -> RED
+    mod_src = textwrap.dedent(inspect.getsource(h3_pipe_mod._load_modular_minimax_h3_pipeline))
+    mut_ref_src = mod_src.replace('excluded.add("transformer_ref")', "pass", 1)
+    assert mut_ref_src != mod_src
+    ns_ref: dict[str, Any] = {}
+    exec(mut_ref_src, h3_pipe_mod.__dict__, ns_ref)
+    mod_mut_cls, rec_mut = _make_modular_cls()
+    ns_ref["_load_modular_minimax_h3_pipeline"](
+        mod_mut_cls,
+        "MiniMaxAI/MiniMax-H3",
+        transformer=stub_xfm,
+        torch_dtype=torch.bfloat16,
+        pipe_kwargs={},
+    )
+    with pytest.raises(AssertionError):
+        assert "transformer_ref" not in rec_mut["load_calls"][0]["names"]
+
+    mut_none_src = mod_src.replace("if missing:", "if False:", 1)
+    assert mut_none_src != mod_src
+    ns_none: dict[str, Any] = {}
+    exec(mut_none_src, h3_pipe_mod.__dict__, ns_none)
+    mod_fail2_cls, _ = _make_modular_cls(fail_component="audio_vae")
+    p_silent = ns_none["_load_modular_minimax_h3_pipeline"](
+        mod_fail2_cls,
+        "MiniMaxAI/MiniMax-H3",
+        transformer=stub_xfm,
+        torch_dtype=torch.bfloat16,
+        pipe_kwargs={},
+    )
+    assert p_silent.audio_vae is None
+
+
+
 
 
 

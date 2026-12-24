@@ -268,6 +268,7 @@ def test_abi_25_symbols_and_structs(fake_qf_lib: FakeQFLib) -> None:
         "cache_dir",
         "device_id",
         "plugin_promo_code",
+        "fallback_endpoints",
     ]
     assert [f[0] for f in capi.QFDeviceCaps._fields_] == [
         "struct_size",
@@ -688,7 +689,7 @@ def test_pe_guard_windows_dll_dir_dlinfo_and_log_level(
     before_count = len(loader._DLL_DIR_HANDLES)
     loader._register_windows_dll_dirs(str(bad_pe))
     assert str(tmp_path.resolve()) in added_dirs
-    assert len(loader._DLL_DIR_HANDLES) == before_count + 1
+    assert len(loader._DLL_DIR_HANDLES) >= before_count + 1
 
     # Linux dlinfo guard refuses external non-torch CUDA soname
     with pytest.raises(RuntimeError, match="outside PyTorch's CUDA library set"):
@@ -717,10 +718,11 @@ def test_pe_guard_windows_dll_dir_dlinfo_and_log_level(
 
 
 def test_allowlists_legacy_rejection_and_json_bounds(fake_qf_lib: FakeQFLib) -> None:
-    assert len(handle.CREATE_CONFIG_ALLOWLIST) == 22
+    assert len(handle.CREATE_CONFIG_ALLOWLIST) == 23
     assert "keep_host_backup" in handle.CREATE_CONFIG_ALLOWLIST
+    assert "weight_bit_mode" in handle.CREATE_CONFIG_ALLOWLIST
     assert len(handle.FORBIDDEN_CREATE_KEYS) == 25
-    assert len(handle.SESSION_OPTIONS_ALLOWLIST) == 43
+    assert len(handle.SESSION_OPTIONS_ALLOWLIST) == 48
     assert "attn_head_chunks" in handle.SESSION_OPTIONS_ALLOWLIST
     assert handle.TRACK2_IMAGE_SESSION_KEYS.issubset(handle.SESSION_OPTIONS_ALLOWLIST)
     assert handle.T16_COND_SELECT_SESSION_KEYS.issubset(handle.SESSION_OPTIONS_ALLOWLIST)
@@ -728,12 +730,14 @@ def test_allowlists_legacy_rejection_and_json_bounds(fake_qf_lib: FakeQFLib) -> 
     assert handle.V027_QWEN_IMAGE_SESSION_KEYS.issubset(handle.SESSION_OPTIONS_ALLOWLIST)
     assert handle.DUAL_XFM_SESSION_KEYS.issubset(handle.SESSION_OPTIONS_ALLOWLIST)
     assert handle.V028_SESSION_KEYS.issubset(handle.SESSION_OPTIONS_ALLOWLIST)
+    assert handle.V030_SESSION_KEYS.issubset(handle.SESSION_OPTIONS_ALLOWLIST)
     assert (
         len(
             handle.SESSION_OPTIONS_ALLOWLIST
             - handle.TRACK2_IMAGE_SESSION_KEYS
             - handle.T16_COND_SELECT_SESSION_KEYS
             - handle.V028_SESSION_KEYS
+            - handle.V030_SESSION_KEYS
         )
         == 26
     )
@@ -1591,6 +1595,9 @@ def test_s01_weakset_gc_and_null_xfm_exclusion(fake_qf_lib: FakeQFLib) -> None:
         gc.collect()
 
         assert ref() is None
+        # Non-blocking GC __del__ enqueues raw C destroy without synchronous C++ call inside __del__
+        assert fake_qf_lib.destroyed == []
+        handle._drain_deferred_raw_c_destroys(suppress_errors=True)
         assert fake_qf_lib.destroyed == [hid]
         with handle._LIVE_HANDLES_LOCK:
             assert len(handle._LIVE_HANDLES) == 0
@@ -2039,7 +2046,7 @@ def test_s07_handle_del_and_object_new_boundary_guards(
         eng_toctou.destroy()
         assert len(fake_qf_lib.destroyed) == 5
 
-        # __del__ exception isolation when qf_xfm_destroy raises inside __del__
+        # __del__ exception isolation when qf_xfm_destroy raises on deferred drain
         del_err_lib = FakeQFLib()
 
         def _del_boom(xfm: Any) -> None:
@@ -2051,8 +2058,13 @@ def test_s07_handle_del_and_object_new_boundary_guards(
         assert eng_del_err.xfm is None
         assert eng_del_err._destroying is False
         assert eng_del_err._destroy_lock._is_owned() is False
+        handle._drain_deferred_raw_c_destroys(suppress_errors=True)
+        eng_del_err_ref = weakref.ref(eng_del_err)
+        del eng_del_err
+        gc.collect()
+        assert eng_del_err_ref() is None
         with handle._LIVE_HANDLES_LOCK:
-            assert eng_del_err not in handle._LIVE_HANDLES
+            assert len(handle._LIVE_HANDLES) == 0
 
         # end_session_if_open exception branch + retain_reference_audio double-retain branch
         sess_err_lib = FakeQFLib()
@@ -2093,6 +2105,7 @@ def test_s07_handle_del_and_object_new_boundary_guards(
         h3.xfm = xfm3
         h3.__del__()
         assert h3.xfm is None
+        handle._drain_deferred_raw_c_destroys(suppress_errors=True)
         assert len(fake_qf_lib.destroyed) == 8
 
         # (e.1) object.__new__ with active current_session + normal FakeQFLib (QF_OK) across ALL 4 methods
@@ -2126,6 +2139,7 @@ def test_s07_handle_del_and_object_new_boundary_guards(
                 h_ok._destroy_for_shutdown()
             else:
                 h_ok.__del__()
+                handle._drain_deferred_raw_c_destroys(suppress_errors=True)
             assert h_ok.current_session is None
             assert h_ok.xfm is None
         assert len(fake_qf_lib.destroyed) == 12
@@ -2193,7 +2207,7 @@ def test_s08_version_bump_l0_zero_torch_and_0_0_19_compat_matrix(
 ) -> None:
     import quantfunc
 
-    assert quantfunc.__version__ == "0.1.11"
+    assert quantfunc.__version__ == "0.1.12"
     assert installer.ENGINE_COMPAT_VERSION == "0.0.08"
 
     # L0 pure-stdlib direct import check with torch + all 7 optional deps blocked
@@ -2507,7 +2521,8 @@ def test_s09_cyclic_gc_reentrancy_and_zero_lock_nesting(monkeypatch: pytest.Monk
         lib2a.qf_xfm_destroy = _nested_gc_inside_destroy
         _run_with_timeout(h_outer.destroy)
 
-        assert max_observed_depth >= 2
+        # Nested GC __del__ defers raw C destroys cleanly until outer destroy exits (0 lock nesting, 0 UAF)
+        assert max_observed_depth == 0
         assert nesting_violations == []
         assert h_outer.xfm is None
         assert nested_ref() is None
@@ -4610,7 +4625,7 @@ def test_native_exports_superset_and_exact_cpp_session_parity(fake_qf_lib: FakeQ
         (
             "step_ref_keep_masks",
             {"step_ref_keep_masks": [{"orig_tokens": 4, "keep_mask_b64": valid_b64_4}]},
-            {"qwenimage21", "moss_image", "qwen_image", "flux2", "flux3", "ideogram46", "zimage", "fibo2"},
+            {"ltx25", "qwenimage21", "moss_image", "qwen_image", "flux2", "flux3", "ideogram46", "zimage", "fibo2"},
         ),
         (
             "cond_select_schedule",
@@ -4618,6 +4633,7 @@ def test_native_exports_superset_and_exact_cpp_session_parity(fake_qf_lib: FakeQ
             {
                 "minimax_h3",
                 "minimax_h3_image",
+                "ltx25",
                 "qwenimage21",
                 "moss_image",
                 "qwen_image",
@@ -4635,14 +4651,14 @@ def test_native_exports_superset_and_exact_cpp_session_parity(fake_qf_lib: FakeQ
         for arch in concrete_arches:
             if arch in allowed_arches:
                 assert (
-                    handle.validate_session_options(payload, model_arch=arch, engine_version=(0, 0, 27)) is not None
+                    handle.validate_session_options(payload, model_arch=arch, engine_version=(0, 0, 30)) is not None
                 ), f"Expected {opt_key} accepted on {arch}"
             else:
                 with pytest.raises(errors.InvalidArgError, match=opt_key):
-                    handle.validate_session_options(payload, model_arch=arch, engine_version=(0, 0, 27))
+                    handle.validate_session_options(payload, model_arch=arch, engine_version=(0, 0, 30))
         # Permissive when model_arch is None or "auto"
-        assert handle.validate_session_options(payload, model_arch=None, engine_version=(0, 0, 27)) is not None
-        assert handle.validate_session_options(payload, model_arch="auto", engine_version=(0, 0, 27)) is not None
+        assert handle.validate_session_options(payload, model_arch=None, engine_version=(0, 0, 30)) is not None
+        assert handle.validate_session_options(payload, model_arch="auto", engine_version=(0, 0, 30)) is not None
 
 
 def test_fake_qf_lib_vae_encode_exact_4arg_abi(fake_qf_lib: FakeQFLib) -> None:
@@ -4827,7 +4843,7 @@ def test_v028_abi17_symbols_safe_fallback_and_refine_validation(fake_qf_lib: Fak
     )
 
     assert capi.QF_ABI_VERSION == 17
-    assert capi.QF_SDK_EXPECTED_ENGINE_VERSION == "0.0.29"
+    assert capi.QF_SDK_EXPECTED_ENGINE_VERSION == "0.0.30"
 
     # Optional v0.0.28 C-API groups must degrade cleanly to False on a 57-symbol engine
     legacy_57 = SimpleNamespace()
@@ -4912,6 +4928,62 @@ def test_v028_abi17_symbols_safe_fallback_and_refine_validation(fake_qf_lib: Fak
         )
         is not None
     )
+    # Track A / v0.0.30 frozen ABI: allowlist expanded to 48 keys; "ends" anchor gated on >= 0.0.30
+    assert len(handle.SESSION_OPTIONS_ALLOWLIST) == 48
+    assert "ends" in handle.VALID_REFINE_STEP_ANCHORS
+    assert validate_refine_options(refine_step_pct=25.0, refine_step_anchor="ends") == {
+        "refine_step_pct": 25.0,
+        "refine_step_anchor": "ends",
+    }
+    with pytest.raises(errors.UnsupportedError, match=r"0\.0\.30"):
+        handle.validate_session_options(
+            {"refine_step_pct": 25.0, "refine_step_anchor": "ends"},
+            engine_version=(0, 0, 29),
+        )
+    with pytest.raises(errors.UnsupportedError, match=r"0\.0\.30"):
+        handle.validate_session_options(
+            {"refine_step_pct": 25.0, "refine_step_anchor": "ends"},
+            engine_version=(0, 0, 27),
+        )
+    with pytest.raises(errors.UnsupportedError, match=r"0\.0\.30"):
+        handle.validate_session_options(
+            {"refine_step_anchor": "ends"},
+            engine_version=(0, 0, 27),
+        )
+    with pytest.raises(errors.UnsupportedError, match=r"0\.0\.30"):
+        handle.validate_session_options(
+            {"refine_step_pct": 25.0, "refine_step_anchor": "ends"},
+            _lib=FakeQFLib(engine_version=(0, 0, 27)),
+        )
+    with pytest.raises(errors.UnsupportedError, match=r"0\.0\.30"):
+        handle.validate_session_options(
+            {"refine_step_anchor": "ends"},
+            _lib=FakeQFLib(engine_version=(0, 0, 29)),
+        )
+    with pytest.raises(errors.UnsupportedError, match=r"0\.0\.30"):
+        handle.validate_session_options(
+            {"refine_step_pct": 25.0, "refine_step_anchor": "ends"},
+            _lib=SimpleNamespace(),
+        )
+    assert (
+        handle.validate_session_options(
+            {"refine_step_pct": 25.0, "refine_step_anchor": "ends"},
+            engine_version=(0, 0, 30),
+        )
+        is not None
+    )
+    assert (
+        handle.validate_session_options(
+            {"refine_step_anchor": "ends"},
+            _lib=FakeQFLib(engine_version=(0, 0, 30)),
+        )
+        is not None
+    )
+    with pytest.raises(errors.InvalidArgError, match="refine_step_anchor"):
+        handle.validate_session_options(
+            {"refine_step_anchor": "both"},
+            engine_version=(0, 0, 30),
+        )
 
     parallel_cfg = {"parallel": ParallelConfig(devices=(0, 1)).to_wire_dict()}
     assert handle.validate_create_config(parallel_cfg) is not None
@@ -4972,7 +5044,7 @@ def test_engine_http_open_sets_custom_user_agent_for_cloudflare_r2(monkeypatch):
 
     monkeypatch.setattr(installer.urllib.request, "build_opener", lambda *h: _FakeOpener())
     expected_ua = f"QuantFunc-SDK/{installer.QF_SDK_EXPECTED_ENGINE_VERSION}"
-    assert installer._ENGINE_HTTP_USER_AGENT == expected_ua == "QuantFunc-SDK/0.0.29"
+    assert installer._ENGINE_HTTP_USER_AGENT == expected_ua == "QuantFunc-SDK/0.0.30"
     resp = installer._engine_http_open(
         "https://releases.quantfunc.com/engine/latest_manifest.json",
         headers={"Range": "bytes=0-15"},

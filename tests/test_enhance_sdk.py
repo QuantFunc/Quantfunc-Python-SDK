@@ -4824,22 +4824,26 @@ def test_enhance_module_layer3_model_agnostic_contract() -> None:
     except ImportError:
         from test_layering_and_hygiene import _MODEL_NAME_PATTERN, _resolve_import_target
 
-    enhance_path = Path(__file__).resolve().parent.parent / "quantfunc" / "enhance.py"
-    src = enhance_path.read_text(encoding="utf-8")
-    tree = ast.parse(src, filename="quantfunc/enhance.py")
+    from tests._source_map import read_logical_source, resolve_logical_paths
 
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import | ast.ImportFrom):
-            for target in _resolve_import_target(node, "quantfunc.enhance"):
-                assert not target.startswith("quantfunc.pipelines"), f"Upward import L3->L4: {target}"
-                assert not target.startswith("quantfunc.cli"), f"Upward import L3->L4: {target}"
-                assert not target.startswith("quantfunc.models"), f"Upward import L3->models: {target}"
-        if isinstance(node, ast.Name):
-            assert not _MODEL_NAME_PATTERN.search(node.id), f"Model-name leak in identifier: {node.id!r}"
-        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-            assert not _MODEL_NAME_PATTERN.search(node.value), f"Model-name leak in literal: {node.value!r}"
-        elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
-            assert not _MODEL_NAME_PATTERN.search(node.name), f"Model-name leak in def: {node.name!r}"
+    repo_root = Path(__file__).resolve().parent.parent
+    src = read_logical_source(repo_root, "quantfunc/enhance.py")
+    for member_path in resolve_logical_paths(repo_root, "quantfunc/enhance.py"):
+        member_src = member_path.read_text(encoding="utf-8")
+        rel_mod = ".".join(member_path.relative_to(repo_root).with_suffix("").parts)
+        tree = ast.parse(member_src, filename=str(member_path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import | ast.ImportFrom):
+                for target in _resolve_import_target(node, rel_mod):
+                    assert not target.startswith("quantfunc.pipelines"), f"Upward import L3->L4: {target}"
+                    assert not target.startswith("quantfunc.cli"), f"Upward import L3->L4: {target}"
+                    assert not target.startswith("quantfunc.models"), f"Upward import L3->models: {target}"
+            if isinstance(node, ast.Name):
+                assert not _MODEL_NAME_PATTERN.search(node.id), f"Model-name leak in identifier: {node.id!r}"
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                assert not _MODEL_NAME_PATTERN.search(node.value), f"Model-name leak in literal: {node.value!r}"
+            elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+                assert not _MODEL_NAME_PATTERN.search(node.name), f"Model-name leak in def: {node.name!r}"
 
     # Strict comment & hygiene audit (0 model names anywhere in comments/strings, old 64-D deleted)
     for line_no, line in enumerate(src.splitlines(), start=1):

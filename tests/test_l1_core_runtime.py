@@ -1351,7 +1351,7 @@ def test_producer_stream_mode_default_and_legacy_sentinel(
     assert set(cd_default.keys()).issubset(CREATE_CONFIG_ALLOWLIST)
     assert "producer_stream_mode" not in cd_default
     assert "keep_host_backup" not in cd_default
-    assert len(CREATE_CONFIG_ALLOWLIST) == 22
+    assert len(CREATE_CONFIG_ALLOWLIST) == 23
     for policy in ("auto", "off", "on"):
         cd_khb = config.EngineConfig(keep_host_backup=policy).to_create_dict()
         assert cd_khb["keep_host_backup"] == policy
@@ -2314,6 +2314,7 @@ def test_u4_pre_session_soft_empty_torch_cache_and_zero_torch(
     seen_devs: list[Any] = []
     mem_state = {"reserved": (512 << 20), "allocated": (256 << 20), "avail": True}
 
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: mem_state["avail"])
     monkeypatch.setattr(
         torch.cuda,

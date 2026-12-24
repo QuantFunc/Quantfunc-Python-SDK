@@ -19,7 +19,7 @@ from typing import Any, Literal
 
 import torch
 
-from quantfunc.accelerate.hooks import _get_hook_state, attach_session_hooks
+from quantfunc.core.protocols import get_step_observer
 from quantfunc.core.overrides import VALID_SAMPLERS
 
 try:
@@ -978,7 +978,8 @@ def use_res_multistep_scheduler(
         if cur_shift is None or float(orig_shift) != float(cur_shift):
             new_sched.set_shift(float(orig_shift))
 
-    hook_state = _get_hook_state(pipe)
+    observer = get_step_observer()
+    hook_state = observer.get_hook_state(pipe)
     was_hooked_primary = hook_state is not None and hook_state.primary_scheduler is sched
 
     if primary_scheduler is None or getattr(pipe, "scheduler", None) is sched:
@@ -989,7 +990,7 @@ def use_res_multistep_scheduler(
                 pipe.__dict__[attr] = new_sched
 
     if was_hooked_primary:
-        attach_session_hooks(
+        observer.attach_session_hooks(
             pipe,
             primary_scheduler=new_sched if primary_scheduler is not None else None,
         )

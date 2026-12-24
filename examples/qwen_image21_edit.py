@@ -54,8 +54,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=None,
         help="CFG scale (defaults to 1.0 when --lora is provided, else 4.0).",
     )
-    parser.add_argument("--attention-backend", default="auto", help="Attention backend (auto/i4xi8, int8 for sharpest edges, fp16).")
-    parser.add_argument("--quality-enhance", action="store_true", default=True)
+    parser.add_argument("--attention-backend", default="auto", help="Attention backend (auto, int8, fp16).")
+    parser.add_argument("--quality-enhance", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument(
         "--sol-profile",
         choices=("off", "balanced", "quality", "fast"),
@@ -80,7 +80,8 @@ def main() -> None:
     ref_images = []
     for path in args.ref_image:
         with Image.open(path) as img:
-            ref_images.append(img.convert("RGB"))
+            has_alpha = img.mode in ("RGBA", "LA", "PA") or "transparency" in img.info
+            ref_images.append(img.convert("RGBA") if has_alpha else img.convert("RGB"))
 
     transformer = QuantFuncQwenImage21Transformer2DModel.from_pretrained(
         args.transformer,

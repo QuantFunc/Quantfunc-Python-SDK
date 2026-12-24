@@ -23,14 +23,15 @@ from quantfunc.models.wan import (
     Wan22DualExpertRouter,
     validate_wan_rope_options,
 )
+from quantfunc.pipelines.base_pipeline import BaseQuantFuncPipeline
 from quantfunc.pipelines._common import (
     align_canvas_up,
     align_frame_count,
     apply_loader_accel_options,
     apply_loader_refine_options,
+    resolve_pipeline_parallel_args,
     apply_optional_face_refine,
     attach_pipeline_face_refine,
-    close_pipeline_components,
     finalize_pipeline_load,
     import_diffusers_class,
     infer_module_device_dtype,
@@ -350,7 +351,7 @@ def build_wan_refine_backend(
 _build_refine_backend = build_wan_refine_backend
 
 
-class QuantFuncWanPipeline:
+class QuantFuncWanPipeline(BaseQuantFuncPipeline):
     """Native Wan 2.2 pipeline supporting single-expert TI2V-5B and A14B High/Low dual-expert routing."""
 
     def __init__(
@@ -397,12 +398,6 @@ class QuantFuncWanPipeline:
         if self.transformer_2 is not None:
             out["transformer_2"] = self.transformer_2
         return out
-
-    def close(self) -> None:
-        close_pipeline_components(
-            self.expert_router if self.expert_router is not None else self.transformer,
-            self.vae,
-        )
 
     def _build_refine_backend(
         self,
@@ -510,9 +505,16 @@ class QuantFuncWanPipeline:
         active_sigmas = sched_sigmas[:-1] if (len(sched_sigmas) >= 2 and sched_sigmas[-1] == 0.0) else sched_sigmas
         if latents is None:
             shape = (batch, self.transformer.out_channels, lat_t, lat_h, lat_w)
-            latents = torch.randn(shape, generator=generator, device="cpu", dtype=torch.float32).to(device=dev, dtype=act_dtype)
+            latents = torch.randn(shape, generator=generator, device="cpu", dtype=torch.float32).to(
+                device=dev, dtype=torch.float32
+            )
         else:
-            latents = latents.to(device=dev, dtype=act_dtype)
+            if not torch.is_tensor(latents) or not latents.is_floating_point():
+                raise ValueError(
+                    f"Wan latents must be a floating-point Tensor, got "
+                    f"{latents.dtype if torch.is_tensor(latents) else type(latents).__name__}"
+                )
+            latents = latents.to(device=dev, dtype=torch.float32)
 
         do_cfg = float(guidance_scale) > 1.0 and negative_prompt_embeds is not None
         if self.expert_router is not None:
@@ -568,7 +570,8 @@ class QuantFuncWanPipeline:
                         and callable(can_batch_fn)
                         and can_batch_fn(prompt_embeds, negative_prompt_embeds, device=dev)
                     ):
-                        lat_b2 = torch.cat([latents, latents], dim=0)
+                        lat_model = latents.to(dtype=act_dtype)
+                        lat_b2 = torch.cat([lat_model, lat_model], dim=0)
                         pred_both = model(lat_b2, cfg_embeds, timestep=sig_val, **call_kw).sample
                         pos, neg = pred_both.chunk(2, dim=0)
                         pred = neg + float(guidance_scale) * (pos - neg)
@@ -581,7 +584,7 @@ class QuantFuncWanPipeline:
                 else:
                     pred = model(latents, prompt_embeds, timestep=sig_val, **call_kw).sample
                 sig_next = sched_sigmas[step_idx + 1] if step_idx + 1 < len(sched_sigmas) else 0.0
-                latents = (latents.float() + (float(sig_next) - float(sig_val)) * pred.float()).to(dtype=act_dtype)
+                latents = latents.float() + (float(sig_next) - float(sig_val)) * pred.float()
                 if self.expert_router is not None and step_idx + 1 < len(active_sigmas):
                     next_model = self.expert_router.select_expert(active_sigmas[step_idx + 1])
                     if next_model is not model:
@@ -635,12 +638,16 @@ def load_wan_pipeline(
     variant: str = "t2v",
     scheduler: str | None = "res_multistep",
     parallel: Any = None,
-    devices: Sequence[int] | None = None,
+    devices: int | Sequence[int] | str | None = None,
     license_path: str | os.PathLike[str] | None = None,
     refine_steps: int | None = None,
     refine_step_pct: float | None = None,
     refine_step_anchor: str | None = None,
+    weight_bit_mode: str = "auto",
+    prefix_2x: str | None = None,
+    cuda_graph_mode: str | None = None,
     pipeline_cls: Any | None = None,
+    gpu_devices: int | Sequence[int] | str | None = None,
     **kwargs: Any,
 ) -> Any:
     """Load a Wan 2.2 T2V, I2V, or TI2V-5B pipeline with QuantFunc transformer(s)."""
@@ -664,6 +671,7 @@ def load_wan_pipeline(
         raise ValueError(f"Unsupported Wan 2.2 variant {variant!r}; expected 't2v', 'i2v', or 'ti2v'.")
     if kwargs.get("vae") is not None and vae_path is not None:
         raise ValueError("Cannot pass both 'vae' and 'vae_path' to load_wan_pipeline().")
+    eff_parallel, eff_devices = resolve_pipeline_parallel_args(parallel, devices, gpu_devices)
 
     if pipeline_cls is not None:
         cls = pipeline_cls
@@ -691,12 +699,15 @@ def load_wan_pipeline(
             block_cache=block_cache,
             step_cache=step_cache,
             sol_config=sol_config,
-            parallel=parallel,
-            devices=devices,
+            parallel=eff_parallel,
+            devices=eff_devices,
             license_path=license_path,
             refine_steps=refine_steps,
             refine_step_pct=refine_step_pct,
             refine_step_anchor=refine_step_anchor,
+            weight_bit_mode=weight_bit_mode,
+            prefix_2x=prefix_2x,
+            cuda_graph_mode=cuda_graph_mode,
         )
     else:
         apply_loader_accel_options(
@@ -723,12 +734,15 @@ def load_wan_pipeline(
             block_cache=block_cache,
             step_cache=step_cache,
             sol_config=sol_config,
-            parallel=parallel,
-            devices=devices,
+            parallel=eff_parallel,
+            devices=eff_devices,
             license_path=license_path,
             refine_steps=refine_steps,
             refine_step_pct=refine_step_pct,
             refine_step_anchor=refine_step_anchor,
+            weight_bit_mode=weight_bit_mode,
+            prefix_2x=prefix_2x,
+            cuda_graph_mode=cuda_graph_mode,
         )
     elif transformer_2 is not None:
         apply_loader_accel_options(
@@ -750,7 +764,13 @@ def load_wan_pipeline(
     if vae_path is not None:
         from quantfunc.models.vae import load_vae
 
-        pipe_kwargs["vae"] = load_vae(vae_path, torch_dtype=torch_dtype, parallel=parallel, devices=devices)
+        pipe_kwargs["vae"] = load_vae(
+            vae_path,
+            torch_dtype=torch_dtype,
+            parallel=eff_parallel,
+            devices=eff_devices,
+            license_path=license_path,
+        )
     if torch_dtype is not None:
         pipe_kwargs["torch_dtype"] = torch_dtype
     if transformer_2 is not None:

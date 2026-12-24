@@ -297,15 +297,19 @@ class _RealCFuncPtrCDLL(ctypes.CDLL):
 
 
 def test_unbound_cdll_and_v1_v2_struct_size(fake_qf_lib: Any) -> None:
-    """S03: Real ctypes._CFuncPtr lazy binding, _DummyCDLL bound-method safety, and 40B/48B fail-safe sizing."""
+    """S03: Real ctypes._CFuncPtr lazy binding, _DummyCDLL bound-method safety, and 40B/48B/56B fail-safe sizing."""
     v1_size = capi._QF_AUTH_CONFIG_V1_SIZE
-    v2_size = ctypes.sizeof(capi.QFAuthConfig)
+    v2_size = capi._QF_AUTH_CONFIG_V2_SIZE
+    v3_size = ctypes.sizeof(capi.QFAuthConfig)
     assert v1_size == capi.QFAuthConfig.plugin_promo_code.offset
-    assert v1_size < v2_size
+    assert v2_size == capi.QFAuthConfig.fallback_endpoints.offset
+    assert v1_size < v2_size < v3_size
     assert "_QF_AUTH_CONFIG_V1_SIZE" not in capi.__all__
+    assert "_QF_AUTH_CONFIG_V2_SIZE" not in capi.__all__
     if ctypes.sizeof(ctypes.c_void_p) == 8:
         assert v1_size == 40
         assert v2_size == 48
+        assert v3_size == 56
 
     # 1. Real unbound ctypes._CFuncPtr on 0.0.29 CDLL -> binds restype/argtypes and sends 48B + promo code
     lib29 = _RealCFuncPtrCDLL(b"0.0.29")

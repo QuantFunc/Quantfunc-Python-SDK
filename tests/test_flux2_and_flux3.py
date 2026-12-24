@@ -599,9 +599,13 @@ def test_sdk_models_flux2_contracts(
     model(x, encoder_hidden_states=ctx_long, timestep=torch.tensor([0.6]))
     assert fake_v027_flux_lib.steps[-1]["context_dims"] == [1, 640, 7680]
 
-    # All 4 ref_latents_method values + guidance + rope_options + refs_speedup
-    refs = [torch.randn(1, 128, 4, 4, dtype=torch.bfloat16) for _ in range(3)]
-    ref_px = [torch.rand(1, 3, 64, 64, dtype=torch.float32) for _ in range(3)]
+    # All 4 ref_latents_method values + guidance + rope_options + refs_speedup (>256x256 & >64 tokens non-exempt)
+    refs = [torch.randn(1, 128, 10, 10, dtype=torch.bfloat16) for _ in range(3)]
+    ref_px = []
+    for _ in range(3):
+        rp = torch.zeros(1, 3, 320, 320, dtype=torch.float32)
+        rp[..., :160, :160] = torch.rand(1, 3, 160, 160, dtype=torch.float32)
+        ref_px.append(rp)
     model.set_refs_speedup(True)
     for m_idx, method in enumerate(("index", "index_timestep_zero", "offset", "uxo")):
         model(
@@ -1000,6 +1004,901 @@ def test_flux2_and_flux3_pipelines_prompt_encoding_with_text_encoder(
     with pytest.raises(ValueError, match="tokenizer.*text_encoder"):
         pipe3_no_te(prompt="no encoder", width=64, height=64, num_inference_steps=2, output_type="latent")
     pipe3.close()
+
+
+def test_flux2_multilayer_hidden_state_concat_qwen3_mistral3_fastclip_and_negatives(
+    fake_v027_flux_lib: Any,
+    tmp_path: Path,
+) -> None:
+    """Verify FLUX.2 extracts & concatenates 3 official intermediate layers (Qwen3 9/18/27, Mistral3 10/20/30)."""
+    from types import SimpleNamespace
+
+    from quantfunc.pipelines import flux2 as p_flux2
+
+    assert p_flux2.FLUX2_QWEN3_HIDDEN_LAYERS == (9, 18, 27)
+    assert p_flux2.FLUX2_MISTRAL3_HIDDEN_LAYERS == (10, 20, 30)
+    assert p_flux2.FLUX2_DEFAULT_MAX_SEQUENCE_LENGTH == 512
+
+    # 1. Positive: Qwen3-4B (hidden_size=2560, 37 hidden_states, context_in_dim=7680) + chat template check
+    class _Qwen3Tokenizer:
+        def __init__(self) -> None:
+            self.chat_calls: list[dict[str, Any]] = []
+            self.tok_calls: list[dict[str, Any]] = []
+
+        def apply_chat_template(self, messages: Any, **kw: Any) -> str:
+            self.chat_calls.append({"messages": messages, **kw})
+            return f"<user>{messages[0]['content']}</user>"
+
+        def __call__(self, texts: Any, **kw: Any) -> dict[str, torch.Tensor]:
+            self.tok_calls.append({"texts": texts, **kw})
+            b = len(texts) if isinstance(texts, list) else 1
+            return {
+                "input_ids": torch.ones((b, 8), dtype=torch.long),
+                "attention_mask": torch.ones((b, 8), dtype=torch.long),
+            }
+
+    class _Qwen3Encoder:
+        def __init__(self, hidden: int = 2560, num_hidden_states: int = 37) -> None:
+            self.config = SimpleNamespace(model_type="qwen3", hidden_size=hidden)
+            self.hidden = hidden
+            self.num_hidden_states = num_hidden_states
+            self.seen_kw: list[dict[str, Any]] = []
+            self.hs = tuple(
+                torch.full((1, 8, hidden), float(idx + 1), dtype=torch.float32)
+                for idx in range(num_hidden_states)
+            )
+
+        def forward(
+            self,
+            input_ids: torch.Tensor,
+            attention_mask: torch.Tensor | None = None,
+            output_hidden_states: bool = False,
+            use_cache: bool = True,
+        ) -> Any:
+            self.seen_kw.append(
+                {
+                    "attention_mask": attention_mask is not None,
+                    "output_hidden_states": output_hidden_states,
+                    "use_cache": use_cache,
+                }
+            )
+            return SimpleNamespace(
+                last_hidden_state=torch.full((1, 8, self.hidden), -1.0, dtype=torch.float32),
+                hidden_states=self.hs if output_hidden_states else None,
+            )
+
+        def __call__(self, **kw: Any) -> Any:
+            return self.forward(**kw)
+
+    p_f2_4b = _write_mini_safetensors(tmp_path / "flux2_4b_hs.safetensors", _flux2_bfl_tensors())
+    t2_4b = QuantFuncFlux2Transformer2DModel.from_pretrained(
+        p_f2_4b, lib=fake_v027_flux_lib, api_key=_DUMMY_KEY, torch_dtype=torch.bfloat16
+    )
+    q_tok = _Qwen3Tokenizer()
+    q_enc = _Qwen3Encoder(hidden=2560, num_hidden_states=37)
+    pipe_q = QuantFuncFlux2Pipeline(transformer=t2_4b, tokenizer=q_tok, text_encoder=q_enc)
+
+    embeds_q = pipe_q._encode_prompt("a ceramic teapot", device=torch.device("cpu"), dtype=torch.float32)
+    assert embeds_q.shape == (1, 8, 7680)
+    expected_q = torch.cat([q_enc.hs[9], q_enc.hs[18], q_enc.hs[27]], dim=-1)
+    assert torch.equal(embeds_q, expected_q)
+    # Verify chat template & tokenizer kwargs match diffusers Flux2KleinPipeline
+    assert q_tok.chat_calls[-1]["tokenize"] is False
+    assert q_tok.chat_calls[-1]["add_generation_prompt"] is True
+    assert q_tok.chat_calls[-1]["enable_thinking"] is False
+    assert q_tok.tok_calls[-1]["padding"] == "max_length"
+    assert q_tok.tok_calls[-1]["truncation"] is True
+    assert q_tok.tok_calls[-1]["max_length"] == 512
+    assert q_enc.seen_kw[-1] == {
+        "attention_mask": True,
+        "output_hidden_states": True,
+        "use_cache": False,
+    }
+
+    # Mutation check: altering any single layer index produces numerically distinct embeddings
+    for alt_layers in ((8, 18, 27), (9, 19, 27), (9, 18, 26), (27, 27, 27)):
+        alt_embeds = pipe_q._encode_prompt(
+            "a ceramic teapot",
+            device=torch.device("cpu"),
+            dtype=torch.float32,
+            text_encoder_out_layers=alt_layers,
+        )
+        assert not torch.equal(alt_embeds, embeds_q), f"Mutation {alt_layers} unexpectedly matched (9, 18, 27)"
+
+    # End-to-end __call__ passes [1, 512, 7680] into transformer
+    res_q = pipe_q(prompt="a ceramic teapot", width=64, height=64, num_inference_steps=2, output_type="latent")
+    assert res_q.images.shape == (1, 128, 4, 4)
+    assert fake_v027_flux_lib.steps[-1]["context_dims"] == [1, 512, 7680]
+
+    # 2. Positive: FastClipEncoder tap_layers=(9, 18, 27) path
+    class _FakeFastClip:
+        def __init__(self, hidden: int = 2560, num_layers: int = 36, arch: str = "qwen3") -> None:
+            self.info = SimpleNamespace(arch=arch, hidden_size=hidden, num_layers=num_layers)
+            self.seen_taps: list[Any] = []
+            self.seen_mask: list[bool] = []
+
+        def encode(
+            self,
+            input_ids: Any = None,
+            *,
+            attention_mask: Any = None,
+            tap_layers: Any = None,
+        ) -> torch.Tensor:
+            self.seen_taps.append(tuple(tap_layers))
+            self.seen_mask.append(attention_mask is not None)
+            b, seq = int(input_ids.shape[0]), int(input_ids.shape[1])
+            return torch.stack(
+                [torch.full((b, seq, self.info.hidden_size), float(idx + 1)) for idx in tap_layers],
+                dim=1,
+            )
+
+    fc_q = _FakeFastClip(hidden=2560, num_layers=36, arch="qwen3")
+    pipe_fc = QuantFuncFlux2Pipeline(transformer=t2_4b, tokenizer=q_tok, text_encoder=fc_q)
+    embeds_fc = pipe_fc._encode_prompt("fast clip teapot", device=torch.device("cpu"), dtype=torch.bfloat16)
+    assert embeds_fc.shape == (1, 8, 7680)
+    assert embeds_fc.dtype == torch.bfloat16
+    assert fc_q.seen_taps == [(9, 18, 27)]
+    assert fc_q.seen_mask == [True]
+    assert float(embeds_fc[0, 0, 0].item()) == 10.0
+    assert float(embeds_fc[0, 0, 2560].item()) == 19.0
+    assert float(embeds_fc[0, 0, 5120].item()) == 28.0
+
+    # Negative: FastClipEncoder with too few layers fails closed
+    fc_short = _FakeFastClip(hidden=2560, num_layers=20, arch="qwen3")
+    pipe_fc_short = QuantFuncFlux2Pipeline(transformer=t2_4b, tokenizer=q_tok, text_encoder=fc_short)
+    with pytest.raises(ValueError, match="20 layer"):
+        pipe_fc_short._encode_prompt("too short", device=torch.device("cpu"), dtype=torch.float32)
+
+    pipe_q.close()
+
+    # 3. Positive: Mistral3-24B (text_config.hidden_size=5120, context_in_dim=15360) selects (10, 20, 30)
+    class _MistralTokenizer:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        def apply_chat_template(self, messages_batch: Any, **kw: Any) -> dict[str, torch.Tensor]:
+            self.calls.append({"messages_batch": messages_batch, **kw})
+            b = len(messages_batch)
+            return {
+                "input_ids": torch.ones((b, 6), dtype=torch.long),
+                "attention_mask": torch.ones((b, 6), dtype=torch.long),
+            }
+
+    class _Mistral3Encoder:
+        def __init__(self, hidden: int = 5120, num_hidden_states: int = 41) -> None:
+            self.config = SimpleNamespace(
+                model_type="mistral3",
+                text_config=SimpleNamespace(model_type="mistral", hidden_size=hidden),
+            )
+            self.hs = tuple(
+                torch.full((1, 6, hidden), float(idx + 1), dtype=torch.float32)
+                for idx in range(num_hidden_states)
+            )
+
+        def forward(
+            self,
+            input_ids: torch.Tensor,
+            attention_mask: torch.Tensor | None = None,
+            output_hidden_states: bool = False,
+            use_cache: bool = True,
+        ) -> Any:
+            return SimpleNamespace(
+                last_hidden_state=torch.zeros((1, 6, 5120), dtype=torch.float32),
+                hidden_states=self.hs if output_hidden_states else None,
+            )
+
+        def __call__(self, **kw: Any) -> Any:
+            return self.forward(**kw)
+
+    m_tok = _MistralTokenizer()
+    m_enc = _Mistral3Encoder(hidden=5120, num_hidden_states=41)
+    embeds_m = p_flux2._encode_flux2_prompt_with_text_encoder(
+        m_tok,
+        m_enc,
+        "cyberpunk alley [IMG]",
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        expected_dim=15360,
+    )
+    assert embeds_m.shape == (1, 6, 15360)
+    assert torch.equal(embeds_m, torch.cat([m_enc.hs[10], m_enc.hs[20], m_enc.hs[30]], dim=-1))
+    assert m_tok.calls[-1]["add_generation_prompt"] is False
+    assert m_tok.calls[-1]["tokenize"] is True
+    assert "[IMG]" not in m_tok.calls[-1]["messages_batch"][0][1]["content"][0]["text"]
+
+    # 4. Negative: insufficient hidden layers or mismatched dim fail closed (never repeat/pad!)
+    q_short = _Qwen3Encoder(hidden=2560, num_hidden_states=20)
+    with pytest.raises(ValueError, match="20 hidden state layer"):
+        p_flux2._encode_flux2_prompt_with_text_encoder(
+            q_tok,
+            q_short,
+            "too few layers",
+            device=torch.device("cpu"),
+            dtype=torch.float32,
+            expected_dim=7680,
+        )
+
+    class _NoHiddenStatesEncoder:
+        config = SimpleNamespace(model_type="qwen3", hidden_size=2560)
+
+        def __call__(self, **inputs: Any) -> Any:
+            b, seq = inputs["input_ids"].shape
+            return SimpleNamespace(last_hidden_state=torch.ones((b, seq, 2560), dtype=torch.float32))
+
+    with pytest.raises(ValueError, match="hidden_states"):
+        p_flux2._encode_flux2_prompt_with_text_encoder(
+            q_tok,
+            _NoHiddenStatesEncoder(),
+            "missing hs",
+            device=torch.device("cpu"),
+            dtype=torch.float32,
+            expected_dim=7680,
+        )
+
+    class _WrongDimStubEncoder:
+        def __call__(self, **inputs: Any) -> Any:
+            b, seq = inputs["input_ids"].shape
+            return SimpleNamespace(last_hidden_state=torch.ones((b, seq, 2560), dtype=torch.float32))
+
+    with pytest.raises(ValueError, match="2560.*7680"):
+        p_flux2._encode_flux2_prompt_with_text_encoder(
+            q_tok,
+            _WrongDimStubEncoder(),
+            "wrong dim",
+            device=torch.device("cpu"),
+            dtype=torch.float32,
+            expected_dim=7680,
+        )
+
+
+def test_flux2_cr_defects_closed_fastclip_abi_fallbacks_lifecycle_and_memory(
+    fake_v027_flux_lib: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cover CR defects C1/C2/A1/L1/P1/C3/V1: real FastClipEncoder ABI, B=2 CFG, fallbacks, close(), weakref."""
+    import ctypes
+    import weakref
+    from types import SimpleNamespace
+
+    from quantfunc.models.clip import FastClipEncoder
+    from quantfunc.native import capi
+    from quantfunc.pipelines import flux2 as p_flux2
+
+    # ── (a) Real FastClipEncoder + minimal _MockClipLib for Qwen3 (9,18,27) & Mistral3 (10,20,30) with B=2 ──
+    class _Flux2MockClipLib:
+        _qf_mock_cpu = True
+
+        def __init__(self, *, arch_id: int, hidden: int, num_layers: int) -> None:
+            self.arch_id = arch_id
+            self.hidden = hidden
+            self.num_layers = num_layers
+            self.next_handle = 0x9100
+            self.destroyed_handles: list[int] = []
+            self.encode_calls: list[dict[str, Any]] = []
+
+        def qf_version(self) -> bytes:
+            return b"0.0.30"
+
+        def qf_last_error(self) -> bytes:
+            return b""
+
+        def qf_auth_configure(self, _cfg_ptr: Any) -> int:
+            return capi.QF_OK
+
+        def qf_clip_set_runtime_options(self, _clip: Any, _attn: int, _sparse: int, _graph: int, _budget: int) -> int:
+            return capi.QF_OK
+
+        def qf_clip_unload_vram(self, _clip: Any, out_freed: Any) -> int:
+            out_freed._obj.value = 0
+            return capi.QF_OK
+
+        def qf_clip_resident_vram_bytes(self, _clip: Any, out_bytes: Any) -> int:
+            out_bytes._obj.value = 0
+            return capi.QF_OK
+
+        def qf_clip_get_stats(self, _clip: Any, _out_json: Any, _cap: int, out_len: Any) -> int:
+            if out_len is not None:
+                out_len._obj.value = 0
+            return capi.QF_OK
+
+        def qf_clip_probe(self, _path: bytes, _cfg_ptr: Any, out_info_ptr: Any) -> int:
+            return self._fill_info(out_info_ptr)
+
+        def qf_clip_create(self, _path: bytes, _cfg_ptr: Any, out_clip_ptr: Any) -> int:
+            hdl = self.next_handle
+            self.next_handle += 1
+            out_clip_ptr._obj.value = hdl
+            return capi.QF_OK
+
+        def qf_clip_destroy(self, clip_h: Any) -> None:
+            self.destroyed_handles.append(clip_h.value if hasattr(clip_h, "value") else int(clip_h))
+
+        def qf_clip_get_info(self, _clip_h: Any, out_info_ptr: Any) -> int:
+            return self._fill_info(out_info_ptr)
+
+        def _fill_info(self, out_info_ptr: Any) -> int:
+            info = out_info_ptr._obj
+            info.arch = self.arch_id
+            info.weight_fmt = capi.QF_CLIP_FMT_INT8_CONVROT
+            info.hidden_size = self.hidden
+            info.num_layers = self.num_layers
+            info.num_q_heads = 8
+            info.num_kv_heads = 4
+            info.head_dim = max(1, self.hidden // 8)
+            info.vocab_size = 32000
+            info.act_dtype = capi.QF_DTYPE_FP32
+            info.has_vision_tower = 0
+            info.supports_current_sm = 1
+            info.estimated_weight_bytes = 1024
+            return capi.QF_OK
+
+        def qf_clip_encode(self, _clip_h: Any, params_ptr: Any) -> int:
+            p = params_ptr._obj
+            b, seq = int(p.batch_size), int(p.seq_len)
+            tap_vals = [int(p.tap_layers_host[i]) for i in range(int(p.num_taps))] if p.num_taps > 0 else []
+            n_stages = len(tap_vals) if tap_vals else 1
+            # Unique per-(b, tap, seq) value to kill batch/seq transpose & constant-fill blindspots
+            buf = torch.empty((b, n_stages, seq, self.hidden), dtype=torch.float32)
+            for bi in range(b):
+                for ti in range(n_stages):
+                    t_label = tap_vals[ti] if tap_vals else 99
+                    for si in range(seq):
+                        buf[bi, ti, si, :] = float(bi * 10000 + t_label * 100 + si)
+            ctypes.memmove(int(p.out_hidden_dev), buf.data_ptr(), int(p.out_hidden_bytes))
+            self.encode_calls.append(
+                {
+                    "flags": int(p.flags),
+                    "single_int_pre_norm": int(p.single_int_pre_norm),
+                    "tap_vals": tap_vals,
+                    "batch_size": b,
+                    "seq_len": seq,
+                    "has_attn_mask": bool(p.attention_mask_host),
+                }
+            )
+            return capi.QF_OK
+
+    class _B2Int64Tokenizer:
+        def __call__(self, texts: Any, **_kw: Any) -> dict[str, torch.Tensor]:
+            b = len(texts) if isinstance(texts, list) else 1
+            return {
+                "input_ids": torch.ones((b, 5), dtype=torch.int64),
+                "attention_mask": torch.ones((b, 5), dtype=torch.int64),
+                "token_type_ids": torch.zeros((b, 5), dtype=torch.int64),
+                "offset_mapping": torch.zeros((b, 5, 2), dtype=torch.int64),
+            }
+
+    h_unit = 64
+    for arch_id, num_layers, exp_layers in (
+        (capi.QF_CLIP_ARCH_QWEN3, 36, (9, 18, 27)),
+        (capi.QF_CLIP_ARCH_MISTRAL, 40, (10, 20, 30)),
+    ):
+        clip_lib = _Flux2MockClipLib(arch_id=arch_id, hidden=h_unit, num_layers=num_layers)
+        with FastClipEncoder("fake.safetensors", offload_mode="resident", lib=clip_lib) as enc:
+            out_fc = p_flux2._encode_flux2_prompt_with_text_encoder(
+                _B2Int64Tokenizer(),
+                enc,
+                ["prompt a", "prompt b"],
+                device=torch.device("cpu"),
+                dtype=torch.float32,
+                expected_dim=3 * h_unit,
+            )
+            assert out_fc.shape == (2, 5, 3 * h_unit)
+            call = clip_lib.encode_calls[-1]
+            assert call["tap_vals"] == list(exp_layers)
+            assert call["single_int_pre_norm"] == 0
+            assert (call["flags"] & capi.QF_CLIP_FLAG_FINAL_NORM_TAPS) == 0
+            assert call["has_attn_mask"] is True
+            for bi in range(2):
+                for ti, t_label in enumerate(exp_layers):
+                    for si in range(5):
+                        expected_val = float(bi * 10000 + t_label * 100 + si)
+                        assert float(out_fc[bi, si, ti * h_unit].item()) == expected_val
+            # Single-layer non-tap path (expected_dim == hidden_size)
+            out_single = p_flux2._encode_flux2_prompt_with_text_encoder(
+                _B2Int64Tokenizer(),
+                enc,
+                ["single"],
+                device=torch.device("cpu"),
+                dtype=torch.float32,
+                expected_dim=h_unit,
+            )
+            assert out_single.shape == (1, 5, h_unit)
+            assert clip_lib.encode_calls[-1]["tap_vals"] == []
+
+    # ── (f) Lifecycle: pipe.close() closes FastClipEncoder and skips HF nn.Module without .close() ──
+    close_clip_lib = _Flux2MockClipLib(arch_id=capi.QF_CLIP_ARCH_QWEN3, hidden=h_unit, num_layers=36)
+    fc_owned = FastClipEncoder("owned.safetensors", offload_mode="resident", lib=close_clip_lib)
+    p_f2_cls = _write_mini_safetensors(tmp_path / "flux2_cr_close.safetensors", _flux2_bfl_tensors())
+    t2_cls = QuantFuncFlux2Transformer2DModel.from_pretrained(
+        p_f2_cls, lib=fake_v027_flux_lib, api_key=_DUMMY_KEY, torch_dtype=torch.bfloat16
+    )
+    pipe_close_fc = QuantFuncFlux2Pipeline(transformer=t2_cls, text_encoder=fc_owned)
+    pipe_close_fc.close()
+    assert len(close_clip_lib.destroyed_handles) == 1
+
+    t2_nn = QuantFuncFlux2Transformer2DModel.from_pretrained(
+        p_f2_cls, lib=fake_v027_flux_lib, api_key=_DUMMY_KEY, torch_dtype=torch.bfloat16
+    )
+    pipe_close_nn = QuantFuncFlux2Pipeline(transformer=t2_nn, text_encoder=torch.nn.Identity())
+    pipe_close_nn.close()
+
+    # ── (b) B=2 + CFG + __call__ max_sequence_length / text_encoder_out_layers / target_text_len default ──
+    class _StrictQwen3Encoder:
+        def __init__(self, hidden: int = 2560, num_hs: int = 37) -> None:
+            self.config = SimpleNamespace(model_type="qwen3", hidden_size=hidden)
+            self.hidden = hidden
+            self.num_hs = num_hs
+            self.calls: list[dict[str, Any]] = []
+
+        # Strict signature rejects token_type_ids / offset_mapping / special_tokens_mask (DEFECT-C2)
+        def forward(
+            self,
+            input_ids: torch.Tensor,
+            attention_mask: torch.Tensor | None = None,
+            output_hidden_states: bool = False,
+            use_cache: bool = True,
+        ) -> Any:
+            b, seq = input_ids.shape
+            self.calls.append(
+                {
+                    "b": int(b),
+                    "seq": int(seq),
+                    "output_hidden_states": output_hidden_states,
+                    "use_cache": use_cache,
+                    "has_mask": attention_mask is not None,
+                }
+            )
+            hs = tuple(
+                torch.full((b, seq, self.hidden), float(idx + 1 + b * 100), dtype=torch.float32)
+                for idx in range(self.num_hs)
+            )
+
+            class _EncOut:
+                pass
+
+            out_obj = _EncOut()
+            out_obj.last_hidden_state = torch.zeros((b, seq, self.hidden), dtype=torch.float32)
+            out_obj.hidden_states = hs if output_hidden_states else None
+            return out_obj
+
+        def __call__(self, **kw: Any) -> Any:
+            return self.forward(**kw)
+
+    class _StrictTok:
+        def __init__(self) -> None:
+            self.max_lengths: list[int | None] = []
+
+        def __call__(self, texts: Any, **kw: Any) -> dict[str, torch.Tensor]:
+            self.max_lengths.append(kw.get("max_length"))
+            b = len(texts) if isinstance(texts, list) else 1
+            return {
+                "input_ids": torch.ones((b, 6), dtype=torch.long),
+                "attention_mask": torch.ones((b, 6), dtype=torch.long),
+                "token_type_ids": torch.zeros((b, 6), dtype=torch.long),
+                "offset_mapping": torch.zeros((b, 6, 2), dtype=torch.long),
+                "special_tokens_mask": torch.zeros((b, 6), dtype=torch.long),
+            }
+
+    t2_b2 = QuantFuncFlux2Transformer2DModel.from_pretrained(
+        p_f2_cls, lib=fake_v027_flux_lib, api_key=_DUMMY_KEY, torch_dtype=torch.bfloat16
+    )
+    strict_tok = _StrictTok()
+    strict_enc = _StrictQwen3Encoder(hidden=2560, num_hs=37)
+    pipe_b2 = QuantFuncFlux2Pipeline(transformer=t2_b2, tokenizer=strict_tok, text_encoder=strict_enc)
+    res_b2 = pipe_b2(
+        prompt=["first scene", "second scene"],
+        negative_prompt="",
+        width=64,
+        height=64,
+        num_inference_steps=2,
+        guidance_scale=2.0,
+        output_type="latent",
+    )
+    assert res_b2.images.shape == (2, 128, 4, 4)
+    # target_text_len default (512) forwarded for both pos & neg
+    assert strict_tok.max_lengths[-2:] == [512, 512]
+    assert [c["b"] for c in strict_enc.calls[-2:]] == [2, 1]
+
+    res_b2_custom = pipe_b2(
+        prompt=["first scene", "second scene"],
+        negative_prompt=["neg1", "neg2"],
+        width=64,
+        height=64,
+        num_inference_steps=2,
+        guidance_scale=2.0,
+        max_sequence_length=128,
+        text_encoder_out_layers=(5, 15, 25),
+        output_type="latent",
+    )
+    assert res_b2_custom.images.shape == (2, 128, 4, 4)
+    assert strict_tok.max_lengths[-2:] == [128, 128]
+    assert [c["b"] for c in strict_enc.calls[-2:]] == [2, 2]
+    pipe_b2.close()
+
+    # ── (c) All chat-template & tokenizer fallbacks + Mistral3 [IMG] strip unconditionally ──
+    seen_texts: list[Any] = []
+
+    class _NoTemplateTok:
+        def __call__(self, texts: Any, **_kw: Any) -> dict[str, torch.Tensor]:
+            seen_texts.append(texts)
+            return {"input_ids": torch.ones((1, 4), dtype=torch.long)}
+
+    class _NamedMistralEnc:
+        def __init__(self) -> None:
+            self.hidden = 8
+            self.hs = tuple(torch.full((1, 4, 8), float(i)) for i in range(32))
+
+        def __call__(self, input_ids: torch.Tensor, output_hidden_states: bool = False) -> Any:
+            return SimpleNamespace(hidden_states=self.hs)
+
+    p_flux2._encode_flux2_prompt_with_text_encoder(
+        _NoTemplateTok(),
+        _NamedMistralEnc(),
+        "keep [IMG] clean",
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        expected_dim=24,
+    )
+    assert "[IMG]" not in seen_texts[-1][0]
+
+    # chat_template=None skips apply_chat_template even if it would raise ValueError
+    class _NullChatTemplateTok:
+        chat_template = None
+
+        def apply_chat_template(self, *_a: Any, **_kw: Any) -> str:
+            raise ValueError("must not be called when chat_template is None")
+
+        def __call__(self, texts: Any, **_kw: Any) -> dict[str, torch.Tensor]:
+            seen_texts.append(texts)
+            return {"input_ids": torch.ones((1, 4), dtype=torch.long)}
+
+    p_flux2._encode_flux2_prompt_with_text_encoder(
+        _NullChatTemplateTok(),
+        _StrictQwen3Encoder(hidden=8, num_hs=30),
+        "plain prompt",
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        expected_dim=24,
+    )
+    assert seen_texts[-1] == ["plain prompt"]
+
+    # enable_thinking=False TypeError fallback -> retry without enable_thinking
+    class _NoThinkingTok:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def apply_chat_template(self, messages: Any, **kw: Any) -> str:
+            self.calls += 1
+            if "enable_thinking" in kw:
+                raise TypeError("unexpected enable_thinking")
+            return f"ok:{messages[0]['content']}"
+
+        def __call__(self, texts: Any, **_kw: Any) -> dict[str, torch.Tensor]:
+            seen_texts.append(texts)
+            return {"input_ids": torch.ones((1, 4), dtype=torch.long)}
+
+    nt_tok = _NoThinkingTok()
+    p_flux2._tokenize_flux2_prompts(nt_tok, ["hi"], is_mistral3=False, max_sequence_length=16)
+    assert nt_tok.calls == 2 and seen_texts[-1] == ["ok:hi"]
+
+    # apply_chat_template ValueError fallback -> plain base_texts
+    class _ErrChatTok:
+        def apply_chat_template(self, *_a: Any, **_kw: Any) -> str:
+            raise ValueError("template unsupported")
+
+        def __call__(self, texts: Any, **_kw: Any) -> dict[str, torch.Tensor]:
+            seen_texts.append(texts)
+            return {"input_ids": torch.ones((1, 4), dtype=torch.long)}
+
+    p_flux2._tokenize_flux2_prompts(_ErrChatTok(), ["raw"], is_mistral3=False, max_sequence_length=16)
+    assert seen_texts[-1] == ["raw"]
+
+    # Mistral3 tokenize=True TypeError -> str-content tokenize=False -> ValueError fallback to stripped base_texts
+    class _MistralFallbackTok:
+        def __init__(self, *, fail_second: bool) -> None:
+            self.fail_second = fail_second
+            self.str_content_seen = False
+
+        def apply_chat_template(self, msgs: Any, **kw: Any) -> Any:
+            if kw.get("tokenize"):
+                raise TypeError("tokenize=True unsupported")
+            if self.fail_second:
+                raise ValueError("dict/str template failed")
+            assert isinstance(msgs[0]["content"], str)
+            self.str_content_seen = True
+            return f"m:{msgs[1]['content']}"
+
+        def __call__(self, texts: Any, **_kw: Any) -> dict[str, torch.Tensor]:
+            if "padding" in _kw and _kw["padding"] == "max_length":
+                raise TypeError("max_length unsupported")
+            seen_texts.append(texts)
+            return {"input_ids": torch.ones((1, 4), dtype=torch.long)}
+
+    m_fb = _MistralFallbackTok(fail_second=False)
+    p_flux2._tokenize_flux2_prompts(m_fb, ["a [IMG] b"], is_mistral3=True, max_sequence_length=16)
+    assert m_fb.str_content_seen is True and seen_texts[-1] == ["m:a  b"]
+
+    m_fb2 = _MistralFallbackTok(fail_second=True)
+    p_flux2._tokenize_flux2_prompts(m_fb2, ["x [IMG] y"], is_mistral3=True, max_sequence_length=16)
+    assert seen_texts[-1] == ["x  y"]
+
+    # padding="max_length" -> padding=True -> bare __call__ fallback
+    class _BareTok:
+        def __call__(self, texts: Any) -> dict[str, torch.Tensor]:
+            seen_texts.append(texts)
+            return {"input_ids": torch.ones((1, 4), dtype=torch.long)}
+
+    p_flux2._tokenize_flux2_prompts(_BareTok(), ["bare"], is_mistral3=False, max_sequence_length=16)
+    assert seen_texts[-1] == ["bare"]
+
+    # ── (d) Qwen3-8B (4096 -> 12288) & _is_mistral3_text_encoder detection branches ──
+    assert p_flux2._is_mistral3_text_encoder(SimpleNamespace(info=SimpleNamespace(arch="mistral"))) is True
+    assert (
+        p_flux2._is_mistral3_text_encoder(SimpleNamespace(config=SimpleNamespace(architectures=["Mistral3ForCG"])))
+        is True
+    )
+    assert p_flux2._is_mistral3_text_encoder(_NamedMistralEnc()) is True
+    assert p_flux2._is_mistral3_text_encoder(SimpleNamespace(config=SimpleNamespace(model_type="qwen3"))) is False
+
+    q8_enc = _StrictQwen3Encoder(hidden=4096, num_hs=37)
+    out_q8 = p_flux2._encode_flux2_prompt_with_text_encoder(
+        _BareTok(),
+        q8_enc,
+        "qwen3 8b",
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        expected_dim=12288,
+    )
+    assert out_q8.shape == (1, 4, 12288)
+
+    # ── (e) Input validation, 4D hidden_states tensor, FastClipEncoder error boundaries ──
+    for bad_layers in ([], [-1], [True], "9,18,27"):
+        with pytest.raises(ValueError):
+            p_flux2._select_flux2_hidden_layers(q8_enc, bad_layers)  # type: ignore[arg-type]
+    for bad_seq in (0, -5, True):
+        with pytest.raises(ValueError):
+            p_flux2._encode_flux2_prompt_with_text_encoder(
+                _BareTok(),
+                q8_enc,
+                "bad seq",
+                device=torch.device("cpu"),
+                dtype=torch.float32,
+                max_sequence_length=bad_seq,  # type: ignore[arg-type]
+            )
+    for bad_prompt in ([], [123]):
+        with pytest.raises(ValueError):
+            p_flux2._encode_flux2_prompt_with_text_encoder(
+                _BareTok(),
+                q8_enc,
+                bad_prompt,  # type: ignore[arg-type]
+                device=torch.device("cpu"),
+                dtype=torch.float32,
+            )
+
+    hs_4d = torch.stack([torch.full((1, 3, 4), float(i + 1)) for i in range(30)], dim=1)
+    sel_4d = p_flux2._extract_flux2_layer_slices(hs_4d, (9, 18, 27))
+    out_4d = p_flux2._write_flux2_layer_slices(
+        sel_4d, (9, 18, 27), expected_dim=12, device=torch.device("cpu"), dtype=torch.float32
+    )
+    assert out_4d.shape == (1, 3, 12)
+    assert (float(out_4d[0, 0, 0]), float(out_4d[0, 0, 4]), float(out_4d[0, 0, 8])) == (10.0, 19.0, 28.0)
+    with pytest.raises(ValueError, match="layer index"):
+        p_flux2._extract_flux2_layer_slices(hs_4d[:, :10], (9, 18, 27))
+
+    class _BadFastClip:
+        info = SimpleNamespace(arch="qwen3", hidden_size=4, num_layers=36)
+
+        def encode(self, **_kw: Any) -> Any:
+            return (torch.ones((1, 2, 3, 4)), torch.ones((1, 4)))
+
+    with pytest.raises(ValueError, match="invalid shape"):
+        p_flux2._encode_flux2_prompt_with_text_encoder(
+            _BareTok(), _BadFastClip(), "bad fc", device=torch.device("cpu"), dtype=torch.float32, expected_dim=12
+        )
+
+    class _TupleFastClip:
+        info = SimpleNamespace(arch="qwen3", hidden_size=4, num_layers=36)
+
+        def encode(self, **_kw: Any) -> Any:
+            return (torch.ones((1, 3, 2, 4)), torch.ones((1, 4)))
+
+    out_fc_tup = p_flux2._encode_flux2_prompt_with_text_encoder(
+        _BareTok(), _TupleFastClip(), "tup fc", device=torch.device("cpu"), dtype=torch.float32, expected_dim=12
+    )
+    assert out_fc_tup.shape == (1, 2, 12)
+
+    class _NoIdsTok:
+        def __call__(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {"attention_mask": torch.ones((1, 2))}
+
+    with pytest.raises(RuntimeError, match="input_ids"):
+        p_flux2._encode_flux2_prompt_with_text_encoder(
+            _NoIdsTok(), _TupleFastClip(), "no ids", device=torch.device("cpu"), dtype=torch.float32, expected_dim=12
+        )
+
+    # ── (f2) Memory proof: enc_out weakref is dead BEFORE out torch.empty() + single-layer skips output_hidden_states ──
+    enc_refs: list[weakref.ref[Any]] = []
+    empty_observed_dead: list[bool] = []
+
+    class _RefTrackedEnc:
+        config = SimpleNamespace(model_type="qwen3", hidden_size=8)
+
+        def forward(
+            self,
+            input_ids: torch.Tensor,
+            attention_mask: torch.Tensor | None = None,
+            output_hidden_states: bool = False,
+            use_cache: bool = True,
+        ) -> Any:
+            class _TrackedOut:
+                pass
+
+            out_obj = _TrackedOut()
+            out_obj.last_hidden_state = torch.zeros((1, 4, 8))
+            out_obj.hidden_states = tuple(torch.full((1, 4, 8), float(i + 1)) for i in range(30))
+            enc_refs.append(weakref.ref(out_obj))
+            return out_obj
+
+        def __call__(self, **kw: Any) -> Any:
+            return self.forward(**kw)
+
+    orig_empty = torch.empty
+
+    def _spy_empty(*args: Any, **kwargs: Any) -> torch.Tensor:
+        if args and tuple(args[0]) == (1, 4, 24) and enc_refs:
+            empty_observed_dead.append(enc_refs[-1]() is None)
+        return orig_empty(*args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(torch, "empty", _spy_empty)
+        out_tracked = p_flux2._encode_flux2_prompt_with_text_encoder(
+            _BareTok(),
+            _RefTrackedEnc(),
+            "mem proof",
+            device=torch.device("cpu"),
+            dtype=torch.float32,
+            expected_dim=24,
+        )
+    assert out_tracked.shape == (1, 4, 24)
+    assert empty_observed_dead == [True], f"enc_out stayed alive during out allocation: {empty_observed_dead}"
+
+    # Single-layer matching expected_dim must NOT request output_hidden_states=True (DEFECT-P1)
+    single_seen_kw: list[dict[str, Any]] = []
+
+    class _SingleMatchEnc:
+        config = SimpleNamespace(model_type="qwen3", hidden_size=24)
+
+        def forward(self, input_ids: torch.Tensor, output_hidden_states: bool = False) -> Any:
+            single_seen_kw.append({"output_hidden_states": output_hidden_states})
+            return SimpleNamespace(last_hidden_state=torch.ones((1, 4, 24)))
+
+        def __call__(self, **kw: Any) -> Any:
+            return self.forward(**kw)
+
+    out_sm = p_flux2._encode_flux2_prompt_with_text_encoder(
+        _BareTok(),
+        _SingleMatchEnc(),
+        "single match",
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        expected_dim=24,
+    )
+    assert out_sm.shape == (1, 4, 24)
+    assert single_seen_kw == [{"output_hidden_states": False}]
+
+
+def test_flux2_and_flux3_fp32_interstep_latents_and_precision(
+    fake_v027_flux_lib: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S4: FLUX.2 and FLUX.3 keep inter-step latents FP32, cond/refs BF16, match exact ODE math, and reject int latents."""
+    p_f2 = _write_mini_safetensors(tmp_path / "flux2_fp32.safetensors", _flux2_bfl_tensors())
+    t2 = QuantFuncFlux2Transformer2DModel.from_pretrained(
+        p_f2, lib=fake_v027_flux_lib, api_key=_DUMMY_KEY, torch_dtype=torch.bfloat16
+    )
+    p_f3 = _write_mini_safetensors(tmp_path / "flux3_fp32.safetensors", _flux3_tensors(flow_map=False))
+    t3 = QuantFuncFlux3Transformer2DModel.from_pretrained(
+        p_f3, lib=fake_v027_flux_lib, api_key=_DUMMY_KEY, torch_dtype=torch.bfloat16
+    )
+    vae = _FakeFlux2VAE()
+    img_ref = torch.rand(1, 3, 64, 64, dtype=torch.float32)
+    sigs_8 = [1.0 - i / 8.0 for i in range(9)]
+
+    cases = [
+        (
+            "flux2",
+            QuantFuncFlux2Pipeline(transformer=t2, vae=vae),
+            t2,
+            torch.randn(1, 48, 7680, dtype=torch.bfloat16),
+            torch.randn(1, 48, 7680, dtype=torch.bfloat16),
+        ),
+        (
+            "flux3",
+            QuantFuncFlux3Pipeline(transformer=t3, vae=vae),
+            t3,
+            torch.randn(1, 64, 20480, dtype=torch.bfloat16),
+            torch.randn(1, 80, 20480, dtype=torch.bfloat16),
+        ),
+    ]
+    try:
+        for name, pipe, xfm, pos, neg in cases:
+            seen_calls: list[dict[str, Any]] = []
+
+            def _spy_const_v(hidden_states: torch.Tensor, _rec=seen_calls, **kw: Any) -> tuple[torch.Tensor]:
+                refs = kw.get("ref_latents")
+                _rec.append(
+                    {
+                        "x_dtype": hidden_states.dtype,
+                        "ctx_dtype": kw["encoder_hidden_states"].dtype,
+                        "ref_dtypes": [r.dtype for r in refs] if refs is not None else [],
+                    }
+                )
+                return (torch.full_like(hidden_states, 1e-3, dtype=torch.bfloat16),)
+
+            monkeypatch.setattr(xfm, "forward", _spy_const_v)
+            for init_lat in (
+                None,
+                torch.ones((1, 128, 4, 4), dtype=torch.bfloat16),
+                torch.ones((1, 128, 4, 4), dtype=torch.float32),
+            ):
+                cb_dtypes: list[torch.dtype] = []
+                seen_calls.clear()
+                out = pipe(
+                    prompt_embeds=pos,
+                    negative_prompt_embeds=neg,
+                    guidance_scale=3.5,
+                    latents=init_lat,
+                    image=img_ref,
+                    width=64,
+                    height=64,
+                    sigmas=sigs_8,
+                    output_type="latent",
+                    callback_on_step_end=lambda _p, _i, _t, kw: cb_dtypes.append(kw["latents"].dtype),
+                )
+                assert out.images.dtype == torch.float32, name
+                assert cb_dtypes == [torch.float32] * 8, name
+                assert len(seen_calls) == 16, name
+                assert all(c["x_dtype"] == torch.float32 for c in seen_calls), name
+                assert all(c["ctx_dtype"] == torch.bfloat16 for c in seen_calls), name
+                assert all(c["ref_dtypes"] == [torch.bfloat16] for c in seen_calls), name
+                if init_lat is not None:
+                    err = float((out.images - 0.999).abs().max().item())
+                    assert err < 1e-5, f"{name} err={err}"
+
+            diffusers_mod = pytest.importorskip("diffusers")
+            pipe.scheduler = diffusers_mod.FlowMatchEulerDiscreteScheduler()
+            cb_df: list[torch.dtype] = []
+            out_df = pipe(
+                prompt_embeds=pos,
+                latents=torch.ones((1, 128, 4, 4), dtype=torch.float32),
+                width=64,
+                height=64,
+                sigmas=sigs_8,
+                output_type="latent",
+                callback_on_step_end=lambda _p, _i, _t, kw: cb_df.append(kw["latents"].dtype),
+            )
+            assert out_df.images.dtype == torch.float32, name
+            assert cb_df == [torch.float32] * 8, name
+            assert float((out_df.images - 0.999).abs().max().item()) < 1e-5, name
+
+            for bad_lat in (
+                torch.zeros((1, 128, 4, 4), dtype=torch.int64),
+                torch.zeros((1, 128, 4, 4), dtype=torch.bool),
+                "bad",
+                [1.0],
+            ):
+                with pytest.raises(ValueError):
+                    pipe(
+                        prompt_embeds=pos,
+                        latents=bad_lat,  # type: ignore[arg-type]
+                        width=64,
+                        height=64,
+                        num_inference_steps=2,
+                        output_type="latent",
+                    )
+    finally:
+        t2.close()
+        t3.close()
 
 
 # ── 8. SDK Static Layering, Geometry & OpSec Hygiene Gates ──────────────────

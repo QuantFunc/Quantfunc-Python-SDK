@@ -32,8 +32,9 @@ from quantfunc.accelerate.serving import (
     snapshot_cache,
     snapshot_loras,
 )
+from quantfunc.core import memory as _memory
 from quantfunc.core.lora import LoRAEntry, normalize_lora_entries
-from quantfunc.core.overrides import UNSET, RuntimeOverrides
+from quantfunc.core.overrides import RUNTIME_OVERRIDE_HTTP_KEYS, UNSET, RuntimeOverrides
 from quantfunc.enhance import FaceRefineConfig, RegionRefineConfig, RegionTrackBundle
 from quantfunc.native.errors import EngineBusyError, UnsupportedError
 from quantfunc.sampling.runner import MultiStageRunner, StageSpec
@@ -532,6 +533,12 @@ class ServingPipeline:
                         "attention_backend": str(getattr(transformer, "attention_backend", "auto") or "auto"),
                         "sol_enabled": bool(sol_cfg is not None and getattr(sol_cfg, "enabled", False)),
                         "refs_speedup": bool(getattr(transformer, "refs_speedup", False)),
+                        "refine_steps": getattr(transformer, "refine_steps", getattr(transformer, "_refine_steps", None)),
+                        "refine_step_anchor": getattr(
+                            transformer,
+                            "refine_step_anchor",
+                            getattr(transformer, "_refine_step_anchor", None),
+                        ),
                         "active_loras": safe_loras,
                     }
                 )
@@ -551,6 +558,7 @@ class ServingPipeline:
                 "sticky_loras": bool(self._sticky_loras),
                 "busy_timeout": self._busy_timeout,
                 "sampler_mode": sampler_mode,
+                "supported_override_keys": sorted(RUNTIME_OVERRIDE_HTTP_KEYS | {"sampler"}),
                 "lora_aliases": sorted(self._lora_registry.keys()) if self._lora_registry is not None else [],
                 "transformers": transformer_infos,
             }
@@ -558,8 +566,65 @@ class ServingPipeline:
             if lock_acquired:
                 self._lock.release()
 
+    def unload_vram(
+        self,
+        bytes_requested: int | None = None,
+        *,
+        mode: str = "offload_to_ram",
+        device_id: int | None = None,
+    ) -> int:
+        """Offload or release GPU VRAM for the wrapped pipeline under ``self._lock``."""
+        eff_mode = _memory.validate_unload_mode(mode)
+        eff_bytes = _memory.validate_unload_bytes(bytes_requested)
+        eff_dev = _memory._validate_device_id(device_id)
+        with self._lock:
+            if self._closed:
+                return 0
+            has_pending_audio = False
+            if eff_mode == "release_all" and eff_dev is None:
+                targets = _memory._expand_targets(self._pipe, device_id=None)
+                has_pending_audio = any(_memory._is_reference_audio_pending(t) for t in targets)
+            should_close = eff_mode == "release_all" and eff_dev is None and not has_pending_audio
+            first_error: BaseException | None = None
+            freed = 0
+            if should_close:
+                self._closed = True
+                if self._attached_hooks:
+                    try:
+                        detach_session_hooks(self._pipe)
+                    except BaseException as exc:  # noqa: BLE001
+                        first_error = exc
+                    self._attached_hooks = False
+                for transformer in discover_transformers(self._pipe):
+                    reset_fn = getattr(transformer, "reset_request_state", None)
+                    if callable(reset_fn):
+                        try:
+                            reset_fn()
+                        except BaseException as exc:  # noqa: BLE001
+                            if first_error is None:
+                                first_error = exc
+            try:
+                freed = _memory.unload_vram(
+                    self._pipe,
+                    eff_bytes,
+                    mode=eff_mode,
+                    device_id=eff_dev,
+                )
+            except BaseException as exc:  # noqa: BLE001
+                if first_error is None:
+                    first_error = exc
+            finally:
+                if should_close:
+                    with self._stats_lock:
+                        self._cached_vram_bytes.clear()
+                else:
+                    self._refresh_cached_vram_locked()
+            if first_error is not None:
+                raise first_error
+            return int(freed)
+
     def close(self) -> None:
-        """Wait for in-flight work, detach hooks if attached, reset state, and close transformers."""
+        """Wait for in-flight work, detach hooks if attached, reset state, and close owned components."""
         with self._lock:
             if self._closed:
                 return
@@ -581,13 +646,43 @@ class ServingPipeline:
                     except BaseException as exc:
                         if first_error is None:
                             first_error = exc
-                close_fn = getattr(transformer, "close", None)
-                if callable(close_fn):
-                    try:
-                        close_fn()
-                    except BaseException as exc:
-                        if first_error is None:
-                            first_error = exc
+
+            pipe_close = getattr(self._pipe, "close", None)
+            if callable(pipe_close):
+                try:
+                    pipe_close()
+                except BaseException as exc:
+                    if first_error is None:
+                        first_error = exc
+            else:
+                candidates: list[Any] = list(discover_transformers(self._pipe))
+                for attr in _memory._PIPELINE_COMPONENT_ATTRS:
+                    candidates.append(getattr(self._pipe, attr, None))
+                comps_map = getattr(self._pipe, "components", None)
+                if isinstance(comps_map, dict):
+                    candidates.extend(comps_map.values())
+                seen_ids: set[int] = set()
+                for comp in candidates:
+                    if comp is None or comp is self._pipe:
+                        continue
+                    cid = id(comp)
+                    if cid in seen_ids:
+                        continue
+                    seen_ids.add(cid)
+                    close_fn = getattr(comp, "close", None)
+                    destroy_fn = getattr(comp, "destroy", None)
+                    if callable(close_fn):
+                        try:
+                            close_fn()
+                        except BaseException as exc:
+                            if first_error is None:
+                                first_error = exc
+                    elif callable(destroy_fn):
+                        try:
+                            destroy_fn()
+                        except BaseException as exc:
+                            if first_error is None:
+                                first_error = exc
 
             with self._stats_lock:
                 self._cached_vram_bytes.clear()

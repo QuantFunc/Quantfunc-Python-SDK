@@ -39,7 +39,7 @@
 
 ## 核心亮点
 
-面向 `torch` 与 `diffusers` 的 `L0 -> L4` 原生 C++/CUDA 加速运行时（`py3-none-any`），由 **Engine `0.0.29`** 驱动，覆盖 **SM75 / SM86 / SM89 / SM120**（Linux & Windows，CUDA 12/13）—— **1–3 行代码**原生支持 **18 大系列 / 架构、共 40 款细分模型（13 大扩散生成系列 · 27 款模型 + 5 大视频超分/4K 架构 · 13 款模型），配套全 13/13 原生 FastVAE 与 12 款具名 FastCLIP 文本编码器（7 大原生架构）**。
+面向 `torch` 与 `diffusers` 的 `L0 -> L4` 原生 C++/CUDA 加速运行时（`py3-none-any`），由 **Engine `0.0.30`** 驱动，覆盖 **SM75 / SM86 / SM89 / SM120**（Linux & Windows，CUDA 12/13）—— **1–3 行代码**原生支持 **18 大系列 / 架构、共 40 款细分模型（13 大扩散生成系列 · 27 款模型 + 5 大视频超分/4K 架构 · 13 款模型），配套全 13/13 原生 FastVAE 与 12 款具名 FastCLIP 文本编码器（7 大原生架构）**。
 
 | 核心能力 | 四代显卡真机实测亮点 | 关键结论 |
 |---|---|---|
@@ -60,7 +60,7 @@
 
 ## 安装与更新
 
-> **零后台自动拉取：** `import quantfunc`、`load_lib()` 与 `from_pretrained()` 默认 100% 离线、绝不静默下载或启动后台线程（`auto_install=False`）。Engine `0.0.29` 仅在你显式运行更新命令时从 **Cloudflare R2（`https://releases.quantfunc.com/engine`）** 拉取并验签。
+> **零后台自动拉取：** `import quantfunc`、`load_lib()` 与 `from_pretrained()` 默认 100% 离线、绝不静默下载或启动后台线程（`auto_install=False`）。Engine `0.0.30` 仅在你显式运行更新命令时从 **Cloudflare R2（`https://releases.quantfunc.com/engine`）** 拉取并验签。
 
 ### 首次安装
 
@@ -68,7 +68,7 @@
 pip install "quantfunc[all] @ git+https://github.com/QuantFunc/Quantfunc-Python-SDK.git"
 # 按需安装可选分组：[diffusers]、[transformers]、[hf]、[modelscope]、[video]、[serve]、[vae-fast]
 
-# 显式安装经签名与 SHA-256 校验的 Engine 0.0.29（国内可加 --mirror cn）
+# 显式安装经签名与 SHA-256 校验的 Engine 0.0.30（国内可加 --mirror cn）
 quantfunc update
 
 # 检查环境、引擎状态与匿名 Device ID（与 https://www.quantfunc.com/account 逐字符对应）
@@ -89,7 +89,7 @@ quantfunc update --engine-only --mirror cn
 quantfunc update --engine-only --version 0.0.28
 ```
 
-**R2 签名清单、缓存路径与离线部署：** **现已上线（`v0.0.29`）：** 自包含签名清单离线公钥验签 + 双下限防降级 + HTTP 字节区间断点续传（支持强 `ETag` 与 `206 Partial Content`）+ 全文件 SHA-256 校验，仅写入用户可写缓存目录（绝不写入 `site-packages`）。**即将上线（下个版本）：** 由 **Google Cloud 与 SSL.com** 硬件托管联合认证的 Windows Authenticode 代码签名（`MYNDEER LLC` + RFC 3161 时间戳），待签名清单开启后通过原生 Win32 `WinVerifyTrust`（零外部 Shell 子进程）自动强制校验，无需更新客户端：
+**R2 签名清单、缓存路径与离线部署：** **现已上线（`v0.0.30`）：** 自包含签名清单离线公钥验签 + 双下限防降级 + HTTP 字节区间断点续传（支持强 `ETag` 与 `206 Partial Content`）+ 全文件 SHA-256 校验，仅写入用户可写缓存目录（绝不写入 `site-packages`）。**即将上线（下个版本）：** 由 **Google Cloud 与 SSL.com** 硬件托管联合认证的 Windows Authenticode 代码签名（`MYNDEER LLC` + RFC 3161 时间戳），待签名清单开启后通过原生 Win32 `WinVerifyTrust`（零外部 Shell 子进程）自动强制校验，无需更新客户端：
 - **Linux：** `~/.cache/quantfunc/engine/`（或 `$XDG_CACHE_HOME/quantfunc/engine/`）· **Windows：** `%LOCALAPPDATA%\quantfunc\engine\`
 - **镜像源、回退与离线隔离：** 支持 `--source auto|r2|cn`（旧 `github`/`modelscope` 引擎源已退役并显式报错；可选 `[modelscope]` 分组仍保留用于按需下载模型权重）、`--version X.Y.Z`（R2 签名回退）、`--base-url <https://...>`（企业内网 HTTPS 镜像加 `--allow-private-mirror` / `QF_ALLOW_PRIVATE_MIRROR=1`）、`QF_ENGINE_OFFLINE_MANIFEST=1`（严格零外网离线模式）、`QF_ENGINE_DIR` 或 `QF_NATIVE_SO_PATH`。（`QF_AUTO_UPDATE=0` 保留为已废弃的兼容 no-op。）
 - **完整安装 / 运行依赖 / 更新指南与 AI Agent Skills：** 人工手册 [`docs/RUNTIME_DEPS_INSTALL.md`](docs/RUNTIME_DEPS_INSTALL.md) · 安装 Skill [`skills/quantfunc_install/SKILL.md`](skills/quantfunc_install/SKILL.md) · 更新 Skill [`skills/quantfunc_update/SKILL.md`](skills/quantfunc_update/SKILL.md)
@@ -594,7 +594,7 @@ from quantfunc import (
 )
 
 transformer = QuantFuncLTX25Transformer3DModel.from_pretrained(
-    "/path/to/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors",
+    "/path/to/ltx-2.5-22b-distilled-quantfunc-int4.safetensors",
     torch_dtype=torch.bfloat16,
 )
 pipe = LTX2Pipeline.from_pretrained("Lightricks/LTX-2.5", transformer=transformer, torch_dtype=torch.bfloat16)
@@ -695,12 +695,22 @@ out = server.generate("ocean waves at sunset", overrides={"loras": [{"name": "st
     <tr>
       <td align="left"><b>引擎手动安装 / 更新</b></td>
       <td align="left">仅显式 CLI 执行（HTTPS + SHA-256）</td>
-      <td align="left"><code>import quantfunc</code>、<code>load_lib()</code> 与 <code>from_pretrained()</code> 零自动拉取；手动运行 <code>quantfunc update</code> 从 Cloudflare R2（<code>https://releases.quantfunc.com/engine</code>）拉取并验签更新 —— <b>现已上线（<code>v0.0.29</code>）</b>：自包含签名清单离线公钥验签 + 双下限防降级 + HTTP 字节区间断点续传（支持强 <code>ETag</code> 与 <code>206 Partial Content</code>）+ 全文件 SHA-256；<b>即将上线（下个版本）</b>：<b>Google Cloud 与 SSL.com</b> 硬件托管联合认证的 Windows <code>MYNDEER LLC</code> Authenticode + RFC 3161 时间戳，待签名清单开启后通过原生 Win32 <code>WinVerifyTrust</code> 自动强制校验（无需更新客户端）；<code>QF_ENGINE_OFFLINE_MANIFEST=1</code> 严格零外网离线；<code>QF_AUTO_UPDATE=0</code> 保留为废弃兼容 no-op，可用 <code>QF_NATIVE_SO_PATH</code> 覆写。</td>
+      <td align="left"><code>import quantfunc</code>、<code>load_lib()</code> 与 <code>from_pretrained()</code> 零自动拉取；手动运行 <code>quantfunc update</code> 从 Cloudflare R2（<code>https://releases.quantfunc.com/engine</code>）拉取并验签更新 —— <b>现已上线（<code>v0.0.30</code>）</b>：自包含签名清单离线公钥验签 + 双下限防降级 + HTTP 字节区间断点续传（支持强 <code>ETag</code> 与 <code>206 Partial Content</code>）+ 全文件 SHA-256；<b>即将上线（下个版本）</b>：<b>Google Cloud 与 SSL.com</b> 硬件托管联合认证的 Windows <code>MYNDEER LLC</code> Authenticode + RFC 3161 时间戳，待签名清单开启后通过原生 Win32 <code>WinVerifyTrust</code> 自动强制校验（无需更新客户端）；<code>QF_ENGINE_OFFLINE_MANIFEST=1</code> 严格零外网离线；<code>QF_AUTO_UPDATE=0</code> 保留为废弃兼容 no-op，可用 <code>QF_NATIVE_SO_PATH</code> 覆写。</td>
     </tr>
   </tbody>
 </table>
 
 完整网络与离线策略：[`docs/NETWORK.md`](docs/NETWORK.md) · 安装与运行依赖：[`docs/RUNTIME_DEPS_INSTALL.md`](docs/RUNTIME_DEPS_INSTALL.md) · 第三方许可声明：[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) · SDK 源码：**Apache-2.0**（[`LICENSE`](LICENSE)） · 原生引擎：[使用条款](https://www.quantfunc.com/terms) · [隐私政策](https://www.quantfunc.com/privacy) · [账户门户](https://www.quantfunc.com/account) · 安全说明：[`SECURITY.md`](SECURITY.md) · Agent 技能文档：[`quantfunc`](skills/quantfunc/SKILL.md) · [`quantfunc_install`](skills/quantfunc_install/SKILL.md) · [`quantfunc_update`](skills/quantfunc_update/SKILL.md)
+
+### 网络端点与区域中继（Network Endpoints & Regional Fallback）
+
+默认网络端点明文声明于 [`quantfunc/config.default.json`](quantfunc/config.default.json)（`server_url` 与 `fallback_endpoints`），绝不隐藏在 Python 代码中：
+
+- **主节点（`server_url`）：** `https://service.quantfunc.com`（Cloudflare 全球边缘）。
+- **可选区域中继（`fallback_endpoints`）：** `["https://service.quantfunc.cn"]`，回源至同一 **AWS 美国服务器** 并执行同等 TLS 证书钉扎与加密签名校验；仅在 Cloudflare 不可达地区（如中国大陆）且仅在显式联网鉴权路径中使用。
+- **关闭或覆盖方式**（严格优先级：显式参数 > 环境变量 > 用户 `config.json` > `quantfunc/config.default.json` > `()`）：
+  - 在 `~/.config/quantfunc/config.json` 中设置 `"fallback_endpoints": []`（或移除 `quantfunc/config.default.json` 中的条目）。只要用户 `config.json` 中存在该键，哪怕值为 `[]` 也会立即生效且绝不回退默认文件；`quantfunc auth set-key` / `clear-key` 会完整保留该字段与注释。
+  - 或设置环境变量 `QF_FALLBACK_ENDPOINTS=""`（亦支持 `"[]"`、`"none"`、JSON 数组或逗号分隔 `https://` 源站 URL）。
 
 ### 第三方模型许可与非关联声明
 
@@ -717,6 +727,10 @@ out = server.generate("ocean waves at sunset", overrides={"loras": [{"name": "st
 ## 最近更新
 
 完整双语更新历史见 [`CHANGELOG.md`](CHANGELOG.md)。
+
+### SDK 0.1.12 · Engine 0.0.30
+
+- **多卡真不等长 `CFG Parallel`、多卡 VAE 与管线默认收敛（`0.1.12`）：** 新增 44 键会话白名单 `cfg_context_pairs` 与双分支上下文标识追踪，全面打通全部 13 个 DiT 家族（3 大视频家族 + 全 10 个图像模型）多卡不等长 `B=2` 并行推理（对旧版引擎自动降级）；完善全 10 个图像管线加载器与视频/超分管线（`LTX-2.5`、`Wan 2.2`、`VSR`、`PS-SR`、`OpenH3-Regenerate`）向原生 DiT 与 VAE 的 `parallel` / `devices` / `license_path` 精确分流透传，并在 `VSR` 与 `PS-SR` 严格禁配不支持的 `ulysses_sp`/`stage_split`；统一 `MiniMax-H3` 默认调度与采样器（`schedule="standard"`，`load_minimax_h3_pipeline` / `quantfunc serve` / `quantfunc render` 默认 `"lcm"`），并升级预期原生引擎版本至 `0.0.30`（`QF_SDK_EXPECTED_ENGINE_VERSION = "0.0.30"`）。
 
 ### SDK 0.1.11 · Engine 0.0.29
 

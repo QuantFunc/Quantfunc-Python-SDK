@@ -53,12 +53,20 @@ def test_frame_grids_and_parallel_guards() -> None:
     )
     assert ok_auto is not None and ok_auto["devices"] == [0, 1]
 
-    ok_stage = mvsr.normalize_vsr_parallel_config(
-        SimpleNamespace(devices=[0, 1], strategy="stage_split", vae_strategy="auto"),
+    ok_ns_auto = mvsr.normalize_vsr_parallel_config(
+        SimpleNamespace(devices=[0, 1], strategy="auto", vae_strategy="auto"),
         sm_probe=lambda _i: 120,
         device_count_probe=lambda: 2,
     )
-    assert ok_stage is not None and ok_stage["strategy"] == "stage_split"
+    assert isinstance(ok_ns_auto, dict) and ok_ns_auto["strategy"] == "auto"
+
+    for bad_vsr_strat in ("stage_split", "pipeline_split"):
+        with pytest.raises(ValueError, match="auto"):
+            mvsr.normalize_vsr_parallel_config(
+                SimpleNamespace(devices=[0, 1], strategy=bad_vsr_strat, vae_strategy="auto"),
+                sm_probe=lambda _i: 120,
+                device_count_probe=lambda: 2,
+            )
 
     with pytest.raises(ValueError, match="PAR_HETEROG_SM"):
         mvsr.normalize_vsr_parallel_config(
@@ -747,3 +755,852 @@ def test_vsr_pipeline_auto_discovers_load_lib(tmp_path: Path, monkeypatch: pytes
                     color_correction="none",
                 )
             assert tile_exc.value.error_code == "SUBSCRIPTION_REQUIRED"
+
+
+def test_vsr_wire_dict_no_extra_keys_and_vae_parallel(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S01 (P/N/M + R4-03): VSR wire dict 8-key allowlist, VAE parallel+license forwarding, and single non-zero GPU lazy load."""
+    import ctypes
+
+    from conftest import FakeQFLib
+
+    from quantfunc.core import config as qf_config
+    from quantfunc.native import capi
+
+    dit_s = tmp_path / "seedvr2_ema_3b.safetensors"
+    vae_s = tmp_path / "seedvr2_ema_vae.safetensors"
+    lic_s = tmp_path / "license.lic"
+    _write_safetensors_empty(dit_s)
+    _write_safetensors_empty(vae_s)
+    lic_s.write_text("dummy", encoding="utf-8")
+
+    # S01-P (1): normalize_vsr_parallel_config returns strict 8-key wire dict (NOT ParallelConfig)
+    par_in = {"devices": [0, 1], "strategy": "auto", "vae_strategy": "vae_spatial_tile"}
+    ok_auto = mvsr.normalize_vsr_parallel_config(
+        par_in,
+        sm_probe=lambda _i: 89,
+        device_count_probe=lambda: 2,
+    )
+    assert isinstance(ok_auto, dict)
+    assert ok_auto["devices"] == [0, 1]
+    assert set(ok_auto.keys()) <= set(qf_config.ENGINE_PARALLEL_WIRE_KEYS)
+    assert "primary_device" not in ok_auto and "vae_strategy" not in ok_auto
+
+    class _VaeCapLib(FakeQFLib):
+        def __init__(self) -> None:
+            super().__init__(engine_version=(0, 0, 28))
+            self.vae_create_cfgs: list[dict[str, Any]] = []
+            self.qf_default_vae_create_params = lambda: capi.QFVaeCreateParams(  # type: ignore[assignment]
+                struct_size=ctypes.sizeof(capi.QFVaeCreateParams)
+            )
+            self.qf_vae_estimate_vram = lambda *_a: capi.QF_OK  # type: ignore[assignment]
+            self.qf_vae_create = self._cap_vae_create  # type: ignore[assignment]
+            self.qf_vae_destroy = lambda _v: capi.QF_OK  # type: ignore[assignment]
+            self.qf_default_vae_decode_params = lambda: capi.QFVaeDecodeParams(  # type: ignore[assignment]
+                struct_size=ctypes.sizeof(capi.QFVaeDecodeParams)
+            )
+            self.qf_default_vae_decode_batch_params = lambda: capi.QFVaeDecodeBatchParams(  # type: ignore[assignment]
+                struct_size=ctypes.sizeof(capi.QFVaeDecodeBatchParams)
+            )
+            self.qf_vae_query_output_shape = lambda *_a: capi.QF_OK  # type: ignore[assignment]
+            self.qf_vae_decode = lambda *_a: capi.QF_OK  # type: ignore[assignment]
+            self.qf_vae_decode_batch = lambda *_a: capi.QF_OK  # type: ignore[assignment]
+            self.qf_vae_unload_vram = lambda *_a: capi.QF_OK  # type: ignore[assignment]
+            self.qf_vae_resident_vram_bytes = lambda *_a: capi.QF_OK  # type: ignore[assignment]
+            self.qf_default_step_vsr_params = lambda: mvsr.QFStepVsrParams(  # type: ignore[assignment]
+                struct_size=ctypes.sizeof(mvsr.QFStepVsrParams)
+            )
+            self.qf_xfm_step_vsr = lambda *_a: capi.QF_OK  # type: ignore[assignment]
+            self.qf_default_vae_decode_cond_params = lambda: mvsr.QFVaeDecodeCondParams(  # type: ignore[assignment]
+                struct_size=ctypes.sizeof(mvsr.QFVaeDecodeCondParams)
+            )
+            self.qf_vae_decode_cond = lambda *_a: capi.QF_OK  # type: ignore[assignment]
+            self.qf_default_vsr_color_fix_params = lambda: mvsr.QFVsrColorFixParams(  # type: ignore[assignment]
+                struct_size=ctypes.sizeof(mvsr.QFVsrColorFixParams)
+            )
+            self.qf_vsr_color_fix = lambda *_a: capi.QF_OK  # type: ignore[assignment]
+            self.qf_default_upscale_tile_plan_params = lambda: mvsr.QFUpscaleTilePlanParams(  # type: ignore[assignment]
+                struct_size=ctypes.sizeof(mvsr.QFUpscaleTilePlanParams)
+            )
+            self.qf_upscale_plan_tiles = lambda *_a: capi.QF_OK  # type: ignore[assignment]
+
+        def _cap_vae_create(self, p_ptr: Any, out_ptr: Any) -> int:
+            p = p_ptr._obj if hasattr(p_ptr, "_obj") else p_ptr.contents
+            self.vae_create_cfgs.append(json.loads(p.config_json.decode("utf-8")))
+            out_ptr._obj.value = 0x5501
+            return capi.QF_OK
+
+    cap_lib = _VaeCapLib()
+    par_obj = qf_config.normalize_parallel_config(par_in)
+    assert par_obj is not None
+    xfm = mvsr.QuantFuncSeedVR2Transformer(
+        dit_path=str(dit_s),
+        vae_path=str(vae_s),
+        parallel_config=par_in,
+        license_path=lic_s,
+        lib=cap_lib,
+        sm_probe=lambda _i: 89,
+        device_count_probe=lambda: 2,
+    )
+    try:
+        assert xfm.create_config["parallel"] == par_obj.to_wire_dict(role="transformer")
+        assert set(xfm.create_config["parallel"].keys()) <= set(qf_config.ENGINE_PARALLEL_WIRE_KEYS)
+        assert cap_lib.vae_create_cfgs[-1]["parallel"] == par_obj.to_wire_dict(role="vae")
+        assert set(cap_lib.vae_create_cfgs[-1]["parallel"].keys()) <= set(qf_config.ENGINE_PARALLEL_WIRE_KEYS)
+        assert cap_lib.vae_create_cfgs[-1]["license_path"] == str(lic_s)
+    finally:
+        xfm.close()
+
+    # S01-N: disallow ulysses_sp / stage_split / pipeline_split / heterog SM, and vae_strategy="single"
+    for bad_strat, msg in (
+        ("ulysses_sp", "VSR_PAR_ULYSSES_UNSUP"),
+        ("stage_split", "auto"),
+        ("pipeline_split", "auto"),
+    ):
+        with pytest.raises(ValueError, match=msg):
+            mvsr.QuantFuncSeedVR2Transformer(
+                dit_path=str(dit_s),
+                vae_path=str(vae_s),
+                parallel_config={"devices": [0, 1], "strategy": bad_strat},
+                lib=cap_lib,
+                sm_probe=lambda _i: 89,
+                device_count_probe=lambda: 2,
+            )
+    with pytest.raises(ValueError, match="PAR_HETEROG_SM"):
+        mvsr.normalize_vsr_parallel_config(
+            {"devices": [0, 1], "strategy": "auto"},
+            sm_probe=lambda i: 89 if i == 0 else 86,
+            device_count_probe=lambda: 2,
+        )
+
+    cap_lib.vae_create_cfgs.clear()
+    xfm_single_vae = mvsr.QuantFuncSeedVR2Transformer(
+        dit_path=str(dit_s),
+        vae_path=str(vae_s),
+        parallel_config={"devices": [0, 1], "strategy": "auto", "vae_strategy": "single"},
+        lib=cap_lib,
+        sm_probe=lambda _i: 89,
+        device_count_probe=lambda: 2,
+    )
+    try:
+        assert "parallel" not in cap_lib.vae_create_cfgs[-1]
+    finally:
+        xfm_single_vae.close()
+
+    # S01-P (2, R4-03): single non-zero GPU parallel_config={"devices": [1]} preserves _primary_device == 1
+    xfm_gpu1 = mvsr.QuantFuncSeedVR2Transformer(
+        dit_path=str(dit_s),
+        vae_path=str(vae_s),
+        parallel_config={"devices": [1]},
+        sm_probe=lambda _i: 89,
+        device_count_probe=lambda: 2,
+        _auto_load_lib=False,
+    )
+    assert xfm_gpu1._primary_device == 1
+    assert xfm_gpu1.parallel_config is None
+
+    seen_load_devs: list[int] = []
+    seen_auth_devs: list[int] = []
+    load_returns: list[Any] = [None, cap_lib, cap_lib]
+    load_calls = 0
+
+    def _fake_try_load(*, device_id: int = 0, **_kw: Any) -> tuple[Any, Any]:
+        nonlocal load_calls
+        seen_load_devs.append(int(device_id))
+        lib_ret = load_returns[load_calls]
+        load_calls += 1
+        return (lib_ret, None)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(pvsr._loader, "try_load_lib", _fake_try_load)
+        mp.setattr(
+            pvsr._cfg,
+            "sync_native_auth_config",
+            lambda _lib, _auth, *, device_id=0: seen_auth_devs.append(int(device_id)),
+        )
+        mp.setattr(mvsr, "execute_native_vsr_step", lambda *_a, **_kw: "ok")
+        pipe1 = pvsr.QuantFuncSeedVR2Pipeline(xfm_gpu1)
+        assert seen_load_devs == [1]  # pipelines/vsr.py:463
+        seen_load_devs.clear()
+        xfm_gpu1._xfm_ctx = object()
+        assert pipe1._run_native_vsr_tile(frames=torch.zeros((1, 4, 4, 3))) == "ok"
+        assert seen_load_devs == [1]  # pipelines/vsr.py:471
+        assert seen_auth_devs == [1]
+
+        # S01-M: removing _primary_device regresses lazy load device_id to 0 != 1 -> RED!
+        seen_load_devs.clear()
+        xfm_gpu1._primary_device = None  # type: ignore[assignment]
+        pipe_mut = pvsr.QuantFuncSeedVR2Pipeline(xfm_gpu1)
+        assert seen_load_devs == [0]
+        assert pipe_mut._lib is cap_lib
+    assert "stage_split" not in mvsr.VALID_PARALLEL_STRATEGIES
+
+
+_SAFETENSORS_DTYPE_BYTES: dict[str, int] = {"BF16": 2, "F16": 2, "F32": 4}
+
+
+def _write_safetensors_with_tensors(path: Path, tensors: dict[str, tuple[str, list[int]]]) -> None:
+    import math
+
+    header: dict[str, Any] = {}
+    offset = 0
+    for name, (dtype, shape) in tensors.items():
+        nbytes = math.prod(shape) * _SAFETENSORS_DTYPE_BYTES[dtype]
+        header[name] = {"dtype": dtype, "shape": shape, "data_offsets": [offset, offset + nbytes]}
+        offset += nbytes
+    raw_hdr = json.dumps(header).encode("utf-8")
+    path.write_bytes(len(raw_hdr).to_bytes(8, "little") + raw_hdr + (b"\x00" * offset))
+
+
+def _make_flashvsr_spy_lib() -> Any:
+    import ctypes
+
+    from conftest import FakeQFLib
+
+    from quantfunc.native import capi
+
+    class _FlashVsrCreateSpyLib(FakeQFLib):
+        def __init__(self) -> None:
+            super().__init__(engine_version=(0, 0, 28))
+            self.qf_default_step_vsr_params = lambda: mvsr.QFStepVsrParams(  # type: ignore[assignment]
+                struct_size=ctypes.sizeof(mvsr.QFStepVsrParams)
+            )
+            self.qf_xfm_step_vsr = lambda *_a: capi.QF_OK  # type: ignore[assignment]
+            self.qf_default_vae_decode_cond_params = lambda: mvsr.QFVaeDecodeCondParams(  # type: ignore[assignment]
+                struct_size=ctypes.sizeof(mvsr.QFVaeDecodeCondParams)
+            )
+            self.qf_vae_decode_cond = lambda *_a: capi.QF_OK  # type: ignore[assignment]
+            self.qf_default_vsr_color_fix_params = lambda: mvsr.QFVsrColorFixParams(  # type: ignore[assignment]
+                struct_size=ctypes.sizeof(mvsr.QFVsrColorFixParams)
+            )
+            self.qf_vsr_color_fix = lambda *_a: capi.QF_OK  # type: ignore[assignment]
+            self.qf_default_upscale_tile_plan_params = lambda: mvsr.QFUpscaleTilePlanParams(  # type: ignore[assignment]
+                struct_size=ctypes.sizeof(mvsr.QFUpscaleTilePlanParams)
+            )
+            self.qf_upscale_plan_tiles = lambda *_a: capi.QF_OK  # type: ignore[assignment]
+
+        @property
+        def create_xfm_calls(self) -> int:
+            return len(self.created_configs)
+
+        @property
+        def last_create_cfg(self) -> dict[str, Any] | None:
+            return self.created_configs[-1]["config"] if self.created_configs else None
+
+    return _FlashVsrCreateSpyLib()
+
+
+@pytest.mark.parametrize(
+    "pos_key",
+    ["positive_conditioning", "model.diffusion_model.positive_conditioning"],
+)
+@pytest.mark.parametrize(
+    "sentinel",
+    [None, "embedded", "EMBEDDED", "  embedded  ", Path("embedded"), Path("  embedded  ")],
+)
+def test_flashvsr_embedded_sentinel_normalized(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pos_key: str,
+    sentinel: str | Path | None,
+) -> None:
+    """S1: FlashVSR normalizes 'embedded' sentinels to None for embedded-conditioning DiTs."""
+    dit = tmp_path / "flashvsr_embedded.safetensors"
+    dec = tmp_path / "flashvsr_tcdecoder.safetensors"
+    _write_safetensors_with_tensors(
+        dit,
+        {
+            "patch_embedding.weight": ("BF16", [2, 2]),
+            pos_key: ("BF16", [1, 4, 16]),
+        },
+    )
+    _write_safetensors_with_tensors(dec, {"decoder.conv1.weight": ("BF16", [2, 2])})
+
+    seen_artifact_inputs: list[str] = []
+    orig_ensure = pvsr.ensure_safetensors_artifact
+
+    def _spy_ensure(src: str | os.PathLike[str], **kw: Any) -> str:
+        seen_artifact_inputs.append(os.fspath(src))
+        return orig_ensure(src, **kw)
+
+    monkeypatch.setattr(pvsr, "ensure_safetensors_artifact", _spy_ensure)
+    spy_lib = _make_flashvsr_spy_lib()
+
+    with pvsr.QuantFuncFlashVSRPipeline.from_pretrained(
+        dit,
+        dec,
+        lq_proj_path=sentinel,
+        prompt_emb_path=sentinel,
+        allowed_roots=[tmp_path],
+        lib=spy_lib,
+    ) as pipe:
+        assert pipe.transformer.lq_proj_path is None
+        assert pipe.transformer.prompt_emb_path is None
+        assert "aux_weights_path" not in pipe.transformer.create_config
+        assert "prompt_weights_path" not in pipe.transformer.create_config
+        assert spy_lib.create_xfm_calls == 1
+
+        assert spy_lib.last_create_cfg is not None
+        assert "aux_weights_path" not in spy_lib.last_create_cfg
+        assert "prompt_weights_path" not in spy_lib.last_create_cfg
+        assert seen_artifact_inputs == [os.fspath(dit), os.fspath(dec)]
+
+    direct_lib = _make_flashvsr_spy_lib()
+    xfm = mvsr.QuantFuncFlashVSRTransformer(
+        dit_path=str(dit),
+        vae_path=str(dec),
+        lq_proj_path=sentinel,
+        prompt_emb_path=sentinel,
+        lib=direct_lib,
+    )
+    try:
+        assert xfm.lq_proj_path is None
+        assert xfm.prompt_emb_path is None
+        assert "aux_weights_path" not in xfm.create_config
+        assert "prompt_weights_path" not in xfm.create_config
+        assert direct_lib.create_xfm_calls == 1
+    finally:
+        xfm.close()
+
+    # Non-sentinel names containing 'embedded' must NOT be swallowed
+    assert mvsr.normalize_vsr_optional_artifact_path("embedded.safetensors") == "embedded.safetensors"
+    assert mvsr.normalize_vsr_optional_artifact_path("/tmp/embedded/posi_prompt.pth") == "/tmp/embedded/posi_prompt.pth"
+
+    class _CustomEmbeddedPath:
+        def __fspath__(self) -> str:
+            return "  EmBeDdEd  "
+
+    assert mvsr.normalize_vsr_optional_artifact_path(_CustomEmbeddedPath()) is None
+
+
+def test_flashvsr_external_prompt_emb_passes(tmp_path: Path) -> None:
+    """S2: Standalone FlashVSR DiT without positive_conditioning succeeds with external prompt_emb_path/lq_proj_path."""
+    dit = tmp_path / "flashvsr_standalone.safetensors"
+    dec = tmp_path / "flashvsr_tcdecoder.safetensors"
+    lq_st = tmp_path / "lq_proj.safetensors"
+    prm_pth = tmp_path / "posi_prompt.pth"
+    prm_st = tmp_path / "posi_prompt.safetensors"
+    cache_dir = tmp_path / "vsr_cache"
+    _write_safetensors_with_tensors(dit, {"patch_embedding.weight": ("BF16", [2, 2])})
+    _write_safetensors_with_tensors(dec, {"decoder.conv1.weight": ("BF16", [2, 2])})
+    _write_safetensors_with_tensors(lq_st, {"lq_proj.weight": ("BF16", [4, 4])})
+    _write_safetensors_with_tensors(prm_st, {"positive_conditioning": ("BF16", [1, 4, 16])})
+    torch.save(torch.ones((1, 4, 16)), prm_pth, _use_new_zipfile_serialization=False)
+
+    for ext_prompt, expect_suffix in ((prm_pth, ".safetensors"), (prm_st, "posi_prompt.safetensors")):
+        spy_lib = _make_flashvsr_spy_lib()
+        with pvsr.QuantFuncFlashVSRPipeline.from_pretrained(
+            dit,
+            dec,
+            lq_proj_path=lq_st,
+            prompt_emb_path=ext_prompt,
+            cache_dir=cache_dir,
+            allowed_roots=[tmp_path],
+            lib=spy_lib,
+        ) as pipe:
+            assert pipe.transformer.prompt_emb_path is not None
+            assert pipe.transformer.prompt_emb_path.endswith(expect_suffix)
+            assert pipe.transformer.lq_proj_path == str(lq_st.resolve())
+            assert pipe.transformer.create_config["prompt_weights_path"] == pipe.transformer.prompt_emb_path
+            assert pipe.transformer.create_config["aux_weights_path"] == pipe.transformer.lq_proj_path
+            assert spy_lib.create_xfm_calls == 1
+
+            assert spy_lib.last_create_cfg is not None
+            assert spy_lib.last_create_cfg["prompt_weights_path"] == pipe.transformer.prompt_emb_path
+            assert spy_lib.last_create_cfg["aux_weights_path"] == pipe.transformer.lq_proj_path
+
+
+@pytest.mark.parametrize(
+    "prompt_arg",
+    [None, "embedded", "EMBEDDED", "  embedded  ", Path("embedded"), Path("  embedded  ")],
+)
+def test_flashvsr_missing_positive_conditioning_fails_early(
+    tmp_path: Path,
+    prompt_arg: str | Path | None,
+) -> None:
+    """S3/S6: Non-empty FlashVSR DiT missing positive_conditioning fails BEFORE qf_xfm_create."""
+    dit = tmp_path / "flashvsr_no_pos.safetensors"
+    dec = tmp_path / "flashvsr_tcdecoder.safetensors"
+    # Include a near-miss key without dot boundary ('foo_positive_conditioning') to prove exact boundary matching
+    _write_safetensors_with_tensors(
+        dit,
+        {
+            "patch_embedding.weight": ("BF16", [2, 2]),
+            "foo_positive_conditioning": ("BF16", [1, 4, 16]),
+        },
+    )
+    _write_safetensors_with_tensors(dec, {"decoder.conv1.weight": ("BF16", [2, 2])})
+
+    spy_lib_direct = _make_flashvsr_spy_lib()
+    with pytest.raises(ValueError) as exc_direct:
+        mvsr.QuantFuncFlashVSRTransformer(
+            dit_path=str(dit),
+            vae_path=str(dec),
+            lq_proj_path=prompt_arg,
+            prompt_emb_path=prompt_arg,
+            lib=spy_lib_direct,
+        )
+    msg_d = str(exc_direct.value)
+    assert "positive_conditioning" in msg_d
+    assert "posi_prompt" in msg_d
+    assert "prompt_emb_path" in msg_d
+    assert spy_lib_direct.create_xfm_calls == 0
+
+    spy_lib_pipe = _make_flashvsr_spy_lib()
+    with pytest.raises(ValueError) as exc_pipe:
+        pvsr.QuantFuncFlashVSRPipeline.from_pretrained(
+            dit,
+            dec,
+            lq_proj_path=prompt_arg,
+            prompt_emb_path=prompt_arg,
+            allowed_roots=[tmp_path],
+            lib=spy_lib_pipe,
+        )
+    msg_p = str(exc_pipe.value)
+    assert "positive_conditioning" in msg_p
+    assert "posi_prompt" in msg_p
+    assert "prompt_emb_path" in msg_p
+    assert spy_lib_pipe.create_xfm_calls == 0
+
+
+def test_flashvsr_empty_header_synthetic_still_passes(tmp_path: Path) -> None:
+    """S4: Empty-header synthetic FlashVSR fixture remains accepted with prompt_emb_path=None."""
+    dit = tmp_path / "flashvsr_empty.safetensors"
+    dec = tmp_path / "flashvsr_tcdecoder.safetensors"
+    _write_safetensors_empty(dit)
+    _write_safetensors_empty(dec)
+    spy_lib = _make_flashvsr_spy_lib()
+    with pvsr.QuantFuncFlashVSRPipeline.from_pretrained(
+        dit,
+        dec,
+        prompt_emb_path=None,
+        allowed_roots=[tmp_path],
+        lib=spy_lib,
+    ) as pipe:
+        assert pipe.transformer.prompt_emb_path is None
+        assert spy_lib.create_xfm_calls == 1
+
+
+
+def test_flashvsr_invalid_prompt_path_rejected(tmp_path: Path) -> None:
+    """S5: Empty/whitespace/non-str/bad-ext/traversal optional paths fail closed with ValueError."""
+    dit = tmp_path / "flashvsr_embedded.safetensors"
+    dec = tmp_path / "flashvsr_tcdecoder.safetensors"
+    _write_safetensors_with_tensors(
+        dit,
+        {
+            "patch_embedding.weight": ("BF16", [2, 2]),
+            "positive_conditioning": ("BF16", [1, 4, 16]),
+        },
+    )
+    _write_safetensors_with_tensors(dec, {"decoder.conv1.weight": ("BF16", [2, 2])})
+
+    class _BytesPathLike:
+        def __fspath__(self) -> bytes:
+            return b"embedded"
+
+    class _EmptyPathLike:
+        def __fspath__(self) -> str:
+            return ""
+
+    bad_norm_inputs: list[Any] = [
+        "",
+        "   ",
+        "\t\n",
+        Path("   "),
+        "prompt\x00.pth",
+        123,
+        False,
+        b"embedded",
+        _BytesPathLike(),
+        _EmptyPathLike(),
+    ]
+    for bad in bad_norm_inputs:
+        with pytest.raises(ValueError):
+            mvsr.normalize_vsr_optional_artifact_path(bad)
+        spy_d = _make_flashvsr_spy_lib()
+        with pytest.raises(ValueError):
+            mvsr.QuantFuncFlashVSRTransformer(
+                dit_path=str(dit),
+                vae_path=str(dec),
+                prompt_emb_path=bad,
+                lib=spy_d,
+            )
+        assert spy_d.create_xfm_calls == 0
+        spy_l = _make_flashvsr_spy_lib()
+        with pytest.raises(ValueError):
+            mvsr.QuantFuncFlashVSRTransformer(
+                dit_path=str(dit),
+                vae_path=str(dec),
+                lq_proj_path=bad,
+                lib=spy_l,
+            )
+        assert spy_l.create_xfm_calls == 0
+
+    for bad_path in ("", "   ", Path("   "), 123, "bad.txt", "../escape.pth", Path("bad.txt"), Path("../escape.pth")):
+        spy_p = _make_flashvsr_spy_lib()
+        with pytest.raises(ValueError):
+            pvsr.QuantFuncFlashVSRPipeline.from_pretrained(
+                dit,
+                dec,
+                prompt_emb_path=bad_path,  # type: ignore[arg-type]
+                allowed_roots=[tmp_path],
+                lib=spy_p,
+            )
+        assert spy_p.create_xfm_calls == 0
+        spy_pl = _make_flashvsr_spy_lib()
+        with pytest.raises(ValueError):
+            pvsr.QuantFuncFlashVSRPipeline.from_pretrained(
+                dit,
+                dec,
+                lq_proj_path=bad_path,  # type: ignore[arg-type]
+                allowed_roots=[tmp_path],
+                lib=spy_pl,
+            )
+        assert spy_pl.create_xfm_calls == 0
+
+    # ensure_safetensors_artifact itself still rejects 'embedded' when called directly
+    with pytest.raises(ValueError, match="Unsupported artifact extension"):
+        pvsr.ensure_safetensors_artifact("embedded")
+
+
+def test_flashvsr_bug5_mutation_m9(tmp_path: Path) -> None:
+    """M9 + dedup check: single QuantFuncVsrRuntime/_VsrNativeRuntimeCompatMixin & removing positive_conditioning check breaks S3."""
+    vsr_src = (Path(__file__).resolve().parent.parent / "quantfunc" / "models" / "vsr.py").read_text(encoding="utf-8")
+    assert vsr_src.count("class QuantFuncVsrRuntime:") == 1
+    assert vsr_src.count("class _VsrNativeRuntimeCompatMixin:") == 1
+
+    target = 'and not any(k == "positive_conditioning" or k.endswith(".positive_conditioning") for k in dit_shapes)'
+    assert vsr_src.count(target) == 1
+    mut_ns: dict[str, Any] = dict(mvsr.__dict__)
+    mut_ns["__name__"] = mvsr.__name__ + "_mut_m9"
+    # Extract and compile only QuantFuncFlashVSRTransformer class definition cleanly via AST
+    import ast
+    import inspect
+
+    cls_src = inspect.getsource(mvsr.QuantFuncFlashVSRTransformer)
+    assert cls_src.count(target) == 1
+    mut_cls_src = cls_src.replace(target, "and False", 1)
+    ast.parse(mut_cls_src)
+    exec(compile(mut_cls_src, "<flashvsr_mut_m9>", "exec"), mut_ns)
+    mut_cls = mut_ns["QuantFuncFlashVSRTransformer"]
+
+    dit = tmp_path / "flashvsr_mut_no_pos.safetensors"
+    dec = tmp_path / "flashvsr_mut_tcdecoder.safetensors"
+    _write_safetensors_with_tensors(dit, {"patch_embedding.weight": ("BF16", [2, 2])})
+    _write_safetensors_with_tensors(dec, {"decoder.conv1.weight": ("BF16", [2, 2])})
+
+    spy_lib = _make_flashvsr_spy_lib()
+    with pytest.raises(AssertionError):
+        try:
+            mut_cls(dit_path=str(dit), vae_path=str(dec), lib=spy_lib)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("M9 survived: expected missing positive_conditioning to raise ValueError")
+    assert spy_lib.create_xfm_calls == 1
+
+
+def _write_safetensors_tensor(path: Path, tensors: dict[str, torch.Tensor]) -> Path:
+    from safetensors.torch import save_file
+
+    save_file(tensors, str(path))
+    return path
+
+
+def test_r161_seedvr2_pos_emb_discovery_and_fail_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """U11 + M10: SeedVR2 pos_emb bounded discovery, explicit fail-closed, override, symlink/FIFO/TOCTOU & mutations."""
+    import ast
+    import inspect
+    import os
+
+    dim = mvsr.SEEDVR2_TXT_IN_DIM
+    good_t = torch.full((4, dim), 0.25, dtype=torch.float32)
+    env_t = torch.full((4, dim), 0.50, dtype=torch.float32)
+    exp_t = torch.full((4, dim), 0.75, dtype=torch.float32)
+    ovr_t = torch.full((4, dim), 1.00, dtype=torch.float32)
+
+    monkeypatch.delenv("QF_SEEDVR2_POS_EMB_PATH", raising=False)
+    vae = tmp_path / "seedvr2_vae.safetensors"
+    _write_safetensors_with_tensors(vae, {"decoder.conv_in.weight": ("BF16", [16, 16, 3, 3, 3])})
+
+    # (0) Registry binding: @register_model("seedvr2") MUST decorate QuantFuncSeedVR2Transformer itself
+    from quantfunc.core.registry import get_model_class, get_model_spec
+
+    assert get_model_class("seedvr2") is mvsr.QuantFuncSeedVR2Transformer
+    assert get_model_spec("seedvr2").cls is mvsr.QuantFuncSeedVR2Transformer
+
+    # (a1) Same-dir pos_emb.pt auto-discovery + _runner forwarding
+    d1 = tmp_path / "case_samedir"
+    d1.mkdir()
+    dit1 = d1 / "seedvr2_ema_7b_sharp.safetensors"
+    _write_safetensors_with_tensors(dit1, {"vid_in.proj.weight": ("BF16", [2, 2])})
+    torch.save(good_t, d1 / "pos_emb.pt")
+
+    seen_ctx: list[Any] = []
+
+    def _cap_runner(**kw: Any) -> torch.Tensor:
+        seen_ctx.append(kw.get("context_emb"))
+        return torch.zeros((int(kw["frames"].shape[0]), kw["out_h"], kw["out_w"], 3))
+
+    pipe1 = pvsr.QuantFuncSeedVR2Pipeline.from_pretrained(dit1, vae, runner=_cap_runner)
+    assert pipe1.transformer.default_context_emb is not None
+    assert pipe1.transformer.has_embedded_pos_cond is False
+    frames = torch.zeros((1, 64, 64, 3), dtype=torch.float32)
+    _ = pipe1(frames, target_resolution=64)
+    assert seen_ctx[-1] is not None and torch.allclose(seen_ctx[-1], good_t.unsqueeze(0))
+
+    # (d) Runtime context_emb strictly overrides default_context_emb
+    seen_ctx.clear()
+    _ = pipe1(frames, target_resolution=64, context_emb=ovr_t)
+    assert seen_ctx[-1] is not None and torch.allclose(seen_ctx[-1], ovr_t.unsqueeze(0))
+
+    # (a2) text_embeddings/pos_emb.safetensors discovery
+    d2 = tmp_path / "case_sub"
+    (d2 / "text_embeddings").mkdir(parents=True)
+    dit2 = d2 / "seedvr2_ema_7b.safetensors"
+    _write_safetensors_with_tensors(dit2, {"vid_in.proj.weight": ("BF16", [2, 2])})
+    _write_safetensors_tensor(d2 / "text_embeddings" / "pos_emb.safetensors", {"positive_conditioning": good_t})
+    pipe2 = pvsr.QuantFuncSeedVR2Pipeline.from_pretrained(dit2, vae, runner=_cap_runner)
+    assert pipe2.transformer.pos_emb_path == str(d2 / "text_embeddings" / "pos_emb.safetensors")
+
+    # (a3) HF hub symlink snapshot layout: dit lives in blobs/ while pos_emb.pt sits in snapshots/<rev>/ (dit_abspath_dir)
+    blobs_dir = tmp_path / "hf_blobs"
+    snap_dir = tmp_path / "hf_snapshots" / "rev1"
+    blobs_dir.mkdir()
+    snap_dir.mkdir(parents=True)
+    real_dit = blobs_dir / "blob_dit.safetensors"
+    _write_safetensors_with_tensors(real_dit, {"vid_in.proj.weight": ("BF16", [2, 2])})
+    link_dit = snap_dir / "seedvr2_ema_7b.safetensors"
+    os.symlink(real_dit, link_dit)
+    torch.save(good_t, snap_dir / "pos_emb.pt")
+    discovered_hf = mvsr.discover_seedvr2_pos_emb(str(link_dit), expected_dim=dim)
+    assert discovered_hf is not None and torch.allclose(discovered_hf, good_t.unsqueeze(0))
+
+    # (a3b) HF hub cache symlink layout where BOTH dit and pos_emb.safetensors point to extensionless blobs/<sha256>
+    st_blob = blobs_dir / "deadbeef0123456789abcdef"
+    _write_safetensors_tensor(st_blob, {"positive_conditioning": good_t})
+    snap_st_dir = tmp_path / "hf_snapshots_st" / "rev2"
+    snap_st_dir.mkdir(parents=True)
+    link_dit_st = snap_st_dir / "seedvr2_7b.safetensors"
+    link_pos_st = snap_st_dir / "pos_emb.safetensors"
+    os.symlink(real_dit, link_dit_st)
+    os.symlink(st_blob, link_pos_st)
+    disc_hf_st = mvsr.discover_seedvr2_pos_emb(str(link_dit_st), expected_dim=dim)
+    assert disc_hf_st is not None and disc_hf_st.shape == (1, 4, dim)
+    assert torch.allclose(disc_hf_st, good_t.unsqueeze(0))
+    # Explicit extensionless safetensors blob loads cleanly via header sniffing
+    disc_extless = mvsr.discover_seedvr2_pos_emb(str(dit1), pos_emb_path=st_blob, expected_dim=dim)
+    assert disc_extless is not None and disc_extless.shape == (1, 4, dim)
+    assert torch.allclose(disc_extless, good_t.unsqueeze(0))
+
+    # (a4) QF_SEEDVR2_POS_EMB_PATH env precedence + (b) explicit pos_emb_path precedence & "embedded" sentinel
+    env_file = tmp_path / "env_pos.pt"
+    exp_file = tmp_path / "exp_pos.pt"
+    torch.save(env_t, env_file)
+    torch.save(exp_t, exp_file)
+    monkeypatch.setenv("QF_SEEDVR2_POS_EMB_PATH", str(env_file))
+    disc_env = mvsr.discover_seedvr2_pos_emb(str(dit1), expected_dim=dim)
+    assert disc_env is not None and torch.allclose(disc_env, env_t.unsqueeze(0))
+    disc_exp = mvsr.discover_seedvr2_pos_emb(str(dit1), pos_emb_path=exp_file, expected_dim=dim)
+    assert disc_exp is not None and torch.allclose(disc_exp, exp_t.unsqueeze(0))
+    # Explicit "embedded" (via arg OR env) disables env and sibling auto-discovery
+    pipe_emb_only = pvsr.QuantFuncSeedVR2Pipeline.from_pretrained(dit1, vae, pos_emb_path="embedded", runner=_cap_runner)
+    assert pipe_emb_only.transformer.default_context_emb is None
+    assert pipe_emb_only.transformer.pos_emb_path is None
+    monkeypatch.setenv("QF_SEEDVR2_POS_EMB_PATH", "embedded")
+    pipe_env_emb_only = pvsr.QuantFuncSeedVR2Pipeline.from_pretrained(dit1, vae, runner=_cap_runner)
+    assert pipe_env_emb_only.transformer.default_context_emb is None
+    assert pipe_env_emb_only.transformer.pos_emb_path is None
+    monkeypatch.setenv("QF_SEEDVR2_POS_EMB_PATH", str(env_file))
+    # Explicit symlink pos_emb_path allowed (follow_symlink=True)
+    exp_link = tmp_path / "exp_pos_link.pt"
+    os.symlink(exp_file, exp_link)
+    disc_link = mvsr.discover_seedvr2_pos_emb(str(dit1), pos_emb_path=exp_link, expected_dim=dim)
+    assert disc_link is not None and torch.allclose(disc_link, exp_t.unsqueeze(0))
+    monkeypatch.delenv("QF_SEEDVR2_POS_EMB_PATH", raising=False)
+
+    # (c) Explicit pos_emb_path & QF_SEEDVR2_POS_EMB_PATH fail closed on invalid/missing/corrupt/NaN/wrong_dim/oversized/FIFO
+    corrupt_f = tmp_path / "corrupt.pt"
+    corrupt_f.write_bytes(b"not a torch file")
+    nan_f = tmp_path / "nan.pt"
+    torch.save(torch.full((4, dim), float("nan")), nan_f)
+    wrong_dim_f = tmp_path / "wrong_dim.pt"
+    torch.save(torch.zeros((4, 64)), wrong_dim_f)
+    oversized_f = tmp_path / "oversized.pt"
+    oversized_f.write_bytes(b"\x00" * (mvsr._SEEDVR2_POS_EMB_MAX_BYTES + 16))
+    for bad_exp in ("", "   ", tmp_path / "missing.pt", corrupt_f, nan_f, wrong_dim_f, oversized_f):
+        with pytest.raises(ValueError):
+            pvsr.QuantFuncSeedVR2Pipeline.from_pretrained(dit1, vae, pos_emb_path=bad_exp, runner=_cap_runner)
+    if hasattr(os, "mkfifo"):
+        fifo_p = tmp_path / "evil.pt"
+        os.mkfifo(fifo_p)
+        with pytest.raises(ValueError):
+            mvsr.discover_seedvr2_pos_emb(str(dit1), pos_emb_path=fifo_p, expected_dim=dim)
+    for bad_env in (str(tmp_path / "missing_env.pt"), str(corrupt_f), str(wrong_dim_f)):
+        monkeypatch.setenv("QF_SEEDVR2_POS_EMB_PATH", bad_env)
+        with pytest.raises(ValueError):
+            pvsr.QuantFuncSeedVR2Pipeline.from_pretrained(dit1, vae, runner=_cap_runner)
+    monkeypatch.delenv("QF_SEEDVR2_POS_EMB_PATH", raising=False)
+
+    # (e) Bare checkpoint with no pos_emb: from_pretrained succeeds, __call__ without context_emb fails closed before step
+    d_bare = tmp_path / "case_bare"
+    d_bare.mkdir()
+    dit_bare = d_bare / "seedvr2_ema_7b.safetensors"
+    _write_safetensors_with_tensors(dit_bare, {"vid_in.proj.weight": ("BF16", [2, 2])})
+
+    spy_bare = _make_flashvsr_spy_lib()
+    spy_bare.strict_arch = "seedvr2"
+    pipe_bare = pvsr.QuantFuncSeedVR2Pipeline.from_pretrained(dit_bare, vae, lib=spy_bare)
+    native_tile_calls: list[Any] = []
+    monkeypatch.setattr(
+        pipe_bare,
+        "_run_native_vsr_tile",
+        lambda **kw: (native_tile_calls.append(kw.get("context_emb")), torch.zeros((1, kw["out_h"], kw["out_w"], 3)))[1],
+    )
+    with pytest.raises(ValueError, match="positive_conditioning"):
+        _ = pipe_bare(frames, target_resolution=64)
+    assert native_tile_calls == []
+
+    # (e2) Non-_runner native branch forwards discovered default_context_emb into _run_native_vsr_tile
+    pipe_native_disc = pvsr.QuantFuncSeedVR2Pipeline.from_pretrained(dit1, vae, lib=spy_bare)
+    monkeypatch.setattr(
+        pvsr,
+        "_run_tiled_frames",
+        lambda chunk, oh, ow, **kw: kw["tile_fn"](chunk, oh, ow, {"tile_index": 0}),
+    )
+    native_disc_ctx: list[Any] = []
+    monkeypatch.setattr(
+        pipe_native_disc,
+        "_run_native_vsr_tile",
+        lambda **kw: (native_disc_ctx.append(kw.get("context_emb")), torch.zeros((1, kw["out_h"], kw["out_w"], 3)))[1],
+    )
+    _ = pipe_native_disc(frames, target_resolution=64)
+    assert len(native_disc_ctx) == 1
+    assert native_disc_ctx[0] is not None and torch.allclose(native_disc_ctx[0], good_t.unsqueeze(0))
+
+    # (f) Embedded positive_conditioning, wrapper.positive_conditioning, and empty {} synthetic header succeed
+    for name, hdr in (
+        ("emb1.safetensors", {"vid_in.proj.weight": ("BF16", [2, 2]), "positive_conditioning": ("BF16", [4, dim])}),
+        (
+            "emb2.safetensors",
+            {"vid_in.proj.weight": ("BF16", [2, 2]), "model.diffusion_model.positive_conditioning": ("BF16", [4, dim])},
+        ),
+        ("empty.safetensors", {}),
+    ):
+        p_ok_dit = tmp_path / name
+        _write_safetensors_with_tensors(p_ok_dit, hdr)
+        ok_xfm = mvsr.QuantFuncSeedVR2Transformer(dit_path=str(p_ok_dit), vae_path=str(vae), _auto_load_lib=False)
+        assert ok_xfm.has_embedded_pos_cond == (name != "empty.safetensors")
+
+    # (g) Near-miss fake key foo_positive_conditioning fails closed
+    dit_fake = tmp_path / "fake_pos.safetensors"
+    _write_safetensors_with_tensors(
+        dit_fake, {"vid_in.proj.weight": ("BF16", [2, 2]), "foo_positive_conditioning": ("BF16", [4, dim])}
+    )
+    pipe_fake = pvsr.QuantFuncSeedVR2Pipeline.from_pretrained(dit_fake, vae, lib=spy_bare)
+    assert pipe_fake.transformer.has_embedded_pos_cond is False
+    with pytest.raises(ValueError, match="positive_conditioning"):
+        _ = pipe_fake(frames, target_resolution=64)
+
+    # (h) Auto-discovery skips escaping symlink, corrupt file, oversized file, and FIFO; allows in-root symlink
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_pt = outside / "secret_pos.pt"
+    torch.save(good_t, outside_pt)
+
+    d_sec = tmp_path / "case_sec"
+    d_sec.mkdir()
+    dit_sec = d_sec / "seedvr2_ema_7b.safetensors"
+    _write_safetensors_with_tensors(dit_sec, {"vid_in.proj.weight": ("BF16", [2, 2])})
+    os.symlink(outside_pt, d_sec / "pos_emb.pt")
+    assert mvsr.discover_seedvr2_pos_emb(str(dit_sec), expected_dim=dim) is None
+    (d_sec / "pos_emb.pt").unlink()
+
+    # Intermediate symlink parent directory (<dit_dir>/text_embeddings -> outside) MUST also be rejected
+    os.symlink(outside, d_sec / "text_embeddings")
+    torch.save(good_t, outside / "pos_emb.pt")
+    assert mvsr.discover_seedvr2_pos_emb(str(dit_sec), expected_dim=dim) is None
+    (d_sec / "text_embeddings").unlink()
+    (outside / "pos_emb.pt").unlink()
+
+    # In-root symlink inside allowed_real_roots IS accepted (TOCTOU-safe open_path = real_target)
+    sub_ok = d_sec / "text_embeddings"
+    sub_ok.mkdir()
+    torch.save(good_t, sub_ok / "real_pos.pt")
+    os.symlink(sub_ok / "real_pos.pt", d_sec / "pos_emb.pt")
+    in_root = mvsr.discover_seedvr2_pos_emb(str(dit_sec), expected_dim=dim)
+    assert in_root is not None and torch.allclose(in_root, good_t.unsqueeze(0))
+    (d_sec / "pos_emb.pt").unlink()
+
+    # Corrupt auto-discovered file is silently skipped (preserves backward compat)
+    (d_sec / "pos_emb.pt").write_bytes(b"corrupt")
+    assert mvsr.discover_seedvr2_pos_emb(str(dit_sec), expected_dim=dim) is None
+    (d_sec / "pos_emb.pt").unlink()
+
+    # Oversized auto-discovered file is skipped
+    (d_sec / "pos_emb.pt").write_bytes(b"\x00" * (mvsr._SEEDVR2_POS_EMB_MAX_BYTES + 16))
+    assert mvsr.discover_seedvr2_pos_emb(str(dit_sec), expected_dim=dim) is None
+    (d_sec / "pos_emb.pt").unlink()
+
+    # FIFO in auto-discovery path is skipped without blocking
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(d_sec / "pos_emb.pt")
+        assert mvsr.discover_seedvr2_pos_emb(str(dit_sec), expected_dim=dim) is None
+
+    # M10 real source mutations
+    # (1) Dropping abs_dir breaks HF symlink snapshot discovery
+    cand_src = inspect.getsource(mvsr._candidate_seedvr2_pos_emb_paths)
+    mut_cand_src = cand_src.replace(
+        '(real_dir, os.path.join(real_dir, "text_embeddings"), abs_dir, os.path.join(abs_dir, "text_embeddings"))',
+        '(real_dir, os.path.join(real_dir, "text_embeddings"))',
+        1,
+    )
+    assert mut_cand_src != cand_src
+    mut_ns: dict[str, Any] = dict(mvsr.__dict__)
+    exec(compile(mut_cand_src, "<m10_cand>", "exec"), mut_ns)
+    assert str(snap_dir / "pos_emb.pt") not in mut_ns["_candidate_seedvr2_pos_emb_paths"](str(link_dit))
+
+    # (2) Substring match on _is_positive_cond_key falsely accepts foo_positive_conditioning
+    key_src = inspect.getsource(mvsr._is_positive_cond_key)
+    mut_key_src = key_src.replace(
+        'key == "positive_conditioning" or key.endswith(".positive_conditioning")',
+        '"positive_conditioning" in key',
+        1,
+    )
+    assert mut_key_src != key_src
+    exec(compile(mut_key_src, "<m10_key>", "exec"), mut_ns)
+    assert mut_ns["_is_positive_cond_key"]("foo_positive_conditioning") is True
+    assert mvsr._is_positive_cond_key("foo_positive_conditioning") is False
+
+    # (3) Actually executing mutated QuantFuncSeedVR2Pipeline.__call__ without has_embedded_pos_cond guard bypasses rejection
+    pvsr_src = Path(pvsr.__file__).read_text(encoding="utf-8")
+    guard_target = 'and not bool(getattr(self.transformer, "has_embedded_pos_cond", False))'
+    assert pvsr_src.count(guard_target) == 1
+    mut_pvsr_name = pvsr.__name__ + "_mut_m10"
+    import sys as _sys
+    import types as _types
+
+    mut_pvsr_mod = _types.ModuleType(mut_pvsr_name)
+    monkeypatch.setitem(_sys.modules, mut_pvsr_name, mut_pvsr_mod)
+    exec(compile(pvsr_src.replace(guard_target, "and False", 1), "<pvsr_mut_m10>", "exec"), mut_pvsr_mod.__dict__)
+    mut_pvsr_mod.__dict__["_run_tiled_frames"] = lambda chunk, oh, ow, **kw: kw["tile_fn"](
+        chunk, oh, ow, {"tile_index": 0}
+    )
+    mut_pipe_cls = mut_pvsr_mod.__dict__["QuantFuncSeedVR2Pipeline"]
+    mut_pipe = mut_pipe_cls(pipe_bare.transformer, lib=spy_bare)
+    mut_calls: list[int] = []
+    monkeypatch.setattr(
+        mut_pipe,
+        "_run_native_vsr_tile",
+        lambda **kw: (mut_calls.append(1), torch.zeros((1, kw["out_h"], kw["out_w"], 3)))[1],
+    )
+    _ = mut_pipe(frames, target_resolution=64)
+    assert mut_calls == [1], "M10 survived: mutated pipeline did not bypass bare-checkpoint guard"
+
+

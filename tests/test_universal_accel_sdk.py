@@ -812,7 +812,7 @@ def test_all_13_pipelines_forward_refine_options_new_transformer(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """S01: COMMON_TRANSFORMER_ACCEL_KWARGS intact, COMMON_REFINE_KWARGS has no refine_algo, all 13 loaders forward, internal algo hardcoded."""
+    """S01: COMMON_TRANSFORMER_ACCEL_KWARGS intact, COMMON_REFINE_KWARGS has no refine_algo, all 13 loaders forward, no refine_algo emitted."""
     assert pipe_common.COMMON_TRANSFORMER_ACCEL_KWARGS == frozenset(
         {"step_cache", "block_cache", "sol_config", "quality_enhance"}
     )
@@ -898,18 +898,22 @@ def test_all_13_pipelines_forward_refine_options_new_transformer(
         assert opts_with_env["refine_step_pct"] == pytest.approx(0.0)
         assert "refine_algo" not in opts_with_env
 
-        # Positive pct > 0 ALWAYS emits hardcoded internal refine_algo="int8convrot" even when QF_REFINE_ALGO=2xq4
+        # Positive pct > 0 omits refine_algo so Engine 0.0.30 chooses per weight format (even when QF_REFINE_ALGO is set)
         m28.set_refine_options(refine_step_pct=15.0, refine_step_anchor="first")
         opts_pos = m28._build_base_session_options()
         assert opts_pos["refine_step_pct"] == pytest.approx(15.0)
-        assert opts_pos["refine_algo"] == "int8convrot"
+        assert "refine_algo" not in opts_pos
         assert opts_pos["refine_step_anchor"] == "first"
 
-        # Mutation arm M-RA1: removing internal refine_algo="int8convrot" emission turns check RED!
+        # Mutation arm M-RA1 (inverted): re-inserting refine_algo emission turns check RED!
         import quantfunc.models.base as base_mod
 
         res_src = textwrap.dedent(inspect.getsource(base_mod.QuantFuncBaseTransformer._resolve_refine_session_options))
-        mut_src = res_src.replace('out["refine_algo"] = DEFAULT_REFINE_ALGO', "pass", 1)
+        mut_src = res_src.replace(
+            'out["refine_step_pct"] = eff_pct',
+            'out["refine_step_pct"] = eff_pct; out["refine_algo"] = "int8convrot"',
+            1,
+        )
         assert mut_src != res_src
         ns_mut: dict[str, Any] = {}
         exec(mut_src, base_mod.__dict__, ns_mut)
@@ -917,7 +921,7 @@ def test_all_13_pipelines_forward_refine_options_new_transformer(
             mp.setattr(base_mod.QuantFuncBaseTransformer, "_resolve_refine_session_options", ns_mut["_resolve_refine_session_options"])
             mut_opts = m28._build_base_session_options()
             with pytest.raises(AssertionError):
-                assert mut_opts.get("refine_algo") == "int8convrot"
+                assert "refine_algo" not in mut_opts
     finally:
         m28.close()
 
@@ -1043,7 +1047,7 @@ def test_refine_v028_version_gate_compat(
         m_flux_27.close()
         m_moss_27.close()
 
-    # Positive 0.0.28: raw_pct=None + explicit refine_step_anchor on MOSS & non-MOSS ALWAYS emits internal refine_algo="int8convrot", plus 100.0 upper bound
+    # Positive 0.0.28: raw_pct=None + explicit refine_step_anchor on MOSS & non-MOSS omits refine_algo, plus 100.0 upper bound
     lib28 = FakeQFLib(engine_version=(0, 0, 28))
     m_flux_28 = QuantFuncFlux2Transformer2DModel.from_pretrained(
         ckpts["flux2"], lib=lib28, api_key=_DUMMY_KEY, torch_dtype=torch.bfloat16
@@ -1055,20 +1059,20 @@ def test_refine_v028_version_gate_compat(
         m_flux_28.set_refine_options(refine_step_pct=None, refine_step_anchor="last")
         opts_f28_aa = m_flux_28._build_base_session_options()
         assert "refine_step_pct" not in opts_f28_aa
-        assert opts_f28_aa["refine_algo"] == "int8convrot"
+        assert "refine_algo" not in opts_f28_aa
         assert opts_f28_aa["refine_step_anchor"] == "last"
 
         m_moss_28.set_refine_options(refine_step_pct=None, refine_step_anchor="last")
         opts_m28_aa = m_moss_28._build_base_session_options()
         assert opts_m28_aa["refine_step_pct"] == pytest.approx(5.0)
-        assert opts_m28_aa["refine_algo"] == "int8convrot"
+        assert "refine_algo" not in opts_m28_aa
         assert opts_m28_aa["refine_step_anchor"] == "last"
 
         for m_ub in (m_flux_28, m_moss_28):
             m_ub.set_refine_options(refine_step_pct=100.0)
             opts_ub = m_ub._build_base_session_options()
             assert opts_ub["refine_step_pct"] == pytest.approx(100.0)
-            assert opts_ub["refine_algo"] == "int8convrot"
+            assert "refine_algo" not in opts_ub
     finally:
         m_flux_28.close()
         m_moss_28.close()
@@ -1097,7 +1101,7 @@ def test_refine_v028_version_gate_compat(
         m_gate._lib = SimpleNamespace()
         stub_opts = m_gate._build_base_session_options()
         assert stub_opts["refine_step_pct"] == pytest.approx(5.0)
-        assert stub_opts["refine_algo"] == "int8convrot"
+        assert "refine_algo" not in stub_opts
     finally:
         m_gate._lib = lib_ok
         m_gate.close()

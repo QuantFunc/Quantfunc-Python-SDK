@@ -41,6 +41,7 @@ from quantfunc.core.checkpoint import (
 )
 from quantfunc.core.config import (
     MAX_VRAM_BUDGET_MB,
+    resolve_vram_budget_mb,
     AuthConfig,
     ParallelConfig,
     normalize_parallel_config,
@@ -48,15 +49,23 @@ from quantfunc.core.config import (
     sync_native_auth_config,
     validate_runtime_memory_options,
 )
+from quantfunc.core.memory import cleanup_on_oom, validate_unload_bytes, validate_unload_mode
 from quantfunc.core.quant_ops import MAX_CHECKPOINT_HEADER_BYTES, MAX_COMFY_QUANT_BYTES
+from quantfunc.core.vae_tile_algebra import (
+    align_decode_latent_tiles,
+    align_encode_pixel_tiles,
+    plan_causal_decode_temporal_windows,
+    plan_causal_encode_temporal_windows,
+    stitch_temporal_chunks,
+)
 from quantfunc.models.base import _BaseConfigMixin, _BaseModelMixin, _parse_to_args
 from quantfunc.models.minimax_h3_vae import (
-    _H3_4BIT_SCALE_SUFFIXES,
     AutoencoderKLOutput,
     DecoderOutput,
     DiagonalGaussianDistribution,
     QuantFuncMiniMaxH3VideoVAE,
     _is_sealed_h3_video_vae_header,
+    _resolve_sealed_h3_temporal_ratio,
 )
 from quantfunc.native import loader as _native_loader
 from quantfunc.native.capi import (
@@ -285,17 +294,7 @@ def _resolve_vae_backend(backend: str | None) -> str:
     return mode
 
 
-def _resolve_vram_budget_mb(vram_budget_bytes: int | None, vram_budget_mb: int) -> int:
-    if vram_budget_bytes is not None:
-        if isinstance(vram_budget_bytes, bool) or not isinstance(vram_budget_bytes, int) or vram_budget_bytes <= 0:
-            raise ValueError(f"vram_budget_bytes must be a positive int, got {vram_budget_bytes!r}")
-        if vram_budget_mb > 0:
-            raise ValueError("Cannot specify both vram_budget_bytes and nonzero vram_budget_mb")
-        eff_mb = max(1, int(vram_budget_bytes) >> 20)
-        if eff_mb > MAX_VRAM_BUDGET_MB:
-            raise ValueError(f"vram_budget_bytes exceeds MAX_VRAM_BUDGET_MB ({MAX_VRAM_BUDGET_MB})")
-        return eff_mb
-    return int(vram_budget_mb)
+_resolve_vram_budget_mb = resolve_vram_budget_mb
 
 
 def resolve_fast_vae_compute_dtype(
@@ -609,8 +608,8 @@ def detect_fast_vae_checkpoint(path: str | os.PathLike[str]) -> FastVAECheckpoin
             k in tensors for k in _H3_ANCHOR_KEYS
         )
         if any(
-            info["dtype"] in _FP8_ST_DTYPES and not (is_h3_ckpt and name.endswith(_H3_4BIT_SCALE_SUFFIXES))
-            for name, info in tensors.items()
+            info["dtype"] in _FP8_ST_DTYPES and not (is_h3_ckpt and info["dtype"] == "F8_E4M3")
+            for info in tensors.values()
         ):
             raise UnsupportedError("QuantFuncVAE [VF_REJ_FP8]: FP8 VAE checkpoints are not supported")
 
@@ -728,6 +727,7 @@ def detect_fast_vae_checkpoint(path: str | os.PathLike[str]) -> FastVAECheckpoin
         if _is_sealed_h3_video_vae_header(metadata, tensors):
             enc_conv_out_c = int(tensors["encoder.conv_out.weight"]["shape"][0])
             enc_in_c = int(tensors["encoder.conv_in.weight"]["shape"][1])
+            ratio_t, _ = _resolve_sealed_h3_temporal_ratio(metadata, default_ratio_t=4)
             return FastVAECheckpointInfo(
                 path=ckpt_path,
                 family="h3",
@@ -737,9 +737,9 @@ def detect_fast_vae_checkpoint(path: str | os.PathLike[str]) -> FastVAECheckpoin
                 in_channels=enc_in_c,
                 out_channels=enc_in_c,
                 spatial_compression_ratio=1,
-                temporal_compression_ratio=1,
+                temporal_compression_ratio=int(ratio_t),
                 latent_dim=3,
-                is_video=True,
+                is_video=(int(ratio_t) > 1),
                 truncates_unaligned_video_frames=False,
                 pad_channel_value=None,
                 has_encoder=True,
@@ -1168,6 +1168,43 @@ def _resolve_local_vae_path_and_config(
 # ── Main L2 Universal Fast VAE class ─────────────────────────────────────────
 
 
+def _validate_decode_timestep(
+    timestep: torch.Tensor | float | int | None,
+) -> float | None:
+    """Validate optional VAE decode timestep (scalar or uniform 0D/1D tensor in ``[0.0, 1.0]``)."""
+    if timestep is None:
+        return None
+    if isinstance(timestep, torch.Tensor):
+        if not timestep.is_floating_point():
+            raise ValueError(
+                f"QuantFuncVAE.decode(): timestep tensor must be floating-point, got dtype={timestep.dtype}"
+            )
+        if timestep.ndim > 1 or int(timestep.numel()) < 1:
+            raise ValueError(
+                f"QuantFuncVAE.decode(): timestep tensor must be 0D or non-empty 1D, got shape={tuple(timestep.shape)}"
+            )
+        if not bool(torch.isfinite(timestep).all().item()):
+            raise ValueError("QuantFuncVAE.decode(): timestep tensor contains non-finite values")
+        flat = timestep.reshape(-1)
+        if int(flat.numel()) > 1 and not bool((flat == flat[0]).all().item()):
+            raise ValueError(
+                "QuantFuncVAE.decode(): heterogeneous per-sample timestep tensor requires "
+                "enable_slicing() or uniform values"
+            )
+        ts_val = float(flat[0].item())
+    else:
+        if isinstance(timestep, bool) or not isinstance(timestep, int | float):
+            raise ValueError(
+                f"QuantFuncVAE.decode(): timestep must be a float, int, or floating torch.Tensor, got {type(timestep).__name__}"
+            )
+        ts_val = float(timestep)
+        if not math.isfinite(ts_val):
+            raise ValueError(f"QuantFuncVAE.decode(): timestep must be finite, got {timestep!r}")
+    if not (0.0 <= ts_val <= 1.0):
+        raise ValueError(f"QuantFuncVAE.decode(): timestep must be in [0.0, 1.0], got {ts_val!r}")
+    return ts_val
+
+
 class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
     """Universal Diffusers-compatible 2D/3D Fast VAE backed by the QuantFunc PC Engine.
 
@@ -1191,6 +1228,7 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
         latents_std: Sequence[float] | None = None,
         temperal_downsample: Sequence[bool] | None = None,
         auth_config: AuthConfig | None = None,
+        timestep_conditioning: bool | None = None,
     ) -> None:
         super().__init__()
         self.info = info
@@ -1215,6 +1253,16 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
         self.tile_sample_min_width: int | None = None
         self.tile_sample_stride_height: int | None = None
         self.tile_sample_stride_width: int | None = None
+        self.tile_sample_min_num_frames: int | None = None
+        self.tile_sample_stride_num_frames: int | None = None
+        self.tile_overlap_factor_height: float = 0.25
+        self.tile_overlap_factor_width: float = 0.25
+        self.tile_overlap_factor_num_frames: float = 0.25
+        self.timestep_conditioning: bool = (
+            bool(info.family in _LTX25_VIDEO_FAMILIES)
+            if timestep_conditioning is None
+            else bool(timestep_conditioning)
+        )
         self.truncates_unaligned_video_frames: bool = bool(info.truncates_unaligned_video_frames)
         self.pad_channel_value: float | None = info.pad_channel_value
         self._has_encoder: bool = bool(info.has_encoder)
@@ -1287,6 +1335,7 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
             shift_factor=float(shift_factor),
             latents_mean=lm_list,
             latents_std=ls_list,
+            timestep_conditioning=self.timestep_conditioning,
         )
 
     @property
@@ -1309,6 +1358,11 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
         tile_sample_min_width: int | None = None,
         tile_sample_stride_height: int | None = None,
         tile_sample_stride_width: int | None = None,
+        tile_sample_min_num_frames: int | None = None,
+        tile_sample_stride_num_frames: int | None = None,
+        tile_overlap_factor_height: float | None = None,
+        tile_overlap_factor_width: float | None = None,
+        tile_overlap_factor_num_frames: float | None = None,
     ) -> None:
         self.use_tiling = True
         if tile_sample_min_height is not None:
@@ -1319,6 +1373,16 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
             self.tile_sample_stride_height = int(tile_sample_stride_height)
         if tile_sample_stride_width is not None:
             self.tile_sample_stride_width = int(tile_sample_stride_width)
+        if tile_sample_min_num_frames is not None:
+            self.tile_sample_min_num_frames = int(tile_sample_min_num_frames)
+        if tile_sample_stride_num_frames is not None:
+            self.tile_sample_stride_num_frames = int(tile_sample_stride_num_frames)
+        if tile_overlap_factor_height is not None:
+            self.tile_overlap_factor_height = float(tile_overlap_factor_height)
+        if tile_overlap_factor_width is not None:
+            self.tile_overlap_factor_width = float(tile_overlap_factor_width)
+        if tile_overlap_factor_num_frames is not None:
+            self.tile_overlap_factor_num_frames = float(tile_overlap_factor_num_frames)
 
     def disable_tiling(self) -> None:
         self.use_tiling = False
@@ -1440,10 +1504,23 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
             return 0
         return self._native_handle.resident_vram_bytes()
 
-    def unload_vram(self, bytes_requested: int = QF_UINT64_MAX) -> int:
-        req = _validate_uint64_bytes(bytes_requested)
+    def unload_vram(
+        self,
+        bytes_requested: int | None = None,
+        *,
+        mode: str = "offload_to_ram",
+    ) -> int:
+        eff_mode = validate_unload_mode(mode)
+        req = validate_unload_bytes(bytes_requested)
         if self._native_handle is None:
             return 0
+        if eff_mode == "release_all":
+            try:
+                before = self.resident_vram_bytes()
+            except Exception:  # noqa: BLE001
+                before = 0
+            self.close()
+            return int(before)
         return self._native_handle.unload_vram(req)
 
     def has_encoder(self) -> bool:
@@ -1504,6 +1581,7 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
         return self
 
     def close(self) -> None:
+        self.clear_provenance_hooks()
         nh = getattr(self, "_native_handle", None)
         self._native_handle = None
         if nh is not None:
@@ -1511,11 +1589,11 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
 
     def __del__(self, _sys: Any = sys) -> None:
         try:
-            if _sys is None or getattr(_sys, "is_finalizing", lambda: True)():
+            if _sys is None or _sys.is_finalizing():
                 return
             nh = getattr(self, "_native_handle", None)
             if nh is not None:
-                nh.destroy()
+                nh.destroy_nonblocking()
         except Exception:  # noqa: BLE001
             pass
 
@@ -1608,11 +1686,21 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
         self._parallel_rank_pin = None if rank < 0 else int(rank)
         return prev
 
-    def _build_native_options_bytes(self, *, parallel_rank_pin: int | None = None) -> bytes | None:
+    def _build_native_options_bytes(
+        self,
+        *,
+        parallel_rank_pin: int | None = None,
+        decode_timestep: float | None = None,
+    ) -> bytes | None:
+        opts: dict[str, Any] = {}
         pin = self._parallel_rank_pin if parallel_rank_pin is None else int(parallel_rank_pin)
-        if pin is None or pin < 0:
+        if pin is not None and pin >= 0:
+            opts["parallel_rank_pin"] = int(pin)
+        if decode_timestep is not None and self.family in _LTX25_VIDEO_FAMILIES:
+            opts["decode_timestep"] = float(decode_timestep)
+        if not opts:
             return None
-        return json.dumps({"parallel_rank_pin": int(pin)}, separators=(",", ":")).encode("utf-8")
+        return json.dumps(opts, separators=(",", ":")).encode("utf-8")
 
     # ── Decode / DecodeTiled / DecodeBatch ───────────────────────────────────
 
@@ -1628,6 +1716,7 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
         tile_t: int = 0,
         apply_latent_denorm: bool | None = None,
         parallel_rank_pin: int | None = None,
+        decode_timestep: float | None = None,
     ) -> torch.Tensor:
         nh = self.ensure()
         z_5d, was_4d = self._normalize_latent(z, caller)
@@ -1677,7 +1766,10 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
         params.tile_overlap = int(tile_overlap)
         params.tile_t = int(tile_t)
         params.producer_stream = _resolve_producer_stream(z_in)
-        opt_bytes = self._build_native_options_bytes(parallel_rank_pin=parallel_rank_pin)
+        opt_bytes = self._build_native_options_bytes(
+            parallel_rank_pin=parallel_rank_pin,
+            decode_timestep=decode_timestep,
+        )
         if opt_bytes is not None:
             params._opts = opt_bytes
             params.options_json = opt_bytes
@@ -1696,12 +1788,44 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
             )
         params.pixels_out = int(out_buf.data_ptr())
         params.pixels_out_capacity = buf_bytes
-        nh.decode(params)
+        try:
+            nh.decode(params)
+        except BaseException as exc:
+            cleanup_on_oom(self, exc)
+            raise
         return out_buf.squeeze(2) if was_4d else out_buf
+
+    def _resolve_decode_tiling_params(self) -> tuple[int, int, int, int | None, int | None]:
+        th_lat, tw_lat, ov_lat = align_decode_latent_tiles(
+            self.tile_sample_min_height,
+            self.tile_sample_min_width,
+            self.tile_overlap_factor_height,
+            self.tile_overlap_factor_width,
+            self.spatial_compression_ratio,
+        )
+        r_s = self.spatial_compression_ratio
+        if self.tile_sample_stride_height is not None and self.tile_sample_min_height is not None:
+            ov_h = max(0, (int(self.tile_sample_min_height) - int(self.tile_sample_stride_height)) // r_s)
+            ov_lat = min(ov_h, max(0, min(th_lat, tw_lat) - 1))
+        if self.tile_sample_stride_width is not None and self.tile_sample_min_width is not None:
+            ov_w = max(0, (int(self.tile_sample_min_width) - int(self.tile_sample_stride_width)) // r_s)
+            ov_lat = min(max(ov_lat, ov_w), max(0, min(th_lat, tw_lat) - 1))
+        tt_lat: int | None = None
+        ov_t_lat: int | None = None
+        if self.is_video and self.tile_sample_min_num_frames is not None:
+            r_t = max(1, self.temporal_compression_ratio)
+            tt_lat = max(1, (int(self.tile_sample_min_num_frames) + r_t - 1) // r_t)
+            if self.tile_sample_stride_num_frames is not None:
+                ov_f = max(0, int(self.tile_sample_min_num_frames) - int(self.tile_sample_stride_num_frames))
+                ov_t_lat = max(0, ov_f // r_t)
+            else:
+                ov_t_lat = max(0, int(round(tt_lat * float(self.tile_overlap_factor_num_frames))))
+        return tw_lat, th_lat, ov_lat, tt_lat, ov_t_lat
 
     def decode(
         self,
         z: torch.Tensor,
+        timestep: torch.Tensor | float | int | None = None,
         *,
         return_dict: bool = True,
         output_range: str = "neg1_1",
@@ -1709,12 +1833,69 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
         parallel_rank_pin: int | None = None,
     ) -> DecoderOutput | tuple[torch.Tensor]:
         """Decode latents directly in the VAE's native latent domain (no implicit external rescaling)."""
+        if self.use_slicing and isinstance(z, torch.Tensor) and z.ndim in (4, 5) and int(z.shape[0]) > 1:
+            batch_n = int(z.shape[0])
+            per_sample_ts = (
+                isinstance(timestep, torch.Tensor)
+                and timestep.ndim == 1
+                and int(timestep.shape[0]) == batch_n
+            )
+            slices: list[torch.Tensor] = []
+            for idx in range(batch_n):
+                z_i = z[idx : idx + 1]
+                ts_i = timestep[idx : idx + 1] if per_sample_ts else timestep
+                if self.use_tiling:
+                    tw_lat, th_lat, ov_lat, tt_lat, ov_t_lat = self._resolve_decode_tiling_params()
+                    dec_i = self.decode_tiled(
+                        z_i,
+                        tile_x=tw_lat,
+                        tile_y=th_lat,
+                        overlap=ov_lat,
+                        tile_t=tt_lat,
+                        overlap_t=ov_t_lat,
+                        timestep=ts_i,
+                        return_dict=False,
+                        output_range=output_range,
+                        apply_latent_denorm=apply_latent_denorm,
+                        parallel_rank_pin=parallel_rank_pin,
+                    )[0]
+                else:
+                    ts_val = _validate_decode_timestep(ts_i)
+                    dec_i = self._decode_native(
+                        z_i,
+                        caller="decode()",
+                        output_range=output_range,
+                        apply_latent_denorm=apply_latent_denorm,
+                        parallel_rank_pin=parallel_rank_pin,
+                        decode_timestep=ts_val,
+                    )
+                slices.append(dec_i)
+            sample = torch.cat(slices, dim=0)
+            return DecoderOutput(sample=sample) if return_dict else (sample,)
+
+        ts_val = _validate_decode_timestep(timestep)
+        if self.use_tiling:
+            tw_lat, th_lat, ov_lat, tt_lat, ov_t_lat = self._resolve_decode_tiling_params()
+            return self.decode_tiled(
+                z,
+                tile_x=tw_lat,
+                tile_y=th_lat,
+                overlap=ov_lat,
+                tile_t=tt_lat,
+                overlap_t=ov_t_lat,
+                timestep=ts_val,
+                return_dict=return_dict,
+                output_range=output_range,
+                apply_latent_denorm=apply_latent_denorm,
+                parallel_rank_pin=parallel_rank_pin,
+            )
         sample = self._decode_native(
             z,
             caller="decode()",
             output_range=output_range,
             apply_latent_denorm=apply_latent_denorm,
             parallel_rank_pin=parallel_rank_pin,
+            decode_timestep=ts_val,
         )
         return DecoderOutput(sample=sample) if return_dict else (sample,)
 
@@ -1726,6 +1907,8 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
         tile_y: int | None = None,
         overlap: int | None = None,
         tile_t: int | None = None,
+        overlap_t: int | None = None,
+        timestep: torch.Tensor | float | int | None = None,
         return_dict: bool = True,
         output_range: str = "neg1_1",
         apply_latent_denorm: bool | None = None,
@@ -1737,10 +1920,12 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
             ("tile_y", tile_y, 1),
             ("overlap", overlap, 0),
             ("tile_t", tile_t, 0),
+            ("overlap_t", overlap_t, 0),
         ):
             if val is not None and (isinstance(val, bool) or not isinstance(val, int) or val < min_v):
                 raise ValueError(f"QuantFuncVAE.decode_tiled(): {name} must be int >= {min_v}, got {val!r}")
-        z_5d, _was_4d = self._normalize_latent(z, "decode_tiled()")
+        ts_val = _validate_decode_timestep(timestep)
+        z_5d, was_4d = self._normalize_latent(z, "decode_tiled()")
         _b, _c, t_lat, h_lat, w_lat = (int(v) for v in z_5d.shape)
         if tile_x is not None or tile_y is not None:
             th = h_lat if tile_y is None else min(h_lat, int(tile_y))
@@ -1753,6 +1938,35 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
         else:
             th, tw, ov = 0, 0, 0
         tt = 0 if (t_lat == 1 or tile_t is None or int(tile_t) == 0) else min(t_lat, int(tile_t))
+        r_t = max(1, self.temporal_compression_ratio)
+        is_causal_t = bool(self.is_video and r_t > 1)
+        if is_causal_t and tt > 0:
+            tt = min(t_lat, max(2, tt))
+        if overlap_t is not None and int(overlap_t) > 0 and tt > 0 and t_lat > 1:
+            windows = plan_causal_decode_temporal_windows(t_lat, tt, int(overlap_t), r_t, is_causal_t)
+            if len(windows) > 1:
+                from quantfunc.core.vae_tile_algebra import CausalTemporalStitcher
+
+                total_out_t = (1 + (t_lat - 1) * r_t) if is_causal_t else (t_lat * r_t)
+                stitcher = CausalTemporalStitcher(total_out_t, dim=2)
+                for win in windows:
+                    dec_w = self._decode_native(
+                        z_5d[:, :, win.start : win.end, :, :],
+                        caller="decode_tiled()",
+                        output_range=output_range,
+                        tile_h=th,
+                        tile_w=tw,
+                        tile_overlap=ov,
+                        tile_t=0,
+                        apply_latent_denorm=apply_latent_denorm,
+                        parallel_rank_pin=parallel_rank_pin,
+                        decode_timestep=ts_val,
+                    )
+                    stitcher.append(dec_w, win.overlap_prev_out)
+                    del dec_w
+                stitched = stitcher.finalize()
+                sample = stitched.squeeze(2) if was_4d else stitched
+                return DecoderOutput(sample=sample) if return_dict else (sample,)
         sample = self._decode_native(
             z,
             caller="decode_tiled()",
@@ -1763,6 +1977,7 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
             tile_t=tt,
             apply_latent_denorm=apply_latent_denorm,
             parallel_rank_pin=parallel_rank_pin,
+            decode_timestep=ts_val,
         )
         return DecoderOutput(sample=sample) if return_dict else (sample,)
 
@@ -1883,7 +2098,11 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
             bp.latents_in = in_ptrs
             bp.pixels_out = out_ptrs
             bp.out_capacities = caps_arr
-            nh.decode_batch(bp)
+            try:
+                nh.decode_batch(bp)
+            except BaseException as exc:
+                cleanup_on_oom(self, exc)
+                raise
             outputs.extend(chunk_bufs)
 
         final = [
@@ -2023,7 +2242,11 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
             )
         params.latent_out = int(out_buf.data_ptr())
         params.latent_out_capacity = buf_bytes
-        nh.encode(params)
+        try:
+            nh.encode(params)
+        except BaseException as exc:
+            cleanup_on_oom(self, exc)
+            raise
         raw_out = out_buf.squeeze(2) if was_4d else out_buf
         return raw_out, return_moments
 
@@ -2031,6 +2254,29 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
         if is_moments and int(raw.shape[1]) == 2 * self.latent_channels:
             return DiagonalGaussianDistribution(raw, deterministic=False)
         return DiagonalGaussianDistribution(torch.cat([raw, torch.zeros_like(raw)], dim=1), deterministic=True)
+
+    def _resolve_encode_tiling_params(self, x: torch.Tensor) -> tuple[int, int, int, int | None, int | None]:
+        r_s = self.spatial_compression_ratio
+        h_in = int(x.shape[-2]) if x.ndim >= 2 else r_s
+        w_in = int(x.shape[-1]) if x.ndim >= 2 else r_s
+        raw_th = self.tile_sample_min_height if self.tile_sample_min_height is not None else h_in
+        raw_tw = self.tile_sample_min_width if self.tile_sample_min_width is not None else w_in
+        if self.tile_sample_stride_height is not None and self.tile_sample_min_height is not None:
+            raw_ov = max(0, int(self.tile_sample_min_height) - int(self.tile_sample_stride_height))
+        elif self.tile_sample_stride_width is not None and self.tile_sample_min_width is not None:
+            raw_ov = max(0, int(self.tile_sample_min_width) - int(self.tile_sample_stride_width))
+        else:
+            ov_f = max(float(self.tile_overlap_factor_height), float(self.tile_overlap_factor_width))
+            raw_ov = int(round(min(raw_th, raw_tw) * max(0.0, min(0.5, ov_f))))
+        th, tw, ov = align_encode_pixel_tiles(raw_th, raw_tw, raw_ov, r_s)
+        tt_px = self.tile_sample_min_num_frames if self.is_video else None
+        ov_t_px: int | None = None
+        if tt_px is not None:
+            if self.tile_sample_stride_num_frames is not None:
+                ov_t_px = max(0, int(tt_px) - int(self.tile_sample_stride_num_frames))
+            else:
+                ov_t_px = max(0, int(round(int(tt_px) * float(self.tile_overlap_factor_num_frames))))
+        return tw, th, ov, tt_px, ov_t_px
 
     def encode(
         self,
@@ -2045,6 +2291,60 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
         depth = int(getattr(_PROVENANCE_TLS, "depth", 0)) + 1
         _PROVENANCE_TLS.depth = depth
         try:
+            if self.use_slicing and isinstance(x, torch.Tensor) and x.ndim in (4, 5) and int(x.shape[0]) > 1:
+                raw_slices: list[torch.Tensor] = []
+                is_moments = return_moments
+                for idx in range(int(x.shape[0])):
+                    x_i = x[idx : idx + 1]
+                    if self.use_tiling:
+                        tw, th, ov, tt_px, ov_t_px = self._resolve_encode_tiling_params(x_i)
+                        post_i = self.encode_tiled(
+                            x_i,
+                            tile_x=tw,
+                            tile_y=th,
+                            overlap=ov,
+                            tile_t=tt_px,
+                            overlap_t=ov_t_px,
+                            return_dict=False,
+                            input_range=input_range,
+                            return_moments=return_moments,
+                            parallel_rank_pin=parallel_rank_pin,
+                        )[0]
+                        raw_i = post_i.parameters if return_moments else post_i.mode()
+                    else:
+                        raw_i, is_moments = self._encode_native(
+                            x_i,
+                            caller="encode()",
+                            input_range=input_range,
+                            return_moments=return_moments,
+                            parallel_rank_pin=parallel_rank_pin,
+                        )
+                    raw_slices.append(raw_i)
+                raw = torch.cat(raw_slices, dim=0)
+                posterior = self._wrap_posterior(raw, is_moments)
+                if depth == 1:
+                    self._emit_provenance(x, posterior.mode(), tiled=bool(self.use_tiling))
+                return AutoencoderKLOutput(latent_dist=posterior) if return_dict else (posterior,)
+
+            if self.use_tiling:
+                tw, th, ov, tt_px, ov_t_px = self._resolve_encode_tiling_params(x)
+                out_tiled = self.encode_tiled(
+                    x,
+                    tile_x=tw,
+                    tile_y=th,
+                    overlap=ov,
+                    tile_t=tt_px,
+                    overlap_t=ov_t_px,
+                    return_dict=return_dict,
+                    input_range=input_range,
+                    return_moments=return_moments,
+                    parallel_rank_pin=parallel_rank_pin,
+                )
+                if depth == 1:
+                    post_obj = out_tiled.latent_dist if return_dict else out_tiled[0]
+                    self._emit_provenance(x, post_obj.mode(), tiled=True)
+                return out_tiled
+
             raw, is_moments = self._encode_native(
                 x,
                 caller="encode()",
@@ -2066,26 +2366,68 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
         tile_x: int | None = None,
         tile_y: int | None = None,
         overlap: int | None = None,
+        tile_t: int | None = None,
+        overlap_t: int | None = None,
         return_dict: bool = True,
         input_range: str = "neg1_1",
         return_moments: bool = False,
         parallel_rank_pin: int | None = None,
     ) -> AutoencoderKLOutput | tuple[DiagonalGaussianDistribution]:
-        """Spatially tiled native encode with pixel-grid tile dimensions."""
+        """Spatially/temporally tiled native encode with auto-rounded pixel-grid tile dimensions."""
         r_s = self.spatial_compression_ratio
         for name, val, min_v in (
             ("tile_x", tile_x, r_s),
             ("tile_y", tile_y, r_s),
             ("overlap", overlap, 0),
+            ("tile_t", tile_t, 1),
+            ("overlap_t", overlap_t, 0),
         ):
             if val is not None and (isinstance(val, bool) or not isinstance(val, int) or val < min_v):
                 raise ValueError(f"QuantFuncVAE.encode_tiled(): {name} must be int >= {min_v}, got {val!r}")
-        th = 0 if tile_y is None else int(tile_y)
-        tw = 0 if tile_x is None else int(tile_x)
-        ov = 0 if overlap is None else int(overlap)
+        if tile_x is not None or tile_y is not None:
+            raw_th = int(tile_y) if tile_y is not None else int(tile_x)
+            raw_tw = int(tile_x) if tile_x is not None else int(tile_y)
+            th, tw, ov = align_encode_pixel_tiles(raw_th, raw_tw, 0 if overlap is None else int(overlap), r_s)
+        else:
+            th, tw, ov = 0, 0, 0
         depth = int(getattr(_PROVENANCE_TLS, "depth", 0)) + 1
         _PROVENANCE_TLS.depth = depth
         try:
+            r_t = max(1, self.temporal_compression_ratio)
+            is_causal_t = bool(self.is_video and r_t > 1)
+            if tile_t is not None and isinstance(x, torch.Tensor) and x.ndim == 5 and int(x.shape[2]) > 1:
+                windows = plan_causal_encode_temporal_windows(
+                    int(x.shape[2]),
+                    int(tile_t),
+                    0 if overlap_t is None else int(overlap_t),
+                    r_t,
+                    is_causal_t,
+                )
+                if len(windows) > 1:
+                    from quantfunc.core.vae_tile_algebra import CausalTemporalStitcher
+
+                    f_tot = int(x.shape[2])
+                    total_lat_t = (1 + (f_tot - 1) // r_t) if is_causal_t else max(1, f_tot // r_t)
+                    stitcher = CausalTemporalStitcher(total_lat_t, dim=2)
+                    is_moments = return_moments
+                    for win in windows:
+                        raw_w, is_moments = self._encode_native(
+                            x[:, :, win.start : win.end, :, :],
+                            caller="encode_tiled()",
+                            input_range=input_range,
+                            return_moments=return_moments,
+                            tile_h=th,
+                            tile_w=tw,
+                            tile_overlap=ov,
+                            parallel_rank_pin=parallel_rank_pin,
+                        )
+                        stitcher.append(raw_w, win.overlap_prev_out)
+                        del raw_w
+                    raw = stitcher.finalize()
+                    posterior = self._wrap_posterior(raw, is_moments)
+                    if depth == 1:
+                        self._emit_provenance(x, posterior.mode(), tiled=True)
+                    return AutoencoderKLOutput(latent_dist=posterior) if return_dict else (posterior,)
             raw, is_moments = self._encode_native(
                 x,
                 caller="encode_tiled()",
@@ -2134,7 +2476,8 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
         server_url: str | None = None,
         license_path: str | os.PathLike[str] | None = None,
         parallel: ParallelConfig | Mapping[str, Any] | None = None,
-        devices: Sequence[int] | None = None,
+        devices: int | Sequence[int] | str | None = None,
+        gpu_devices: int | Sequence[int] | str | None = None,
     ) -> QuantFuncVAE:
         """Load a universal Conv-ResNet 2D/3D Fast VAE from a local ``.safetensors`` file, Diffusers dir, or Hub repo."""
         eff_backend = _resolve_vae_backend(backend)
@@ -2146,7 +2489,7 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
             vram_budget_mb=vram_budget_mb,
         )
         eff_budget_mb = _resolve_vram_budget_mb(vram_budget_bytes, vram_budget_mb)
-        eff_par = normalize_parallel_config(parallel, devices=devices)
+        eff_par = normalize_parallel_config(parallel, devices=devices, gpu_devices=gpu_devices)
 
         local_ckpt, dir_cfg = _resolve_local_vae_path_and_config(
             pretrained_model_name_or_path,
@@ -2537,7 +2880,11 @@ class QuantFuncAudioVAE(_BaseModelMixin, _BaseConfigMixin):
             raise RuntimeError("QuantFuncAudioVAE: output PCM buffer smaller than queried size")
         p.pcm_out = int(out_buf.data_ptr())
         p.pcm_out_capacity = int(out_buf.numel()) * int(out_buf.element_size())
-        self._handle.decode_ex(p)
+        try:
+            self._handle.decode_ex(p)
+        except BaseException as exc:
+            cleanup_on_oom(self, exc)
+            raise
         return DecoderOutput(sample=out_buf) if return_dict else (out_buf,)
 
     def encode(
@@ -2593,11 +2940,42 @@ class QuantFuncAudioVAE(_BaseModelMixin, _BaseConfigMixin):
         p.out_dtype = _require_qf_dtype(out_dt, role="latent")
         p.flags = int(flags)
         p.producer_stream = _resolve_producer_stream(w_in)
-        self._handle.encode_ex(p)
+        try:
+            self._handle.encode_ex(p)
+        except BaseException as exc:
+            cleanup_on_oom(self, exc)
+            raise
         return out_buf if return_dict else (out_buf,)
 
+    def resident_vram_bytes(self) -> int:
+        if self._handle is None:
+            return 0
+        return self._handle.resident_vram_bytes()
+
+    def unload_vram(
+        self,
+        bytes_requested: int | None = None,
+        *,
+        mode: str = "offload_to_ram",
+    ) -> int:
+        eff_mode = validate_unload_mode(mode)
+        req = validate_unload_bytes(bytes_requested)
+        if self._handle is None:
+            return 0
+        if eff_mode == "release_all":
+            try:
+                before = self.resident_vram_bytes()
+            except Exception:  # noqa: BLE001
+                before = 0
+            self.close()
+            return int(before)
+        return self._handle.unload_vram(req)
+
     def close(self) -> None:
-        self._handle.destroy()
+        h = self._handle
+        self._handle = None
+        if h is not None:
+            h.destroy()
 
     def destroy(self) -> None:
         self.close()
@@ -2625,7 +3003,8 @@ def load_vae(
     server_url: str | None = None,
     license_path: str | os.PathLike[str] | None = None,
     parallel: ParallelConfig | Mapping[str, Any] | None = None,
-    devices: Sequence[int] | None = None,
+    devices: int | Sequence[int] | str | None = None,
+    gpu_devices: int | Sequence[int] | str | None = None,
     **kwargs: Any,
 ) -> QuantFuncVAE | QuantFuncMiniMaxH3VideoVAE | QuantFuncAudioVAE:
     """Universal VAE loader dispatching MiniMax-H3, LTX-2.5 3-VAE (NA / Conv3D / Audio), and Conv-ResNet 2D/3D VAEs."""
@@ -2666,6 +3045,7 @@ def load_vae(
             license_path=license_path,
             parallel=parallel,
             devices=devices,
+            gpu_devices=gpu_devices,
             **kwargs,
         )
     if info.family == "ltx25_audio":
@@ -2705,6 +3085,7 @@ def load_vae(
         license_path=license_path,
         parallel=parallel,
         devices=devices,
+        gpu_devices=gpu_devices,
         **fwd_kw,
     )
 
