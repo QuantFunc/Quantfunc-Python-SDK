@@ -299,8 +299,7 @@ def test_clip_capi_abi_layouts_and_legacy_loader_compat(monkeypatch: pytest.Monk
     assert capi.QF_CLIP_CFG_FLAG_NVFP4_W4A16_EXEC == (1 << 1)
     assert capi.QF_CLIP_CFG_FLAG_NVFP4_MXFP8_EXEC == (1 << 2)
     assert capi.QF_CLIP_CFG_FLAG_KNOWN_MASK == 0x7
-    assert capi.QF_CLIP_FLAG_VISION_ENCODE == (1 << 7)
-    assert capi.QF_CLIP_FLAG_KNOWN_MASK == 0xFF
+    assert capi.QF_CLIP_FLAG_KNOWN_MASK == 0x7F
 
     assert [f[0] for f in capi.QFClipConfig._fields_] == [
         "struct_size",
@@ -354,7 +353,6 @@ def test_clip_capi_abi_layouts_and_legacy_loader_compat(monkeypatch: pytest.Monk
     if ctypes.sizeof(ctypes.c_void_p) == 8:
         assert ctypes.sizeof(capi.QFClipInfo) == 56
         assert ctypes.sizeof(capi.QFClipEncodeParams) == 136
-        assert ctypes.sizeof(capi.QFClipEncodeParamsV2) == 200
 
     # Lazy facade exports match quantfunc.models.clip
     assert quantfunc.FastClipEncoder is FastClipEncoder
@@ -1610,17 +1608,16 @@ def test_int8_attn_retry_bounds_cleanup_and_mutations(tmp_path: Any, monkeypatch
         assert lib_twice.unload_calls == 1
         assert enc._attn_mode == capi.QF_CLIP_ATTN_AUTO
 
-    # (c2) Post-downgrade steady state: 2nd encode() with fresh prompt does NOT retry or re-downgrade
+    # (c2) Post-downgrade steady state: 2nd encode() does NOT retry or re-downgrade
     lib_steady = _R4CapsClipLib(sm_arch=86)
     lib_steady.encode_failures = [(capi.QF_ERR_UNSUPPORTED, b"TE_ATTN_BIAS: first")]
-    ids_next = torch.tensor([[3, 4, 0, 0]], dtype=torch.int32)
     with clip.FastClipEncoder(q3_p, lib=lib_steady) as enc:
         enc.encode(ids, attention_mask=mask)
         assert len(lib_steady.encode_calls) == 2
         assert len(lib_steady.runtime_updates) == 1
         lib_steady.encode_failures = [(capi.QF_ERR_UNSUPPORTED, b"TE_ATTN_BIAS: later")]
         with pytest.raises(errors.UnsupportedError, match="TE_ATTN_BIAS: later"):
-            enc.encode(ids_next, attention_mask=mask)
+            enc.encode(ids, attention_mask=mask)
         assert len(lib_steady.encode_calls) == 3
         assert len(lib_steady.runtime_updates) == 1
 

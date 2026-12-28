@@ -756,7 +756,7 @@ def test_cli_doctor_vram_render_serve_and_examples(
     # (a) doctor --json
     assert cli.main(["doctor", "--json"]) == 0
     doc = json.loads(capsys.readouterr().out)
-    assert doc["sdk_version"] == "0.1.13"
+    assert doc["sdk_version"] == "0.1.12"
     assert doc["auth"]["status"] == "unconfigured"
     assert "minimax_h3_image" in doc["registered_models"]
     assert "moss_image" in doc["registered_models"]
@@ -2306,9 +2306,6 @@ def test_h3_image_fastclip_skips_h2d_tokenizer_contract_and_header_vuln(
                 "vram_budget_mb": 4096,
                 "unload_after_encode": True,
                 "nvfp4_exec_mode": "w4a16",
-                "config_json": None,
-                "vision_config": None,
-                "allow_minimax_vision_fallback": True,
             }
             p.close()
 
@@ -2483,61 +2480,4 @@ def test_moss_image_pipeline_fp32_interstep_and_boundary_cast(
                 )
     finally:
         pipe.transformer.close()
-
-
-def test_minimax_h3_image_forwards_hf_config_source_to_fast_clip_adapter(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Final CR R1->R2 parity: load_minimax_h3_image_pipeline forwards hf_config_source=model_id_or_path."""
-    import quantfunc.pipelines.minimax_h3_image as h3_img_pipe_mod
-
-    hf_repo_dir = tmp_path / "h3_image_hf_repo"
-    (hf_repo_dir / "text_encoder").mkdir(parents=True)
-    (hf_repo_dir / "text_encoder" / "config.json").write_text(
-        '{"vision_config": {"deepstack_visual_indexes": [5, 11, 17]}}',
-        encoding="utf-8",
-    )
-    clip_file = tmp_path / "q3vl_fast_clip.safetensors"
-    clip_file.write_bytes(b"clip")
-    stub_xfm = SimpleNamespace(device=torch.device("cpu"), dtype=torch.float32)
-
-    seen_calls: list[dict[str, Any]] = []
-
-    def _spy_load_adapter(te_path: Any, **kw: Any) -> Any:
-        seen_calls.append({"te_path": te_path, **kw})
-        return SimpleNamespace(close=lambda: None)
-
-    monkeypatch.setattr(h3_img_pipe_mod, "_load_h3_fast_clip_adapter", _spy_load_adapter)
-    monkeypatch.setattr(h3_img_pipe_mod, "_resolve_h3_image_tokenizer", lambda *_a, **_kw: None)
-
-    p = load_minimax_h3_image_pipeline(
-        hf_repo_dir,
-        transformer=stub_xfm,
-        text_encoder_path=clip_file,
-        attach_hooks=False,
-    )
-    try:
-        assert len(seen_calls) == 1
-        assert seen_calls[0]["te_path"] == clip_file
-        assert seen_calls[0]["hf_config_source"] == hf_repo_dir
-    finally:
-        p.close()
-
-    # Mutation: dropping hf_config_source=model_id_or_path breaks parity with minimax_h3.py (RED!)
-    src = textwrap.dedent(inspect.getsource(h3_img_pipe_mod.load_minimax_h3_image_pipeline))
-    assert "hf_config_source=model_id_or_path," in src
-    ns_mut = dict(h3_img_pipe_mod.load_minimax_h3_image_pipeline.__globals__)
-    exec(compile(src.replace("hf_config_source=model_id_or_path,", "", 1), "<mut:h3i_hf_cfg>", "exec"), ns_mut)
-    seen_calls.clear()
-    p_mut = ns_mut["load_minimax_h3_image_pipeline"](
-        hf_repo_dir,
-        transformer=stub_xfm,
-        text_encoder_path=clip_file,
-        attach_hooks=False,
-    )
-    try:
-        with pytest.raises(AssertionError):
-            assert seen_calls[0].get("hf_config_source") == hf_repo_dir
-    finally:
-        p_mut.close()
 

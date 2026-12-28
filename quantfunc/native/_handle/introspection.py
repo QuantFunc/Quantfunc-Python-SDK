@@ -1,11 +1,8 @@
-"""L0 Engine v0.0.30/v0.0.31 Introspection & Telemetry C-API bindings (#95, #96 & #97).
+"""L0 Engine v0.0.30 Introspection C-API bindings (#95 & #96).
 
-Implements:
-  - #95/#96 frozen Phase-0 buffer protocol (`QF_ERR_BUFFER_TOO_SMALL = 10` with
-    NUL-inclusive `*out_len = strlen(json) + 1` retry, `< 0.0.30` `QF_ERR_INVALID_ARG`
-    defensive fallback, 1 MiB payload safety cap, and 30-second stat4 TTL caching).
-  - #97 `qf_get_vram_telemetry_json` with bounded <=4 resize retries, 1 MiB cap, and
-    strictly zero caching so consecutive polls always reflect live state.
+Implements the frozen Phase-0 buffer protocol (`QF_ERR_BUFFER_TOO_SMALL = 10` with
+NUL-inclusive `*out_len = strlen(json) + 1` retry, `< 0.0.30` `QF_ERR_INVALID_ARG`
+defensive fallback, 1 MiB payload safety cap, and 30-second stat4 TTL caching).
 """
 
 from __future__ import annotations
@@ -21,14 +18,10 @@ from typing import Any
 
 from ..capi import QF_ERR_BUFFER_TOO_SMALL, QF_ERR_INVALID_ARG, QF_OK
 from ..errors import raise_for_status
-from ..loader import bind_optional_introspection, bind_optional_vram_telemetry, last_err
+from ..loader import bind_optional_introspection, last_err
 
 _INTROSPECTION_INITIAL_CAP: int = 16384
 _INTROSPECTION_MAX_BYTES: int = 1 << 20
-_VRAM_TELEMETRY_INITIAL_CAP: int = 32768
-_VRAM_TELEMETRY_RETRY_HEADROOM: int = 4096
-_VRAM_TELEMETRY_MAX_RETRIES: int = 4
-_INT32_MAX: int = 0x7FFFFFFF
 _PROBE_CACHE_TTL_S: float = 30.0
 _PROBE_CACHE_MAX_ENTRIES: int = 256
 
@@ -64,15 +57,6 @@ def clear_introspection_caches() -> None:
         _POLICY_CACHE.clear()
 
 
-def _decode_json_dict(buf: Any, out_len: int, fn_name: str) -> dict[str, Any]:
-    n_valid = min(len(buf), max(0, int(out_len)))
-    raw = buf.raw[:n_valid].split(b"\x00", 1)[0]
-    parsed = json.loads(raw.decode("utf-8"))
-    if not isinstance(parsed, dict):
-        raise RuntimeError(f"{fn_name} must return a JSON object")
-    return parsed
-
-
 def _call_json_introspection(
     lib: Any,
     fn: Any,
@@ -96,7 +80,12 @@ def _call_json_introspection(
         st = int(fn(*prefix_args, buf, ctypes.c_size_t(need), ctypes.byref(out_len)))
     if st != QF_OK:
         raise_for_status(st, context=fn_name, detail=last_err(lib))
-    return _decode_json_dict(buf, int(out_len.value), fn_name)
+    n_valid = min(len(buf), max(0, int(out_len.value)))
+    raw = buf.raw[:n_valid].split(b"\x00", 1)[0]
+    parsed = json.loads(raw.decode("utf-8"))
+    if not isinstance(parsed, dict):
+        raise RuntimeError(f"{fn_name} must return a JSON object")
+    return parsed
 
 
 def _stat4_key(path: str) -> tuple[int, int, int, int] | None:
@@ -202,49 +191,6 @@ def query_model_runtime_policy(
     return copy.deepcopy(result)
 
 
-def call_vram_telemetry_json(lib: Any, device_id: int = -1) -> dict[str, Any] | None:
-    """Invoke #97 ``qf_get_vram_telemetry_json`` with bounded <=4 resize retries; returns ``None`` if absent."""
-    if isinstance(device_id, bool) or not isinstance(device_id, int) or not (-1 <= device_id <= _INT32_MAX):
-        raise ValueError(f"device_id must be an integer in [-1, {_INT32_MAX}], got {device_id!r}")
-    if lib is None:
-        return None
-    bind_optional_vram_telemetry(lib)
-    if getattr(lib, "_qf_has_vram_telemetry_api", None) is False:
-        return None
-    fn = getattr(lib, "qf_get_vram_telemetry_json", None)
-    if not callable(fn):
-        return None
-
-    cap = _VRAM_TELEMETRY_INITIAL_CAP
-    attempts = 0
-    while True:
-        buf = ctypes.create_string_buffer(cap)
-        out_len = ctypes.c_size_t(0)
-        st = int(fn(ctypes.c_int32(device_id), buf, ctypes.c_size_t(cap), ctypes.byref(out_len)))
-        if st == QF_ERR_BUFFER_TOO_SMALL:
-            out_need = int(out_len.value)
-            if out_need > _INTROSPECTION_MAX_BYTES or cap >= _INTROSPECTION_MAX_BYTES:
-                raise RuntimeError(
-                    f"qf_get_vram_telemetry_json JSON payload exceeds 1 MiB safety cap ({out_need} B)"
-                )
-            if attempts >= _VRAM_TELEMETRY_MAX_RETRIES:
-                raise RuntimeError(
-                    f"qf_get_vram_telemetry_json exceeded {_VRAM_TELEMETRY_MAX_RETRIES} buffer resize retries "
-                    f"(last_need={out_need} B)"
-                )
-            next_cap = max(out_need + _VRAM_TELEMETRY_RETRY_HEADROOM, cap * 2)
-            cap = min(next_cap, _INTROSPECTION_MAX_BYTES)
-            attempts += 1
-            continue
-        break
-
-    if st != QF_OK:
-        raise_for_status(st, context="qf_get_vram_telemetry_json", detail=last_err(lib))
-    parsed = _decode_json_dict(buf, int(out_len.value), "qf_get_vram_telemetry_json")
-    parsed.setdefault("telemetry_source", "engine_capi_97")
-    return parsed
-
-
 __all__ = [
     "_PROBE_CAP_CACHE",
     "_POLICY_CACHE",
@@ -252,5 +198,4 @@ __all__ = [
     "_call_json_introspection",
     "probe_checkpoint_capabilities",
     "query_model_runtime_policy",
-    "call_vram_telemetry_json",
 ]

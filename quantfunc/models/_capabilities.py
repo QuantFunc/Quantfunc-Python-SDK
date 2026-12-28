@@ -37,8 +37,6 @@ BUILTIN_MODEL_CAPABILITIES = MappingProxyType(
             supports_vae_path=True,
             supports_refs_speedup=True,
         ),
-        "kandinsky_imagesr": ModelCapabilities(supports_vae_path=True),
-        "kandinsky_vsr": ModelCapabilities(supports_vae_path=True),
         "krea2": ModelCapabilities(),
         "ltx25": ModelCapabilities(supports_refs_speedup=True),
         "minimax_h3": ModelCapabilities(
@@ -63,10 +61,6 @@ BUILTIN_MODEL_CAPABILITIES = MappingProxyType(
         ),
         "qwenimage21": ModelCapabilities(supports_refs_speedup=True),
         "relayvsr": ModelCapabilities(supports_vae_path=True),
-        "scail2": ModelCapabilities(
-            supports_vae_path=True,
-            supports_rope_scale=True,
-        ),
         "seedvr2": ModelCapabilities(supports_vae_path=True),
         "wan": ModelCapabilities(
             supports_vae_path=True,

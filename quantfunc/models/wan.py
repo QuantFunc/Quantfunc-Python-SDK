@@ -1006,43 +1006,15 @@ class Wan22DualExpertRouter:
         self,
         block_cache: float | None = None,
         step_cache: float | None = None,
-        step_cache_diff_beta: float | None = None,
     ) -> None:
-        """Configure step-cache, block-cache, and diff-beta thresholds atomically on both experts."""
-        from quantfunc.core._pipe_hooks import (  # noqa: PLC0415
-            _restore_cache_snapshot,
-            _snapshot_cache_full,
-        )
-
-        touched = frozenset(
-            k
-            for k, v in (
-                ("block_cache", block_cache),
-                ("step_cache", step_cache),
-                ("step_cache_diff_beta", step_cache_diff_beta),
-            )
-            if v is not None
-        )
-        prev_hi = _snapshot_cache_full(self.high_noise_transformer)
-        prev_lo = _snapshot_cache_full(self.low_noise_transformer)
-        call_kw: dict[str, float | None] = {
-            "block_cache": block_cache,
-            "step_cache": step_cache,
-        }
-        if step_cache_diff_beta is not None:
-            call_kw["step_cache_diff_beta"] = step_cache_diff_beta
+        """Configure step-cache and block-cache thresholds atomically on both experts."""
+        prev_block = self.high_noise_transformer.block_cache
+        prev_step = self.high_noise_transformer.step_cache
+        self.high_noise_transformer.set_cache(block_cache=block_cache, step_cache=step_cache)
         try:
-            self.high_noise_transformer.set_cache(**call_kw)
-            self.low_noise_transformer.set_cache(**call_kw)
+            self.low_noise_transformer.set_cache(block_cache=block_cache, step_cache=step_cache)
         except Exception:
-            for expert, snap in (
-                (self.low_noise_transformer, prev_lo),
-                (self.high_noise_transformer, prev_hi),
-            ):
-                try:
-                    _restore_cache_snapshot(expert, snap, touched_override=touched)
-                except Exception:
-                    pass
+            self.high_noise_transformer.set_cache(block_cache=prev_block, step_cache=prev_step)
             raise
 
     def set_sol(self, sol_config: SolConfig | str | None) -> None:
@@ -1167,14 +1139,6 @@ class Wan22DualExpertRouter:
     @step_cache.setter
     def step_cache(self, threshold: float) -> None:
         self.set_cache(step_cache=threshold)
-
-    @property
-    def step_cache_diff_beta(self) -> float:
-        return self.high_noise_transformer.step_cache_diff_beta
-
-    @step_cache_diff_beta.setter
-    def step_cache_diff_beta(self, beta: float) -> None:
-        self.set_cache(step_cache_diff_beta=beta)
 
     @property
     def sol_config(self) -> SolConfig | None:

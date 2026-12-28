@@ -1486,7 +1486,6 @@ def test_h3_upscaler_v028_3d_native_handle_routing(tmp_path: Path, monkeypatch: 
         )
     assert seen_native["run_params"].producer_stream == 1
     assert up_native._last_arch == "native"
-    h3_up_mod.clear_h3_upscaler_cache()
     assert seen_native["device_id"] == 0 and seen_native["destroyed"] == 2
     assert json.loads(seen_native["config_json"]) == {"offload_mode": "auto", "vram_budget_mb": 0}
     assert isinstance(seen_native["run_params"], capi.QFUpscalerRunParams)

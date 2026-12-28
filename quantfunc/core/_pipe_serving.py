@@ -18,12 +18,8 @@ from collections.abc import Iterator, Mapping, Sequence
 from typing import Any
 
 from quantfunc.core._pipe_hooks import (
-    _MISSING,
-    _callable_accepts_kwarg,
     _close_all_sessions,
     _get_hook_state,
-    _restore_cache_snapshot,
-    _snapshot_cache_full,
     discover_transformers,
     pipe_session,
 )
@@ -33,6 +29,7 @@ from quantfunc.native.errors import EngineBusyError, UnsupportedError
 
 logger = logging.getLogger(__name__)
 
+_MISSING = object()
 _SERVING_LOCK_ATTR = "_qf_serving_lock"
 _RLOCK_TYPE = type(threading.RLock())
 _LOCK_INIT_GUARD = threading.Lock()
@@ -45,7 +42,6 @@ _KNOWN_OVERRIDE_KEYS: frozenset[str] = frozenset(
         "fbcache",
         "step_cache",
         "stepcache",
-        "step_cache_diff_beta",
         "sol",
         "refs_speedup",
         "condition_select",
@@ -176,10 +172,15 @@ def _resolve_active_scheduler(pipe: Any) -> Any | None:
 
 def snapshot_cache(transformer: Any) -> tuple[float | None, float | None]:
     """Capture current ``(step_cache, block_cache)`` thresholds from ``transformer``."""
-    step_c, block_c, _ = _snapshot_cache_full(transformer)
+    cache_cfg = getattr(transformer, "_cache_config", None) or getattr(transformer, "cache_config", None)
+    if cache_cfg is not None:
+        return (
+            getattr(cache_cfg, "step_cache", None),
+            getattr(cache_cfg, "block_cache", None),
+        )
     return (
-        None if step_c is _MISSING else step_c,
-        None if block_c is _MISSING else block_c,
+        getattr(transformer, "step_cache", None),
+        getattr(transformer, "block_cache", None),
     )
 
 
@@ -266,6 +267,22 @@ def _restore_refine_on_transformer(
         )
     else:
         set_fn(refine_step_pct=prev_pct, refine_step_anchor=prev_anchor)
+
+
+def _callable_accepts_kwarg(fn: Any, name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == name and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
 
 
 def _required_lora_policy_keys(
@@ -478,32 +495,17 @@ def apply_runtime_overrides(
                 else:
                     transformer.quality_enhance = bool(parsed.quality_enhance)
 
-            if (
-                parsed.block_cache is not UNSET
-                or parsed.step_cache is not UNSET
-                or parsed.step_cache_diff_beta is not UNSET
-            ):
-                set_cache_fn = getattr(transformer, "set_cache", None)
-                if callable(set_cache_fn):
-                    snap = _snapshot_cache_full(transformer)
-                else:
-                    snap = (
-                        getattr(transformer, "step_cache", _MISSING),
-                        getattr(transformer, "block_cache", _MISSING),
-                        getattr(transformer, "step_cache_diff_beta", _MISSING),
-                    )
+            if parsed.block_cache is not UNSET or parsed.step_cache is not UNSET:
+                rec = ("__cache__", snapshot_cache(transformer))
+                saved.append(rec)
+                rollback_saved.append(rec)
                 cache_kwargs: dict[str, float] = {}
                 if parsed.block_cache is not UNSET:
                     cache_kwargs["block_cache"] = parsed.block_cache
                 if parsed.step_cache is not UNSET:
                     cache_kwargs["step_cache"] = parsed.step_cache
-                if parsed.step_cache_diff_beta is not UNSET:
-                    cache_kwargs["step_cache_diff_beta"] = parsed.step_cache_diff_beta
-                rec = ("__cache__", (snap[0], snap[1], snap[2], tuple(cache_kwargs.keys())))
-                saved.append(rec)
-                rollback_saved.append(rec)
-                if callable(set_cache_fn):
-                    set_cache_fn(**cache_kwargs)
+                if callable(getattr(transformer, "set_cache", None)):
+                    transformer.set_cache(**cache_kwargs)
                 else:
                     for ck, cv in cache_kwargs.items():
                         setattr(transformer, ck, cv)
@@ -632,7 +634,20 @@ def restore_runtime_overrides(
                     else:
                         transformer.quality_enhance = bool(prev)
                 elif key == "__cache__":
-                    _restore_cache_snapshot(transformer, prev)
+                    prev_step, prev_block = prev
+                    if callable(getattr(transformer, "set_cache", None)):
+                        kwargs: dict[str, Any] = {}
+                        if prev_step is not None:
+                            kwargs["step_cache"] = prev_step
+                        if prev_block is not None:
+                            kwargs["block_cache"] = prev_block
+                        if kwargs:
+                            transformer.set_cache(**kwargs)
+                    else:
+                        if prev_step is not None:
+                            transformer.step_cache = prev_step
+                        if prev_block is not None:
+                            transformer.block_cache = prev_block
                 elif key == "sol":
                     if callable(getattr(transformer, "set_sol", None)):
                         transformer.set_sol(prev)

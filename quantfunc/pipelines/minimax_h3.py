@@ -19,14 +19,8 @@ import torch
 
 from quantfunc.core._gpu_combos import resolve_gpu_devices_spec
 from quantfunc.core._pipe_hooks import detach_session_hooks
-from quantfunc.core import co_residency as _co_res
 from quantfunc.core.cond_select import AudioSelectConfig, ConditionKeepPlan, ConditionSelectConfig
 from quantfunc.core.config import ParallelConfig
-from quantfunc.core.sol import (
-    SolConfig,
-    resolve_continuation_first_layers_dense,
-    split_stage_dense_steps,
-)
 from quantfunc.core.cond_select_providers import (
     resolve_audio_mask_provider,
     resolve_mask_provider,
@@ -58,13 +52,11 @@ from quantfunc.pipelines._common import (
     _callable_accepts_named_kwarg,
     align_canvas_up,
     align_size,
-    apply_loader_accel_options,
     apply_loader_cond_select_options,
     apply_loader_refine_options,
     resolve_pipeline_parallel_args,
     apply_optional_face_refine,
     attach_pipeline_face_refine,
-    build_loader_xfm_accel_kwargs,
     close_pipeline_components,
     finalize_pipeline_load,
     import_diffusers_class,
@@ -73,7 +65,6 @@ from quantfunc.pipelines._common import (
     resolve_refine_prompt_context,
     run_dense_euler_crop_loop,
     validate_face_refine_args,
-    validate_loader_accel_options,
     validate_loader_refine_options,
 )
 from quantfunc.pipelines.h3_upscaler import SHARPNESS_DEFAULT, MiniMaxH3NeuralLatentUpscaler
@@ -1293,226 +1284,6 @@ def _stage_refs_speedup_scope(
     return contextlib.nullcontext()
 
 
-@contextlib.contextmanager
-def _stage_sparse_dense_scope(
-    pipe: Any,
-    *,
-    total_steps: int,
-    split_step: int,
-    is_stage2: bool,
-):
-    """Apply exact global dense prefix split onto transformer.sol_config and always restore."""
-    if isinstance(total_steps, bool) or not isinstance(total_steps, int) or total_steps < 0:
-        raise ValueError(f"total_steps must be a non-negative integer, got {total_steps!r}")
-    if isinstance(split_step, bool) or not isinstance(split_step, int) or split_step < 0:
-        raise ValueError(f"split_step must be a non-negative integer, got {split_step!r}")
-    xfm = getattr(pipe, "transformer", None)
-    cur_sol = getattr(xfm, "sol_config", None) if xfm is not None else None
-    if cur_sol is None:
-        yield
-        return
-    if not isinstance(cur_sol, SolConfig):
-        raise ValueError(f"transformer.sol_config must be SolConfig or None, got {type(cur_sol).__name__}")
-    if not cur_sol.enabled:
-        yield
-        return
-    eff_fsd = cur_sol.first_steps_dense
-    eff_fsf = cur_sol.first_steps_dense_frac
-    if (
-        eff_fsd is None
-        and eff_fsf is None
-        and cur_sol.profile in ("fast", "balanced", "quality")
-    ):
-        prof_defaults = SolConfig.from_profile(cur_sol.profile)
-        eff_fsd = prof_defaults.first_steps_dense
-        eff_fsf = prof_defaults.first_steps_dense_frac
-    s1_dense, s2_dense = split_stage_dense_steps(
-        first_steps_dense=eff_fsd,
-        first_steps_dense_frac=eff_fsf,
-        total_steps=total_steps,
-        split_step=split_step,
-    )
-    eff_dense = s2_dense if is_stage2 else s1_dense
-    eff_fld = resolve_continuation_first_layers_dense(
-        cur_sol.profile,
-        is_continuation=bool(is_stage2),
-        eff_dense_steps=eff_dense,
-        explicit_first_layers_dense=cur_sol.first_layers_dense,
-    )
-    xfm.sol_config = dataclasses.replace(
-        cur_sol,
-        first_steps_dense=eff_dense,
-        first_steps_dense_frac=0.0,
-        first_layers_dense=eff_fld,
-    )
-    try:
-        yield
-    finally:
-        xfm.sol_config = cur_sol
-
-
-def _probe_live_dit_cap_and_res_bytes(pipe: Any, *, fallback_cap: int = 0) -> tuple[int, int]:
-    """Read live DiT capacity and current resident VRAM bytes from `pipe.transformer`."""
-    xfm = getattr(pipe, "transformer", None)
-    if xfm is None:
-        return max(0, int(fallback_cap or 0)), 0
-    ctx = getattr(xfm, "_handle", None) or getattr(xfm, "_xfm_ctx", None) or getattr(xfm, "_ctx", None) or xfm
-    cap = 0
-    for obj, attr in (
-        (ctx, "capacity_bytes"),
-        (ctx, "host_weight_bytes"),
-        (xfm, "capacity_bytes"),
-        (xfm, "host_weight_bytes"),
-    ):
-        raw_v = getattr(obj, attr, 0)
-        if isinstance(raw_v, int) and not isinstance(raw_v, bool) and raw_v > 0:
-            cap = int(raw_v)
-            break
-    if cap <= 0:
-        cap = max(0, int(fallback_cap or 0))
-    res = 0
-    rfn = getattr(ctx, "resident_vram_bytes", None)
-    if not callable(rfn):
-        rfn = getattr(xfm, "resident_vram_bytes", None)
-    if callable(rfn):
-        try:
-            res = max(0, int(rfn() or 0))
-        except Exception:  # noqa: BLE001
-            res = 0
-    return cap, res
-
-
-def _estimate_stage2_vram_components(
-    pipe: Any,
-    *,
-    stage2_latent_shape: Sequence[int] | None = None,
-) -> tuple[int, int, int] | None:
-    """Return `(cap_bytes, weight_deficit_bytes, act_need_bytes)` or None when DiT capacity is unknown."""
-    xfm = getattr(pipe, "transformer", None)
-    if xfm is None:
-        return None
-    ctx = getattr(xfm, "_handle", None) or getattr(xfm, "_xfm_ctx", None) or getattr(xfm, "_ctx", None) or xfm
-    cap, res = _probe_live_dit_cap_and_res_bytes(pipe)
-    cold_ws = 0
-    if cap <= 0:
-        est_cold = getattr(xfm, "estimate_vram", None)
-        if callable(est_cold):
-            try:
-                cold = est_cold()
-                cold_b = (
-                    cold
-                    if (isinstance(cold, int) and not isinstance(cold, bool))
-                    else (getattr(cold, "resident_weight_bytes", None) or getattr(cold, "bytes", None))
-                )
-                if isinstance(cold_b, int) and not isinstance(cold_b, bool) and cold_b > 0:
-                    cap = int(cold_b)
-                raw_ws = getattr(cold, "working_set_floor_bytes", None)
-                if isinstance(raw_ws, int) and not isinstance(raw_ws, bool) and raw_ws > 0:
-                    cold_ws = int(raw_ws)
-            except Exception:  # noqa: BLE001
-                pass
-    if cap <= 0:
-        wpath = getattr(xfm, "_weights_path", None) or getattr(ctx, "weights_path", None)
-        if isinstance(wpath, str | os.PathLike) and str(wpath):
-            try:
-                sz = int(os.path.getsize(wpath))
-                if sz > 0:
-                    cap = sz
-            except OSError:
-                pass
-    if cap <= 0:
-        # Unknown DiT capacity -> return None so neural upscaler engages proportional unknown-next-stage check.
-        return None
-    weight_deficit = max(0, cap - res)
-    act_need = cold_ws
-    need_fn = getattr(ctx, "vram_need_bytes", None)
-    if not callable(need_fn):
-        need_fn = getattr(xfm, "vram_need_bytes", None)
-    if callable(need_fn) and stage2_latent_shape is not None:
-        try:
-            need_val = int(need_fn(stage2_latent_shape) or 0)
-            if need_val > act_need:
-                act_need = need_val
-        except Exception:  # noqa: BLE001
-            pass
-    else:
-        est_fn = getattr(ctx, "estimate_vram_bytes", None)
-        if callable(est_fn):
-            try:
-                est_val = int(est_fn() or 0)
-                if est_val > act_need:
-                    act_need = est_val
-            except Exception:  # noqa: BLE001
-                pass
-    return (int(cap), int(weight_deficit), int(act_need))
-
-
-def _estimate_stage2_vram_need_bytes(
-    pipe: Any,
-    *,
-    stage2_latent_shape: Sequence[int] | None = None,
-) -> int | None:
-    comp = _estimate_stage2_vram_components(pipe, stage2_latent_shape=stage2_latent_shape)
-    if comp is None:
-        return None
-    return int(comp[1] + comp[2])
-
-
-def _unwrap_neural_upscaler(obj: Any) -> MiniMaxH3NeuralLatentUpscaler | None:
-    cur = obj
-    seen: set[int] = set()
-    while cur is not None and id(cur) not in seen:
-        seen.add(id(cur))
-        if isinstance(cur, MiniMaxH3NeuralLatentUpscaler):
-            return cur
-        cur = getattr(cur, "_inner", None)
-    return None
-
-
-def _extract_stage1_latent_tensor(raw: Any) -> Any:
-    if isinstance(raw, torch.Tensor):
-        return raw
-    if isinstance(raw, LatentBundle):
-        return raw.video_or_image
-    if isinstance(raw, Mapping):
-        for key in ("latents", "frames", "video_or_image", "images", "videos", "sample"):
-            val = raw.get(key)
-            if val is not None:
-                return val
-    if isinstance(raw, tuple | list):
-        return raw[0] if raw else None
-    for attr in ("frames", "video_or_image", "latents", "images", "videos", "sample"):
-        val = getattr(raw, attr, None)
-        if val is not None:
-            return val
-    if getattr(raw, "shape", None) is not None:
-        return raw
-    return None
-
-
-def _resolve_upscaler_preload_device(upscaler: Any, fallback_dev_id: int) -> torch.device:
-    """Resolve the target device for background upscaler preloading without overwriting explicit config."""
-    raw_dev = getattr(upscaler, "device", None)
-    pc = getattr(upscaler, "parallel_config", None)
-    pc_devs = getattr(pc, "devices", None) if pc is not None else None
-    pc_primary = getattr(pc, "primary_device", None) if pc is not None else None
-    has_pc = (
-        isinstance(pc_devs, tuple | list)
-        and len(pc_devs) > 0
-        and isinstance(pc_primary, int)
-        and not isinstance(pc_primary, bool)
-        and pc_primary >= 0
-    )
-    if isinstance(raw_dev, str | torch.device):
-        dev = torch.device(raw_dev)
-        if dev.type == "cuda" and dev.index is None:
-            return torch.device("cuda", int(pc_primary) if has_pc else int(fallback_dev_id))
-        return dev
-    if has_pc:
-        return torch.device("cuda", int(pc_primary))
-    return torch.device("cuda", int(fallback_dev_id))
-
-
 def make_minimax_h3_two_stage_stages(
     *,
     variant: Literal["fl2va", "ref2va"] = "fl2va",
@@ -1589,7 +1360,7 @@ def make_minimax_h3_two_stage_stages(
     is_neural_upscaler = (
         upscaler == "neural"
         or (upscaler is None and upscaler_model_path is not None)
-        or _unwrap_neural_upscaler(upscaler) is not None
+        or isinstance(upscaler, MiniMaxH3NeuralLatentUpscaler)
     )
     cas_strength_f = resolve_cas_strength(cas_strength, neural_upscaled=is_neural_upscaler)
     if isinstance(cas_chunk_frames, bool) or not isinstance(cas_chunk_frames, int) or cas_chunk_frames < 1:
@@ -1616,19 +1387,16 @@ def make_minimax_h3_two_stage_stages(
         )
 
     stage1_sigmas, stage2_sigmas = split_sigmas(full_sigmas, split_step)
-    full_steps = len(full_sigmas) - 1
     stage1_steps = len(stage1_sigmas) - 1
     stage2_steps = len(stage2_sigmas) - 1
 
     eff_upscaler: LatentUpscaler
-    owns_upscaler = False
     if upscaler is None:
         if upscaler_model_path is not None:
             eff_upscaler = MiniMaxH3NeuralLatentUpscaler(
                 model_path=upscaler_model_path,
                 sharpness=upscaler_sharpness,
             )
-            owns_upscaler = True
         else:
             eff_upscaler = video_only_upscaler(
                 InterpolateLatentUpscaler(
@@ -1650,49 +1418,12 @@ def make_minimax_h3_two_stage_stages(
             model_path=upscaler_model_path,
             sharpness=upscaler_sharpness,
         )
-        owns_upscaler = True
     elif callable(upscaler):
         eff_upscaler = video_only_upscaler(upscaler)
     else:
         raise ValueError(
             f"Unsupported upscaler {upscaler!r}; expected 'interp', 'neural', a LatentUpscaler, or None."
         )
-
-    neural_upscaler = _unwrap_neural_upscaler(eff_upscaler)
-    stage1_vram_ctx: dict[str, int | None] = {"next_stage_vram_need_bytes": None}
-
-    if neural_upscaler is not None:
-        if owns_upscaler:
-            neural_upscaler._next_stage_vram_need_getter = lambda: stage1_vram_ctx.get("next_stage_vram_need_bytes")  # noqa: SLF001
-        else:
-            from quantfunc.pipelines.h3_upscaler import scoped_next_stage_vram_need  # noqa: PLC0415
-            from quantfunc.sampling.upscalers import _VideoOnlyUpscaler  # noqa: PLC0415
-
-            class _ScopedVideoOnlyUpscaler(_VideoOnlyUpscaler):
-                """Per-pipeline _VideoOnlyUpscaler scoping stage-2 VRAM estimate without mutating shared instances."""
-
-                def __init__(self, inner: Any, ctx: dict[str, int | None]) -> None:
-                    super().__init__(inner._inner if isinstance(inner, _VideoOnlyUpscaler) else inner)
-                    self._vram_ctx = ctx
-                    self._next_stage_vram_need_getter = lambda: self._vram_ctx.get("next_stage_vram_need_bytes")
-
-                def __call__(
-                    self,
-                    bundle: LatentBundle,
-                    *,
-                    target_height: int | None = None,
-                    target_width: int | None = None,
-                    **call_kw: Any,
-                ) -> LatentBundle:
-                    with scoped_next_stage_vram_need(self._vram_ctx.get("next_stage_vram_need_bytes")):
-                        return super().__call__(
-                            bundle,
-                            target_height=target_height,
-                            target_width=target_width,
-                            **call_kw,
-                        )
-
-            eff_upscaler = _ScopedVideoOnlyUpscaler(eff_upscaler, stage1_vram_ctx)  # type: ignore[assignment]
 
     def _stage1_adapter(
         pipe: Any,
@@ -1701,136 +1432,8 @@ def make_minimax_h3_two_stage_stages(
         call_kwargs: dict[str, Any],
     ) -> Any:
         del stage, bundle
-        s2_shape_pre: tuple[int, int, int, int, int] | None = None
-        eff_call_kwargs = dict(call_kwargs)
-        up_preload_triggered = [False]
-        s1_dev_id = 0
-        up_preload_dev: torch.device | None = None
-        if neural_upscaler is not None:
-            s_comp = max(1, int(getattr(neural_upscaler, "spatial_compression", 16) or 16))
-            xfm_obj = getattr(pipe, "transformer", None)
-            xfm_cfg = getattr(xfm_obj, "config", None) if xfm_obj is not None else None
-            in_ch_raw = getattr(xfm_cfg, "in_channels", None) if xfm_cfg is not None else None
-            s2_c_pre = int(in_ch_raw) if (isinstance(in_ch_raw, int) and not isinstance(in_ch_raw, bool) and in_ch_raw > 0) else 24
-            s2_t_pre = 1 + (max(1, int(num_frames)) - 1 + 3) // 4
-            s2_shape_pre = (
-                1,
-                s2_c_pre,
-                s2_t_pre,
-                max(1, int(stage2_height) // s_comp),
-                max(1, int(stage2_width) // s_comp),
-            )
-            s2_comp_pre = _estimate_stage2_vram_components(pipe, stage2_latent_shape=s2_shape_pre)
-            pre_s2_cap = s2_comp_pre[0] if s2_comp_pre is not None else 0
-            pre_s2_act_need = s2_comp_pre[2] if s2_comp_pre is not None else 0
-            pre_s2_need = (int(s2_comp_pre[1] + s2_comp_pre[2]) if s2_comp_pre is not None else None)
-            stage1_vram_ctx["next_stage_vram_need_bytes"] = pre_s2_need
-
-            # Install Step-2 background upscaler preload callback using live DiT weight deficit
-            # (matches host h3_upscaler single-source accounting: zero double/triple counting).
-            ctx_obj = (
-                getattr(xfm_obj, "_handle", None)
-                or getattr(xfm_obj, "_xfm_ctx", None)
-                or getattr(xfm_obj, "_ctx", None)
-                or xfm_obj
-            )
-            raw_dev = getattr(ctx_obj, "device_id", None) if ctx_obj is not None else None
-            if isinstance(raw_dev, int) and not isinstance(raw_dev, bool) and raw_dev >= 0:
-                s1_dev_id = int(raw_dev)
-            up_preload_dev = _resolve_upscaler_preload_device(neural_upscaler, s1_dev_id)
-            s1_graph_mode = str(
-                getattr(xfm_obj, "cuda_graph_mode", None)
-                or getattr(ctx_obj, "cuda_graph_mode", None)
-                or "auto"
-            )
-
-            start_bg_fn = getattr(neural_upscaler, "start_bg_preload", None)
-            target_callable = getattr(pipe, "run_denoise", None)
-            if not callable(target_callable):
-                target_callable = pipe
-            if callable(start_bg_fn) and _callable_accepts_kwarg(target_callable, "callback_on_step_end"):
-                orig_cb = eff_call_kwargs.get("callback_on_step_end")
-
-                def _step_cb(pipe_arg: Any, step_idx: int, timestep: Any, cb_kwargs: dict[str, Any]) -> Any:
-                    if not up_preload_triggered[0] and _co_res.should_trigger_stage1_upscaler_preload(
-                        step_idx=int(step_idx),
-                        total_steps=int(full_steps),
-                        graph_mode=s1_graph_mode,
-                        dev_id=s1_dev_id,
-                        torch_mod=torch,
-                    ):
-                        up_preload_triggered[0] = True
-                        live_next_need: int | None
-                        if s2_comp_pre is None:
-                            live_next_need = None
-                        else:
-                            live_cap, live_res = _probe_live_dit_cap_and_res_bytes(
-                                pipe_arg if pipe_arg is not None else pipe,
-                                fallback_cap=pre_s2_cap,
-                            )
-                            live_dit_weight_deficit = max(0, live_cap - live_res)
-                            live_next_need = int(live_dit_weight_deficit + pre_s2_act_need)
-                        stage1_vram_ctx["next_stage_vram_need_bytes"] = live_next_need
-                        try:
-                            start_bg_fn(
-                                run_dev=up_preload_dev,
-                                known_active_reserve_bytes=0,
-                                next_stage_vram_need_bytes=live_next_need,
-                            )
-                        except Exception:  # noqa: BLE001
-                            pass
-                    if callable(orig_cb):
-                        return orig_cb(pipe_arg, step_idx, timestep, cb_kwargs)
-                    return cb_kwargs
-
-                eff_call_kwargs["callback_on_step_end"] = _step_cb
-
-        up_wait_dev_id = (
-            int(up_preload_dev.index)
-            if (up_preload_dev is not None and up_preload_dev.type == "cuda" and up_preload_dev.index is not None)
-            else s1_dev_id
-        )
-        try:
-            with (
-                _stage_refs_speedup_scope(pipe, num_steps=stage1_steps, is_terminal_stage=False),
-                _stage_sparse_dense_scope(pipe, total_steps=full_steps, split_step=split_step, is_stage2=False),
-            ):
-                raw = _invoke_modular_stage(pipe, eff_call_kwargs, want_latents_only=True)
-        except BaseException:
-            if up_preload_triggered[0] and (up_preload_dev is None or up_preload_dev.type == "cuda"):
-                from quantfunc.models.upscalers.h3_latent_upscaler import cancel_bg_upscaler_preload  # noqa: PLC0415
-
-                with contextlib.suppress(Exception):
-                    cancel_bg_upscaler_preload(device_id=up_wait_dev_id, wait=True)
-            raise
-        if up_preload_triggered[0] and (up_preload_dev is None or up_preload_dev.type == "cuda"):
-            from quantfunc.models.upscalers.h3_latent_upscaler import wait_bg_upscaler_preload  # noqa: PLC0415
-
-            with contextlib.suppress(Exception):
-                wait_bg_upscaler_preload(device_id=up_wait_dev_id)
-
-        if neural_upscaler is not None:
-            raw_lat = _extract_stage1_latent_tensor(raw)
-            lat_shape = getattr(raw_lat, "shape", None)
-            if isinstance(lat_shape, tuple | list) and len(lat_shape) == 5:
-                s2_b, s2_c, s2_t = int(lat_shape[0]), int(lat_shape[1]), int(lat_shape[2])
-            else:
-                s2_b = 1
-                s2_c = 24
-                s2_t = 1 + (max(1, int(num_frames)) - 1 + 3) // 4
-            s_comp = max(1, int(getattr(neural_upscaler, "spatial_compression", 16) or 16))
-            s2_shape = (
-                s2_b,
-                s2_c,
-                s2_t,
-                max(1, int(stage2_height) // s_comp),
-                max(1, int(stage2_width) // s_comp),
-            )
-            if s2_shape != s2_shape_pre:
-                stage1_vram_ctx["next_stage_vram_need_bytes"] = _estimate_stage2_vram_need_bytes(
-                    pipe,
-                    stage2_latent_shape=s2_shape,
-                )
+        with _stage_refs_speedup_scope(pipe, num_steps=stage1_steps, is_terminal_stage=False):
+            raw = _invoke_modular_stage(pipe, call_kwargs, want_latents_only=True)
         if isinstance(raw, Mapping) and "latents" in raw:
             return SimpleNamespace(frames=raw["latents"], audio=raw.get("audio_latents"))
         return raw
@@ -1846,10 +1449,7 @@ def make_minimax_h3_two_stage_stages(
         del stage, bundle
         stage2_refine_ctx["pipe"] = pipe
         stage2_refine_ctx["call_kwargs"] = call_kwargs
-        with (
-            _stage_refs_speedup_scope(pipe, num_steps=stage2_steps, is_terminal_stage=True),
-            _stage_sparse_dense_scope(pipe, total_steps=full_steps, split_step=split_step, is_stage2=True),
-        ):
+        with _stage_refs_speedup_scope(pipe, num_steps=stage2_steps, is_terminal_stage=True):
             return _invoke_modular_stage(
                 pipe,
                 call_kwargs,
@@ -2165,29 +1765,6 @@ class _DiffusersFastClipAdapter:
 
     forward = __call__
 
-    def vision_capability(self) -> dict[str, Any]:
-        fn = getattr(self.encoder, "vision_capability", None)
-        return fn() if callable(fn) else {}
-
-    def encode_vision(
-        self,
-        *,
-        vision_patches: Any,
-        grid_thw: Any,
-        num_deepstack: int | None = None,
-        spatial_merge_size: int | None = None,
-        out_fp32: bool = False,
-        out_dtype: Any = None,
-    ) -> tuple[Any, list[Any]]:
-        return self.encoder.encode_vision(
-            vision_patches=vision_patches,
-            grid_thw=grid_thw,
-            num_deepstack=num_deepstack,
-            spatial_merge_size=spatial_merge_size,
-            out_fp32=out_fp32,
-            out_dtype=out_dtype,
-        )
-
     def resident_vram_bytes(self) -> int:
         if self.is_closed:
             return 0
@@ -2256,45 +1833,6 @@ class _DiffusersFastClipAdapter:
         self.close()
 
 
-def _extract_hf_vision_config_from_source(source: Any) -> dict[str, Any] | None:
-    """Best-effort extract `vision_config.deepstack_visual_indexes` from HF config object or local dir."""
-    if source is None:
-        return None
-    vc_attr = getattr(source, "vision_config", None)
-    if vc_attr is not None:
-        raw_ds = getattr(vc_attr, "deepstack_visual_indexes", None)
-        if raw_ds is None and isinstance(vc_attr, Mapping):
-            raw_ds = vc_attr.get("deepstack_visual_indexes")
-        if isinstance(raw_ds, list | tuple):
-            return {"deepstack_visual_indexes": list(raw_ds)}
-    if isinstance(source, Mapping):
-        vc_map = source.get("vision_config")
-        if isinstance(vc_map, Mapping) and isinstance(vc_map.get("deepstack_visual_indexes"), list | tuple):
-            return {"deepstack_visual_indexes": list(vc_map["deepstack_visual_indexes"])}
-        if isinstance(source.get("deepstack_visual_indexes"), list | tuple):
-            return {"deepstack_visual_indexes": list(source["deepstack_visual_indexes"])}
-    if isinstance(source, str | os.PathLike):
-        root_p = os.fspath(source)
-        if isinstance(root_p, str) and os.path.isdir(root_p):
-            import json as _json  # noqa: PLC0415
-
-            for rel in ("text_encoder/config.json", "config.json"):
-                cand = os.path.join(root_p, rel)
-                if not os.path.isfile(cand):
-                    continue
-                try:
-                    if os.path.getsize(cand) > (1 << 20):
-                        continue
-                    with open(cand, "r", encoding="utf-8") as fh:
-                        obj = _json.load(fh)
-                    ext = _extract_hf_vision_config_from_source(obj)
-                    if ext is not None:
-                        return ext
-                except Exception:  # noqa: BLE001
-                    continue
-    return None
-
-
 def _load_h3_fast_clip_adapter(
     text_encoder_path: str | os.PathLike[str],
     *,
@@ -2305,17 +1843,9 @@ def _load_h3_fast_clip_adapter(
     vram_budget_mb: int = 0,
     unload_after_encode: bool | None = None,
     nvfp4_exec_mode: str = "auto",
-    config_json: str | dict[str, Any] | None = None,
-    vision_config: Mapping[str, Any] | None = None,
-    hf_config_source: Any = None,
 ) -> _DiffusersFastClipAdapter:
     from quantfunc.models.clip import FastClipEncoder
 
-    eff_vc = (
-        dict(vision_config)
-        if isinstance(vision_config, Mapping)
-        else _extract_hf_vision_config_from_source(hf_config_source)
-    )
     enc = FastClipEncoder(
         text_encoder_path,
         device_id=device_id,
@@ -2325,9 +1855,6 @@ def _load_h3_fast_clip_adapter(
         vram_budget_mb=vram_budget_mb,
         unload_after_encode=unload_after_encode,
         nvfp4_exec_mode=nvfp4_exec_mode,
-        config_json=config_json,
-        vision_config=eff_vc,
-        allow_minimax_vision_fallback=True,
     )
     try:
         return _DiffusersFastClipAdapter(enc)
@@ -2760,12 +2287,6 @@ def load_minimax_h3_pipeline(
     cuda_graph_mode: str | None = None,
     pipeline_cls: Any | None = None,
     gpu_devices: int | Sequence[int] | str | None = None,
-    vram_budget_mb: int = 0,
-    step_cache_diff_beta: float = 0.0,
-    step_cache: float = 0.0,
-    block_cache: float = 0.0,
-    sol_config: SolConfig | str | None = None,
-    quality_enhance: bool = False,
     **kwargs: Any,
 ) -> Any:
     """Load a MiniMax-H3 AV modular pipeline with a QuantFunc transformer and optional QuantFunc VAE / Fast CLIP.
@@ -2780,17 +2301,6 @@ def load_minimax_h3_pipeline(
     """
     if not isinstance(refs_speedup, bool):
         raise ValueError(f"refs_speedup must be bool, got {refs_speedup!r}")
-    validate_loader_accel_options(
-        step_cache=step_cache,
-        block_cache=block_cache,
-        sol_config=sol_config,
-        quality_enhance=quality_enhance,
-        attention_backend=attention_backend,
-        step_cache_diff_beta=step_cache_diff_beta,
-        vram_budget_mb=vram_budget_mb,
-        extra_kwargs=kwargs,
-        loader_name="load_minimax_h3_pipeline()",
-    )
     validate_loader_refine_options(
         refine_steps=refine_steps,
         refine_step_pct=refine_step_pct,
@@ -2871,16 +2381,6 @@ def load_minimax_h3_pipeline(
                 and pipe_kwargs.get("transformer_ref") is not None
                 and transformer_path is None
             ):
-                apply_loader_accel_options(
-                    pipe_kwargs["transformer_ref"],
-                    step_cache=step_cache,
-                    block_cache=block_cache,
-                    sol_config=sol_config,
-                    quality_enhance=quality_enhance,
-                    attention_backend=attention_backend,
-                    step_cache_diff_beta=step_cache_diff_beta,
-                    vram_budget_mb=vram_budget_mb,
-                )
                 apply_loader_cond_select_options(
                     pipe_kwargs["transformer_ref"],
                     refs_speedup=refs_speedup,
@@ -2893,14 +2393,6 @@ def load_minimax_h3_pipeline(
                     refine_step_anchor=refine_step_anchor,
                 )
             else:
-                xfm_accel_kwargs = build_loader_xfm_accel_kwargs(
-                    vram_budget_mb=vram_budget_mb,
-                    step_cache_diff_beta=step_cache_diff_beta,
-                    step_cache=step_cache,
-                    block_cache=block_cache,
-                    sol_config=sol_config,
-                    quality_enhance=quality_enhance,
-                )
                 transformer = QuantFuncMiniMaxH3Transformer3DModel.from_pretrained(
                     transformer_path or model_id_or_path,
                     torch_dtype=torch_dtype,
@@ -2917,20 +2409,9 @@ def load_minimax_h3_pipeline(
                     weight_bit_mode=weight_bit_mode,
                     prefix_2x=prefix_2x,
                     cuda_graph_mode=cuda_graph_mode,
-                    **xfm_accel_kwargs,
                 )
                 created_transformer = transformer
         else:
-            apply_loader_accel_options(
-                transformer,
-                step_cache=step_cache,
-                block_cache=block_cache,
-                sol_config=sol_config,
-                quality_enhance=quality_enhance,
-                attention_backend=attention_backend,
-                step_cache_diff_beta=step_cache_diff_beta,
-                vram_budget_mb=vram_budget_mb,
-            )
             apply_loader_cond_select_options(
                 transformer,
                 refs_speedup=refs_speedup,
@@ -2961,7 +2442,6 @@ def load_minimax_h3_pipeline(
                 vram_budget_mb=text_encoder_vram_budget_mb,
                 unload_after_encode=text_encoder_unload_after_encode,
                 nvfp4_exec_mode=text_encoder_nvfp4_exec_mode,
-                hf_config_source=model_id_or_path,
             )
             pipe_kwargs["text_encoder"] = created_text_encoder
 

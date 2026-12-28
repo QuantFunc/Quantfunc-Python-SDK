@@ -112,17 +112,13 @@ def clear_caches(device_id: int | None = None, *, cuda_only: bool = False) -> in
     return removed
 
 
-def _clean_quant_ops_vram_cache(mode: str, dev_id: int | None) -> int:
-    # clear_caches returns evicted entry count (not GPU bytes); report 0 GPU bytes so
-    # unload_vram never confuses cache entry counts with reclaimed VRAM bytes.
-    clear_caches(
+_memory.register_vram_cache_cleaner(
+    "quant_ops",
+    lambda mode, dev_id: clear_caches(
         device_id=dev_id,
         cuda_only=(dev_id is None and mode != "release_all"),
-    )
-    return 0
-
-
-_memory.register_vram_cache_cleaner("quant_ops", _clean_quant_ops_vram_cache)
+    ),
+)
 
 _StateT = TypeVar("_StateT")
 _ResultT = TypeVar("_ResultT")

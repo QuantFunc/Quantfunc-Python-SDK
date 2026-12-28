@@ -457,141 +457,65 @@ def _preset_matches_tensor_keys(preset: PresetMetadata, keys: Sequence[str]) -> 
     return True
 
 
-_STRICT_SAFETENSORS_MAX_HEADER_BYTES: int = 128 << 20
-
-
-def is_strict_header_arch(arch: str) -> bool:
-    """Return True if the bundled preset for ``arch`` requires strict symlink & header security."""
-    key = arch.strip().lower()
-    if not key:
-        return False
-    for preset, _ in _iter_bundled_presets():
-        if preset.arch.lower() == key:
-            return bool(preset.strict_header_security)
-    return False
-
-
-def _sniff_strict_header(path: Path) -> dict[str, Any]:
-    return sniff_safetensors_header(
-        path,
-        follow_symlinks=False,
-        max_header_bytes=_STRICT_SAFETENSORS_MAX_HEADER_BYTES,
-        validate_offsets=True,
-    )
-
-
-def _extract_safetensors_metadata_arch(hdr: Mapping[str, Any]) -> str | None:
-    meta_dict = hdr.get("__metadata__")
-    if not isinstance(meta_dict, dict):
+def _detect_from_safetensors_header(path: Path) -> str | None:
+    try:
+        hdr = sniff_safetensors_header(path)
+    except (OSError, ValueError, RecursionError):
         return None
-    hit = _detect_from_mapping(meta_dict)
-    if hit is not None:
-        return hit
-    for cfg_key in ("config", "source_config"):
-        raw_cfg = meta_dict.get(cfg_key)
-        if isinstance(raw_cfg, str):
-            try:
-                meta_cfg = _parse_metadata_config_json(raw_cfg)
-            except (OSError, ValueError, RecursionError):
-                meta_cfg = None
-            if meta_cfg is not None:
-                hit = _detect_from_mapping(meta_cfg)
-                if hit is not None:
-                    return hit
-                nested_xfm = meta_cfg.get("transformer")
-                if isinstance(nested_xfm, Mapping):
-                    hit = _detect_from_mapping(nested_xfm)
-                    if hit is not None:
-                        return hit
-    return None
-
-
-def _detect_from_safetensors_header(
-    path: Path,
-    *,
-    strict_header: bool = False,
-    fail_on_implausible_header: bool = True,
-) -> str | None:
-    if strict_header:
-        hdr = _sniff_strict_header(path)
-    else:
-        try:
-            hdr = sniff_safetensors_header(path, max_header_bytes=_STRICT_SAFETENSORS_MAX_HEADER_BYTES)
-        except ValueError as exc:
-            if fail_on_implausible_header and "implausible safetensors header length" in str(exc).lower():
-                raise
-            return None
-        except (OSError, RecursionError):
-            return None
     bundled = _iter_bundled_presets()
     bundled_by_arch = {preset.arch.lower(): preset for preset, _ in bundled}
     keys = [k for k in hdr if k != "__metadata__"]
-
-    def _enforce_strict_if_required(arch_hit: str | None) -> str | None:
-        if arch_hit is None:
-            return None
-        preset = bundled_by_arch.get(arch_hit.lower())
-        if preset is not None and preset.strict_header_security:
-            if not keys:
-                raise ValueError(f"Empty safetensors header at {str(path)!r} is rejected for {arch_hit!r}")
-            if not strict_header:
-                _sniff_strict_header(path)
-        return arch_hit
 
     def _accept_meta_hit(cand: str | None) -> str | None:
         if cand is None:
             return None
         preset = bundled_by_arch.get(cand.lower())
         if preset is not None and preset.require_header_check:
-            matched = cand.lower() if _preset_matches_tensor_keys(preset, keys) else None
-            return _enforce_strict_if_required(matched)
-        return _enforce_strict_if_required(cand)
+            return cand.lower() if _preset_matches_tensor_keys(preset, keys) else None
+        return cand
 
-    meta_hit = _accept_meta_hit(_extract_safetensors_metadata_arch(hdr))
-    if meta_hit is not None:
-        return meta_hit
+    meta_dict = hdr.get("__metadata__")
+    if isinstance(meta_dict, dict):
+        hit = _accept_meta_hit(_detect_from_mapping(meta_dict))
+        if hit is not None:
+            return hit
+        for cfg_key in ("config", "source_config"):
+            raw_cfg = meta_dict.get(cfg_key)
+            if isinstance(raw_cfg, str):
+                try:
+                    meta_cfg = _parse_metadata_config_json(raw_cfg)
+                except (OSError, ValueError, RecursionError):
+                    meta_cfg = None
+                if meta_cfg is not None:
+                    hit = _accept_meta_hit(_detect_from_mapping(meta_cfg))
+                    if hit is not None:
+                        return hit
+                    nested_xfm = meta_cfg.get("transformer")
+                    if isinstance(nested_xfm, Mapping):
+                        hit = _accept_meta_hit(_detect_from_mapping(nested_xfm))
+                        if hit is not None:
+                            return hit
     for preset, _ in bundled:
         if _preset_matches_tensor_keys(preset, keys):
-            return _enforce_strict_if_required(preset.arch.lower())
+            return preset.arch.lower()
     return None
 
 
-def _confirm_file_hit(path: Path, hit: str, *, strict_header: bool = False) -> str:
-    bundled_by_arch = {preset.arch.lower(): preset for preset, _ in _iter_bundled_presets()}
-    preset = bundled_by_arch.get(hit.lower())
-    eff_strict = bool(strict_header or (preset is not None and preset.strict_header_security))
-    is_st_target = path.suffix.lower() == ".safetensors" and (path.is_file() or (eff_strict and os.path.lexists(path)))
-    if is_st_target:
-        if eff_strict:
-            hdr = _sniff_strict_header(path)
-        else:
-            hdr = sniff_safetensors_header(path, max_header_bytes=_STRICT_SAFETENSORS_MAX_HEADER_BYTES)
-            if not any(k != "__metadata__" for k in hdr):
-                raise ValueError(f"Empty safetensors header at {str(path)!r} is rejected for {hit!r}")
-        if eff_strict or (preset is not None and preset.require_header_check):
-            hdr_hit = _detect_from_safetensors_header(path, strict_header=eff_strict)
+def _confirm_file_hit(path: Path, hit: str) -> str:
+    if path.is_file() and path.suffix.lower() == ".safetensors":
+        bundled_by_arch = {preset.arch.lower(): preset for preset, _ in _iter_bundled_presets()}
+        preset = bundled_by_arch.get(hit.lower())
+        if preset is not None and preset.require_header_check:
+            hdr_hit = _detect_from_safetensors_header(path)
             if hdr_hit != hit.lower():
-                keys = [k for k in hdr if k != "__metadata__"]
-                meta_arch = _extract_safetensors_metadata_arch(hdr)
-                meta_conflicts = meta_arch is not None and meta_arch.lower() != hit.lower()
-                if not (
-                    not meta_conflicts
-                    and preset is not None
-                    and keys
-                    and _preset_matches_tensor_keys(preset, keys)
-                ):
-                    raise ValueError(
-                        f"Safetensors header at {str(path)!r} failed verification for architecture "
-                        f"{hit!r} (header resolved to {hdr_hit!r})"
-                    )
+                raise ValueError(
+                    f"Safetensors header at {str(path)!r} failed verification for architecture "
+                    f"{hit!r} (header resolved to {hdr_hit!r})"
+                )
     return hit
 
 
-def detect_model_arch(
-    path_or_config: str | os.PathLike[str] | Mapping[str, Any],
-    *,
-    strict_header: bool = False,
-) -> str:
+def detect_model_arch(path_or_config: str | os.PathLike[str] | Mapping[str, Any]) -> str:
     """Detect the QuantFunc model architecture from a config dict, directory, JSON file, or checkpoint path.
 
     Raises ``ValueError`` if no registered architecture or bundled preset matches.
@@ -606,17 +530,6 @@ def detect_model_arch(
     p = Path(os.path.expanduser(raw))
 
     if p.is_dir():
-        is_dir_symlink = os.path.islink(p)
-        if strict_header and is_dir_symlink:
-            raise ValueError(f"Refusing symlink model directory under strict header security: {raw!r}")
-
-        def _check_dir_hit(hit_arch: str, *, extra_symlink: bool = False) -> str:
-            if (is_dir_symlink or extra_symlink) and (strict_header or is_strict_header_arch(hit_arch)):
-                raise ValueError(
-                    f"Refusing symlink model directory {raw!r} for strict-header architecture {hit_arch!r}"
-                )
-            return hit_arch
-
         for rel in ("transformer/config.json", "config.json", "model_index.json"):
             cand = p / rel
             if cand.is_file():
@@ -626,62 +539,33 @@ def detect_model_arch(
                     if isinstance(doc, dict):
                         hit = _detect_from_mapping(doc)
                         if hit is not None:
-                            sub_is_link = os.path.islink(cand) or os.path.islink(cand.parent)
-                            return _check_dir_hit(hit, extra_symlink=sub_is_link)
+                            return hit
                 except (OSError, ValueError):
                     pass
-        st_candidates: list[tuple[Path, bool]] = [(f, False) for f in sorted(p.glob("*.safetensors"))]
-        xfm_sub = p / "transformer"
-        if xfm_sub.is_dir():
-            xfm_is_link = os.path.islink(xfm_sub)
-            st_candidates.extend((f, xfm_is_link) for f in sorted(xfm_sub.glob("*.safetensors")))
-        last_confirm_err: ValueError | None = None
-        for st_file, sub_is_link in st_candidates:
+        for st_file in sorted(p.glob("*.safetensors")):
             fn_hit = _detect_from_filename(str(st_file))
             if fn_hit is not None:
-                if strict_header or is_strict_header_arch(fn_hit):
-                    hit = _confirm_file_hit(st_file, fn_hit, strict_header=strict_header)
-                    return _check_dir_hit(hit, extra_symlink=sub_is_link)
-                try:
-                    hit = _confirm_file_hit(st_file, fn_hit, strict_header=False)
-                except (OSError, ValueError, RecursionError) as exc:
-                    if last_confirm_err is None and isinstance(exc, ValueError):
-                        last_confirm_err = exc
-                    continue
-                return _check_dir_hit(hit, extra_symlink=sub_is_link)
-            hdr_hit = _detect_from_safetensors_header(
-                st_file,
-                strict_header=strict_header,
-                fail_on_implausible_header=strict_header,
-            )
+                return _confirm_file_hit(st_file, fn_hit)
+            hdr_hit = _detect_from_safetensors_header(st_file)
             if hdr_hit is not None:
-                return _check_dir_hit(hdr_hit, extra_symlink=sub_is_link)
-        if last_confirm_err is not None:
-            raise last_confirm_err
+                return hdr_hit
         raise ValueError(f"Unable to detect QuantFunc model architecture from directory {raw!r}")
 
-    if p.suffix.lower() == ".json" and (p.is_file() or (strict_header and os.path.lexists(p))):
-        is_json_symlink = os.path.islink(p)
-        if strict_header and is_json_symlink:
-            raise ValueError(f"Refusing symlink config JSON under strict header security: {raw!r}")
+    if p.is_file() and p.suffix.lower() == ".json":
         with open(p, encoding="utf-8") as fh:
             doc = json.load(fh)
         if isinstance(doc, dict):
             hit = _detect_from_mapping(doc)
             if hit is not None:
-                if is_json_symlink and is_strict_header_arch(hit):
-                    raise ValueError(
-                        f"Refusing symlink config JSON {raw!r} for strict-header architecture {hit!r}"
-                    )
                 return hit
         raise ValueError(f"Unable to detect QuantFunc model architecture from config file {raw!r}")
 
     hit = _detect_from_filename(raw)
     if hit is not None:
-        return _confirm_file_hit(p, hit, strict_header=strict_header)
+        return _confirm_file_hit(p, hit)
 
-    if p.suffix.lower() == ".safetensors" and (p.is_file() or (strict_header and os.path.lexists(p))):
-        hit = _detect_from_safetensors_header(p, strict_header=strict_header)
+    if p.is_file() and p.suffix.lower() == ".safetensors":
+        hit = _detect_from_safetensors_header(p)
         if hit is not None:
             return hit
 
@@ -698,5 +582,4 @@ __all__ = [
     "list_registered_models",
     "models_with_capability",
     "detect_model_arch",
-    "is_strict_header_arch",
 ]

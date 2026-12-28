@@ -32,7 +32,6 @@ from quantfunc.pipelines._common import (
     resolve_pipeline_parallel_args,
     apply_optional_face_refine,
     attach_pipeline_face_refine,
-    build_loader_xfm_accel_kwargs,
     finalize_pipeline_load,
     import_diffusers_class,
     infer_module_device_dtype,
@@ -649,8 +648,6 @@ def load_wan_pipeline(
     cuda_graph_mode: str | None = None,
     pipeline_cls: Any | None = None,
     gpu_devices: int | Sequence[int] | str | None = None,
-    vram_budget_mb: int = 0,
-    step_cache_diff_beta: float = 0.0,
     **kwargs: Any,
 ) -> Any:
     """Load a Wan 2.2 T2V, I2V, or TI2V-5B pipeline with QuantFunc transformer(s)."""
@@ -660,8 +657,6 @@ def load_wan_pipeline(
         sol_config=sol_config,
         quality_enhance=quality_enhance,
         attention_backend=attention_backend,
-        step_cache_diff_beta=step_cache_diff_beta,
-        vram_budget_mb=vram_budget_mb,
         extra_kwargs=kwargs,
         loader_name="load_wan_pipeline()",
     )
@@ -694,21 +689,16 @@ def load_wan_pipeline(
             repo_hint="https://github.com/Wan-Video/Wan2.2",
         )
 
-    xfm_accel_kwargs = build_loader_xfm_accel_kwargs(
-        vram_budget_mb=vram_budget_mb,
-        step_cache_diff_beta=step_cache_diff_beta,
-        step_cache=step_cache,
-        block_cache=block_cache,
-        sol_config=sol_config,
-        quality_enhance=quality_enhance,
-        include_defaults=True,
-    )
     transformer = kwargs.pop("transformer", None)
     if transformer is None:
         transformer = QuantFuncWanTransformer3DModel.from_pretrained(
             transformer_path or model_id_or_path,
             torch_dtype=torch_dtype,
             attention_backend=attention_backend,
+            quality_enhance=quality_enhance,
+            block_cache=block_cache,
+            step_cache=step_cache,
+            sol_config=sol_config,
             parallel=eff_parallel,
             devices=eff_devices,
             license_path=license_path,
@@ -718,7 +708,6 @@ def load_wan_pipeline(
             weight_bit_mode=weight_bit_mode,
             prefix_2x=prefix_2x,
             cuda_graph_mode=cuda_graph_mode,
-            **xfm_accel_kwargs,
         )
     else:
         apply_loader_accel_options(
@@ -728,8 +717,6 @@ def load_wan_pipeline(
             sol_config=sol_config,
             quality_enhance=quality_enhance,
             attention_backend=attention_backend,
-            step_cache_diff_beta=step_cache_diff_beta,
-            vram_budget_mb=vram_budget_mb,
         )
         apply_loader_refine_options(
             transformer,
@@ -743,6 +730,10 @@ def load_wan_pipeline(
             transformer_2_path,
             torch_dtype=torch_dtype,
             attention_backend=attention_backend,
+            quality_enhance=quality_enhance,
+            block_cache=block_cache,
+            step_cache=step_cache,
+            sol_config=sol_config,
             parallel=eff_parallel,
             devices=eff_devices,
             license_path=license_path,
@@ -752,7 +743,6 @@ def load_wan_pipeline(
             weight_bit_mode=weight_bit_mode,
             prefix_2x=prefix_2x,
             cuda_graph_mode=cuda_graph_mode,
-            **xfm_accel_kwargs,
         )
     elif transformer_2 is not None:
         apply_loader_accel_options(
@@ -762,8 +752,6 @@ def load_wan_pipeline(
             sol_config=sol_config,
             quality_enhance=quality_enhance,
             attention_backend=attention_backend,
-            step_cache_diff_beta=step_cache_diff_beta,
-            vram_budget_mb=vram_budget_mb,
         )
         apply_loader_refine_options(
             transformer_2,
@@ -782,7 +770,6 @@ def load_wan_pipeline(
             parallel=eff_parallel,
             devices=eff_devices,
             license_path=license_path,
-            vram_budget_mb=vram_budget_mb,
         )
     if torch_dtype is not None:
         pipe_kwargs["torch_dtype"] = torch_dtype

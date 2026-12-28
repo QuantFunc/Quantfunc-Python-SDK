@@ -31,12 +31,10 @@ from quantfunc.models.fibo2 import (
 )
 from quantfunc.pipelines.base_pipeline import BaseQuantFuncPipeline
 from quantfunc.pipelines._common import (
-    _TRANSFORMER_LOAD_KWARGS,
     _callable_accepts_kwarg,
     apply_loader_accel_options,
     apply_loader_cond_select_options,
     apply_loader_refine_options,
-    build_loader_xfm_accel_kwargs,
     resolve_pipeline_parallel_args,
     apply_optional_face_refine,
     attach_pipeline_face_refine,
@@ -105,6 +103,27 @@ FIBO2_NULL_CAPTION: str = FIBO2_CHAT_TEMPLATE.format(
 _SCORES_KEYS: frozenset[str] = frozenset({"aesthetic_score", "preference_score"})
 _VALID_FIBO2_SCHEDULERS: tuple[str, ...] = ("res_multistep", "euler", "keep")
 _VALID_OUTPUT_TYPES: tuple[str, ...] = ("pil", "pt", "latent", "np")
+
+_TRANSFORMER_LOAD_KWARGS: frozenset[str] = frozenset(
+    {
+        "lib",
+        "handle",
+        "device_id",
+        "config",
+        "preset",
+        "so_path",
+        "auto_install",
+        "vram_budget_mb",
+        "pinned_memory",
+        "cache_dir",
+        "local_files_only",
+        "subfolder",
+        "filename",
+        "weight_bit_mode",
+        "prefix_2x",
+        "cuda_graph_mode",
+    }
+)
 
 
 def build_fibo2_sigmas(
@@ -1143,8 +1162,6 @@ def load_fibo2_pipeline(
     tokenizer: Any | None = None,
     pipeline_cls: Any | None = None,
     gpu_devices: int | Sequence[int] | str | None = None,
-    vram_budget_mb: int = 0,
-    step_cache_diff_beta: float = 0.0,
     **kwargs: Any,
 ) -> Any:
     """Load a FIBO 2.0 (``dev`` or ``edit-turbo``) pipeline backed by ``QuantFuncFibo2Transformer``."""
@@ -1154,8 +1171,6 @@ def load_fibo2_pipeline(
         sol_config=sol_config,
         quality_enhance=quality_enhance,
         attention_backend=attention_backend,
-        step_cache_diff_beta=step_cache_diff_beta,
-        vram_budget_mb=vram_budget_mb,
         extra_kwargs=kwargs,
         loader_name="load_fibo2_pipeline()",
     )
@@ -1181,17 +1196,6 @@ def load_fibo2_pipeline(
 
     eff_parallel, eff_devices = resolve_pipeline_parallel_args(parallel, devices, gpu_devices)
     xfm_kwargs = {k: kwargs.pop(k) for k in list(kwargs) if k in _TRANSFORMER_LOAD_KWARGS}
-    xfm_kwargs.update(
-        build_loader_xfm_accel_kwargs(
-            vram_budget_mb=vram_budget_mb,
-            step_cache_diff_beta=step_cache_diff_beta,
-            step_cache=step_cache,
-            block_cache=block_cache,
-            sol_config=sol_config,
-            quality_enhance=quality_enhance,
-            include_defaults=True,
-        )
-    )
     if transformer is None:
         src_path = transformer_path or model_id_or_path
         if src_path is None:
@@ -1200,6 +1204,10 @@ def load_fibo2_pipeline(
             src_path,
             torch_dtype=torch_dtype,
             attention_backend=attention_backend,
+            quality_enhance=quality_enhance,
+            block_cache=block_cache,
+            step_cache=step_cache,
+            sol_config=sol_config,
             default_rope_options=default_rope_options,
             refs_speedup=refs_speedup,
             condition_select=condition_select,
@@ -1222,8 +1230,6 @@ def load_fibo2_pipeline(
             sol_config=sol_config,
             quality_enhance=quality_enhance,
             attention_backend=attention_backend,
-            step_cache_diff_beta=step_cache_diff_beta,
-            vram_budget_mb=vram_budget_mb,
         )
         apply_loader_cond_select_options(
             transformer,
@@ -1254,28 +1260,12 @@ def load_fibo2_pipeline(
     else:
         if vae is None:
             if vae_path is not None:
-                vae = load_optional_vae(
-                    vae_path,
-                    torch_dtype=torch_dtype,
-                    prefer_flux2=True,
-                    label="FIBO 2.0 VAE",
-                    parallel=eff_parallel,
-                    devices=eff_devices,
-                    license_path=license_path,
-                    vram_budget_mb=vram_budget_mb,
-                )
+                vae = load_optional_vae(vae_path, torch_dtype=torch_dtype, prefer_flux2=True, label="FIBO 2.0 VAE")
             elif model_id_or_path is not None:
                 cand_vae = Path(os.path.expanduser(os.fspath(model_id_or_path))) / "vae"
                 if cand_vae.is_dir():
                     vae = load_optional_vae(
-                        cand_vae,
-                        torch_dtype=torch_dtype,
-                        prefer_flux2=True,
-                        label="FIBO 2.0 VAE",
-                        parallel=eff_parallel,
-                        devices=eff_devices,
-                        license_path=license_path,
-                        vram_budget_mb=vram_budget_mb,
+                        cand_vae, torch_dtype=torch_dtype, prefer_flux2=True, label="FIBO 2.0 VAE"
                     )
         if text_encoder is None or tokenizer is None:
             auto_te, auto_tok = load_optional_text_components(

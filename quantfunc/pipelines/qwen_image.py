@@ -34,7 +34,6 @@ from quantfunc.pipelines._common import (
     apply_optional_face_refine,
     attach_diffusers_edit_ref_pixels_wrapper,
     attach_pipeline_face_refine,
-    build_loader_xfm_accel_kwargs,
     finalize_pipeline_load,
     import_diffusers_class,
     infer_module_device_dtype,
@@ -706,8 +705,6 @@ def load_qwen_image_pipeline(
     cuda_graph_mode: str | None = None,
     pipeline_cls: Any | None = None,
     gpu_devices: int | Sequence[int] | str | None = None,
-    vram_budget_mb: int = 0,
-    step_cache_diff_beta: float = 0.0,
     **kwargs: Any,
 ) -> Any:
     """Load a Qwen-Image 60L T2I, Edit, or Layered pipeline with a QuantFunc transformer."""
@@ -717,8 +714,6 @@ def load_qwen_image_pipeline(
         sol_config=sol_config,
         quality_enhance=quality_enhance,
         attention_backend=attention_backend,
-        step_cache_diff_beta=step_cache_diff_beta,
-        vram_budget_mb=vram_budget_mb,
         extra_kwargs=kwargs,
         loader_name="load_qwen_image_pipeline()",
     )
@@ -762,19 +757,14 @@ def load_qwen_image_pipeline(
 
     transformer = kwargs.pop("transformer", None)
     if transformer is None:
-        xfm_accel_kwargs = build_loader_xfm_accel_kwargs(
-            vram_budget_mb=vram_budget_mb,
-            step_cache_diff_beta=step_cache_diff_beta,
-            step_cache=step_cache,
-            block_cache=block_cache,
-            sol_config=sol_config,
-            quality_enhance=quality_enhance,
-            include_defaults=True,
-        )
         transformer = QuantFuncQwenImageTransformer2DModel.from_pretrained(
             transformer_path or model_id_or_path,
             torch_dtype=torch_dtype,
             attention_backend=attention_backend,
+            quality_enhance=quality_enhance,
+            block_cache=block_cache,
+            step_cache=step_cache,
+            sol_config=sol_config,
             refs_speedup=refs_speedup,
             condition_select=condition_select,
             refine_steps=refine_steps,
@@ -786,7 +776,6 @@ def load_qwen_image_pipeline(
             weight_bit_mode=weight_bit_mode,
             prefix_2x=prefix_2x,
             cuda_graph_mode=cuda_graph_mode,
-            **xfm_accel_kwargs,
         )
     else:
         apply_loader_accel_options(
@@ -796,8 +785,6 @@ def load_qwen_image_pipeline(
             sol_config=sol_config,
             quality_enhance=quality_enhance,
             attention_backend=attention_backend,
-            step_cache_diff_beta=step_cache_diff_beta,
-            vram_budget_mb=vram_budget_mb,
         )
         apply_loader_cond_select_options(
             transformer,
@@ -823,7 +810,6 @@ def load_qwen_image_pipeline(
             parallel=eff_parallel,
             devices=eff_devices,
             license_path=license_path,
-            vram_budget_mb=vram_budget_mb,
         )
     if torch_dtype is not None:
         pipe_kwargs["torch_dtype"] = torch_dtype

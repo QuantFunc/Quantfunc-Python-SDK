@@ -960,8 +960,6 @@ def use_res_multistep_scheduler(
     if sched is None:
         return None
     if isinstance(sched, FlowMatchResMultistepScheduler):
-        if force and getattr(sched, "sampler_mode", None) != "res_multistep":
-            sched.sampler_mode = "res_multistep"
         return sched
     if not _is_flow_match_euler_scheduler(sched) and not force:
         return sched

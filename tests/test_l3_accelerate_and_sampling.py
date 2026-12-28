@@ -2454,33 +2454,4 @@ def test_build_logit_normal_sigmas_parity_and_validation() -> None:
             build_logit_normal_sigmas(4, 512, 512, std=bad_std)
 
 
-def test_use_res_multistep_preserves_lcm_unless_forced() -> None:
-    """CR R1 #3: use_res_multistep_scheduler(force=False) preserves FlowMatchLCMScheduler / lcm mode."""
-    from quantfunc.sampling.lcm import FlowMatchLCMScheduler
-
-    lcm = FlowMatchLCMScheduler()
-    pipe_lcm = SimpleNamespace(transformer=_StubTransformer(), scheduler=lcm)
-    out = use_res_multistep_scheduler(pipe_lcm, force=False)
-    assert out is lcm
-    assert lcm.sampler_mode == "lcm"
-
-    out_forced = use_res_multistep_scheduler(pipe_lcm, force=True)
-    assert out_forced is lcm
-    assert lcm.sampler_mode == "res_multistep"
-
-    res_lcm = FlowMatchResMultistepScheduler(sampler_mode="lcm")
-    pipe_res_lcm = SimpleNamespace(transformer=_StubTransformer(), scheduler=res_lcm)
-    assert use_res_multistep_scheduler(pipe_res_lcm, force=False) is res_lcm
-    assert res_lcm.sampler_mode == "lcm"
-    assert use_res_multistep_scheduler(pipe_res_lcm, force=True) is res_lcm
-    assert res_lcm.sampler_mode == "res_multistep"
-
-    res_euler = FlowMatchResMultistepScheduler(sampler_mode="euler")
-    pipe_euler = SimpleNamespace(transformer=_StubTransformer(), scheduler=res_euler)
-    assert use_res_multistep_scheduler(pipe_euler, force=False) is res_euler
-    assert res_euler.sampler_mode == "euler"
-    assert use_res_multistep_scheduler(pipe_euler, force=True) is res_euler
-    assert res_euler.sampler_mode == "res_multistep"
-
-
 

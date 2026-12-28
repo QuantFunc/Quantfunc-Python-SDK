@@ -4,31 +4,20 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
-import hashlib
 import json
 import logging
 import os
 import re
 import sys
 import threading
-import weakref
-from collections import OrderedDict
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from os import PathLike
 from typing import Any
 
-from quantfunc.core.checkpoint import (
-    is_sealed_quantfunc_stub,
-    sniff_safetensors_header,
-    stat_identity_key,
-)
+from quantfunc.core.checkpoint import is_sealed_quantfunc_stub, sniff_safetensors_header
 from quantfunc.core.config import sync_native_auth_config
-from quantfunc.core.memory import (
-    register_vram_cache_cleaner,
-    validate_unload_bytes,
-    validate_unload_mode,
-)
+from quantfunc.core.memory import validate_unload_bytes, validate_unload_mode
 from quantfunc.native import capi, errors, handle, loader
 
 _logger = logging.getLogger(__name__)
@@ -208,73 +197,9 @@ def _is_unsupported_int8_attn_diag(status: int, detail: str) -> bool:
     )
 
 
-_CLIP_HEADER_CACHE_MAX_ENTRIES: int = 64
-_CLIP_HEADER_CACHE_LOCK = threading.Lock()
-_CLIP_HEADER_CACHE: OrderedDict[tuple[str, int, int, int, int], dict[str, Any]] = OrderedDict()
-
-_CLIP_EMBED_CACHE_MAX_ENTRIES: int = 16
-_CLIP_EMBED_CACHE_MAX_BYTES: int = 128 << 20
-_CLIP_INSTANCES_LOCK = threading.Lock()
-_CLIP_INSTANCES: weakref.WeakSet[FastClipEncoder] = weakref.WeakSet()
-
-
-def clear_clip_header_cache() -> None:
-    """Clear the stat4-keyed CLIP safetensors header inspect LRU."""
-    with _CLIP_HEADER_CACHE_LOCK:
-        _CLIP_HEADER_CACHE.clear()
-
-
-def _clean_fast_clip_caches(mode: str, device_id: int | None) -> int:
-    if mode != "release_all":
-        return 0
-    if device_id is None:
-        clear_clip_header_cache()
-    with _CLIP_INSTANCES_LOCK:
-        instances = list(_CLIP_INSTANCES)
-    for inst in instances:
-        if device_id is not None and int(getattr(inst, "_device_id", -1)) != int(device_id):
-            continue
-        try:
-            inst.clear_embed_cache()
-        except Exception:  # noqa: BLE001
-            pass
-    return 0
-
-
-register_vram_cache_cleaner("fast_clip_embed", _clean_fast_clip_caches)
-
-
-def _hash_tensor_into(hasher: Any, tag: bytes, tensor: Any | None, *, max_bytes: int) -> bool:
-    hasher.update(tag)
-    if tensor is None:
-        hasher.update(b"\x00")
-        return True
-    raw_nbytes = int(tensor.numel()) * int(tensor.element_size())
-    if raw_nbytes > max_bytes:
-        return False
-    tc = tensor.detach().to(device="cpu").contiguous()
-    nbytes = int(tc.numel()) * int(tc.element_size())
-    if nbytes > max_bytes:
-        return False
-    meta = f"{tc.dtype}|{tuple(int(d) for d in tc.shape)}|{nbytes}".encode("ascii")
-    hasher.update(b"\x01")
-    hasher.update(len(meta).to_bytes(4, "little"))
-    hasher.update(meta)
-    if nbytes > 0:
-        hasher.update(ctypes.string_at(int(tc.data_ptr()), nbytes))
-    return True
-
-
 def _inspect_clip_header_for_attn(weights_path: str | None) -> dict[str, Any]:
     if not weights_path:
         return {}
-    pre_key = stat_identity_key(weights_path, follow_symlinks=True)
-    if pre_key is not None:
-        with _CLIP_HEADER_CACHE_LOCK:
-            cached = _CLIP_HEADER_CACHE.get(pre_key)
-            if cached is not None:
-                _CLIP_HEADER_CACHE.move_to_end(pre_key)
-                return dict(cached)
     try:
         hdr = sniff_safetensors_header(
             weights_path,
@@ -288,40 +213,32 @@ def _inspect_clip_header_for_attn(weights_path: str | None) -> dict[str, Any]:
     meta = hdr.get("__metadata__") if isinstance(hdr.get("__metadata__"), dict) else None
     tensors = {k: v for k, v in hdr.items() if k != "__metadata__"}
     if is_sealed_quantfunc_stub(meta, tensors):
-        result: dict[str, Any] = {"is_sealed": True}
-    else:
-        is_umt5 = "shared.weight" in hdr and (
-            "encoder.block.0.layer.0.SelfAttention.relative_attention_bias.weight" in hdr
-            or "encoder.block.23.layer.1.DenseReluDense.wi_1.weight" in hdr
-        )
-        is_gemma = (
-            "model.layers.0.post_feedforward_layernorm.weight" in hdr
-            or "model.language_model.layers.0.post_feedforward_layernorm.weight" in hdr
-            or any(k.endswith(".layer_scalar") for k in hdr if isinstance(k, str))
-        )
-        max_qk_norm_dim = 0
-        for k, meta_val in hdr.items():
-            if not isinstance(k, str) or not k.endswith(".self_attn.q_norm.weight"):
-                continue
-            if k.startswith(_VISION_KEY_PREFIXES) or ".vision_tower." in k or ".vision_model." in k or ".visual." in k:
-                continue
-            shape = meta_val.get("shape") if isinstance(meta_val, dict) else None
-            if isinstance(shape, list) and shape and isinstance(shape[0], int) and not isinstance(shape[0], bool):
-                if shape[0] > max_qk_norm_dim:
-                    max_qk_norm_dim = shape[0]
-        result = {
-            "is_sealed": False,
-            "is_umt5": is_umt5,
-            "is_gemma": is_gemma,
-            "max_qk_norm_dim": max_qk_norm_dim,
-        }
-    if pre_key is not None and stat_identity_key(weights_path, follow_symlinks=True) == pre_key:
-        with _CLIP_HEADER_CACHE_LOCK:
-            _CLIP_HEADER_CACHE[pre_key] = dict(result)
-            _CLIP_HEADER_CACHE.move_to_end(pre_key)
-            while len(_CLIP_HEADER_CACHE) > _CLIP_HEADER_CACHE_MAX_ENTRIES:
-                _CLIP_HEADER_CACHE.popitem(last=False)
-    return dict(result)
+        return {"is_sealed": True}
+    is_umt5 = "shared.weight" in hdr and (
+        "encoder.block.0.layer.0.SelfAttention.relative_attention_bias.weight" in hdr
+        or "encoder.block.23.layer.1.DenseReluDense.wi_1.weight" in hdr
+    )
+    is_gemma = (
+        "model.layers.0.post_feedforward_layernorm.weight" in hdr
+        or "model.language_model.layers.0.post_feedforward_layernorm.weight" in hdr
+        or any(k.endswith(".layer_scalar") for k in hdr if isinstance(k, str))
+    )
+    max_qk_norm_dim = 0
+    for k, meta_val in hdr.items():
+        if not isinstance(k, str) or not k.endswith(".self_attn.q_norm.weight"):
+            continue
+        if k.startswith(_VISION_KEY_PREFIXES) or ".vision_tower." in k or ".vision_model." in k or ".visual." in k:
+            continue
+        shape = meta_val.get("shape") if isinstance(meta_val, dict) else None
+        if isinstance(shape, list) and shape and isinstance(shape[0], int) and not isinstance(shape[0], bool):
+            if shape[0] > max_qk_norm_dim:
+                max_qk_norm_dim = shape[0]
+    return {
+        "is_sealed": False,
+        "is_umt5": is_umt5,
+        "is_gemma": is_gemma,
+        "max_qk_norm_dim": max_qk_norm_dim,
+    }
 
 
 def _parse_config_json_dict(config_json: str | dict[str, Any] | None) -> dict[str, Any] | None:
@@ -450,162 +367,6 @@ def _has_nul(obj: Any) -> bool:
     if isinstance(obj, list | tuple):
         return any(_has_nul(item) for item in obj)
     return False
-
-
-_DEEPSTACK_MERGER_IDX_RE = re.compile(r"(?:^|\.)deepstack_merger_list\.(\d+)\.")
-_MINIMAX_H3_DEFAULT_DEEPSTACK_INDEXES: tuple[int, ...] = (8, 16, 24)
-_MAX_DEEPSTACK_INDEXES = 3
-_MAX_VISION_DEPTH = 128
-_VISION_FALSY_ENV_VALUES: frozenset[str] = frozenset({"0", "false", "no", "off"})
-
-
-def _native_vision_tower_env_disabled() -> bool:
-    raw = (os.environ.get("QF_NATIVE_VISION_TOWER") or "").strip().lower()
-    return raw in _VISION_FALSY_ENV_VALUES
-
-
-def _normalize_deepstack_indexes(raw: Any) -> tuple[int, ...] | None:
-    """Validate 1..3 strictly increasing vision layer indexes in [0, 128)."""
-    if raw is None or isinstance(raw, (str, bytes, bytearray, Mapping)):
-        return None
-    if not isinstance(raw, (list, tuple)):
-        return None
-    if not (1 <= len(raw) <= _MAX_DEEPSTACK_INDEXES):
-        return None
-    vals: list[int] = []
-    for item in raw:
-        if isinstance(item, bool) or not isinstance(item, int):
-            return None
-        if not (0 <= item < _MAX_VISION_DEPTH):
-            return None
-        if vals and item <= vals[-1]:
-            return None
-        vals.append(int(item))
-    return tuple(vals)
-
-
-def _extract_deepstack_indexes_from_obj(obj: Any) -> tuple[int, ...] | None:
-    if isinstance(obj, str):
-        if len(obj.encode("utf-8")) > _MAX_CONFIG_JSON_BYTES:
-            return None
-        try:
-            obj = json.loads(obj)
-        except Exception:  # noqa: BLE001
-            return None
-    if isinstance(obj, (list, tuple)):
-        return _normalize_deepstack_indexes(obj)
-    if not isinstance(obj, Mapping):
-        return None
-    vc = obj.get("vision_config")
-    if isinstance(vc, str):
-        res_vc = _extract_deepstack_indexes_from_obj(vc)
-        if res_vc is not None:
-            return res_vc
-    elif isinstance(vc, Mapping):
-        res_vc = _normalize_deepstack_indexes(vc.get("deepstack_visual_indexes"))
-        if res_vc is not None:
-            return res_vc
-    return _normalize_deepstack_indexes(obj.get("deepstack_visual_indexes"))
-
-
-def _read_sibling_config_deepstack_indexes(weights_path: str | None) -> tuple[int, ...] | None:
-    if not weights_path or not isinstance(weights_path, str):
-        return None
-    cfg_path = os.path.join(os.path.dirname(weights_path), "config.json")
-    try:
-        if not os.path.isfile(cfg_path) or os.path.getsize(cfg_path) > _MAX_CONFIG_JSON_BYTES:
-            return None
-        with open(cfg_path, "r", encoding="utf-8") as fh:
-            raw_obj = json.load(fh)
-    except Exception:  # noqa: BLE001
-        return None
-    return _extract_deepstack_indexes_from_obj(raw_obj)
-
-
-def _count_header_deepstack_mergers(weights_path: str | None) -> tuple[int, bool]:
-    if not weights_path:
-        return 0, False
-    try:
-        hdr = sniff_safetensors_header(weights_path)
-    except Exception:  # noqa: BLE001
-        return 0, False
-    if not isinstance(hdr, Mapping):
-        return 0, False
-    meta = hdr.get("__metadata__")
-    tensors = {k: v for k, v in hdr.items() if k != "__metadata__"}
-    try:
-        sealed = bool(is_sealed_quantfunc_stub(meta if isinstance(meta, Mapping) else None, tensors))
-    except Exception:  # noqa: BLE001
-        sealed = False
-    seen: set[int] = set()
-    for key in tensors:
-        if not isinstance(key, str):
-            continue
-        m = _DEEPSTACK_MERGER_IDX_RE.search(key)
-        if m is not None:
-            seen.add(int(m.group(1)))
-    return len(seen), sealed
-
-
-def _resolve_sdk_vision_deepstack_indexes(
-    weights_path: str | None,
-    *,
-    config_json: str | dict[str, Any] | None = None,
-    vision_config: Mapping[str, Any] | None = None,
-    allow_minimax_fallback: bool = False,
-) -> tuple[tuple[int, ...] | None, str]:
-    """4-tier SDK resolution: caller config_json -> sibling config.json -> explicit vision_config -> MiniMax-H3 fallback."""
-    if config_json is not None:
-        from_caller = _extract_deepstack_indexes_from_obj(config_json)
-        if from_caller is not None:
-            return from_caller, "caller_config_json"
-    from_sib = _read_sibling_config_deepstack_indexes(weights_path)
-    if from_sib is not None:
-        return from_sib, "sibling_config"
-    if vision_config is not None:
-        from_hf = _extract_deepstack_indexes_from_obj(vision_config)
-        if from_hf is not None:
-            return from_hf, "hf_vision_config"
-    if allow_minimax_fallback:
-        n_mergers, sealed = _count_header_deepstack_mergers(weights_path)
-        if n_mergers == len(_MINIMAX_H3_DEFAULT_DEEPSTACK_INDEXES) or sealed:
-            return _MINIMAX_H3_DEFAULT_DEEPSTACK_INDEXES, "minimax_fallback"
-    return None, ""
-
-
-def _merge_vision_config_into_config_json(
-    config_json: str | dict[str, Any] | None,
-    *,
-    weights_path: str | None,
-    vision_config: Mapping[str, Any] | None = None,
-    allow_minimax_fallback: bool = False,
-) -> str | dict[str, Any] | None:
-    """Return effective config_json with resolved `vision_config.deepstack_visual_indexes` merged without mutating caller."""
-    ds_idxs, src = _resolve_sdk_vision_deepstack_indexes(
-        weights_path,
-        config_json=config_json,
-        vision_config=vision_config,
-        allow_minimax_fallback=allow_minimax_fallback,
-    )
-    if ds_idxs is None or src == "caller_config_json":
-        return config_json
-    if config_json is None:
-        return {"vision_config": {"deepstack_visual_indexes": list(ds_idxs)}}
-    base_dict: dict[str, Any]
-    if isinstance(config_json, dict):
-        base_dict = dict(config_json)
-    elif isinstance(config_json, str):
-        parsed = _parse_config_json_dict(config_json)
-        if parsed is None:
-            return config_json
-        base_dict = dict(parsed)
-    else:
-        return config_json
-    existing_vc = base_dict.get("vision_config")
-    merged_vc = dict(existing_vc) if isinstance(existing_vc, Mapping) else {}
-    merged_vc["deepstack_visual_indexes"] = list(ds_idxs)
-    base_dict["vision_config"] = merged_vc
-    return base_dict
 
 
 def _encode_config_json(config_json: str | dict[str, Any] | None) -> bytes | None:
@@ -826,8 +587,6 @@ class FastClipEncoder:
         nvfp4_exec_mode: str = "auto",
         unload_after_encode: bool | None = None,
         config_json: str | dict[str, Any] | None = None,
-        vision_config: Mapping[str, Any] | None = None,
-        allow_minimax_vision_fallback: bool = False,
         lib: Any = None,
     ) -> None:
         offload_key = str(offload_mode).strip().lower()
@@ -837,17 +596,11 @@ class FastClipEncoder:
             )
         norm_path = _validate_weights_path(weights_path)
         self._lib = _resolve_clip_lib(lib)
-        eff_config_json = _merge_vision_config_into_config_json(
-            config_json,
-            weights_path=norm_path,
-            vision_config=vision_config,
-            allow_minimax_fallback=allow_minimax_vision_fallback,
-        )
         eff_attn_backend = _resolve_effective_clip_attn_backend(
             attention_backend,
             arch=arch,
             weights_path=norm_path,
-            config_json=eff_config_json,
+            config_json=config_json,
             device_id=device_id,
             lib=self._lib,
         )
@@ -860,9 +613,8 @@ class FastClipEncoder:
             arch=arch,
             respect_full_prec_mm=respect_full_prec_mm,
             nvfp4_exec_mode=nvfp4_exec_mode,
-            config_json=eff_config_json,
+            config_json=config_json,
         )
-        self._effective_config_json_bytes = cfg_bytes
 
         self._weights_path = norm_path
         self._device_id = int(device_id)
@@ -873,11 +625,6 @@ class FastClipEncoder:
         self._offload_mode = offload_key
         self._unload_after_encode = bool(unload_after_encode) if unload_after_encode is not None else (offload_key == "unload")
         self._lock = threading.RLock()
-        self._embed_cache_lock = threading.Lock()
-        self._embed_cache: OrderedDict[tuple[Any, ...], tuple[Any, Any | None, int]] = OrderedDict()
-        self._embed_cache_bytes: int = 0
-        self._embed_cache_gen: int = 0
-        self._closed: bool = False
         self._clip_handle: handle.NativeClipHandle | None = None
         self._raw_handle: ctypes.c_void_p | None = None
 
@@ -902,16 +649,9 @@ class FastClipEncoder:
         errors.raise_for_status(st, context="qf_clip_create", detail=detail)
         if not out_handle or not out_handle.value:
             raise errors.InternalEngineError("qf_clip_create succeeded with null handle")
-        handle._maybe_emit_free_wm_notice(
-            self._lib,
-            device_id=self._device_id,
-            config_json=cfg.config_json_utf8,
-        )
         clip_hdl = handle.NativeClipHandle(self._lib, out_handle, device_id=self._device_id)
         self._clip_handle = clip_hdl
         self._lock = clip_hdl._lock
-        with _CLIP_INSTANCES_LOCK:
-            _CLIP_INSTANCES.add(self)
         try:
             self._info = self.get_info()
             if self._attn_mode == capi.QF_CLIP_ATTN_INT8:
@@ -944,24 +684,16 @@ class FastClipEncoder:
         respect_full_prec_mm: bool = False,
         nvfp4_exec_mode: str = "auto",
         config_json: str | dict[str, Any] | None = None,
-        vision_config: Mapping[str, Any] | None = None,
-        allow_minimax_vision_fallback: bool = False,
         lib: Any = None,
     ) -> ClipInfo:
         """Probe safetensors metadata header-only via ``qf_clip_probe`` (#86)."""
         norm_path = _validate_weights_path(weights_path)
         target = _resolve_clip_lib(lib)
-        eff_config_json = _merge_vision_config_into_config_json(
-            config_json,
-            weights_path=norm_path,
-            vision_config=vision_config,
-            allow_minimax_fallback=allow_minimax_vision_fallback,
-        )
         eff_attn_backend = _resolve_effective_clip_attn_backend(
             attention_backend,
             arch=arch,
             weights_path=norm_path,
-            config_json=eff_config_json,
+            config_json=config_json,
             device_id=device_id,
             lib=target,
         )
@@ -974,7 +706,7 @@ class FastClipEncoder:
             arch=arch,
             respect_full_prec_mm=respect_full_prec_mm,
             nvfp4_exec_mode=nvfp4_exec_mode,
-            config_json=eff_config_json,
+            config_json=config_json,
         )
         _keepalive = cfg_bytes
         sync_native_auth_config(target, device_id=int(device_id))
@@ -1095,16 +827,10 @@ class FastClipEncoder:
             st = self._lib.qf_clip_set_runtime_options(hdl, attn, sparse, graph, budget)
             errors.raise_for_status(st, context="qf_clip_set_runtime_options", detail=loader.last_err(self._lib))
             with self._handle_lock():
-                mode_changed = (int(self._attn_mode) != int(attn)) or (int(self._sparse_mode) != int(sparse))
                 self._attn_mode = attn
                 self._sparse_mode = sparse
                 self._graph_mode = graph
                 self._vram_budget_mb = budget
-                if mode_changed:
-                    cache_lock = self.__dict__.get("_embed_cache_lock")
-                    if cache_lock is not None:
-                        with cache_lock:
-                            self._embed_cache_gen = int(self.__dict__.get("_embed_cache_gen", 0)) + 1
         finally:
             if ch is not None:
                 with self._handle_lock():
@@ -1159,16 +885,25 @@ class FastClipEncoder:
     def resident_vram_bytes(self) -> int:
         """Query currently resident device bytes (#93)."""
         ch = self._clip_handle
+        enqueued = False
+        res_val = 0
         with self._handle_lock():
             hdl = self._require_open_handle()
-        if ch is not None:
-            return ch.resident_vram_bytes()
-        resident = ctypes.c_uint64(0)
-        st = self._lib.qf_clip_resident_vram_bytes(hdl, ctypes.byref(resident))
-        errors.raise_for_status(
-            st, context="qf_clip_resident_vram_bytes", detail=loader.last_err(self._lib)
-        )
-        return int(resident.value)
+            if ch is not None:
+                ch._begin_native_call_locked()
+        try:
+            resident = ctypes.c_uint64(0)
+            st = self._lib.qf_clip_resident_vram_bytes(hdl, ctypes.byref(resident))
+            errors.raise_for_status(
+                st, context="qf_clip_resident_vram_bytes", detail=loader.last_err(self._lib)
+            )
+            res_val = int(resident.value)
+        finally:
+            if ch is not None:
+                with self._handle_lock():
+                    enqueued = ch._end_native_call_locked()
+                ch._post_release_dekker_drain(enqueued)
+        return res_val
 
     def stats(self) -> dict[str, Any]:
         """Query encoder runtime telemetry JSON via two-pass #94 size probe."""
@@ -1228,59 +963,6 @@ class FastClipEncoder:
             tap_t = torch_mod.tensor(vals, dtype=torch_mod.int32, device="cpu")
             return tap_t, len(vals), 0, len(vals), False, False
         raise TypeError("tap_layers must be None, 'all', int, or sequence of int")
-
-    def clear_embed_cache(self) -> None:
-        """Clear this encoder's bounded CPU embedding cache."""
-        cache_lock = self.__dict__.get("_embed_cache_lock")
-        cache = self.__dict__.get("_embed_cache")
-        if cache_lock is None or cache is None:
-            return
-        with cache_lock:
-            self._embed_cache_gen = int(self.__dict__.get("_embed_cache_gen", 0)) + 1
-            cache.clear()
-            self._embed_cache_bytes = 0
-
-    def _build_embed_cache_key(
-        self,
-        *,
-        out_device: Any,
-        out_dt: Any,
-        attn_mode: int,
-        sparse_mode: int,
-        tap_key: tuple[Any, ...],
-        flags: int,
-        s_eff: int,
-        input_ids_t: Any | None,
-        inputs_embeds_t: Any | None,
-        attn_mask_t: Any | None,
-        pos_ids_t: Any | None,
-        vis_mask_t: Any | None,
-        ds_tensors: Sequence[Any],
-    ) -> tuple[Any, ...] | None:
-        w_stat4 = stat_identity_key(self._weights_path, follow_symlinks=True)
-        if w_stat4 is None:
-            return None
-        hasher = hashlib.sha256()
-        for tag, tensor in (
-            (b"ids", input_ids_t),
-            (b"emb", inputs_embeds_t),
-            (b"msk", attn_mask_t),
-            (b"pos", pos_ids_t),
-            (b"vis", vis_mask_t),
-        ):
-            if not _hash_tensor_into(hasher, tag, tensor, max_bytes=_CLIP_EMBED_CACHE_MAX_BYTES):
-                return None
-        hasher.update(b"nds" + len(ds_tensors).to_bytes(4, "little"))
-        for idx, ds_t in enumerate(ds_tensors):
-            if not _hash_tensor_into(hasher, f"ds{idx}".encode("ascii"), ds_t, max_bytes=_CLIP_EMBED_CACHE_MAX_BYTES):
-                return None
-        return (
-            w_stat4,
-            (str(out_device), str(out_dt), int(self._info.hidden_size), int(self._info.act_dtype_id), int(attn_mode), int(sparse_mode)),
-            tap_key,
-            hasher.hexdigest(),
-            (int(flags), int(s_eff)),
-        )
 
     def _resolve_output_device(self, torch_mod: Any) -> Any:
         if (
@@ -1441,6 +1123,14 @@ class FastClipEncoder:
             ]
             ds_ptr_arr = (ctypes.c_void_p * len(ds_tensors))(*[int(t.data_ptr()) for t in ds_tensors])
         out_dt = torch_mod.float32 if output_fp32 else act_dt
+        out_hidden = torch_mod.empty(
+            (batch_size, num_stages, s_eff, hidden_size),
+            dtype=out_dt,
+            device=out_device,
+        )
+        out_pooled = (
+            torch_mod.empty((batch_size, hidden_size), dtype=out_dt, device=out_device) if return_pooled else None
+        )
 
         flags = 0
         if final_norm_taps:
@@ -1457,62 +1147,6 @@ class FastClipEncoder:
             flags |= capi.QF_CLIP_FLAG_OUTPUT_ALL_STACK
         if eff_truncate:
             flags |= capi.QF_CLIP_FLAG_TRUNCATE_RIGHT_PAD
-
-        tap_key: tuple[Any, ...] = (
-            int(num_taps),
-            int(single_pre_norm),
-            int(num_stages),
-            bool(output_all_stack),
-            bool(squeeze_stage),
-            tuple(int(x) for x in tap_t.tolist()) if tap_t is not None else (),
-        )
-        with self._handle_lock():
-            snap_attn = int(self._attn_mode)
-            snap_sparse = int(self._sparse_mode)
-        cache_key = self._build_embed_cache_key(
-            out_device=out_device,
-            out_dt=out_dt,
-            attn_mode=snap_attn,
-            sparse_mode=snap_sparse,
-            tap_key=tap_key,
-            flags=flags,
-            s_eff=s_eff,
-            input_ids_t=input_ids_t,
-            inputs_embeds_t=inputs_embeds_t,
-            attn_mask_t=attn_mask_t,
-            pos_ids_t=pos_ids_t,
-            vis_mask_t=vis_mask_t,
-            ds_tensors=ds_tensors,
-        )
-        should_unload = self._unload_after_encode if unload_after_encode is None else bool(unload_after_encode)
-        if cache_key is not None:
-            with self._embed_cache_lock:
-                cached_entry = self._embed_cache.get(cache_key)
-                if cached_entry is not None:
-                    self._embed_cache.move_to_end(cache_key)
-            if cached_entry is not None:
-                c_hidden_cpu, c_pooled_cpu, _c_bytes = cached_entry
-                hit_hidden = c_hidden_cpu.to(device=out_device, dtype=out_dt, copy=True)
-                hit_pooled = (
-                    c_pooled_cpu.to(device=out_device, dtype=out_dt, copy=True)
-                    if (return_pooled and c_pooled_cpu is not None)
-                    else None
-                )
-                if should_unload and self._handle is not None:
-                    self.unload_vram()
-                if return_pooled:
-                    assert hit_pooled is not None
-                    return (hit_hidden, hit_pooled)
-                return hit_hidden
-
-        out_hidden = torch_mod.empty(
-            (batch_size, num_stages, s_eff, hidden_size),
-            dtype=out_dt,
-            device=out_device,
-        )
-        out_pooled = (
-            torch_mod.empty((batch_size, hidden_size), dtype=out_dt, device=out_device) if return_pooled else None
-        )
 
         if out_device.type == "cuda":
             raw_stream = int(torch_mod.cuda.current_stream(out_device).cuda_stream)
@@ -1564,6 +1198,7 @@ class FastClipEncoder:
             ds_ptr_arr,
             tap_t,
         )
+        should_unload = self._unload_after_encode if unload_after_encode is None else bool(unload_after_encode)
         enc_exc: BaseException | None = None
         ch = self.__dict__.get("_clip_handle")
         enqueued = False
@@ -1573,10 +1208,6 @@ class FastClipEncoder:
             cur_sparse = self._sparse_mode
             cur_graph = self._graph_mode
             cur_budget = self._vram_budget_mb
-            with self._embed_cache_lock:
-                exec_gen = int(self._embed_cache_gen)
-        actual_attn = int(cur_attn)
-        actual_sparse = int(cur_sparse)
         try:
             st = self._lib.qf_clip_encode(hdl, ctypes.byref(params))
             detail = loader.last_err(self._lib) if st != capi.QF_OK else ""
@@ -1601,7 +1232,6 @@ class FastClipEncoder:
                     )
                     with self._handle_lock():
                         self._attn_mode = capi.QF_CLIP_ATTN_AUTO
-                    actual_attn = int(capi.QF_CLIP_ATTN_AUTO)
                     st = self._lib.qf_clip_encode(hdl, ctypes.byref(params))
                     detail = loader.last_err(self._lib) if st != capi.QF_OK else ""
             errors.raise_for_status(st, context="qf_clip_encode", detail=detail)
@@ -1634,254 +1264,7 @@ class FastClipEncoder:
                         raise
 
         hidden_res = out_hidden.squeeze(1) if squeeze_stage else out_hidden
-        if cache_key is not None:
-            h_bytes = int(hidden_res.numel()) * int(hidden_res.element_size())
-            p_bytes = int(out_pooled.numel()) * int(out_pooled.element_size()) if out_pooled is not None else 0
-            entry_bytes = h_bytes + p_bytes
-            if entry_bytes <= _CLIP_EMBED_CACHE_MAX_BYTES:
-                write_key = (
-                    cache_key[0],
-                    (
-                        str(out_device),
-                        str(out_dt),
-                        int(self._info.hidden_size),
-                        int(self._info.act_dtype_id),
-                        actual_attn,
-                        actual_sparse,
-                    ),
-                    cache_key[2],
-                    cache_key[3],
-                    cache_key[4],
-                )
-                with self._handle_lock():
-                    can_store = (
-                        not bool(self.__dict__.get("_closed", False))
-                        and self._handle is not None
-                        and int(self._attn_mode) == actual_attn
-                        and int(self._sparse_mode) == actual_sparse
-                    )
-                    if can_store:
-                        with self._embed_cache_lock:
-                            can_store = (
-                                not bool(self.__dict__.get("_closed", False))
-                                and int(self._embed_cache_gen) == exec_gen
-                            )
-                if can_store:
-                    h_cpu = hidden_res.detach().to(device="cpu", copy=True).contiguous()
-                    p_cpu = (
-                        out_pooled.detach().to(device="cpu", copy=True).contiguous()
-                        if out_pooled is not None
-                        else None
-                    )
-                    with self._handle_lock():
-                        if (
-                            not bool(self.__dict__.get("_closed", False))
-                            and self._handle is not None
-                            and int(self._attn_mode) == actual_attn
-                            and int(self._sparse_mode) == actual_sparse
-                        ):
-                            with self._embed_cache_lock:
-                                if (
-                                    not bool(self.__dict__.get("_closed", False))
-                                    and int(self._embed_cache_gen) == exec_gen
-                                ):
-                                    old = self._embed_cache.pop(write_key, None)
-                                    if old is not None:
-                                        self._embed_cache_bytes = max(0, self._embed_cache_bytes - int(old[2]))
-                                    while self._embed_cache and (
-                                        len(self._embed_cache) >= _CLIP_EMBED_CACHE_MAX_ENTRIES
-                                        or (self._embed_cache_bytes + entry_bytes) > _CLIP_EMBED_CACHE_MAX_BYTES
-                                    ):
-                                        _, evicted = self._embed_cache.popitem(last=False)
-                                        self._embed_cache_bytes = max(0, self._embed_cache_bytes - int(evicted[2]))
-                                    self._embed_cache[write_key] = (h_cpu, p_cpu, entry_bytes)
-                                    self._embed_cache_bytes += entry_bytes
         return (hidden_res, out_pooled) if out_pooled is not None else hidden_res
-
-    @classmethod
-    def probe_vision_capability(
-        cls,
-        weights_path: str | PathLike[str],
-        *,
-        lib: Any = None,
-    ) -> dict[str, Any]:
-        """Static `#95` vision capability probe preserving exact 3-state semantics (True/False/missing None)."""
-        if _native_vision_tower_env_disabled():
-            return {
-                "vision_tower_native_supported": False,
-                "vision_tower_requires_config": False,
-                "vision_weight_bytes": 0,
-                "disabled_by_env": True,
-            }
-        norm_path = _validate_weights_path(weights_path)
-        target = lib if lib is not None else getattr(loader, "_LIB", None)
-        if target is None:
-            return {}
-        try:
-            cap = handle.probe_checkpoint_capabilities(target, norm_path)
-        except Exception:  # noqa: BLE001
-            return {}
-        if not isinstance(cap, Mapping):
-            return {}
-        out: dict[str, Any] = {}
-        if "vision_tower_native_supported" in cap and isinstance(cap["vision_tower_native_supported"], bool):
-            out["vision_tower_native_supported"] = cap["vision_tower_native_supported"]
-        if "vision_tower_requires_config" in cap and isinstance(cap["vision_tower_requires_config"], bool):
-            out["vision_tower_requires_config"] = cap["vision_tower_requires_config"]
-        wb = cap.get("vision_weight_bytes")
-        if isinstance(wb, int) and not isinstance(wb, bool) and wb >= 0:
-            out["vision_weight_bytes"] = int(wb)
-        return out
-
-    def vision_capability(self) -> dict[str, Any]:
-        """Return `#95` static vision capability for this encoder's checkpoint."""
-        return type(self).probe_vision_capability(self._weights_path, lib=self._lib)
-
-    def encode_vision(
-        self,
-        *,
-        vision_patches: Any,
-        grid_thw: Any,
-        num_deepstack: int | None = None,
-        spatial_merge_size: int | None = None,
-        out_fp32: bool = False,
-        out_dtype: Any = None,
-        unload_after_encode: bool | None = None,
-    ) -> tuple[Any, list[Any]]:
-        """Encode vision patches through Engine C++ Vision Tower via V2 QFClipEncodeParamsV2 (200 B)."""
-        if _native_vision_tower_env_disabled():
-            raise errors.UnsupportedError("QF_NATIVE_VISION_TOWER is disabled")
-        torch_mod = _require_torch()
-        stats_obj: dict[str, Any] = {}
-        try:
-            stats_obj = self.stats()
-        except Exception:  # noqa: BLE001
-            stats_obj = {}
-        if stats_obj.get("vision_tower_native_supported") is False:
-            raise errors.UnsupportedError("Native vision tower is unsupported for this checkpoint")
-
-        stat_merge = stats_obj.get("vision_spatial_merge_size")
-        if isinstance(stat_merge, int) and not isinstance(stat_merge, bool) and stat_merge > 0:
-            eff_merge = int(stat_merge)
-        elif isinstance(spatial_merge_size, int) and not isinstance(spatial_merge_size, bool) and spatial_merge_size > 0:
-            eff_merge = int(spatial_merge_size)
-        else:
-            eff_merge = 2
-
-        if num_deepstack is not None:
-            if isinstance(num_deepstack, bool) or not isinstance(num_deepstack, int) or not (0 <= num_deepstack <= 3):
-                raise ValueError(f"num_deepstack must be in [0, 3], got {num_deepstack!r}")
-            k_req = int(num_deepstack)
-        else:
-            stat_ds = stats_obj.get("vision_num_deepstack")
-            k_req = int(stat_ds) if (isinstance(stat_ds, int) and not isinstance(stat_ds, bool) and 0 <= stat_ds <= 3) else 0
-
-        grid_cpu = _as_host_i32_tensor(torch_mod, grid_thw, "grid_thw")
-        if grid_cpu.ndim == 1 and int(grid_cpu.shape[0]) == 3:
-            grid_cpu = grid_cpu.unsqueeze(0)
-        if grid_cpu.ndim != 2 or int(grid_cpu.shape[1]) != 3:
-            raise ValueError(f"grid_thw must have shape [G, 3], got {tuple(grid_cpu.shape)}")
-        num_grids = int(grid_cpu.shape[0])
-        if not (1 <= num_grids <= 256):
-            raise ValueError(f"num_vision_grids must be in [1, 256], got {num_grids}")
-
-        expected_patches = 0
-        total_merged = 0
-        for row in grid_cpu.tolist():
-            t_i, h_i, w_i = int(row[0]), int(row[1]), int(row[2])
-            if t_i < 1 or h_i < eff_merge or w_i < eff_merge or (h_i % eff_merge) != 0 or (w_i % eff_merge) != 0:
-                raise ValueError(
-                    f"invalid vision grid_thw entry ({t_i}, {h_i}, {w_i}) for merge_size={eff_merge}"
-                )
-            expected_patches += t_i * h_i * w_i
-            total_merged += t_i * (h_i // eff_merge) * (w_i // eff_merge)
-        if not (1 <= expected_patches <= 65536):
-            raise ValueError(f"vision_patches_count must be in [1, 65536], got {expected_patches}")
-
-        patches_t = vision_patches.detach().contiguous()
-        if patches_t.ndim != 2 or int(patches_t.shape[0]) != expected_patches:
-            raise ValueError(
-                f"vision_patches shape {tuple(patches_t.shape)} does not match sum(t*h*w)={expected_patches}"
-            )
-        dt_map = {
-            torch_mod.float32: capi.QF_DTYPE_FP32,
-            torch_mod.bfloat16: capi.QF_DTYPE_BF16,
-            torch_mod.float16: capi.QF_DTYPE_FP16,
-        }
-        qf_patch_dt = dt_map.get(patches_t.dtype)
-        if qf_patch_dt is None:
-            patches_t = patches_t.to(dtype=torch_mod.float32).contiguous()
-            qf_patch_dt = capi.QF_DTYPE_FP32
-
-        out_device = self._resolve_output_device(torch_mod)
-        if getattr(out_device, "type", None) == "cuda":
-            if getattr(patches_t.device, "type", None) != "cpu" and patches_t.device != out_device:
-                patches_t = patches_t.to(device=out_device).contiguous()
-        elif getattr(patches_t.device, "type", None) != "cpu":
-            patches_t = patches_t.to(device="cpu").contiguous()
-        patches_is_host = 0 if getattr(patches_t.device, "type", None) == "cuda" else 1
-
-        hidden_size = int(self._info.hidden_size)
-        buf_dt = torch_mod.float32 if out_fp32 else _act_torch_dtype(torch_mod, int(self._info.act_dtype_id))
-        out_hidden = torch_mod.empty((total_merged, hidden_size), dtype=buf_dt, device=out_device)
-        ds_bufs = [torch_mod.empty((total_merged, hidden_size), dtype=buf_dt, device=out_device) for _ in range(k_req)]
-        ds_ptr_arr = (ctypes.c_void_p * k_req)(*[int(t.data_ptr()) for t in ds_bufs]) if k_req > 0 else None
-        ds_bytes_each = int(ds_bufs[0].numel() * ds_bufs[0].element_size()) if k_req > 0 else 0
-
-        if out_device.type == "cuda":
-            raw_stream = int(torch_mod.cuda.current_stream(out_device).cuda_stream)
-            stream_ptr = ctypes.c_void_p(raw_stream if raw_stream != 0 else _CUDA_STREAM_LEGACY)
-        else:
-            stream_ptr = None
-
-        flags = capi.QF_CLIP_FLAG_VISION_ENCODE | (capi.QF_CLIP_FLAG_OUTPUT_FP32 if out_fp32 else 0)
-        params_v2 = capi.QFClipEncodeParamsV2()
-        params_v2.base.struct_size = ctypes.sizeof(capi.QFClipEncodeParamsV2)
-        params_v2.base.flags = int(flags)
-        params_v2.base.out_hidden_dev = int(out_hidden.data_ptr())
-        params_v2.base.out_hidden_bytes = int(out_hidden.numel() * out_hidden.element_size())
-        params_v2.base.stream_native = stream_ptr
-        params_v2.vision_patches_ptr = int(patches_t.data_ptr())
-        params_v2.vision_patches_bytes = int(patches_t.numel() * patches_t.element_size())
-        params_v2.vision_patches_count = int(expected_patches)
-        params_v2.vision_patches_dtype = int(qf_patch_dt)
-        params_v2.vision_patches_is_host = int(patches_is_host)
-        params_v2.num_vision_grids = int(num_grids)
-        params_v2.vision_grid_thw_host = ctypes.cast(int(grid_cpu.data_ptr()), ctypes.POINTER(ctypes.c_int32))
-        params_v2.vision_out_deepstack_dev = (
-            ctypes.cast(ds_ptr_arr, ctypes.POINTER(ctypes.c_void_p)) if ds_ptr_arr is not None else None
-        )
-        params_v2.vision_out_deepstack_bytes_each = int(ds_bytes_each)
-        params_v2.vision_out_num_deepstack = int(k_req)
-        params_v2.vision_flags = 0
-
-        _keepalive = (patches_t, grid_cpu, out_hidden, ds_bufs, ds_ptr_arr, params_v2)
-        should_unload = self._unload_after_encode if unload_after_encode is None else bool(unload_after_encode)
-        enc_exc: BaseException | None = None
-        ch = self.__dict__.get("_clip_handle")
-        enqueued = False
-        with self._handle_lock():
-            hdl = ch._begin_native_call_locked() if ch is not None else self._require_open_handle()
-        try:
-            st = int(self._lib.qf_clip_encode(hdl, ctypes.byref(params_v2.base)))
-            detail = loader.last_err(self._lib) if st != capi.QF_OK else ""
-            errors.raise_for_status(st, context="qf_clip_encode", detail=detail)
-        except BaseException as exc:
-            enc_exc = exc
-            raise
-        finally:
-            if ch is not None:
-                with self._handle_lock():
-                    enqueued = ch._end_native_call_locked()
-                ch._post_release_dekker_drain(enqueued)
-            if should_unload or isinstance(enc_exc, errors.OutOfMemoryError):
-                with contextlib.suppress(Exception):
-                    self.unload_vram()
-
-        if out_dtype is not None and out_hidden.dtype != out_dtype:
-            out_hidden = out_hidden.to(dtype=out_dtype)
-            ds_bufs = [d.to(dtype=out_dtype) for d in ds_bufs]
-        return out_hidden, ds_bufs
 
     def __call__(self, input_ids: Any = None, **kwargs: Any) -> Any:
         return self.encode(input_ids, **kwargs)
@@ -1908,18 +1291,6 @@ class FastClipEncoder:
 
     def close(self) -> None:
         """Destroy native CLIP encoder handle idempotently (#88)."""
-        cache_lock = self.__dict__.get("_embed_cache_lock")
-        if cache_lock is not None:
-            with cache_lock:
-                self._closed = True
-                self._embed_cache_gen = int(self.__dict__.get("_embed_cache_gen", 0)) + 1
-                cache = self.__dict__.get("_embed_cache")
-                if cache is not None:
-                    cache.clear()
-                self._embed_cache_bytes = 0
-        else:
-            self._closed = True
-            self.clear_embed_cache()
         ch = self.__dict__.get("_clip_handle")
         if ch is not None:
             try:
@@ -1976,8 +1347,6 @@ def load_fast_clip(
     nvfp4_exec_mode: str = "auto",
     unload_after_encode: bool | None = None,
     config_json: str | dict[str, Any] | None = None,
-    vision_config: Mapping[str, Any] | None = None,
-    allow_minimax_vision_fallback: bool = False,
     lib: Any = None,
 ) -> FastClipEncoder:
     """Create and return a ``FastClipEncoder`` wrapping native #86..#94."""
@@ -1994,8 +1363,6 @@ def load_fast_clip(
         nvfp4_exec_mode=nvfp4_exec_mode,
         unload_after_encode=unload_after_encode,
         config_json=config_json,
-        vision_config=vision_config,
-        allow_minimax_vision_fallback=allow_minimax_vision_fallback,
         lib=lib,
     )
 

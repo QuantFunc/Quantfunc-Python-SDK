@@ -7,26 +7,16 @@ environments without optional runtime packages.
 
 from __future__ import annotations
 
-import ctypes
 import inspect
 import logging
-import os
 import sys
 import threading
-import time
 from collections.abc import Callable, Mapping
 from typing import Any
 
 from quantfunc.native.capi import QF_UINT64_MAX
 from quantfunc.native.errors import OutOfMemoryError
-from quantfunc.native.handle import (
-    _drain_deferred_raw_c_destroys,
-    call_vram_telemetry_json,
-    clear_introspection_caches,
-    is_vsr_model_arch,
-    iter_live_handles,
-    iter_live_handles_readonly,
-)
+from quantfunc.native.handle import _drain_deferred_raw_c_destroys, iter_live_handles
 
 logger = logging.getLogger(__name__)
 
@@ -48,11 +38,9 @@ _PIPELINE_COMPONENT_ATTRS: tuple[str, ...] = (
     *PUBLIC_PIPELINE_COMPONENT_ATTRS,
     "_xfm_ctx",
     "_vae_ctx",
-    "_upscaler_ctx",
 )
 _CACHE_CLEANERS_LOCK = threading.Lock()
 _GLOBAL_VRAM_CACHE_CLEANERS: dict[str, Callable[[str, int | None], Any]] = {}
-_UNSET_UNLOAD_MODE = object()
 
 
 def register_vram_cache_cleaner(
@@ -68,98 +56,14 @@ def register_vram_cache_cleaner(
         _GLOBAL_VRAM_CACHE_CLEANERS[name] = cleaner
 
 
-register_vram_cache_cleaner(
-    "native_introspection",
-    lambda mode, dev_id: clear_introspection_caches() if (mode == "release_all" and dev_id is None) else None,
-)
-
-
-def _invoke_cache_cleaner(
-    cleaner: Callable[..., Any],
-    *,
-    mode: str,
-    device_id: int | None,
-    bytes_requested: int,
-) -> int:
-    pass_pos_bytes = False
-    pass_kw_bytes = False
-    try:
-        sig = inspect.signature(cleaner)
-        pos_params: list[inspect.Parameter] = []
-        has_var_pos = False
-        has_var_kw = False
-        has_kw_bytes = False
-        for param in sig.parameters.values():
-            if param.kind == inspect.Parameter.VAR_POSITIONAL:
-                has_var_pos = True
-            elif param.kind == inspect.Parameter.VAR_KEYWORD:
-                has_var_kw = True
-            elif param.kind == inspect.Parameter.KEYWORD_ONLY:
-                if param.name == "bytes_requested":
-                    has_kw_bytes = True
-            elif param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
-                idx = len(pos_params)
-                pos_params.append(param)
-                if (
-                    idx >= 2
-                    and param.kind == inspect.Parameter.POSITIONAL_OR_KEYWORD
-                    and param.name == "bytes_requested"
-                ):
-                    has_kw_bytes = True
-        if has_kw_bytes:
-            pass_kw_bytes = True
-        elif (
-            len(pos_params) >= 3
-            and pos_params[2].kind == inspect.Parameter.POSITIONAL_ONLY
-            and pos_params[2].name == "bytes_requested"
-        ):
-            pass_pos_bytes = True
-        elif has_var_kw:
-            pass_kw_bytes = True
-        elif has_var_pos and len(pos_params) <= 2:
-            pass_pos_bytes = True
-    except (TypeError, ValueError):
-        pass_pos_bytes = False
-        pass_kw_bytes = False
-    if pass_kw_bytes:
-        res = cleaner(mode, device_id, bytes_requested=bytes_requested)
-    elif pass_pos_bytes:
-        res = cleaner(mode, device_id, bytes_requested)
-    else:
-        res = cleaner(mode, device_id)
-    if isinstance(res, int) and not isinstance(res, bool) and res > 0:
-        return int(res)
-    return 0
-
-
-def _run_global_vram_cache_cleaners(
-    *,
-    mode: str,
-    device_id: int | None,
-    bytes_requested: int = QF_UINT64_MAX,
-) -> int:
+def _run_global_vram_cache_cleaners(*, mode: str, device_id: int | None) -> None:
     with _CACHE_CLEANERS_LOCK:
         cleaners = list(_GLOBAL_VRAM_CACHE_CLEANERS.items())
-    total_freed = 0
-    is_bounded_offload = mode == "offload_to_ram" and bytes_requested < QF_UINT64_MAX
-    remaining = int(bytes_requested)
     for name, cleaner in cleaners:
-        if is_bounded_offload and remaining <= 0:
-            break
         try:
-            c_freed = _invoke_cache_cleaner(
-                cleaner,
-                mode=mode,
-                device_id=device_id,
-                bytes_requested=remaining if is_bounded_offload else bytes_requested,
-            )
-            if c_freed > 0:
-                total_freed += c_freed
-                if is_bounded_offload:
-                    remaining = max(0, remaining - c_freed)
+            cleaner(mode, device_id)
         except Exception as exc:  # noqa: BLE001
             logger.debug("Global VRAM cache cleaner %r failed: %s", name, exc)
-    return int(total_freed)
 
 
 def validate_unload_mode(mode: Any) -> str:
@@ -267,20 +171,6 @@ def cleanup_on_oom(obj: Any, exc: BaseException, *, device_id: int | None = None
 _AMBIGUOUS_DEVICE = object()
 
 
-def _iter_component_attrs(obj: Any) -> tuple[str, ...]:
-    """Return static pipeline component attrs plus any model-declared ``_native_ctx_attrs``."""
-    extra = getattr(obj, "_native_ctx_attrs", None)
-    if not isinstance(extra, tuple | list) or not extra:
-        return _PIPELINE_COMPONENT_ATTRS
-    merged: list[str] = list(_PIPELINE_COMPONENT_ATTRS)
-    seen: set[str] = set(merged)
-    for raw_name in extra:
-        if isinstance(raw_name, str) and raw_name and raw_name not in seen:
-            seen.add(raw_name)
-            merged.append(raw_name)
-    return tuple(merged)
-
-
 def _resolve_obj_device_id_inner(obj: Any, _depth: int = 0) -> Any:
     if obj is None or _depth > 3:
         return None
@@ -288,7 +178,7 @@ def _resolve_obj_device_id_inner(obj: Any, _depth: int = 0) -> Any:
     # _xfm_ctx on dev 0, _vae_ctx on dev 1; or dual-expert routers across 2 GPUs) return None and
     # delegate per-component device filtering instead of collapsing to _primary_device.
     found_devs: set[int] = set()
-    for attr in ("_handle", "_native_handle", *_iter_component_attrs(obj)):
+    for attr in ("_handle", "_native_handle", *_PIPELINE_COMPONENT_ATTRS):
         sub = getattr(obj, attr, None)
         if sub is not None and sub is not obj:
             found = _resolve_obj_device_id_inner(sub, _depth + 1)
@@ -473,21 +363,12 @@ def _expand_targets(target: Any, *, device_id: int | None) -> list[Any]:
                         _visit(hi)
                         _visit(lo)
                         return
-                    ctx_attrs = getattr(obj, "_native_ctx_attrs", None)
-                    probe_attrs = (
-                        tuple(a for a in ctx_attrs if isinstance(a, str) and a)
-                        if isinstance(ctx_attrs, tuple | list) and ctx_attrs
-                        else ("_xfm_ctx", "_vae_ctx", "_upscaler_ctx")
-                    )
-                    ctx_children = [
-                        getattr(obj, a, None)
-                        for a in probe_attrs
-                        if getattr(obj, a, None) is not None and getattr(obj, a, None) is not obj
-                    ]
-                    if ctx_children:
+                    xfm_ctx = getattr(obj, "_xfm_ctx", None)
+                    vae_ctx = getattr(obj, "_vae_ctx", None)
+                    if xfm_ctx is not None or vae_ctx is not None:
                         seen.add(oid)
-                        for c_obj in ctx_children:
-                            _visit(c_obj)
+                        _visit(xfm_ctx)
+                        _visit(vae_ctx)
                         return
             seen.add(oid)
             out.append(obj)
@@ -495,7 +376,7 @@ def _expand_targets(target: Any, *, device_id: int | None) -> list[Any]:
 
         seen.add(oid)
         children: list[Any] = []
-        for attr in _iter_component_attrs(obj):
+        for attr in _PIPELINE_COMPONENT_ATTRS:
             child = getattr(obj, attr, None)
             if child is not None and child is not obj:
                 children.append(child)
@@ -512,8 +393,6 @@ def _expand_targets(target: Any, *, device_id: int | None) -> list[Any]:
 
     if target is None:
         for h in iter_live_handles():
-            if getattr(h, "_pool_managed", False):
-                continue
             _visit(h)
     else:
         _visit(target)
@@ -649,9 +528,8 @@ def unload_vram(
     target: Any = None,
     bytes_requested: int | None = None,
     *,
-    mode: Any = _UNSET_UNLOAD_MODE,
+    mode: str = "offload_to_ram",
     device_id: int | None = None,
-    release_all: bool | None = None,
 ) -> int:
     """Offload or release GPU VRAM for a target component, pipeline, container, or all live handles.
 
@@ -660,30 +538,15 @@ def unload_vram(
         bytes_requested: Maximum GPU bytes to offload (``None`` means full offload ``QF_UINT64_MAX``).
         mode: ``"offload_to_ram"`` (retain handles for fast reload) or ``"release_all"`` (destroy handles).
         device_id: Optional non-negative CUDA device index filter.
-        release_all: Optional backward-compatible boolean alias for ``mode="release_all"`` (``True``)
-            or ``mode="offload_to_ram"`` (``False``). Raises ``ValueError`` if conflicting with ``mode``.
 
     Returns:
         Total GPU bytes reported freed across all matched targets.
     """
-    if release_all is not None and not isinstance(release_all, bool):
-        raise ValueError(f"unload_vram release_all must be a bool or None, got {release_all!r}")
-    if mode is _UNSET_UNLOAD_MODE:
-        eff_mode = "release_all" if release_all is True else "offload_to_ram"
-    else:
-        eff_mode = validate_unload_mode(mode)
-        if release_all is not None:
-            expected_mode = "release_all" if release_all else "offload_to_ram"
-            if eff_mode != expected_mode:
-                raise ValueError(
-                    f"Conflicting unload_vram arguments: mode={eff_mode!r} vs release_all={release_all!r}"
-                )
+    eff_mode = validate_unload_mode(mode)
     eff_bytes = validate_unload_bytes(bytes_requested)
     eff_dev = _validate_device_id(device_id)
-    freed = 0
-    cleaner_freed = 0
     try:
-        freed = _unload_targets_no_finalize(
+        return _unload_targets_no_finalize(
             target,
             eff_bytes=eff_bytes,
             eff_mode=eff_mode,
@@ -691,449 +554,15 @@ def unload_vram(
         )
     finally:
         if target is None:
-            cleaner_bytes = (
-                max(0, eff_bytes - freed)
-                if (eff_mode == "offload_to_ram" and eff_bytes < QF_UINT64_MAX)
-                else eff_bytes
-            )
-            if not (eff_mode == "offload_to_ram" and eff_bytes < QF_UINT64_MAX and cleaner_bytes <= 0):
-                cleaner_freed = _run_global_vram_cache_cleaners(
-                    mode=eff_mode,
-                    device_id=eff_dev,
-                    bytes_requested=cleaner_bytes,
-                )
+            _run_global_vram_cache_cleaners(mode=eff_mode, device_id=eff_dev)
         _drain_deferred_raw_c_destroys(suppress_errors=True)
         _best_effort_empty_cuda_cache(eff_dev)
-    return int(freed + cleaner_freed)
-
-
-_VRAM_TELEMETRY_MAX_COMPONENTS: int = 256
-_ARCH_NAME_MAX_LEN: int = 128
-
-
-def _validate_telemetry_device_id(device_id: Any) -> int:
-    if device_id is None:
-        return -1
-    if isinstance(device_id, bool) or not isinstance(device_id, int) or not (-1 <= device_id <= _INT32_MAX):
-        raise ValueError(f"get_vram_telemetry device_id must be in [-1, {_INT32_MAX}], got {device_id!r}")
-    return int(device_id)
-
-
-def _classify_fallback_component_kind(handle: Any) -> str:
-    name = type(handle).__name__.lower()
-    if "clip" in name:
-        return "fast_clip"
-    if "audio" in name:
-        return "audio_vae"
-    if "upscal" in name:
-        return "upscaler"
-    if "vae" in name:
-        return "video_vae"
-    if "vsr" in name:
-        return "vsr"
-    arch = getattr(handle, "_model_arch", None) or getattr(handle, "model_arch", None)
-    if isinstance(arch, str) and is_vsr_model_arch(arch):
-        return "vsr"
-    if bool(getattr(handle, "is_vsr_family", False)):
-        return "vsr"
-    return "dit"
-
-
-_HOST_RAM_BASE_KEYS: tuple[str, ...] = (
-    "total_bytes",
-    "available_bytes",
-    "commit_available_bytes",
-    "has_commit_cap",
-    "cgroup_capped",
-)
-_HOST_RAM_ALL_KEYS: tuple[str, ...] = (*_HOST_RAM_BASE_KEYS, "effective_available_bytes")
-
-
-def _read_windows_memory_status_readonly() -> dict[str, Any] | None:
-    """Query GlobalMemoryStatusEx read-only on Windows (supports unit test mocking via ctypes.windll)."""
-    windll = getattr(ctypes, "windll", None)
-    kernel32 = getattr(windll, "kernel32", None) if windll is not None else None
-    gmse = getattr(kernel32, "GlobalMemoryStatusEx", None) if kernel32 is not None else None
-    if not callable(gmse):
-        return None
-
-    class _MEMORYSTATUSEX(ctypes.Structure):
-        _fields_ = [
-            ("dwLength", ctypes.c_uint32),
-            ("dwMemoryLoad", ctypes.c_uint32),
-            ("ullTotalPhys", ctypes.c_uint64),
-            ("ullAvailPhys", ctypes.c_uint64),
-            ("ullTotalPageFile", ctypes.c_uint64),
-            ("ullAvailPageFile", ctypes.c_uint64),
-            ("ullTotalVirtual", ctypes.c_uint64),
-            ("ullAvailVirtual", ctypes.c_uint64),
-            ("ullAvailExtendedVirtual", ctypes.c_uint64),
-        ]
-
-    stat = _MEMORYSTATUSEX()
-    stat.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
-    if not gmse(ctypes.byref(stat)):
-        return None
-    total_b = int(stat.ullTotalPhys)
-    avail_b = int(stat.ullAvailPhys)
-    commit_b = int(stat.ullAvailPageFile)
-    return {
-        "total_bytes": total_b,
-        "available_bytes": avail_b,
-        "commit_available_bytes": commit_b,
-        "has_commit_cap": True,
-        "effective_available_bytes": min(avail_b, commit_b),
-        "cgroup_capped": False,
-    }
-
-
-def _read_cgroup_v2_pair_readonly(max_path: str, cur_path: str) -> int | None:
-    try:
-        with open(max_path, "r", encoding="ascii") as fh:
-            raw_max = fh.read().strip()
-        if not raw_max or raw_max == "max":
-            return None
-        cg_max = int(raw_max)
-        if cg_max <= 0:
-            return None
-        with open(cur_path, "r", encoding="ascii") as fh:
-            cg_cur = int(fh.read().strip())
-        return max(0, cg_max - max(0, cg_cur))
-    except (OSError, ValueError):
-        return None
-
-
-def _resolve_cgroup_v2_dir_readonly(
-    proc_cgroup_path: str = "/proc/self/cgroup",
-    proc_mountinfo_path: str = "/proc/self/mountinfo",
-) -> tuple[str, str] | None:
-    """Resolve (mount_root, leaf_dir) for Linux cgroup v2 with commonpath containment guard."""
-    rel_path: str | None = None
-    try:
-        with open(proc_cgroup_path, "r", encoding="utf-8") as fh:
-            for line in fh:
-                parts = line.rstrip("\r\n").split(":", 2)
-                if len(parts) == 3 and parts[0] == "0" and parts[1] == "":
-                    rel_path = parts[2]
-                    break
-    except OSError:
-        return None
-    if rel_path is None:
-        return None
-    mount_root = "/sys/fs/cgroup"
-    try:
-        with open(proc_mountinfo_path, "r", encoding="utf-8") as fh:
-            for line in fh:
-                sep = line.find(" - ")
-                if sep < 0:
-                    continue
-                pre = line[:sep].split()
-                post = line[sep + 3 :].split()
-                if len(pre) >= 5 and post and post[0] == "cgroup2":
-                    mount_root = pre[4].replace("\\040", " ")
-                    break
-    except OSError:
-        pass
-    root_real = os.path.realpath(mount_root)
-    rel_clean = rel_path.lstrip("/")
-    candidate = os.path.realpath(os.path.join(root_real, rel_clean)) if rel_clean else root_real
-    try:
-        if os.path.commonpath([root_real, candidate]) != root_real:
-            return None
-    except ValueError:
-        return None
-    return root_real, candidate
-
-
-def _read_cgroup_v2_ram_cap_readonly(
-    mem_max_path: str | None = None,
-    mem_cur_path: str | None = None,
-    *,
-    proc_cgroup_path: str = "/proc/self/cgroup",
-    proc_mountinfo_path: str = "/proc/self/mountinfo",
-) -> tuple[bool, int | None]:
-    """Read Linux cgroup v2 memory cap hierarchically without side effects; returns (capped, avail_bytes)."""
-    if mem_max_path is not None or mem_cur_path is not None:
-        eff_max = mem_max_path or "/sys/fs/cgroup/memory.max"
-        eff_cur = mem_cur_path or "/sys/fs/cgroup/memory.current"
-        avail = _read_cgroup_v2_pair_readonly(eff_max, eff_cur)
-        return (True, avail) if avail is not None else (False, None)
-
-    resolved = _resolve_cgroup_v2_dir_readonly(
-        proc_cgroup_path=proc_cgroup_path,
-        proc_mountinfo_path=proc_mountinfo_path,
-    )
-    dirs: list[str] = []
-    if resolved is not None:
-        root_real, cur_dir = resolved
-        while True:
-            dirs.append(cur_dir)
-            if cur_dir == root_real:
-                break
-            parent = os.path.dirname(cur_dir)
-            if not parent or parent == cur_dir:
-                break
-            try:
-                if os.path.commonpath([root_real, parent]) != root_real:
-                    break
-            except ValueError:
-                break
-            cur_dir = parent
-    else:
-        dirs.append("/sys/fs/cgroup")
-
-    min_avail: int | None = None
-    for d in dirs:
-        avail = _read_cgroup_v2_pair_readonly(os.path.join(d, "memory.max"), os.path.join(d, "memory.current"))
-        if avail is not None:
-            min_avail = avail if min_avail is None else min(min_avail, avail)
-    if min_avail is None:
-        return False, None
-    return True, min_avail
-
-
-def _read_host_ram_with_cgroup_readonly() -> tuple[dict[str, Any], int | None]:
-    if sys.platform == "win32":
-        try:
-            win_info = _read_windows_memory_status_readonly()
-            if win_info is not None:
-                return win_info, None
-        except Exception:  # noqa: BLE001
-            pass
-        return {
-            "total_bytes": None,
-            "available_bytes": None,
-            "commit_available_bytes": None,
-            "has_commit_cap": False,
-            "effective_available_bytes": None,
-            "cgroup_capped": False,
-        }, None
-
-    total_b: int | None = None
-    avail_b: int | None = None
-    try:
-        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
-            for line in fh:
-                if line.startswith("MemTotal:"):
-                    parts = line.split()
-                    if len(parts) >= 2:
-                        total_b = int(parts[1]) * 1024
-                elif line.startswith("MemAvailable:"):
-                    parts = line.split()
-                    if len(parts) >= 2:
-                        avail_b = int(parts[1]) * 1024
-    except (OSError, ValueError):
-        pass
-    cgroup_capped, cg_avail = _read_cgroup_v2_ram_cap_readonly()
-    eff_avail = avail_b
-    if cgroup_capped and cg_avail is not None:
-        eff_avail = cg_avail if avail_b is None else min(avail_b, cg_avail)
-    else:
-        cgroup_capped = False
-        cg_avail = None
-    return {
-        "total_bytes": total_b,
-        "available_bytes": avail_b,
-        "commit_available_bytes": None,
-        "has_commit_cap": False,
-        "effective_available_bytes": eff_avail,
-        "cgroup_capped": cgroup_capped,
-    }, cg_avail
-
-
-def _read_host_ram_readonly() -> dict[str, Any]:
-    info, _cg_avail = _read_host_ram_with_cgroup_readonly()
-    return info
-
-
-def _backfill_native_host_ram(payload: dict[str, Any]) -> dict[str, Any]:
-    """Backfill missing `host_ram` keys on #97 native telemetry while preserving native 0/False and
-    recomputing missing `effective_available_bytes` from the merged base fields."""
-    hr = payload.get("host_ram")
-    if not isinstance(hr, dict):
-        payload["host_ram"] = _read_host_ram_readonly()
-        return payload
-    if all(k in hr for k in _HOST_RAM_ALL_KEYS):
-        return payload
-
-    merged = dict(hr)
-    fb, cg_avail = _read_host_ram_with_cgroup_readonly()
-    for key in _HOST_RAM_BASE_KEYS:
-        if key not in merged:
-            merged[key] = fb[key]
-    if "effective_available_bytes" not in merged:
-        avail = merged.get("available_bytes")
-        commit = merged.get("commit_available_bytes")
-        has_commit = bool(merged.get("has_commit_cap", False))
-        cg_capped = bool(merged.get("cgroup_capped", False))
-        eff = avail
-        if has_commit and isinstance(commit, int) and not isinstance(commit, bool):
-            eff = commit if eff is None else min(eff, commit)
-        if cg_capped and isinstance(cg_avail, int) and not isinstance(cg_avail, bool):
-            eff = cg_avail if eff is None else min(eff, cg_avail)
-        merged["effective_available_bytes"] = eff
-    payload["host_ram"] = merged
-    return payload
-
-
-def _collect_cuda_devices_if_initialized(
-    device_id: int,
-    *,
-    live_device_ids: set[int] | frozenset[int] = frozenset(),
-) -> tuple[bool, list[dict[str, Any]]]:
-    torch_mod = sys.modules.get("torch")
-    cuda_mod = getattr(torch_mod, "cuda", None) if torch_mod is not None else None
-    is_init_fn = getattr(cuda_mod, "is_initialized", None) if cuda_mod is not None else None
-    if not callable(is_init_fn):
-        return False, []
-    try:
-        if not bool(is_init_fn()):
-            return False, []
-    except Exception:  # noqa: BLE001
-        return False, []
-    mem_info_fn = getattr(cuda_mod, "mem_get_info", None)
-    dev_count_fn = getattr(cuda_mod, "device_count", None)
-    if not callable(mem_info_fn):
-        return True, []
-    try:
-        count = int(dev_count_fn()) if callable(dev_count_fn) else 1
-    except Exception:  # noqa: BLE001
-        return True, []
-    if device_id >= 0:
-        indices = [device_id] if device_id < count else []
-    else:
-        # On multi-GPU hosts, only probe current_device() and devices with live handles
-        # so idle GPUs do not receive implicit CUDA primary-context creation.
-        safe_indices: set[int] = {idx for idx in live_device_ids if 0 <= idx < count}
-        cur_dev_fn = getattr(cuda_mod, "current_device", None)
-        if callable(cur_dev_fn):
-            try:
-                cur_idx = cur_dev_fn()
-                if isinstance(cur_idx, int) and not isinstance(cur_idx, bool) and 0 <= cur_idx < count:
-                    safe_indices.add(cur_idx)
-            except Exception:  # noqa: BLE001
-                pass
-        indices = sorted(safe_indices)
-    devices: list[dict[str, Any]] = []
-    for idx in indices:
-        try:
-            free_b, total_b = mem_info_fn(idx)
-            free_i = int(free_b)
-            total_i = int(total_b)
-            devices.append({
-                "device_id": idx,
-                "total_vram_bytes": total_i,
-                "free_vram_bytes": free_i,
-                "used_vram_bytes": max(0, total_i - free_i),
-                "memory_source": "cuda_runtime",
-            })
-        except Exception:  # noqa: BLE001
-            continue
-    return True, devices
-
-
-def _build_python_fallback_telemetry(device_id: int) -> dict[str, Any]:
-    """Read-only degraded telemetry fallback (`telemetry_source == "python_fallback"`).
-
-    Reads cached local handle metadata only: never drains deferred raw C destroys,
-    never loads native libraries, and avoids implicit CUDA context creation on
-    uninitialized devices (when ``device_id == -1`` on multi-GPU hosts, only
-    ``current_device()`` and devices bound to live handles are queried via
-    ``torch.cuda.mem_get_info``).
-    """
-    components: list[dict[str, Any]] = []
-    per_dev_sum: dict[int, int] = {}
-    live_device_ids: set[int] = set()
-    truncated = False
-    for h in iter_live_handles_readonly():
-        if getattr(h, "_destroying", False) or getattr(h, "_retire_when_idle", False) or getattr(h, "_closed", False):
-            continue
-        raw_dev = getattr(h, "device_id", None)
-        if not isinstance(raw_dev, int) or isinstance(raw_dev, bool) or raw_dev < 0:
-            raw_dev = getattr(h, "_device_id", 0)
-        h_dev = int(raw_dev) if isinstance(raw_dev, int) and not isinstance(raw_dev, bool) and raw_dev >= 0 else 0
-        if device_id >= 0 and h_dev != device_id:
-            continue
-        live_device_ids.add(h_dev)
-        if len(components) >= _VRAM_TELEMETRY_MAX_COMPONENTS:
-            truncated = True
-            break
-        arch_id = ""
-        for attr in ("model_arch", "_model_arch", "vae_arch", "_vae_arch", "arch", "_arch"):
-            val = getattr(h, attr, None)
-            if isinstance(val, str) and val.strip():
-                arch_id = val.strip()[:_ARCH_NAME_MAX_LEN]
-                break
-        res_b = 0
-        for attr in ("_last_resident_vram_bytes", "_cached_resident_vram_bytes", "last_resident_vram_bytes"):
-            val = getattr(h, attr, None)
-            if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
-                res_b = int(val)
-                break
-        per_dev_sum[h_dev] = per_dev_sum.get(h_dev, 0) + res_b
-        active_calls = getattr(h, "_active_native_calls", 0)
-        in_flight = bool(isinstance(active_calls, int) and not isinstance(active_calls, bool) and active_calls > 0)
-        components.append({
-            "handle_id": f"py:{type(h).__name__}:{id(h):x}",
-            "component_kind": _classify_fallback_component_kind(h),
-            "arch_id": arch_id,
-            "device_id": h_dev,
-            "device_ids": [h_dev],
-            "per_device_resident_vram_bytes": {str(h_dev): res_b},
-            "resident_vram_bytes": res_b,
-            "evictable_bytes": 0,
-            "in_flight": in_flight,
-            "snapshot_stale": True,
-        })
-
-    cuda_initialized, devices = _collect_cuda_devices_if_initialized(
-        device_id,
-        live_device_ids=live_device_ids,
-    )
-    for dev in devices:
-        did = dev.get("device_id")
-        if isinstance(did, int):
-            dev["qf_component_resident_sum_bytes"] = per_dev_sum.get(did, 0)
-
-    return {
-        "schema_version": 1,
-        "telemetry_source": "python_fallback",
-        "device_id": device_id,
-        "truncated": truncated,
-        "cuda_initialized": cuda_initialized,
-        "devices": devices,
-        "components": components,
-        "host_ram": _read_host_ram_readonly(),
-        "timestamp_unix_ms": int(time.time() * 1000),
-    }
-
-
-def get_vram_telemetry(device_id: int | None = None, *, lib: Any = None) -> dict[str, Any]:
-    """Query fresh per-component VRAM telemetry without loading libraries or draining deferred destroys.
-
-    Uses Engine C-API #97 (``qf_get_vram_telemetry_json``) when available on *lib* (or an
-    already-loaded native library); otherwise falls back to a zero-side-effect read-only
-    snapshot (``telemetry_source == "python_fallback"``).
-    """
-    eff_dev = _validate_telemetry_device_id(device_id)
-    if lib is not None:
-        target_lib = lib
-    else:
-        from quantfunc.native import loader as _loader
-
-        target_lib = _loader._LIB
-    if target_lib is not None:
-        res = call_vram_telemetry_json(target_lib, eff_dev)
-        if res is not None:
-            return _backfill_native_host_ram(res)
-    return _build_python_fallback_telemetry(eff_dev)
 
 
 __all__ = [
     "PUBLIC_PIPELINE_COMPONENT_ATTRS",
     "VALID_UNLOAD_MODES",
     "cleanup_on_oom",
-    "get_vram_telemetry",
     "register_vram_cache_cleaner",
     "unload_vram",
     "validate_unload_bytes",

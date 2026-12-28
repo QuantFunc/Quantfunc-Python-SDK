@@ -190,41 +190,6 @@ _CODE_METADATA: dict[str, tuple[bool, str, str, str, str]] = {
         _DEFAULT_ACCOUNT_URL,
         "Please select the NVFP4 checkpoint for RTX 50 / Blackwell (SM120) GPUs.",
     ),
-    "TRIAL_ACCOUNT_LOGIN_REQUIRED": (
-        True,
-        "sign_in_and_set_api_key",
-        _DEFAULT_UPGRADE_URL,
-        _DEFAULT_ACCOUNT_URL,
-        "Please sign in to your account and configure an API key to continue your free trial.",
-    ),
-    "EMAIL_VERIFICATION_REQUIRED": (
-        False,
-        "verify_email",
-        _DEFAULT_UPGRADE_URL,
-        _DEFAULT_ACCOUNT_URL,
-        "Please verify your account email address before activating a trial.",
-    ),
-    "DISPOSABLE_EMAIL_NOT_ALLOWED": (
-        False,
-        "use_verified_email",
-        _DEFAULT_UPGRADE_URL,
-        _DEFAULT_ACCOUNT_URL,
-        "Temporary or disposable email addresses are not eligible for free trials.",
-    ),
-    "LICENSE_USER_MISMATCH": (
-        True,
-        "check_api_key",
-        _DEFAULT_UPGRADE_URL,
-        _DEFAULT_ACCOUNT_URL,
-        "This device license does not belong to the configured API key account.",
-    ),
-    "MACHINE_MISMATCH": (
-        False,
-        "manage_devices",
-        _DEFAULT_UPGRADE_URL,
-        _DEFAULT_ACCOUNT_URL,
-        "This license does not match the current device.",
-    ),
 }
 
 

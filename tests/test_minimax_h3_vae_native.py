@@ -3128,7 +3128,6 @@ def test_sdk_fp8_h3_vae_detection_and_native_gate(
         open_calls["n"] += 1
         return orig_open_reg(p_arg, **kw)
 
-    minimax_h3_vae.clear_h3_vae_spec_cache()
     with monkeypatch.context() as mp:
         mp.setattr(ckpt_mod, "_open_regular_safetensors", _counting_open)
         assert minimax_h3_vae.detect_minimax_h3_vae_checkpoint(p_fp8_auth, validate_scales=True).is_fp8 is True
@@ -3594,7 +3593,6 @@ def test_sealed_4bit_image_vae_detection_and_conflicts(
     assert mut_g != src_dfv
     ns_g: dict[str, Any] = {}
     exec(mut_g, vae_mod.__dict__, ns_g)
-    vae_mod.clear_fast_vae_spec_cache()
     bad_vid_info = ns_g["detect_fast_vae_checkpoint"](vid_stub)
     bad_img_info = ns_g["detect_fast_vae_checkpoint"](img_sealed_path)
     with pytest.raises(AssertionError):
@@ -3608,7 +3606,6 @@ def test_sealed_4bit_image_vae_detection_and_conflicts(
     assert mut_h != src_dh3
     ns_h: dict[str, Any] = {}
     exec(mut_h, minimax_h3_vae.__dict__, ns_h)
-    minimax_h3_vae.clear_h3_vae_spec_cache()
     bad_h3_img = ns_h["detect_minimax_h3_vae_checkpoint"](img_sealed_path)
     with pytest.raises(AssertionError):
         assert bad_h3_img.vae_ratio_t == 1 and bad_h3_img.clip_length == 1 and bad_h3_img.token_drop == 0
@@ -3621,7 +3618,6 @@ def test_sealed_4bit_image_vae_detection_and_conflicts(
     assert mut_h_td != src_dh3
     ns_h_td: dict[str, Any] = {}
     exec(mut_h_td, minimax_h3_vae.__dict__, ns_h_td)
-    minimax_h3_vae.clear_h3_vae_spec_cache()
     bad_h3_td = ns_h_td["detect_minimax_h3_vae_checkpoint"](min_stub)
     assert bad_h3_td.vae_ratio_t == 1
     with pytest.raises(AssertionError):

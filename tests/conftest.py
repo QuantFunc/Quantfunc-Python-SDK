@@ -105,7 +105,6 @@ _VALID_MODEL_ARCHES = frozenset(
         "flux3",
         "qwen_image",
         "wan",
-        "scail2",
         "ideogram46",
         "zimage",
         "fibo2",
@@ -114,8 +113,6 @@ _VALID_MODEL_ARCHES = frozenset(
         "seedvr2",
         "relayvsr",
         "flashvsr",
-        "kandinsky_imagesr",
-        "kandinsky_vsr",
     }
 )
 _IMAGE_ONLY_MODEL_ARCHES = frozenset(
@@ -130,7 +127,6 @@ _IMAGE_ONLY_MODEL_ARCHES = frozenset(
         "ideogram46",
         "zimage",
         "fibo2",
-        "kandinsky_imagesr",
     }
 )
 _AUDIO_REJECTED_MODEL_ARCHES = frozenset(
@@ -141,7 +137,6 @@ _AUDIO_REJECTED_MODEL_ARCHES = frozenset(
         "flux3",
         "qwen_image",
         "wan",
-        "scail2",
         "ideogram46",
         "zimage",
         "fibo2",

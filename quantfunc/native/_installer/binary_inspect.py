@@ -71,15 +71,6 @@ _HOST_FORBIDDEN_CUDA_RE = re.compile(r"lib(?:cudart|cublas|cublasLt)\.so\.\d+")
 
 
 _HOST_FORBIDDEN_CUDA_PE_RE = re.compile(r"(?:cudart|cublas(?:lt)?)64_\d+\.dll", re.IGNORECASE)
-_CUDA_TOOLKIT_REDIST_WIN_RE = re.compile(
-    r"^(?:cudart|cublas|cublaslt)64_(\d+)\.dll$",
-    re.IGNORECASE,
-)
-_CUDA_LIB_REDIST_WIN_RE = re.compile(
-    r"^(?:(?:cudnn(?:_(?:adv|cnn|engines_precompiled|engines_runtime_compiled|graph|heuristic|ops)(?:_infer|_train)?)?|"
-    r"cusolver|cusparse|curand|cufft)64_\d+|(?:nvrtc(?:_builtins)?64|nvjitlink)_\d+_\d+)\.dll$",
-    re.IGNORECASE,
-)
 
 
 def _cstr(data: bytes | mmap.mmap, off: int) -> str:
@@ -455,25 +446,6 @@ def validate_plugin_dir(path: str | os.PathLike[str]) -> str:
                         f"quantfunc: kernel plugin DLL ({entry_path}) links CUDA {dll_major}, "
                         f"mismatched with torch CUDA {torch_major}"
                     )
-        elif (
-            (m_tk := _CUDA_TOOLKIT_REDIST_WIN_RE.fullmatch(entry)) is not None
-            or _CUDA_LIB_REDIST_WIN_RE.fullmatch(entry) is not None
-        ):
-            if not _is_pe(entry_path):
-                raise RuntimeError(f"quantfunc: CUDA runtime DLL is not a valid PE binary: {entry_path}")
-            if not allow_unverified and torch_major is not None:
-                if m_tk is not None and int(m_tk.group(1)) != torch_major:
-                    raise RuntimeError(
-                        f"quantfunc: CUDA runtime DLL ({entry_path}) is CUDA {m_tk.group(1)}, "
-                        f"mismatched with torch CUDA {torch_major}"
-                    )
-                for imp in _host_forbidden_cuda_pe(entry_path):
-                    m_imp = _CUDA_TOOLKIT_REDIST_WIN_RE.fullmatch(imp)
-                    if m_imp is None or int(m_imp.group(1)) != torch_major:
-                        raise RuntimeError(
-                            f"quantfunc: CUDA runtime DLL ({entry_path}) imports incompatible "
-                            f"CUDA PE ({imp}) for torch CUDA {torch_major}"
-                        )
         elif _is_pe(entry_path):
             leaked = _host_forbidden_cuda_pe(entry_path)
             if leaked:

@@ -61,7 +61,7 @@ def test_abi17_vsr_struct_layouts_and_flags() -> None:
 
 def test_abi17_allowlists_and_forbidden_key_guards() -> None:
     assert len(mvsr.VSR_CREATE_CONFIG_ALLOWLIST) == 23
-    assert len(mvsr.VSR_SESSION_OPTIONS_ALLOWLIST) == 50
+    assert len(mvsr.VSR_SESSION_OPTIONS_ALLOWLIST) == 48
 
     ok_create = mvsr.validate_vsr_create_config(
         {

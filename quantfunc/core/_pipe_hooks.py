@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import contextlib
 import copy
-import inspect
 import types
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -133,24 +132,12 @@ def discover_transformers(pipe: Any) -> list[Any]:
     found: list[Any] = []
     seen: set[int] = set()
 
-    def _add(candidate: Any) -> None:
+    def _consider(candidate: Any) -> None:
         if _is_quantfunc_transformer(candidate):
             cid = id(candidate)
             if cid not in seen:
                 seen.add(cid)
                 found.append(candidate)
-
-    def _consider(candidate: Any) -> None:
-        if candidate is None:
-            return
-        if _is_quantfunc_transformer(candidate):
-            _add(candidate)
-            return
-        high = getattr(candidate, "high_noise_transformer", None)
-        low = getattr(candidate, "low_noise_transformer", None)
-        if _is_quantfunc_transformer(high) or _is_quantfunc_transformer(low):
-            _add(high)
-            _add(low)
 
     _consider(getattr(pipe, "transformer", None))
     _consider(getattr(pipe, "transformer_2", None))
@@ -744,134 +731,11 @@ def pipe_session(pipe: Any) -> Iterator[Any]:
         _close_all_sessions(pipe, unload_low_vram=low_vram)
 
 
-def _callable_accepts_kwarg(fn: Any, name: str) -> bool:
-    try:
-        sig = inspect.signature(fn)
-    except (TypeError, ValueError):
-        return False
-    for param in sig.parameters.values():
-        if param.kind == inspect.Parameter.VAR_KEYWORD:
-            return True
-        if param.name == name and param.kind in (
-            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-            inspect.Parameter.KEYWORD_ONLY,
-        ):
-            return True
-    return False
-
-
-def _snapshot_cache_full(transformer: Any) -> tuple[Any, Any, Any]:
-    """Capture current ``(step_cache, block_cache, step_cache_diff_beta)`` using ``_MISSING`` for absent attrs."""
-    cache_cfg = getattr(transformer, "_cache_config", None) or getattr(transformer, "cache_config", None)
-    if cache_cfg is not None:
-        return (
-            getattr(cache_cfg, "step_cache", _MISSING),
-            getattr(cache_cfg, "block_cache", _MISSING),
-            getattr(cache_cfg, "step_cache_diff_beta", _MISSING),
-        )
-    return (
-        getattr(transformer, "step_cache", _MISSING),
-        getattr(transformer, "block_cache", _MISSING),
-        getattr(transformer, "step_cache_diff_beta", _MISSING),
-    )
-
-
-def _restore_cache_snapshot(
-    transformer: Any,
-    prev: tuple[Any, ...],
-    touched_override: frozenset[str] | set[str] | None = None,
-) -> None:
-    """Restore a ``_snapshot_cache_full`` snapshot without leaking ``step_cache_diff_beta``."""
-    prev_step = prev[0]
-    prev_block = prev[1]
-    has_beta = len(prev) >= 3
-    prev_beta = prev[2] if has_beta else _MISSING
-    if touched_override is not None:
-        touched: frozenset[str] = frozenset(touched_override)
-    elif len(prev) >= 4:
-        touched = frozenset(prev[3])
-    else:
-        touched = frozenset(
-            ("step_cache", "block_cache", "step_cache_diff_beta")
-            if has_beta
-            else ("step_cache", "block_cache")
-        )
-    set_cache_fn = getattr(transformer, "set_cache", None)
-    if callable(set_cache_fn):
-        kwargs: dict[str, Any] = {}
-        if "step_cache" in touched and prev_step is not None and prev_step is not _MISSING:
-            kwargs["step_cache"] = prev_step
-        if "block_cache" in touched and prev_block is not None and prev_block is not _MISSING:
-            kwargs["block_cache"] = prev_block
-        beta_touched = has_beta and "step_cache_diff_beta" in touched
-        beta_was_unset = beta_touched and (prev_beta is None or prev_beta is _MISSING)
-        beta_handled_by_set_cache = False
-        if beta_touched and _callable_accepts_kwarg(set_cache_fn, "step_cache_diff_beta"):
-            kwargs["step_cache_diff_beta"] = None if prev_beta is _MISSING else prev_beta
-            beta_handled_by_set_cache = True
-        if kwargs:
-            try:
-                set_cache_fn(**kwargs)
-            except (TypeError, ValueError):
-                if beta_was_unset and "step_cache_diff_beta" in kwargs:
-                    beta_handled_by_set_cache = False
-                    fallback_kw = {k: v for k, v in kwargs.items() if k != "step_cache_diff_beta"}
-                    if fallback_kw:
-                        set_cache_fn(**fallback_kw)
-                else:
-                    raise
-        if beta_was_unset or (beta_touched and not beta_handled_by_set_cache):
-            inst_dict = getattr(transformer, "__dict__", None)
-            if isinstance(inst_dict, dict):
-                if "step_cache_diff_beta" in inst_dict:
-                    try:
-                        if prev_beta is _MISSING:
-                            delattr(transformer, "step_cache_diff_beta")
-                        elif inst_dict["step_cache_diff_beta"] != prev_beta:
-                            setattr(transformer, "step_cache_diff_beta", prev_beta)
-                    except AttributeError:
-                        pass
-            else:
-                try:
-                    if prev_beta is _MISSING:
-                        if hasattr(transformer, "step_cache_diff_beta"):
-                            delattr(transformer, "step_cache_diff_beta")
-                    elif getattr(transformer, "step_cache_diff_beta", _MISSING) != prev_beta:
-                        setattr(transformer, "step_cache_diff_beta", prev_beta)
-                except AttributeError:
-                    pass
-    else:
-        pairs: list[tuple[str, Any]] = [
-            ("step_cache", prev_step),
-            ("block_cache", prev_block),
-        ]
-        if has_beta:
-            pairs.append(("step_cache_diff_beta", prev_beta))
-        first_attr_err: AttributeError | None = None
-        for attr, val in pairs:
-            if attr not in touched:
-                continue
-            try:
-                if val is _MISSING:
-                    if hasattr(transformer, attr):
-                        delattr(transformer, attr)
-                else:
-                    setattr(transformer, attr, val)
-            except AttributeError as attr_exc:
-                if val is not _MISSING and getattr(transformer, attr, _MISSING) == val:
-                    continue
-                if first_attr_err is None:
-                    first_attr_err = attr_exc
-        if first_attr_err is not None:
-            raise first_attr_err
-
-
 def apply_cache_on_pipe(
     pipe: Any,
     block_cache: float | None = None,
     step_cache: float | None = None,
     residual_diff_threshold: float | None = None,
-    step_cache_diff_beta: float | None = None,
 ) -> Any:
     """Configure block/step caching on all QuantFunc transformers on ``pipe``."""
     if block_cache is not None and residual_diff_threshold is not None:
@@ -886,29 +750,14 @@ def apply_cache_on_pipe(
     if not transformers:
         raise ValueError("No QuantFunc transformer found on pipeline.")
 
-    kwargs: dict[str, Any] = {}
-    if eff_block_cache is not None:
-        kwargs["block_cache"] = eff_block_cache
-    if step_cache is not None:
-        kwargs["step_cache"] = step_cache
-    if step_cache_diff_beta is not None:
-        kwargs["step_cache_diff_beta"] = step_cache_diff_beta
-
-    if kwargs:
-        touched_keys = frozenset(kwargs.keys())
-        applied: list[tuple[Any, tuple[Any, Any, Any]]] = []
-        try:
-            for transformer in transformers:
-                prev = _snapshot_cache_full(transformer)
-                applied.append((transformer, prev))
-                transformer.set_cache(**kwargs)
-        except Exception:
-            for prev_xfm, prev in reversed(applied):
-                try:
-                    _restore_cache_snapshot(prev_xfm, prev, touched_override=touched_keys)
-                except Exception:
-                    pass
-            raise
+    for transformer in transformers:
+        kwargs: dict[str, Any] = {}
+        if eff_block_cache is not None:
+            kwargs["block_cache"] = eff_block_cache
+        if step_cache is not None:
+            kwargs["step_cache"] = step_cache
+        if kwargs:
+            transformer.set_cache(**kwargs)
 
     if _get_hook_state(pipe) is None:
         attach_session_hooks(pipe)

@@ -35,7 +35,6 @@ from .capi import (
     _OPTIONAL_UPSCALER_CAPI_SIGNATURES,
     _OPTIONAL_VAE_CAPI_SIGNATURES,
     _OPTIONAL_VAE_ENCODE_CAPI_SIGNATURES,
-    _OPTIONAL_VRAM_TELEMETRY_CAPI_SIGNATURES,
     _OPTIONAL_VSR_CAPI_SIGNATURES,
     QF_ABI_VERSION,
     QF_CANCEL_CB_TYPE,
@@ -487,20 +486,6 @@ def bind_optional_introspection(lib: Any) -> bool:
 def has_native_introspection_api(lib: Any = None) -> bool:
     """Return True iff ``lib`` (or loaded ``_LIB``) exposes #95 and #96 introspection symbols."""
     return _has_optional_signature_group(lib, _OPTIONAL_INTROSPECTION_CAPI_SIGNATURES)
-
-
-def bind_optional_vram_telemetry(lib: Any) -> bool:
-    """Non-intrusively probe and bind v0.0.31 VRAM telemetry symbol (#97) independently of #95/#96."""
-    return _bind_optional_signature_group(
-        lib,
-        _OPTIONAL_VRAM_TELEMETRY_CAPI_SIGNATURES,
-        "_qf_has_vram_telemetry_api",
-    )
-
-
-def has_native_vram_telemetry_api(lib: Any = None) -> bool:
-    """Return True iff ``lib`` (or loaded ``_LIB``) exposes #97 VRAM telemetry symbol."""
-    return _has_optional_signature_group(lib, _OPTIONAL_VRAM_TELEMETRY_CAPI_SIGNATURES)
 
 
 def has_native_hardware_ids_api(lib: Any = None) -> bool:
@@ -1193,7 +1178,6 @@ def _bind(lib: Any) -> Any:
     bind_optional_commercial_trust(lib)
     bind_optional_clip(lib)
     bind_optional_introspection(lib)
-    bind_optional_vram_telemetry(lib)
     return lib
 
 
@@ -1315,7 +1299,7 @@ def load_lib(
     auto_install: bool = False,
     check_updates: bool = False,
 ) -> Any:
-    """Load and bind the 97-symbol QuantFunc native host library (25 required core + optional VAE/callback/enhance/VSR/CLIP/introspection/telemetry extensions) once per process.
+    """Load and bind the 96-symbol QuantFunc native host library (25 required core + optional VAE/callback/enhance/VSR/CLIP/introspection extensions) once per process.
 
     - Never runs on bare ``import quantfunc``.
     - Default offline fail-closed: performs zero network requests and launches zero background
@@ -1651,8 +1635,6 @@ __all__ = [
     "has_native_clip_api",
     "bind_optional_introspection",
     "has_native_introspection_api",
-    "bind_optional_vram_telemetry",
-    "has_native_vram_telemetry_api",
     "has_native_hardware_ids_api",
     "has_native_license_tier_api",
     "bind_optional_enhance",

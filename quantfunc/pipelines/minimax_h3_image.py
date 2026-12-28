@@ -20,7 +20,6 @@ from quantfunc.core.checkpoint import sniff_safetensors_header
 from quantfunc.core.cond_select import ConditionKeepPlan, ConditionSelectConfig
 from quantfunc.core.cond_select_providers import resolve_mask_provider, submit_condition_masks
 from quantfunc.core.config import ParallelConfig
-from quantfunc.core.sol import SolConfig
 from quantfunc.enhance import (
     FaceRefineConfig,
     RegionRefineConfig,
@@ -30,16 +29,13 @@ from quantfunc.enhance import (
 from quantfunc.models.minimax_h3_image import QuantFuncMiniMaxH3ImageTransformer2DModel
 from quantfunc.core._pipe_hooks import detach_session_hooks
 from quantfunc.pipelines._common import (
-    _TRANSFORMER_LOAD_KWARGS,
     _callable_accepts_kwarg,
     align_size,
-    apply_loader_accel_options,
     apply_loader_cond_select_options,
     apply_loader_refine_options,
     resolve_pipeline_parallel_args,
     apply_optional_face_refine,
     attach_pipeline_face_refine,
-    build_loader_xfm_accel_kwargs,
     close_pipeline_components,
     finalize_pipeline_load,
     infer_module_device_dtype,
@@ -48,7 +44,6 @@ from quantfunc.pipelines._common import (
     resolve_pipeline_execution_device,
     resolve_refine_prompt_context,
     validate_face_refine_args,
-    validate_loader_accel_options,
     validate_loader_refine_options,
 )
 from quantfunc.pipelines.minimax_h3 import (
@@ -1220,28 +1215,11 @@ def load_minimax_h3_image_pipeline(
     cuda_graph_mode: str | None = None,
     pipeline_cls: Any | None = None,
     gpu_devices: int | Sequence[int] | str | None = None,
-    vram_budget_mb: int = 0,
-    step_cache_diff_beta: float = 0.0,
-    step_cache: float = 0.0,
-    block_cache: float = 0.0,
-    sol_config: SolConfig | str | None = None,
-    quality_enhance: bool = False,
     **kwargs: Any,
 ) -> QuantFuncMiniMaxH3ImagePipeline | Any:
     """Load a MiniMax-H3-Image pipeline with a QuantFunc transformer and optional QuantFunc VAE."""
     if not isinstance(refs_speedup, bool):
         raise ValueError(f"refs_speedup must be bool, got {refs_speedup!r}")
-    validate_loader_accel_options(
-        step_cache=step_cache,
-        block_cache=block_cache,
-        sol_config=sol_config,
-        quality_enhance=quality_enhance,
-        attention_backend=attention_backend,
-        step_cache_diff_beta=step_cache_diff_beta,
-        vram_budget_mb=vram_budget_mb,
-        extra_kwargs=kwargs,
-        loader_name="load_minimax_h3_image_pipeline()",
-    )
     validate_loader_refine_options(
         refine_steps=refine_steps,
         refine_step_pct=refine_step_pct,
@@ -1293,29 +1271,15 @@ def load_minimax_h3_image_pipeline(
     image_processor = pipe_kwargs.pop("image_processor", None)
 
     xfm_extra: dict[str, Any] = {}
-    _shared_diffusers_keys = {"cache_dir", "local_files_only", "subfolder"}
-    for key in (_TRANSFORMER_LOAD_KWARGS | {"data_direction"}):
+    for key in ("handle", "lib", "device_id", "so_path", "auto_install", "data_direction", "config"):
         if key in pipe_kwargs:
-            if pipeline_cls is not None and key in _shared_diffusers_keys:
-                xfm_extra[key] = pipe_kwargs[key]
-            else:
-                xfm_extra[key] = pipe_kwargs.pop(key)
+            xfm_extra[key] = pipe_kwargs.pop(key)
 
     created_text_encoder: Any = None
     created_transformer: Any = None
     created_vae: Any = None
     try:
         if transformer is None:
-            xfm_extra.update(
-                build_loader_xfm_accel_kwargs(
-                    vram_budget_mb=vram_budget_mb,
-                    step_cache_diff_beta=step_cache_diff_beta,
-                    step_cache=step_cache,
-                    block_cache=block_cache,
-                    sol_config=sol_config,
-                    quality_enhance=quality_enhance,
-                )
-            )
             transformer = QuantFuncMiniMaxH3ImageTransformer2DModel.from_pretrained(
                 transformer_path or model_id_or_path,
                 torch_dtype=torch_dtype,
@@ -1335,16 +1299,6 @@ def load_minimax_h3_image_pipeline(
             )
             created_transformer = transformer
         else:
-            apply_loader_accel_options(
-                transformer,
-                step_cache=step_cache,
-                block_cache=block_cache,
-                sol_config=sol_config,
-                quality_enhance=quality_enhance,
-                attention_backend=attention_backend,
-                step_cache_diff_beta=step_cache_diff_beta,
-                vram_budget_mb=vram_budget_mb,
-            )
             apply_loader_cond_select_options(
                 transformer,
                 refs_speedup=refs_speedup,
@@ -1396,7 +1350,6 @@ def load_minimax_h3_image_pipeline(
                 vram_budget_mb=text_encoder_vram_budget_mb,
                 unload_after_encode=text_encoder_unload_after_encode,
                 nvfp4_exec_mode=text_encoder_nvfp4_exec_mode,
-                hf_config_source=model_id_or_path,
             )
             text_encoder = created_text_encoder
             if pipeline_cls is None and tokenizer is None:

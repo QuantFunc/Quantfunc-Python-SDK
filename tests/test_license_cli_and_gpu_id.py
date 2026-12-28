@@ -295,11 +295,11 @@ def test_portable_command_quoting_and_phase2_allowlist_bridge() -> None:
     assert shlex.split(posix_cmd)[0] == "/opt/My Env/O'Connor 张三/bin/python3"
     assert shlex.split(posix_cmd)[1:] == ["-m", "quantfunc.cli", "install-engine"]
 
-    # Phase 1 baseline (13/33) or Phase 2/v0.0.30..v0.0.31 unlocked (22..23 / 43..50) allowlists must stay consistent
+    # Phase 1 baseline (13/33) or Phase 2/v0.0.30 unlocked (22..23 / 43..48) allowlists must stay consistent
     create_n = len(qf_handle.CREATE_CONFIG_ALLOWLIST)
     session_n = len(qf_handle.SESSION_OPTIONS_ALLOWLIST)
     assert create_n in (13, 22, 23), f"unexpected CREATE_CONFIG_ALLOWLIST count {create_n}"
-    assert session_n in (33, 43, 44, 48, 50), f"unexpected SESSION_OPTIONS_ALLOWLIST count {session_n}"
+    assert session_n in (33, 43, 44, 48), f"unexpected SESSION_OPTIONS_ALLOWLIST count {session_n}"
     if create_n >= 22:
         assert "license_path" in qf_handle.CREATE_CONFIG_ALLOWLIST
     if create_n >= 23:
@@ -312,8 +312,6 @@ def test_portable_command_quoting_and_phase2_allowlist_bridge() -> None:
         assert {"refine_steps", "prefix_2x", "cuda_graph_mode", "allow_empty_ref_step"}.issubset(
             qf_handle.SESSION_OPTIONS_ALLOWLIST
         )
-    if session_n >= 50:
-        assert {"ref_mask_flag", "step_cache_diff_beta"}.issubset(qf_handle.SESSION_OPTIONS_ALLOWLIST)
 
 
 def test_cli_doctor_print_gpu_id_license_lifecycle_and_409_dynamic_slots(
@@ -1413,7 +1411,6 @@ def test_sdk_all_non_xfm_auth_sync_vsr_pssr_order_and_multigpu(
         assert spy_lib.call_order[:2] == ["qf_auth_configure", "qf_upscaler_create"]
         assert spy_lib.auth_configs[-1]["api_key"] == cfg_key
 
-        h3_up.clear_h3_upscaler_cache()
         spy_lib.fail_auth_symbol = "qf_upscaler_create"
         try:
             with pytest.raises(errors.AuthError) as up_exc:
@@ -1421,7 +1418,6 @@ def test_sdk_all_non_xfm_auth_sync_vsr_pssr_order_and_multigpu(
             assert up_exc.value.error_code == "SUBSCRIPTION_REQUIRED"
         finally:
             spy_lib.fail_auth_symbol = None
-            h3_up.clear_h3_upscaler_cache()
 
     # 6. FastClipEncoder (probe + create) & OpenH3RegeneratePipeline (retains explicit auth before qf_upscaler_create)
     spy_lib.call_order.clear()

@@ -169,7 +169,6 @@ FORBIDDEN_CREATE_KEYS: frozenset[str] = frozenset(
         "block_cache",
         "step_cache_thresh",
         "block_cache_thresh",
-        "step_cache_diff_beta",
         _WIRE_QUALITY_RATIO_KEY,
         "cat_external_signal",
         "sparse",
@@ -243,8 +242,6 @@ SESSION_OPTIONS_ALLOWLIST: frozenset[str] = frozenset(
         "prefix_2x",
         "cuda_graph_mode",
         "allow_empty_ref_step",
-        "ref_mask_flag",
-        "step_cache_diff_beta",
     }
 )
 
@@ -307,31 +304,6 @@ VALID_CUDA_GRAPH_MODES: frozenset[str] = frozenset({"auto", "on", "off"})
 
 
 MIN_ENGINE_VERSION_FOR_V030_FEATURES: tuple[int, int, int] = (0, 0, 30)
-
-
-V031_SESSION_KEYS: frozenset[str] = frozenset(
-    {
-        "ref_mask_flag",
-        "step_cache_diff_beta",
-    }
-)
-
-
-MIN_ENGINE_VERSION_FOR_V031_FEATURES: tuple[int, int, int] = (0, 0, 31)
-
-
-SCAIL2_AV_COND_KINDS: frozenset[str] = frozenset(
-    {
-        "ref_latent",
-        "pose_latent",
-        "ref_mask",
-        "driving_mask",
-        "clip_vision_fea",
-    }
-)
-
-
-MAX_SCAIL2_AV_CONDS: int = 16
 
 
 MAX_CFG_CONTEXT_PAIRS: int = 64
@@ -507,7 +479,6 @@ VALID_MODEL_ARCHES: frozenset[str] = frozenset(
         "moss_image",
         "qwen_image",
         "wan",
-        "scail2",
         "flux2",
         "flux3",
         "ideogram46",
@@ -517,8 +488,6 @@ VALID_MODEL_ARCHES: frozenset[str] = frozenset(
         "seedvr2",
         "relayvsr",
         "flashvsr",
-        "kandinsky_imagesr",
-        "kandinsky_vsr",
     }
 )
 
@@ -543,10 +512,6 @@ class _ArchSessionCaps:
     supports_additional_t_cond: bool = False
     supports_guidance: bool = False
     supports_attn_head_chunks: bool = False
-    supports_ref_mask_flag: bool = False
-    allow_zero_rope_scale: bool = True
-    av_cond_kinds: tuple[str, ...] | None = None
-    is_vsr_family: bool = False
     audio_keep_mask_layout: str = ""
 
 
@@ -597,14 +562,6 @@ _ARCH_SESSION_CAPS: Mapping[str, _ArchSessionCaps] = {
         supports_frame_t_scales=True,
         rope_keys=WAN_ROPE_OPTION_SUBKEYS,
     ),
-    "scail2": _ArchSessionCaps(
-        supports_av_conds=True,
-        supports_frame_t_scales=False,
-        supports_ref_mask_flag=True,
-        rope_keys=WAN_ROPE_OPTION_SUBKEYS,
-        allow_zero_rope_scale=False,
-        av_cond_kinds=tuple(sorted(SCAIL2_AV_COND_KINDS)),
-    ),
     "flux2": _ArchSessionCaps(
         rope_keys=ROPE_OPTIONS_SUBKEY_ALLOWLIST,
         ref_latents_methods=FLUX2_REF_LATENTS_METHODS,
@@ -635,23 +592,10 @@ _ARCH_SESSION_CAPS: Mapping[str, _ArchSessionCaps] = {
         supports_cond_select_schedule=True,
     ),
     "pssr": _ArchSessionCaps(supports_frame_t_scales=True),
-    "seedvr2": _ArchSessionCaps(supports_frame_t_scales=True, is_vsr_family=True),
-    "relayvsr": _ArchSessionCaps(supports_frame_t_scales=True, is_vsr_family=True),
-    "flashvsr": _ArchSessionCaps(supports_frame_t_scales=True, is_vsr_family=True),
-    "kandinsky_imagesr": _ArchSessionCaps(),
-    "kandinsky_vsr": _ArchSessionCaps(supports_frame_t_scales=True, is_vsr_family=True),
+    "seedvr2": _ArchSessionCaps(supports_frame_t_scales=True),
+    "relayvsr": _ArchSessionCaps(supports_frame_t_scales=True),
+    "flashvsr": _ArchSessionCaps(supports_frame_t_scales=True),
 }
-
-
-def is_vsr_model_arch(arch: str | None) -> bool:
-    """Return True iff *arch* belongs to a registered VSR family (fallback: ends with ``vsr``)."""
-    norm = str(arch or "").strip().lower()
-    if not norm:
-        return False
-    caps = _ARCH_SESSION_CAPS.get(norm)
-    if caps is not None:
-        return bool(caps.is_vsr_family)
-    return norm.endswith("vsr")
 
 
 _ROPE_CAPABLE_ARCHES: frozenset[str] = frozenset(
@@ -896,22 +840,6 @@ def _try_discard_live_handle_nonblocking(handle: Any) -> None:
         _LIVE_HANDLES_LOCK.release()
 
 
-def _snapshot_live_handles_locked() -> list[Any]:
-    seen: set[int] = set()
-    handles: list[Any] = []
-    for h in _LIVE_HANDLES:
-        hid = id(h)
-        if hid not in seen:
-            seen.add(hid)
-            handles.append(h)
-    for h in _REFERENCE_AUDIO_PENDING_OWNERS:
-        hid = id(h)
-        if hid not in seen:
-            seen.add(hid)
-            handles.append(h)
-    return handles
-
-
 def iter_live_handles() -> list[Any]:
     """Return a thread-safe snapshot of all live registered native handles."""
     global _REGISTRY_SNAPSHOT_DEPTH
@@ -919,18 +847,24 @@ def iter_live_handles() -> list[Any]:
     with _LIVE_HANDLES_LOCK:
         _REGISTRY_SNAPSHOT_DEPTH += 1
         try:
-            return _snapshot_live_handles_locked()
+            seen: set[int] = set()
+            handles: list[Any] = []
+            for h in _LIVE_HANDLES:
+                hid = id(h)
+                if hid not in seen:
+                    seen.add(hid)
+                    handles.append(h)
+            for h in _REFERENCE_AUDIO_PENDING_OWNERS:
+                hid = id(h)
+                if hid not in seen:
+                    seen.add(hid)
+                    handles.append(h)
+            return handles
         finally:
             _REGISTRY_SNAPSHOT_DEPTH -= 1
             if _REGISTRY_SNAPSHOT_DEPTH == 0 and _DEFERRED_REG_DISCARDS:
                 _apply_registry_discards_locked(_DEFERRED_REG_DISCARDS)
                 _DEFERRED_REG_DISCARDS.clear()
-
-
-def iter_live_handles_readonly() -> list[Any]:
-    """Return a read-only snapshot of live registered native handles without draining deferred destroys."""
-    with _LIVE_HANDLES_LOCK:
-        return _snapshot_live_handles_locked()
 
 
 def _enc(value: str | bytes | os.PathLike[str]) -> bytes:
@@ -1065,7 +999,6 @@ def _validate_session_arch_gates(
         ("additional_t_cond", caps.supports_additional_t_cond),
         ("guidance", caps.supports_guidance),
         ("attn_head_chunks", caps.supports_attn_head_chunks),
-        ("ref_mask_flag", caps.supports_ref_mask_flag),
     )
     for key, supported in checks:
         if key in parsed and not supported:
@@ -1461,7 +1394,6 @@ def _validate_track2_session_options(
     *,
     allowed_rope_keys: frozenset[str] | None = None,
     allowed_ref_methods: frozenset[str] | None = None,
-    allow_zero_rope_scale: bool = True,
     arch_norm: str = "",
 ) -> None:
     eff_rope_keys = ROPE_OPTIONS_SUBKEY_ALLOWLIST if allowed_rope_keys is None else allowed_rope_keys
@@ -1500,12 +1432,7 @@ def _validate_track2_session_options(
         for rk, rv in ro.items():
             val_f32 = _to_finite_float32(rv, field=f"session options_json.rope_options.{rk}")
             if rk in ("scale_t", "scale_x", "scale_y"):
-                if not allow_zero_rope_scale:
-                    if not (_ROPE_SCALE_MIN_F32 <= val_f32 <= _ROPE_SCALE_MAX_F32):
-                        raise InvalidArgError(
-                            f"session options_json.rope_options.{rk} must be in [{ROPE_SCALE_MIN}, {ROPE_SCALE_MAX}] for {arch_norm or 'this architecture'}, got {val_f32!r}"
-                        )
-                elif val_f32 != 0.0 and not (_ROPE_SCALE_MIN_F32 <= val_f32 <= _ROPE_SCALE_MAX_F32):
+                if val_f32 != 0.0 and not (_ROPE_SCALE_MIN_F32 <= val_f32 <= _ROPE_SCALE_MAX_F32):
                     raise InvalidArgError(
                         f"session options_json.rope_options.{rk} must be 0.0 or in [{ROPE_SCALE_MIN}, {ROPE_SCALE_MAX}], got {val_f32!r}"
                     )
@@ -1620,7 +1547,7 @@ def validate_create_config(
     engine_version: tuple[int, int, int] | None = None,
     _lib: Any = None,
 ) -> bytes | None:
-    """Validate create ``config_json`` against the 23-key allowlist, 26 forbidden keys, size, and depth bounds."""
+    """Validate create ``config_json`` against the 23-key allowlist, 25 forbidden keys, size, and depth bounds."""
     if config_json is None:
         return None
     if isinstance(config_json, str | bytes | bytearray) and not config_json:
@@ -1879,105 +1806,13 @@ def _validate_v030_session_fields(parsed: Mapping[str, Any]) -> None:
                 )
 
 
-def _collect_v031_session_features(parsed: Mapping[str, Any]) -> list[str]:
-    return sorted(k for k in V031_SESSION_KEYS if k in parsed)
-
-
-def _validate_v031_session_fields(parsed: Mapping[str, Any]) -> None:
-    if "ref_mask_flag" in parsed and not isinstance(parsed["ref_mask_flag"], bool):
-        raise InvalidArgError(
-            f"CA_OPT_RMF_T: session options_json.ref_mask_flag must be a boolean, got {parsed['ref_mask_flag']!r}"
-        )
-    if "step_cache_diff_beta" in parsed:
-        raw_beta = parsed["step_cache_diff_beta"]
-        if isinstance(raw_beta, bool) or not isinstance(raw_beta, int | float):
-            raise InvalidArgError(
-                f"CA_OPT_SCB: session options_json.step_cache_diff_beta must be a finite number in [0.0, 1.0], got {raw_beta!r}"
-            )
-        try:
-            raw_f64 = float(raw_beta)
-        except OverflowError as exc:
-            raise InvalidArgError(
-                f"CA_OPT_SCB: session options_json.step_cache_diff_beta must be a finite number in [0.0, 1.0], got {raw_beta!r}"
-            ) from exc
-        if not math.isfinite(raw_f64) or not (0.0 <= raw_f64 <= 1.0):
-            raise InvalidArgError(
-                f"CA_OPT_SCB: session options_json.step_cache_diff_beta must be in [0.0, 1.0], got {raw_beta!r}"
-            )
-
-
-_AV_COND_TENSOR_KEYS: frozenset[str] = frozenset({"latent_ptr", "latent_dims", "latent_dtype"})
-_AV_COND_PTR_META_KEYS: frozenset[str] = frozenset({"latent_dims", "latent_dtype"})
-_AV_COND_AUDIO_KEYS: frozenset[str] = frozenset({"audio_latent_ptr", "audio_latent_dims", "audio_latent_dtype"})
-
-
-def _validate_arch_av_conds(
-    parsed: Mapping[str, Any],
-    *,
-    arch_norm: str,
-    allowed_kinds: tuple[str, ...],
-) -> None:
-    """Validate declarative motion-conditioning av_conds schema strictly for opted-in architectures."""
-    if "av_conds" not in parsed:
-        return
-    av_conds = parsed["av_conds"]
-    if not isinstance(av_conds, list):
-        raise InvalidArgError("CA_AVC_CNT: session options_json.av_conds must be a list")
-    if len(av_conds) > MAX_SCAIL2_AV_CONDS:
-        raise InvalidArgError(
-            f"CA_AVC_CNT: {arch_norm} session options_json.av_conds count ({len(av_conds)}) exceeds limit ({MAX_SCAIL2_AV_CONDS})"
-        )
-    allowed_set = set(allowed_kinds)
-    seen_kinds: set[str] = set()
-    for idx, item in enumerate(av_conds):
-        if not isinstance(item, dict):
-            raise InvalidArgError(
-                f"CA_AVC_KBAD: {arch_norm} session options_json.av_conds[{idx}] must be an object"
-            )
-        kind = item.get("kind")
-        if not isinstance(kind, str) or kind not in allowed_set:
-            raise InvalidArgError(
-                f"CA_AVC_KBAD: unsupported {arch_norm} av_conds[{idx}].kind={kind!r}; "
-                f"expected one of {sorted(allowed_set)}"
-            )
-        if kind in seen_kinds:
-            raise InvalidArgError(
-                f"CA_AVC_DUP: duplicate {arch_norm} av_conds kind {kind!r}"
-            )
-        seen_kinds.add(kind)
-        bad_audio = sorted(k for k in _AV_COND_AUDIO_KEYS if k in item)
-        if bad_audio:
-            raise InvalidArgError(
-                f"CA_AVC_AD_CAP: {arch_norm} av_conds[{idx}] does not support {', '.join(bad_audio)}"
-            )
-        if "keep_mask_b64" in item:
-            raise InvalidArgError(
-                f"CA_AVC_KM_ARCH: {arch_norm} av_conds[{idx}] does not support keep_mask_b64"
-            )
-        if "audio_keep_mask_b64" in item:
-            raise InvalidArgError(
-                f"CA_AVC_AKM_ARCH: {arch_norm} av_conds[{idx}] does not support audio_keep_mask_b64"
-            )
-        unknown_keys = sorted(k for k in item if k != "kind" and k not in _AV_COND_TENSOR_KEYS)
-        if unknown_keys:
-            raise InvalidArgError(
-                f"CA_AVC_KBAD: unknown {arch_norm} av_conds[{idx}] key(s): {', '.join(unknown_keys)}"
-            )
-        has_ptr = "latent_ptr" in item and item["latent_ptr"] is not None and str(item["latent_ptr"]).strip() != ""
-        orphan_meta = sorted(k for k in _AV_COND_PTR_META_KEYS if k in item) if not has_ptr else []
-        if orphan_meta:
-            raise InvalidArgError(
-                f"CA_AVC_ORPHAN: {arch_norm} av_conds[{idx}] specifies {', '.join(orphan_meta)} without latent_ptr"
-            )
-
-
 def _enforce_session_lib_version_gates(
     parsed: Mapping[str, Any],
     lib: Any,
     *,
     model_arch: str = "",
 ) -> None:
-    """Enforce engine version minimums for v0.0.25..v0.0.31 session options before arch checks."""
+    """Enforce engine version minimums for v0.0.25..v0.0.30 session options before arch checks."""
     used_track2 = sorted(k for k in TRACK2_IMAGE_SESSION_KEYS if k in parsed)
     if used_track2:
         eff_ver = resolve_effective_engine_version(lib)
@@ -2029,16 +1864,6 @@ def _enforce_session_lib_version_gates(
                 f"QuantFunc native engine {ver_desc} does not support v0.0.30 session option(s) "
                 f"{', '.join(used_v030)} (requires >= {min_str}); run `quantfunc update` (or `quantfunc update-engine`)."
             )
-    used_v031 = _collect_v031_session_features(parsed)
-    if used_v031:
-        eff_ver = resolve_effective_engine_version(lib)
-        if eff_ver is None or eff_ver < MIN_ENGINE_VERSION_FOR_V031_FEATURES:
-            ver_desc = describe_engine_version(lib, eff_ver)
-            min_str = ".".join(str(x) for x in MIN_ENGINE_VERSION_FOR_V031_FEATURES)
-            raise UnsupportedError(
-                f"QuantFunc native engine {ver_desc} does not support v0.0.31 session option(s) "
-                f"{', '.join(used_v031)} (requires >= {min_str}); run `quantfunc update` (or `quantfunc update-engine`)."
-            )
     used_v028 = _collect_v028_session_features(parsed)
     if used_v028:
         eff_ver = resolve_effective_engine_version(lib)
@@ -2059,7 +1884,7 @@ def validate_session_options(
     _lib: Any | None = None,
     cond_select_caps: Any | None = None,
 ) -> bytes | None:
-    """Validate session ``options_json`` against the 50-key allowlist, 11 legacy rejections, size, and depth bounds."""
+    """Validate session ``options_json`` against the 48-key allowlist, 11 legacy rejections, size, and depth bounds."""
     if options_json is None:
         return None
     if isinstance(options_json, str | bytes | bytearray) and not options_json:
@@ -2080,7 +1905,6 @@ def validate_session_options(
         if k not in SESSION_OPTIONS_ALLOWLIST:
             raise InvalidArgError(f"Unknown or disallowed session options_json key: {k!r}")
     _validate_v030_session_fields(parsed)
-    _validate_v031_session_fields(parsed)
     # Track 3 v2.2 §4.1.4(2): gracefully strip benign v0.0.30 default values on < 0.0.30 engines;
     # explicit non-default overrides ("on"/"off"/True/refine_steps/cfg_context_pairs) still fail closed.
     eff_ver_pre: tuple[int, int, int] | None = (
@@ -2099,20 +1923,10 @@ def validate_session_options(
             parsed.pop("cuda_graph_mode", None)
         if parsed.get("allow_empty_ref_step") is False:
             parsed.pop("allow_empty_ref_step", None)
-    # Engine 0.0.31: gracefully strip benign step_cache_diff_beta == 0.0 on < 0.0.31 engines;
-    # nonzero values (and ref_mask_flag) fail closed with UnsupportedError.
-    should_strip_v031_defaults = (
-        (eff_ver_pre is not None and eff_ver_pre < MIN_ENGINE_VERSION_FOR_V031_FEATURES)
-        or (eff_ver_pre is None and _lib is not None)
-    )
-    if should_strip_v031_defaults and "step_cache_diff_beta" in parsed and parsed["step_cache_diff_beta"] == 0.0:
-        parsed.pop("step_cache_diff_beta", None)
     if _lib is not None:
         _enforce_session_lib_version_gates(parsed, _lib, model_arch=arch_norm)
     if arch_caps is not None:
         _validate_session_arch_gates(parsed, arch_norm, arch_caps)
-        if arch_caps.av_cond_kinds is not None:
-            _validate_arch_av_conds(parsed, arch_norm=arch_norm, allowed_kinds=arch_caps.av_cond_kinds)
     if "audio_ref_step_gating" in parsed and not isinstance(parsed["audio_ref_step_gating"], bool):
         raise InvalidArgError("session options_json.audio_ref_step_gating must be a boolean")
     if "audio_cond_noise_aug" in parsed:
@@ -2164,7 +1978,6 @@ def validate_session_options(
         parsed,
         allowed_rope_keys=allowed_rope_keys,
         allowed_ref_methods=allowed_ref_methods,
-        allow_zero_rope_scale=(arch_caps.allow_zero_rope_scale if arch_caps is not None else True),
         arch_norm=arch_norm,
     )
     _validate_cond_select_session_options(
@@ -2190,14 +2003,6 @@ def validate_session_options(
             raise UnsupportedError(
                 f"QuantFunc native engine {ver_str} does not support v0.0.30 session option(s) "
                 f"{', '.join(used_v030)} (requires >= {min_str}); run `quantfunc update` (or `quantfunc update-engine`)."
-            )
-        used_v031 = _collect_v031_session_features(parsed)
-        if used_v031 and tuple(engine_version) < MIN_ENGINE_VERSION_FOR_V031_FEATURES:
-            ver_str = ".".join(str(x) for x in engine_version)
-            min_str = ".".join(str(x) for x in MIN_ENGINE_VERSION_FOR_V031_FEATURES)
-            raise UnsupportedError(
-                f"QuantFunc native engine {ver_str} does not support v0.0.31 session option(s) "
-                f"{', '.join(used_v031)} (requires >= {min_str}); run `quantfunc update` (or `quantfunc update-engine`)."
             )
         used_v028 = _collect_v028_session_features(parsed)
         if used_v028 and tuple(engine_version) < MIN_ENGINE_VERSION_FOR_V028_FEATURES:
@@ -2593,122 +2398,10 @@ _AUTH_SYNC_CACHE: OrderedDict[int, tuple[weakref.ref[Any], tuple[Any, ...]]] = O
 _AUTH_SYNC_INFLIGHT: dict[int, list[Any]] = {}
 
 
-_AUTH_SOURCE_STATES: dict[int, tuple[weakref.ref[Any], dict[str, Any]]] = {}
-
-
 _AUTH_SYNC_STATE = types.SimpleNamespace(seq=0, epoch=0)
 
 
 _AUTH_SYNC_LOCK = threading.Lock()
-
-
-_FREE_WM_FEATURE_BIT: int = 0x10
-_FREE_WM_NOTICE_LOCK = threading.Lock()
-_FREE_WM_NOTICE_EMITTED: bool = False
-
-
-def _reset_free_wm_notice_state() -> None:
-    """Reset the one-time free_wm tier notice flag (for tests)."""
-    global _FREE_WM_NOTICE_EMITTED
-    with _FREE_WM_NOTICE_LOCK:
-        _FREE_WM_NOTICE_EMITTED = False
-
-
-def _maybe_emit_free_wm_notice(lib: Any, *, device_id: int = 0, config_json: Any = None) -> bool:
-    """Emit a single non-blocking notice when a valid free_wm tier handle loads."""
-    global _FREE_WM_NOTICE_EMITTED
-    if lib is None or _FREE_WM_NOTICE_EMITTED:
-        return False
-    if not callable(getattr(lib, "qf_get_license_tier_info", None)):
-        return False
-    lic_path: str | None = None
-    if config_json:
-        try:
-            raw = config_json.decode("utf-8") if isinstance(config_json, bytes | bytearray) else config_json
-            obj = json.loads(raw) if isinstance(raw, str) else raw
-            if isinstance(obj, Mapping) and isinstance(obj.get("license_path"), str):
-                lic_path = obj["license_path"].strip() or None
-        except Exception:  # noqa: BLE001
-            lic_path = None
-    try:
-        info = get_license_tier_info(lib, device_id=device_id, license_path=lic_path)
-    except Exception:  # noqa: BLE001
-        return False
-    if not bool(getattr(info, "valid", False)):
-        return False
-    raw_tier = getattr(info, "tier", b"")
-    tier_str = (
-        raw_tier.decode("utf-8", errors="replace")
-        if isinstance(raw_tier, bytes | bytearray)
-        else str(raw_tier or "")
-    ).split("\x00", 1)[0].strip().lower()
-    raw_mask = getattr(info, "feature_mask", 0)
-    mask_val = (
-        raw_mask if (isinstance(raw_mask, int) and not isinstance(raw_mask, bool) and raw_mask >= 0) else 0
-    )
-    if tier_str != "free_wm" and (mask_val & _FREE_WM_FEATURE_BIT) == 0:
-        return False
-    try:
-        import logging  # noqa: PLC0415
-
-        qf_logger = logging.getLogger("quantfunc")
-        if not qf_logger.isEnabledFor(logging.INFO):
-            return False
-        with _FREE_WM_NOTICE_LOCK:
-            if _FREE_WM_NOTICE_EMITTED:
-                return False
-            _FREE_WM_NOTICE_EMITTED = True
-        qf_logger.info(
-            "Running on QuantFunc Perpetual Free (Watermarked) tier: INT4 inference, multi-GPU, "
-            "and commercial models are enabled with a translucent watermark."
-        )
-        return True
-    except Exception:  # noqa: BLE001
-        return False
-
-
-def record_lib_auth_state(
-    lib: Any,
-    *,
-    explicit_api_key: bool,
-    device_id: int,
-    explicit_server_url: str | None,
-    explicit_cache_dir: str | None,
-    explicit_fallback_endpoints: tuple[str, ...] | None,
-    explicit_plugin_promo_code: str | None = None,
-) -> None:
-    """Record explicit auth-source metadata for ``lib`` (shared by configure_native_auth and sync_native_auth_config)."""
-    if lib is None:
-        return
-    try:
-        ref = weakref.ref(lib)
-    except TypeError:
-        return
-    state = {
-        "explicit_api_key": bool(explicit_api_key),
-        "device_id": int(device_id),
-        "explicit_server_url": explicit_server_url,
-        "explicit_cache_dir": explicit_cache_dir,
-        "explicit_fallback_endpoints": explicit_fallback_endpoints,
-        "explicit_plugin_promo_code": explicit_plugin_promo_code,
-    }
-    lid = id(lib)
-    with _AUTH_SYNC_LOCK:
-        _sweep_dead_auth_refs_locked()
-        _AUTH_SOURCE_STATES[lid] = (ref, state)
-
-
-def get_lib_auth_state(lib: Any) -> dict[str, Any] | None:
-    """Return recorded explicit auth-source metadata for ``lib``, or None if absent/reclaimed."""
-    if lib is None:
-        return None
-    lid = id(lib)
-    with _AUTH_SYNC_LOCK:
-        _sweep_dead_auth_refs_locked()
-        entry = _AUTH_SOURCE_STATES.get(lid)
-        if entry is not None and entry[0]() is lib:
-            return dict(entry[1])
-        return None
 
 
 def clear_auth_sync_cache(lib: Any = None) -> None:
@@ -2732,30 +2425,6 @@ def clear_auth_sync_cache(lib: Any = None) -> None:
                 entry[3] = True
 
 
-def snapshot_auth_synced_libs() -> list[Any]:
-    """Return deduplicated live native library handles from auth cache, explicit auth states, and live handles."""
-    seen: set[int] = set()
-    libs: list[Any] = []
-    with _AUTH_SYNC_LOCK:
-        _sweep_dead_auth_refs_locked()
-        for ref, _fp in _AUTH_SYNC_CACHE.values():
-            lib_obj = ref()
-            if lib_obj is not None and id(lib_obj) not in seen:
-                seen.add(id(lib_obj))
-                libs.append(lib_obj)
-        for ref, _state in _AUTH_SOURCE_STATES.values():
-            lib_obj = ref()
-            if lib_obj is not None and id(lib_obj) not in seen:
-                seen.add(id(lib_obj))
-                libs.append(lib_obj)
-    for h in iter_live_handles():
-        lib_obj = getattr(h, "lib", None)
-        if lib_obj is not None and id(lib_obj) not in seen:
-            seen.add(id(lib_obj))
-            libs.append(lib_obj)
-    return libs
-
-
 def _sweep_dead_auth_refs_locked() -> None:
     dead_cache = [k for k, (ref, _fp) in _AUTH_SYNC_CACHE.items() if ref() is None]
     for k in dead_cache:
@@ -2765,9 +2434,6 @@ def _sweep_dead_auth_refs_locked() -> None:
     ]
     for k in dead_inflight:
         _AUTH_SYNC_INFLIGHT.pop(k, None)
-    dead_states = [k for k, (ref, _state) in _AUTH_SOURCE_STATES.items() if ref() is None]
-    for k in dead_states:
-        _AUTH_SOURCE_STATES.pop(k, None)
 
 
 _PLUGIN_PROMO_ALPHABET: frozenset[str] = frozenset("ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
@@ -2922,7 +2588,6 @@ def configure_native_auth(
     device_id: int = 0,
     plugin_promo_code: str = "",
     fallback_endpoints: Sequence[str] | None = None,
-    _record_explicit: bool = True,
 ) -> bool:
     """Synchronize auth and cache configuration into native ``qf_auth_configure`` (#6)."""
     if lib is None:
@@ -2953,11 +2618,9 @@ def configure_native_auth(
 
     s_url = str(server_url or "").strip()
     s_key = str(api_key or "").strip()
-    raw_cache_arg = str(cache_dir or "").strip()
-    s_cache = raw_cache_arg or _default_sdk_cache_dir()
+    s_cache = str(cache_dir or "").strip() or _default_sdk_cache_dir()
     _refresh_cache_dir_best_effort(s_cache)
     s_promo = "" if use_v1_size else _normalize_plugin_promo_code(plugin_promo_code)
-    explicit_promo_arg = _normalize_plugin_promo_code(plugin_promo_code) or None
 
     keep: list[bytes] = []
     if use_v1_size:
@@ -3027,35 +2690,20 @@ def configure_native_auth(
             cached_entry = _AUTH_SYNC_CACHE.get(lid)
             if cached_entry is not None and cached_entry[0]() is lib and cached_entry[1] == fp:
                 _AUTH_SYNC_CACHE.move_to_end(lid)
-                cached_hit = True
-            else:
-                cached_hit = False
-            if not cached_hit:
-                _AUTH_SYNC_CACHE.pop(lid, None)
-                _AUTH_SYNC_STATE.seq += 1
-                my_gen = _AUTH_SYNC_STATE.seq
-                if lib_ref is not None:
-                    entry = _AUTH_SYNC_INFLIGHT.get(lid)
-                    if entry is not None and entry[0]() is lib:
-                        entry[2].add(my_gen)
-                        entry[3] = True
-                        my_epoch = entry[1]
-                    else:
-                        _AUTH_SYNC_STATE.epoch += 1
-                        my_epoch = _AUTH_SYNC_STATE.epoch
-                        _AUTH_SYNC_INFLIGHT[lid] = [lib_ref, my_epoch, {my_gen}, False]
-        if cached_hit:
-            if _record_explicit:
-                record_lib_auth_state(
-                    lib,
-                    explicit_api_key=bool(s_key),
-                    device_id=dev,
-                    explicit_server_url=(s_url or None),
-                    explicit_cache_dir=(raw_cache_arg or None),
-                    explicit_fallback_endpoints=norm_fallbacks,
-                    explicit_plugin_promo_code=explicit_promo_arg,
-                )
-            return True
+                return True
+            _AUTH_SYNC_CACHE.pop(lid, None)
+            _AUTH_SYNC_STATE.seq += 1
+            my_gen = _AUTH_SYNC_STATE.seq
+            if lib_ref is not None:
+                entry = _AUTH_SYNC_INFLIGHT.get(lid)
+                if entry is not None and entry[0]() is lib:
+                    entry[2].add(my_gen)
+                    entry[3] = True
+                    my_epoch = entry[1]
+                else:
+                    _AUTH_SYNC_STATE.epoch += 1
+                    my_epoch = _AUTH_SYNC_STATE.epoch
+                    _AUTH_SYNC_INFLIGHT[lid] = [lib_ref, my_epoch, {my_gen}, False]
 
     st: int | None = None
     try:
@@ -3089,16 +2737,6 @@ def configure_native_auth(
                     _AUTH_SYNC_INFLIGHT.pop(lid, None)
 
     raise_for_status(st, context="qf_auth_configure", detail=last_err(lib))
-    if _record_explicit:
-        record_lib_auth_state(
-            lib,
-            explicit_api_key=bool(s_key),
-            device_id=dev,
-            explicit_server_url=(s_url or None),
-            explicit_cache_dir=(raw_cache_arg or None),
-            explicit_fallback_endpoints=norm_fallbacks,
-            explicit_plugin_promo_code=explicit_promo_arg,
-        )
     return True
 
 

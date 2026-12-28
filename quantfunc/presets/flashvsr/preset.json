@@ -44,7 +44,7 @@
   ],
   "tensor_hints": ["patch_embedding", "blocks.0.self_attn"],
   "required_tensor_hints": ["patch_embedding", "blocks.0.self_attn"],
-  "exclude_tensor_hints": ["vid_in.proj", "lq_proj_in.conv1", "blocks.30.", "patch_embedding_pose.", "patch_embedding_mask."],
+  "exclude_tensor_hints": ["vid_in.proj", "lq_proj_in.conv1"],
   "sampling_settings": {"shift": 1.0},
   "vsr_config": {
     "supported_scales": [2, 4],

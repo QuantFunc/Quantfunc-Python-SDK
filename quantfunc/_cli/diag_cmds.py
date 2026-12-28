@@ -491,97 +491,6 @@ def _extract_signed_license_doc(resp_body: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError("Server response did not contain a valid license document")
     return dict(candidate)
 
-_FEATURE_WATERMARKED_FREE: int = 0x10
-_FREE_WM_TIER_ID: str = "free_wm"
-_FREE_WM_TIER_LABEL: str = "Perpetual Free (Watermarked)"
-_FREE_WM_CAPABILITIES: tuple[str, ...] = (
-    "INT4 inference",
-    "Multi-GPU execution",
-    "Commercial models (translucent watermark applied)",
-)
-_TIER_LABELS: dict[str, str] = {
-    "trial": "Trial",
-    "personal": "Personal",
-    "vip": "VIP",
-    "studio": "Studio",
-    "team": "Team",
-    "enterprise": "Enterprise",
-}
-
-
-def _format_tier_label(tier_id: str) -> str | None:
-    norm = tier_id.strip().lower()
-    if not norm:
-        return None
-    return _TIER_LABELS.get(norm, norm.upper())
-
-
-def _decode_c_text(value: Any) -> str:
-    if isinstance(value, bytes | bytearray):
-        text = value.decode("utf-8", errors="replace")
-    elif isinstance(value, str):
-        text = value
-    else:
-        return ""
-    return text.split("\x00", 1)[0]
-
-
-def _parse_feature_mask(value: Any) -> int | None:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        return None
-    return value
-
-
-def _extract_native_license_info(info: Any) -> dict[str, Any]:
-    return {
-        "valid": bool(getattr(info, "valid", False)),
-        "in_grace_period": bool(getattr(info, "in_grace_period", False)),
-        "days_until_hard_cutoff": int(getattr(info, "days_until_hard_cutoff", 0) or 0),
-        "gpu_count_bound": int(getattr(info, "gpu_count_bound", 0) or 0),
-        "allow_pro_cards": bool(getattr(info, "allow_pro_cards", False)),
-        "binding_epoch": int(getattr(info, "binding_epoch", 0) or 0),
-        "lease_seq": int(getattr(info, "lease_seq", 0) or 0),
-        "soft_refresh_at": int(getattr(info, "soft_refresh_at", 0) or 0),
-        "hard_expire_at": int(getattr(info, "hard_expire_at", 0) or 0),
-        "entitlement_end_at": int(getattr(info, "entitlement_end_at", 0) or 0),
-        "feature_mask": _parse_feature_mask(getattr(info, "feature_mask", None)),
-        "tier": _decode_c_text(getattr(info, "tier", None)),
-        "mode": _decode_c_text(getattr(info, "mode", None)),
-        "status_code": _decode_c_text(getattr(info, "status_code", None)),
-    }
-
-
-def _resolve_license_tier_display(
-    native_info: Mapping[str, Any] | None,
-    payload: Mapping[str, Any],
-) -> tuple[bool, int | None, str | None]:
-    raw_file_tier = payload.get("tier")
-    file_tier = raw_file_tier.strip().lower() if isinstance(raw_file_tier, str) else ""
-    file_mask = _parse_feature_mask(payload.get("feature_mask"))
-    if native_info is not None:
-        native_valid = bool(native_info.get("valid", False))
-        native_tier = str(native_info.get("tier") or "").strip().lower()
-        native_mask = _parse_feature_mask(native_info.get("feature_mask"))
-        if native_valid and not native_tier and native_mask is None:
-            eff_tier, eff_mask = file_tier, file_mask
-        else:
-            eff_tier, eff_mask = native_tier, native_mask
-        is_free_wm = native_valid and (
-            eff_tier == _FREE_WM_TIER_ID
-            or (eff_mask is not None and bool(eff_mask & _FEATURE_WATERMARKED_FREE))
-        )
-        if is_free_wm:
-            return True, eff_mask, _FREE_WM_TIER_LABEL
-        return False, eff_mask, (_format_tier_label(eff_tier) if native_valid else None)
-
-    is_free_wm = file_tier == _FREE_WM_TIER_ID or (
-        file_mask is not None and bool(file_mask & _FEATURE_WATERMARKED_FREE)
-    )
-    if is_free_wm:
-        return True, file_mask, _FREE_WM_TIER_LABEL
-    return False, file_mask, _format_tier_label(file_tier)
-
-
 def _cmd_license_status(args: argparse.Namespace) -> int:
     lic_path = _default_license_file_path(getattr(args, "license_path", None))
     file_doc: dict[str, Any] | None = None
@@ -607,66 +516,43 @@ def _cmd_license_status(args: argparse.Namespace) -> int:
                 lib = load_lib(so_path=so_path)
         if lib is not None and has_native_license_tier_api(lib):
             info = get_license_tier_info(lib, device_id=int(getattr(args, "device", 0)), license_path=str(lic_path))
-            native_info = _extract_native_license_info(info)
+            native_info = {
+                "valid": bool(info.valid),
+                "in_grace_period": bool(info.in_grace_period),
+                "days_until_hard_cutoff": int(info.days_until_hard_cutoff),
+                "gpu_count_bound": int(info.gpu_count_bound),
+                "allow_pro_cards": bool(info.allow_pro_cards),
+                "binding_epoch": int(info.binding_epoch),
+                "lease_seq": int(info.lease_seq),
+                "soft_refresh_at": int(info.soft_refresh_at),
+                "hard_expire_at": int(info.hard_expire_at),
+                "entitlement_end_at": int(info.entitlement_end_at),
+                "tier": info.tier.decode("utf-8", errors="replace").split("\x00", 1)[0],
+                "mode": info.mode.decode("utf-8", errors="replace").split("\x00", 1)[0],
+                "status_code": info.status_code.decode("utf-8", errors="replace").split("\x00", 1)[0],
+            }
     except Exception:
         native_info = None
 
     p_doc = file_doc.get("payload", {}) if isinstance(file_doc, dict) else {}
-    p_map = p_doc if isinstance(p_doc, Mapping) else {}
-    is_free_wm, eff_mask, tier_label = _resolve_license_tier_display(native_info, p_map)
-    native_valid = bool(native_info is not None and native_info.get("valid"))
-    native_tier = str(native_info.get("tier") or "").strip() if native_info is not None else ""
-    native_mode = str(native_info.get("mode") or "").strip() if native_info is not None else ""
-    raw_file_tier = p_map.get("tier")
-    file_tier_norm = raw_file_tier.strip().lower() if isinstance(raw_file_tier, str) else ""
-    file_mask = _parse_feature_mask(p_map.get("feature_mask"))
-    file_is_free_wm = file_tier_norm == _FREE_WM_TIER_ID or (
-        file_mask is not None and bool(file_mask & _FEATURE_WATERMARKED_FREE)
-    )
-    native_mask = _parse_feature_mask(native_info.get("feature_mask")) if native_info is not None else None
-    eff_native_tier = native_tier or (_FREE_WM_TIER_ID if (native_valid and is_free_wm) else "")
-    eff_native_tier_norm = eff_native_tier.lower()
-    mask_conflicts_file = bool(
-        native_valid and native_mask is not None and (is_free_wm != file_is_free_wm)
-    )
-    tier_conflicts_file = bool(
-        mask_conflicts_file
-        or (native_valid and eff_native_tier_norm and file_tier_norm and eff_native_tier_norm != file_tier_norm)
-    )
-    eff_report_tier = (
-        (eff_native_tier or None)
-        if (file_doc is not None and native_valid and (eff_native_tier or tier_conflicts_file))
-        else raw_file_tier
-    )
-    eff_report_mode = (
-        (native_mode or None)
-        if (file_doc is not None and native_valid and (native_mode or tier_conflicts_file))
-        else p_map.get("mode")
-    )
     local_dev_id = _safe_local_device_id()
-    bound_uuid = p_map.get("machine_gpu_uuid")
+    bound_uuid = p_doc.get("machine_gpu_uuid") if isinstance(p_doc, Mapping) else None
     clean_bound_uuid = sanitize_device_id(bound_uuid)
     report: dict[str, Any] = {
         "license_path": str(lic_path),
         "present": bool(file_doc is not None),
         "binding_scope": "uid",
         "device_id": local_dev_id or clean_bound_uuid,
-        "tier": eff_report_tier,
-        "tier_label": tier_label,
-        "mode": eff_report_mode,
-        "license_id": p_map.get("license_id"),
+        "tier": p_doc.get("tier") if isinstance(p_doc, Mapping) else None,
+        "mode": p_doc.get("mode") if isinstance(p_doc, Mapping) else None,
+        "license_id": p_doc.get("license_id") if isinstance(p_doc, Mapping) else None,
         "machine_gpu_uuid": bound_uuid,
-        "gpu_count_bound": p_map.get("gpu_count_bound"),
-        "binding_epoch": p_map.get("binding_epoch"),
-        "lease_seq": p_map.get("lease_seq"),
-        "soft_refresh_at": p_map.get("soft_refresh_at"),
-        "hard_expire_at": p_map.get("hard_expire_at"),
-        "entitlement_end_at": p_map.get("entitlement_end_at"),
-        "feature_mask": eff_mask,
-        "watermarked_free": is_free_wm,
-        "capabilities": list(_FREE_WM_CAPABILITIES) if is_free_wm else [],
-        "upgrade_url": None,
-        "account_url": _DEFAULT_ACCOUNT_URL if is_free_wm else None,
+        "gpu_count_bound": p_doc.get("gpu_count_bound") if isinstance(p_doc, Mapping) else None,
+        "binding_epoch": p_doc.get("binding_epoch") if isinstance(p_doc, Mapping) else None,
+        "lease_seq": p_doc.get("lease_seq") if isinstance(p_doc, Mapping) else None,
+        "soft_refresh_at": p_doc.get("soft_refresh_at") if isinstance(p_doc, Mapping) else None,
+        "hard_expire_at": p_doc.get("hard_expire_at") if isinstance(p_doc, Mapping) else None,
+        "entitlement_end_at": p_doc.get("entitlement_end_at") if isinstance(p_doc, Mapping) else None,
         "file_error": file_error,
         "native_status": native_info,
     }
@@ -677,32 +563,16 @@ def _cmd_license_status(args: argparse.Namespace) -> int:
         print(f"License status: {state_str} ({lic_path})")
         print(f"  Device ID:    {report['device_id'] or 'unavailable'}")
         if report["present"]:
-            tier_text = (
-                tier_label
-                if is_free_wm
-                else (
-                    native_tier
-                    if native_valid and native_tier
-                    else (report["tier"] or "unknown")
-                )
+            print(
+                f"  Tier / Mode:  {report['tier'] or 'unknown'} / {report['mode'] or 'unknown'} "
+                "(bound to account)"
             )
-            mode_text = (
-                native_mode
-                if (native_valid and native_mode)
-                else ("unknown" if tier_conflicts_file else (report["mode"] or native_mode or "unknown"))
-            )
-            print(f"  Tier / Mode:  {tier_text} / {mode_text} (bound to account)")
             print(f"  Machine UUID: {report['machine_gpu_uuid'] or 'unknown'} (gpus={report['gpu_count_bound']})")
-        elif is_free_wm:
-            print(f"  Tier:         {tier_label}")
         if native_info is not None:
             print(
                 f"  Native check: valid={native_info['valid']}, status={native_info['status_code']}, "
                 f"grace={native_info['in_grace_period']}"
             )
-        if is_free_wm:
-            print(f"  Capabilities: {', '.join(_FREE_WM_CAPABILITIES)}")
-            print(f"  Account:      {_DEFAULT_ACCOUNT_URL}")
         if file_error:
             print(f"  Warning:      {file_error}", file=sys.stderr)
     return 1 if file_error else 0

@@ -20,20 +20,133 @@ import pytest
 from quantfunc import cli as qf_cli
 from quantfunc.native import installer as qf_inst
 from quantfunc.native.errors import EngineNotInstallable
-from _manifest_fixture import (
-    MANIFEST_PATH,
-    REPO_ROOT,
-    RFC8032_VECTORS as _RFC8032_VECTORS,
-    ed25519_group_ops as _test_ed25519_group_ops,
-    ed25519_pubkey_from_seed as _test_ed25519_pubkey_from_seed,
-    ed25519_sign as _test_ed25519_sign,
-    load_bundled_manifest_version,
-    make_signed_envelope as _make_signed_envelope,
-)
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
+MANIFEST_PATH = REPO_ROOT / "quantfunc" / "native" / "engine_manifest.json"
 VALID_TAG_ASSET_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
-BUNDLED_VERSION = load_bundled_manifest_version()
+
+# RFC 8032 §7.1 official Ed25519 test vectors (TEST 1, TEST 2, TEST 3)
+_RFC8032_VECTORS: tuple[tuple[str, str, bytes, str], ...] = (
+    (
+        "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+        "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+        b"",
+        "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
+        "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+    ),
+    (
+        "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+        "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+        bytes.fromhex("72"),
+        "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da"
+        "085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00",
+    ),
+    (
+        "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7",
+        "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025",
+        bytes.fromhex("af82"),
+        "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac"
+        "18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a",
+    ),
+)
+
+
+# ── Pure-stdlib RFC 8032 Ed25519 test-only signing helpers ───────────────────
+
+
+def _test_ed25519_group_ops() -> tuple[int, int, tuple[int, int, int, int], Any, Any]:
+    p = (1 << 255) - 19
+    order_l = (1 << 252) + 27742317777372353535851937790883648493
+    d = (-121665 * pow(121666, -1, p)) % p
+    identity = (0, 1, 1, 0)
+
+    def _pt_add(p1: tuple[int, int, int, int], p2: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+        x1, y1, z1, t1 = p1
+        x2, y2, z2, t2 = p2
+        aa = ((y1 - x1) * (y2 - x2)) % p
+        bb = ((y1 + x1) * (y2 + x2)) % p
+        cc = (2 * d * t1 * t2) % p
+        dd = (2 * z1 * z2) % p
+        ee = (bb - aa) % p
+        ff = (dd - cc) % p
+        gg = (dd + cc) % p
+        hh = (bb + aa) % p
+        return ((ee * ff) % p, (gg * hh) % p, (ff * gg) % p, (ee * hh) % p)
+
+    def _pt_mul(pt: tuple[int, int, int, int], scalar: int) -> tuple[int, int, int, int]:
+        res = identity
+        addend = pt
+        k = scalar
+        while k > 0:
+            if k & 1:
+                res = _pt_add(res, addend)
+            addend = _pt_add(addend, addend)
+            k >>= 1
+        return res
+
+    def _pt_encode(pt: tuple[int, int, int, int]) -> bytes:
+        zi = pow(pt[2], -1, p)
+        x = (pt[0] * zi) % p
+        y = (pt[1] * zi) % p
+        return (y | ((x & 1) << 255)).to_bytes(32, "little")
+
+    by = (4 * pow(5, -1, p)) % p
+    base_pt = qf_inst._ed25519_decode_point(by.to_bytes(32, "little"))
+    assert base_pt is not None
+    return p, order_l, base_pt, _pt_mul, _pt_encode
+
+
+def _test_ed25519_pubkey_from_seed(seed: bytes) -> bytes:
+    assert len(seed) == 32
+    _p, _l, base_pt, _pt_mul, _pt_encode = _test_ed25519_group_ops()
+    h = hashlib.sha512(seed).digest()
+    a_bytes = bytearray(h[:32])
+    a_bytes[0] &= 248
+    a_bytes[31] &= 127
+    a_bytes[31] |= 64
+    scalar = int.from_bytes(a_bytes, "little")
+    return _pt_encode(_pt_mul(base_pt, scalar))
+
+
+def _test_ed25519_sign(seed: bytes, msg: bytes) -> bytes:
+    assert len(seed) == 32
+    _p, order_l, base_pt, _pt_mul, _pt_encode = _test_ed25519_group_ops()
+    h = hashlib.sha512(seed).digest()
+    a_bytes = bytearray(h[:32])
+    a_bytes[0] &= 248
+    a_bytes[31] &= 127
+    a_bytes[31] |= 64
+    scalar = int.from_bytes(a_bytes, "little")
+    prefix = h[32:]
+    pubkey = _pt_encode(_pt_mul(base_pt, scalar))
+    r = int.from_bytes(hashlib.sha512(prefix + msg).digest(), "little") % order_l
+    r_enc = _pt_encode(_pt_mul(base_pt, r))
+    k = int.from_bytes(hashlib.sha512(r_enc + pubkey + msg).digest(), "little") % order_l
+    s_val = (r + k * scalar) % order_l
+    return r_enc + s_val.to_bytes(32, "little")
+
+
+def _make_signed_envelope(
+    manifest_doc: dict[str, Any],
+    seed: bytes,
+    *,
+    key_id: str = "qf-manifest-ed25519-2026-v1",
+    signed_at_utc: str = "2026-04-20T12:00:00Z",
+) -> bytes:
+    raw_manifest = json.dumps(manifest_doc, indent=2, sort_keys=False).encode("utf-8")
+    sig = _test_ed25519_sign(seed, qf_inst._MANIFEST_SIGNING_DOMAIN + raw_manifest)
+    envelope = {
+        "schema": 1,
+        "alg": "ed25519",
+        "domain": "QF-ENGINE-MANIFEST-V2",
+        "key_id": key_id,
+        "signed_at_utc": signed_at_utc,
+        "manifest_sha256": hashlib.sha256(raw_manifest).hexdigest(),
+        "sig_hex": sig.hex(),
+        "manifest_b64": base64.b64encode(raw_manifest).decode("ascii"),
+    }
+    return json.dumps(envelope, indent=2).encode("utf-8")
 
 
 def _make_populated_r2_manifest(
@@ -126,11 +239,11 @@ def test_sdk_engine_manifest_schema_and_sibling_parity() -> None:
 
     doc = json.loads(raw)
     assert doc["schema"] == 2
-    assert doc["engine_version"] == BUNDLED_VERSION
+    assert doc["engine_version"] == "0.0.30"
     assert doc["status"] == "RELEASED"
     assert doc["min_comfy_version"] == "0.0.22"
     assert doc["min_sdk_version"] == "0.1.9"
-    assert doc["release_notes_url"] == f"https://releases.quantfunc.com/engine/{BUNDLED_VERSION}/RELEASE_NOTES.md"
+    assert doc["release_notes_url"] == "https://releases.quantfunc.com/engine/0.0.30/RELEASE_NOTES.md"
     assert doc["sources"] == {
         "r2_base": "https://releases.quantfunc.com/engine",
         "cn_base": None,
@@ -152,26 +265,22 @@ def test_sdk_engine_manifest_schema_and_sibling_parity() -> None:
         for major, entry in majors.items():
             host_e = entry["host"]
             assert VALID_TAG_ASSET_RE.fullmatch(host_e["asset_name"])
-            assert host_e["rel_path"].startswith(f"{BUNDLED_VERSION}/{expected_os_seg}/")
+            assert host_e["rel_path"].startswith(f"0.0.30/{expected_os_seg}/")
             assert isinstance(host_e["sha256"], str) and SHA256_HEX_RE.fullmatch(host_e["sha256"])
             assert type(host_e["size_bytes"]) is int and host_e["size_bytes"] > 0
             asset_count += 1
             assert set(entry["kernels"]) == {"sm75", "sm86", "sm89", "sm120a"}
             for sm_name, k_entry in entry["kernels"].items():
                 assert VALID_TAG_ASSET_RE.fullmatch(k_entry["asset_name"]), (plat, major, sm_name)
-                assert k_entry["rel_path"].startswith(f"{BUNDLED_VERSION}/{expected_os_seg}/{sm_name}/")
+                assert k_entry["rel_path"].startswith(f"0.0.30/{expected_os_seg}/{sm_name}/")
                 assert isinstance(k_entry["sha256"], str) and SHA256_HEX_RE.fullmatch(k_entry["sha256"])
                 assert type(k_entry["size_bytes"]) is int and k_entry["size_bytes"] > 0
                 asset_count += 1
     assert asset_count == 20
 
-    for sibling_dir in ("comfyui-quantfunc-v031", "comfyui-quantfunc-v030"):
-        sibling_manifest = REPO_ROOT.parent / sibling_dir / "configs" / "engine_manifest.json"
-        if sibling_manifest.is_file():
-            sibling_raw = sibling_manifest.read_text(encoding="utf-8")
-            if json.loads(sibling_raw).get("engine_version") == BUNDLED_VERSION:
-                assert raw == sibling_raw
-                break
+    sibling_manifest = REPO_ROOT.parent / "comfyui-quantfunc-v030" / "configs" / "engine_manifest.json"
+    if sibling_manifest.is_file():
+        assert raw == sibling_manifest.read_text(encoding="utf-8")
 
 
 def test_mirror_ordering_regex_guards_and_tamper_refusal(tmp_path: Path) -> None:
@@ -184,8 +293,8 @@ def test_mirror_ordering_regex_guards_and_tamper_refusal(tmp_path: Path) -> None
     # With cn_base=None, both global and cn mirrors cleanly route to R2
     global_urls = qf_inst.build_manifest_direct_urls(doc, asset, mirror="global")
     cn_urls = qf_inst.build_manifest_direct_urls(doc, asset, mirror="cn")
-    assert global_urls == [("r2", f"https://releases.quantfunc.com/engine/{BUNDLED_VERSION}/windows/quantfunc.dll")]
-    assert cn_urls == [("r2", f"https://releases.quantfunc.com/engine/{BUNDLED_VERSION}/windows/quantfunc.dll")]
+    assert global_urls == [("r2", "https://releases.quantfunc.com/engine/0.0.30/windows/quantfunc.dll")]
+    assert cn_urls == [("r2", "https://releases.quantfunc.com/engine/0.0.30/windows/quantfunc.dll")]
     assert all(url.startswith("https://") and ("api." + "github.com") not in url.lower() for _, url in global_urls)
 
     # With cn_base populated, global -> [r2], cn -> [cn, r2], source="cn" -> [cn]
@@ -411,7 +520,7 @@ def test_manifest_driven_install_check_and_pending_fallback(
     raw_doc = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
     assert raw_doc["status"] == "RELEASED"
     bundled_rel = qf_inst.resolve_manifest_release(raw_doc, plat_key="linux", major=12, sm=89, mirror="cn")
-    assert bundled_rel is not None and bundled_rel["version"] == BUNDLED_VERSION
+    assert bundled_rel is not None and bundled_rel["version"] == "0.0.30"
     assert SHA256_HEX_RE.fullmatch(bundled_rel["host"]["sha256"])
     assert bundled_rel["host"]["urls"][0][1].startswith("https://releases.quantfunc.com/engine/")
 
@@ -474,16 +583,10 @@ def test_manifest_driven_install_check_and_pending_fallback(
     # 1. check_engine_update uses static manifest directly without HTTP fetch (even if Stage-2 pubkeys active)
     monkeypatch.setattr(qf_inst, "_engine_http_open", lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("unexpected HTTP call")))
     upd = qf_inst.check_engine_update(engine_dir=engine_dir, mirror="cn")
-    assert upd.update_available is True and upd.latest_version == BUNDLED_VERSION and "manifest" in upd.detail
+    assert upd.update_available is True and upd.latest_version == "0.0.30" and "manifest" in upd.detail
     assert upd.status == "update_available" and upd.manifest_source == "bundled"
 
-    # Strict offline air-gap refuses install when local cache is missing (0 HTTP calls)
-    with pytest.raises(RuntimeError, match="Offline manifest mode"):
-        qf_inst.install_engine(engine_dir=engine_dir, mirror="cn")
-
-    # Online mode: tampered download against active manifest fails closed with zero fallback
-    monkeypatch.delenv("QF_ENGINE_OFFLINE_MANIFEST", raising=False)
-    monkeypatch.setattr(qf_inst, "_MANIFEST_VERIFY_PUBKEYS", {"qf-manifest-ed25519-2026-v1": ""})
+    # 2. Tampered download against active manifest fails closed with zero fallback
     monkeypatch.setattr(
         qf_inst,
         "_engine_fetch_to",
@@ -506,19 +609,39 @@ def test_manifest_driven_install_check_and_pending_fallback(
         Path(dst).write_bytes(blob)
         return hashlib.sha256(blob).hexdigest()
 
+    addon_calls: list[tuple[str, str, int]] = []
+    orig_install_addons = qf_inst._install_addons
+    monkeypatch.setattr(
+        qf_inst,
+        "_install_addons",
+        lambda pair, ver, info_e, gset, maj, hsh, bu: (
+            addon_calls.append((ver, gset, maj)),
+            orig_install_addons(pair, ver, info_e, gset, maj, hsh, bu),
+        )[1],
+    )
     monkeypatch.setattr(qf_inst, "_engine_fetch_to", _valid_fetch)
     installed = qf_inst.install_engine(engine_dir=engine_dir, mirror="cn")
-    assert installed is not None and installed["version"] == BUNDLED_VERSION
+    assert installed is not None and installed["version"] == "0.0.30"
+    assert addon_calls == [("0.0.30", "sm89", 12)]
     assert len(fetched_urls) == 2 and all(("api." + "github.com") not in u for u in fetched_urls)
     assert all("releases.quantfunc.com/engine/" in u for u in fetched_urls)
     upd_after = qf_inst.check_engine_update(engine_dir=engine_dir, mirror="cn")
     assert upd_after.update_available is False and upd_after.status == "up_to_date"
 
-    # 4. Pre-release PENDING_STAGE1_RELEASE status with no signed endpoint fails closed (legacy endpoint retired)
+    # 4. Pre-release PENDING_STAGE1_RELEASE status falls back explicitly with 'fallback' hook when NOT offline
+    monkeypatch.delenv("QF_ENGINE_OFFLINE_MANIFEST", raising=False)
     monkeypatch.setattr(qf_inst, "_ENGINE_MANIFEST_PATH", str(pending_manifest))
     monkeypatch.setattr(qf_inst, "_MANIFEST_VERIFY_PUBKEYS", {"qf-manifest-ed25519-2026-v1": ""})
-    with pytest.raises(RuntimeError, match="retired"):
-        qf_inst.install_engine(engine_dir=engine_dir, mirror="global")
+    statuses: list[tuple[str, str]] = []
+    monkeypatch.setattr(qf_inst, "_engine_status", lambda st, msg="": statuses.append((st, msg)))
+    monkeypatch.setattr(
+        qf_inst,
+        "_install_pair",
+        lambda *_a, **kw: {"version": "0.0.28", "fallback_base_url": kw["base_url"]},
+    )
+    fb_res = qf_inst.install_engine(engine_dir=engine_dir, mirror="global")
+    assert fb_res is not None and fb_res["fallback_base_url"].startswith("https://releases.quantfunc.com/engine")
+    assert any(st == "fallback" and "PENDING_STAGE1_RELEASE" in msg for st, msg in statuses)
 
 
 # ── #21: Ed25519 RFC 8032 + 4-State Machine + Air-Gap + Rollback + Sources ───
@@ -674,7 +797,7 @@ def test_sdk_r2_envelope_state_machine_rollback_and_sources(
     monkeypatch.setattr(qf_inst, "_ENGINE_MANIFEST_PATH", str(MANIFEST_PATH))
     upd_airgap_ok = qf_inst.check_engine_update(engine_dir=tmp_path / "airgap_ok")
     assert upd_airgap_ok.update_available is True
-    assert upd_airgap_ok.latest_version == BUNDLED_VERSION
+    assert upd_airgap_ok.latest_version == "0.0.30"
     assert upd_airgap_ok.manifest_source == "bundled"
     assert http_hits == []
 
@@ -793,13 +916,14 @@ def test_sdk_r2_envelope_state_machine_rollback_and_sources(
     with pytest.raises(ValueError, match="cn"):
         qf_inst.check_engine_update(engine_dir=eng_dir, source="cn")
 
-    # Bypass #3: _DEFAULT_ENGINE_BASE_URL override with pending bundled manifest fails closed (no legacy version.json)
+    # Bypass #3: _DEFAULT_ENGINE_BASE_URL override skips official R2 pointer
     monkeypatch.setattr(qf_inst, "_MANIFEST_VERIFY_PUBKEYS", dict(rot_keys))
     monkeypatch.setattr(qf_inst, "_DEFAULT_ENGINE_BASE_URL", "https://legacy-override.example/engine")
     requested_urls.clear()
-    with pytest.raises(RuntimeError, match="retired"):
+    with pytest.raises(urllib.error.HTTPError):
         qf_inst.check_engine_update(engine_dir=eng_dir)
-    assert requested_urls == []
+    assert all("releases.quantfunc.com" not in u for u in requested_urls)
+    assert requested_urls == ["https://legacy-override.example/engine/version.json"]
     monkeypatch.setattr(qf_inst, "_DEFAULT_ENGINE_BASE_URL", qf_inst._ENGINE_SOURCES["r2"])
 
     # 4g. Enterprise --base-url R2 mirror: intranet-confined downloads & tamper fails closed with zero version.json fallback
@@ -823,12 +947,12 @@ def test_sdk_r2_envelope_state_machine_rollback_and_sources(
         qf_inst.check_engine_update(engine_dir=tmp_path / "corp_eng", base_url=corp_base, allow_private_mirror=True)
     assert f"{corp_base}/version.json" not in requested_urls
 
-    # 404 on enterprise mirror latest_manifest.json with non-finalized bundled manifest fails closed (zero version.json)
+    # 404 on enterprise mirror latest_manifest.json smoothly falls back to legacy version.json
     del r2_routes[f"{corp_base}/latest_manifest.json"]
     requested_urls.clear()
-    with pytest.raises(RuntimeError, match="retired"):
+    with pytest.raises(urllib.error.HTTPError):
         qf_inst.check_engine_update(engine_dir=tmp_path / "corp_eng", base_url=corp_base, allow_private_mirror=True)
-    assert requested_urls == [f"{corp_base}/latest_manifest.json"]
+    assert requested_urls == [f"{corp_base}/latest_manifest.json", f"{corp_base}/version.json"]
 
 
 # ── #22: Hardened Range 206 Resume, _make_part_path & _private_mirror_scope ──
@@ -1797,7 +1921,7 @@ def test_custom_mirror_bundled_fallback_positive_and_sdk_update_required(
     assert upd.update_available is True
     assert upd.latest_version == "0.0.28"
     assert upd.manifest_source == "bundled"
-    assert requested == [f"{corp_base}/latest_manifest.json"]
+    assert requested == [f"{corp_base}/latest_manifest.json", f"{corp_base}/version.json"]
 
     requested.clear()
     inst = qf_inst.install_engine(engine_dir=eng_dir, base_url=corp_base, allow_private_mirror=True)
@@ -1852,7 +1976,7 @@ def test_dual_mirror_cn_r2_tamper_zero_fallback(
     host_b29 = b"\x7fELF-valid-host-0029"
     kern_b29 = b"\x7fELF-valid-kern-0029"
     doc_cn_r2 = _make_populated_r2_manifest(
-        engine_version=BUNDLED_VERSION,
+        engine_version="0.0.30",
         cn_base="https://cn-edge.quantfunc.com/engine",
         host_bytes=host_b29,
         kern_bytes=kern_b29,
@@ -1865,8 +1989,8 @@ def test_dual_mirror_cn_r2_tamper_zero_fallback(
     env_bytes = _make_signed_envelope(doc_cn_r2, seed_v1)
     routes: dict[str, bytes] = {
         "https://releases.quantfunc.com/engine/latest_manifest.json": env_bytes,
-        f"https://cn-edge.quantfunc.com/engine/{BUNDLED_VERSION}/linux/libquantfunc.so": tampered_same_len,
-        f"https://releases.quantfunc.com/engine/{BUNDLED_VERSION}/linux/libquantfunc.so": host_b29,
+        "https://cn-edge.quantfunc.com/engine/0.0.30/linux/libquantfunc.so": tampered_same_len,
+        "https://releases.quantfunc.com/engine/0.0.30/linux/libquantfunc.so": host_b29,
     }
     hits: list[str] = []
 
@@ -1879,16 +2003,16 @@ def test_dual_mirror_cn_r2_tamper_zero_fallback(
 
     with pytest.raises(RuntimeError, match="SHA-256"):
         qf_inst.install_engine(engine_dir=tmp_path / "tamper_sha", mirror="cn", source="auto")
-    assert f"https://cn-edge.quantfunc.com/engine/{BUNDLED_VERSION}/linux/libquantfunc.so" in hits
-    assert [u for u in hits if u.startswith(f"https://releases.quantfunc.com/engine/{BUNDLED_VERSION}/")] == []
+    assert "https://cn-edge.quantfunc.com/engine/0.0.30/linux/libquantfunc.so" in hits
+    assert [u for u in hits if u.startswith("https://releases.quantfunc.com/engine/0.0.30/")] == []
 
     # 2. Oversize tamper on primary 'cn' -> RuntimeError, 0 artifact hits on 'r2'
     hits.clear()
-    routes[f"https://cn-edge.quantfunc.com/engine/{BUNDLED_VERSION}/linux/libquantfunc.so"] = host_b29 + b"EXTRA"
+    routes["https://cn-edge.quantfunc.com/engine/0.0.30/linux/libquantfunc.so"] = host_b29 + b"EXTRA"
     with pytest.raises(RuntimeError, match="exceeded expected size"):
         qf_inst.install_engine(engine_dir=tmp_path / "tamper_size", mirror="cn", source="auto")
-    assert f"https://cn-edge.quantfunc.com/engine/{BUNDLED_VERSION}/linux/libquantfunc.so" in hits
-    assert [u for u in hits if u.startswith(f"https://releases.quantfunc.com/engine/{BUNDLED_VERSION}/")] == []
+    assert "https://cn-edge.quantfunc.com/engine/0.0.30/linux/libquantfunc.so" in hits
+    assert [u for u in hits if u.startswith("https://releases.quantfunc.com/engine/0.0.30/")] == []
 
 
 def test_branch_b_resolve_so_path_without_torch(
@@ -2040,8 +2164,8 @@ def test_stage2a_pinned_pubkey_and_manifest_windows_authenticode_policy(
     monkeypatch.setattr(qf_inst, "verify_windows_authenticode", _spy_win_auth)
 
     active_routes: dict[str, bytes] = {
-        f"https://releases.quantfunc.com/engine/{BUNDLED_VERSION}/windows/quantfunc.dll": host_win,
-        f"https://releases.quantfunc.com/engine/{BUNDLED_VERSION}/windows/sm89/libquantfunc_kernels.dll": kern_win,
+        "https://releases.quantfunc.com/engine/0.0.30/windows/quantfunc.dll": host_win,
+        "https://releases.quantfunc.com/engine/0.0.30/windows/sm89/libquantfunc_kernels.dll": kern_win,
     }
 
     def _open_win(url: str, headers: dict[str, str] | None = None) -> _ScriptedResponse:
@@ -2053,7 +2177,7 @@ def test_stage2a_pinned_pubkey_and_manifest_windows_authenticode_policy(
     monkeypatch.setattr(qf_inst, "_engine_http_open", _open_win)
 
     # (a) Positive: signed manifest with windows_authenticode.required=False skips WinVerifyTrust
-    doc_skip = _make_populated_r2_manifest(engine_version=BUNDLED_VERSION, host_bytes=host_win, kern_bytes=kern_win)
+    doc_skip = _make_populated_r2_manifest(engine_version="0.0.30", host_bytes=host_win, kern_bytes=kern_win)
     doc_skip["windows_authenticode"] = {
         "required": False,
         "subject_org": "MYNDEER LLC",
@@ -2063,7 +2187,7 @@ def test_stage2a_pinned_pubkey_and_manifest_windows_authenticode_policy(
     active_routes["https://releases.quantfunc.com/engine/latest_manifest.json"] = _make_signed_envelope(doc_skip, seed_v1)
     auth_calls.clear()
     res_skip = qf_inst.install_engine(engine_dir=tmp_path / "win_skip_ok")
-    assert res_skip is not None and res_skip["version"] == BUNDLED_VERSION
+    assert res_skip is not None and res_skip["version"] == "0.0.30"
     assert auth_calls == []
 
     # Even when required=False, PE zero-CUDA host import guard STILL enforces fail-closed!
@@ -2073,7 +2197,7 @@ def test_stage2a_pinned_pubkey_and_manifest_windows_authenticode_policy(
     host_cuda_leaks.clear()
 
     # (b) Negative & positive: signed manifest with required=True + custom org casing 'myndeer LLC'
-    doc_req_custom = _make_populated_r2_manifest(engine_version=BUNDLED_VERSION, host_bytes=host_win, kern_bytes=kern_win)
+    doc_req_custom = _make_populated_r2_manifest(engine_version="0.0.30", host_bytes=host_win, kern_bytes=kern_win)
     doc_req_custom["windows_authenticode"] = {
         "required": True,
         "subject_org": "myndeer LLC",
@@ -2086,7 +2210,7 @@ def test_stage2a_pinned_pubkey_and_manifest_windows_authenticode_policy(
     auth_calls.clear()
     auth_result[0] = (True, "ok")
     res_custom = qf_inst.install_engine(engine_dir=tmp_path / "win_req_ok")
-    assert res_custom is not None and res_custom["version"] == BUNDLED_VERSION
+    assert res_custom is not None and res_custom["version"] == "0.0.30"
     assert len(auth_calls) == 2 and all(org == "myndeer LLC" for _n, org in auth_calls)
 
     # Rejects BOTH ok_auth is False AND ok_auth is None (fail-closed!)
@@ -2098,7 +2222,7 @@ def test_stage2a_pinned_pubkey_and_manifest_windows_authenticode_policy(
         assert len(auth_calls) == 1 and auth_calls[0][1] == "myndeer LLC"
 
     # (c) Missing windows_authenticode in signed manifest defaults fail-closed to (True, 'MYNDEER LLC')
-    doc_missing_wa = _make_populated_r2_manifest(engine_version=BUNDLED_VERSION, host_bytes=host_win, kern_bytes=kern_win)
+    doc_missing_wa = _make_populated_r2_manifest(engine_version="0.0.30", host_bytes=host_win, kern_bytes=kern_win)
     doc_missing_wa.pop("windows_authenticode", None)
     active_routes["https://releases.quantfunc.com/engine/latest_manifest.json"] = _make_signed_envelope(
         doc_missing_wa, seed_v1
@@ -2138,28 +2262,45 @@ def test_stage2a_pinned_pubkey_and_manifest_windows_authenticode_policy(
         )
     assert len(auth_calls) == 1 and auth_calls[0][1] == "MYNDEER LLC"
 
-    # (e) Retired legacy unsigned version.json/verify.json server fails closed with zero legacy hits
+    # (e) Legacy unsigned verify.json (_install_pair) ALWAYS enforces Windows Authenticode fail-closed!
     legacy_base = "https://10.0.0.60/legacy"
-    legacy_hits: list[str] = []
-
-    def _open_legacy_only(url: str, headers: dict[str, str] | None = None) -> _ScriptedResponse:
-        legacy_hits.append(url)
-        if url.endswith(("/version.json", "/verify.json", "/sets.json")):
-            body = b'{"schema": 1}'
-            return _ScriptedResponse(url, [body], status=200, headers={"Content-Length": str(len(body)), "ETag": '"l1"'})
-        raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
-
-    monkeypatch.setattr(qf_inst, "_engine_http_open", _open_legacy_only)
-    pending_win_mf = tmp_path / "pending_win.json"
-    pending_win_doc = copy.deepcopy(doc_skip)
-    pending_win_doc["status"] = "PENDING_STAGE1_RELEASE"
-    pending_win_mf.write_text(json.dumps(pending_win_doc), encoding="utf-8")
-    monkeypatch.setattr(qf_inst, "_ENGINE_MANIFEST_PATH", str(pending_win_mf))
-    with pytest.raises(RuntimeError, match="retired"):
+    sets_raw = json.dumps({"schema": 2, "sets": {"sm89": [89]}}).encode("utf-8")
+    ver_raw = json.dumps(
+        {
+            "win32": {
+                "0.0.29": {
+                    "sdk": "0.0.08",
+                    "comfy": "0.0.08",
+                    "lib": "0.0.29",
+                    "kernel_so": True,
+                }
+            }
+        }
+    ).encode("utf-8")
+    verify_raw = json.dumps(
+        {
+            "schema": 1,
+            "win32": {
+                "sets.json": hashlib.sha256(sets_raw).hexdigest(),
+                "quantfunc.dll": hashlib.sha256(host_win).hexdigest(),
+                "sm89/libquantfunc_kernels.dll": hashlib.sha256(kern_win).hexdigest(),
+            },
+        }
+    ).encode("utf-8")
+    active_routes.update(
+        {
+            f"{legacy_base}/version.json": ver_raw,
+            f"{legacy_base}/0.0.29/verify.json": verify_raw,
+            f"{legacy_base}/0.0.29/windows/sets.json": sets_raw,
+            f"{legacy_base}/0.0.29/windows/quantfunc.dll": host_win,
+            f"{legacy_base}/0.0.29/windows/sm89/libquantfunc_kernels.dll": kern_win,
+        }
+    )
+    auth_calls.clear()
+    auth_result[0] = (None, "UNVERIFIED: no trust")
+    with pytest.raises(RuntimeError, match="Windows Authenticode verification failed"):
         qf_inst.install_engine(engine_dir=tmp_path / "win_legacy_fail", base_url=legacy_base, allow_private_mirror=True)
-    assert legacy_hits == [f"{legacy_base}/latest_manifest.json"]
-    monkeypatch.setattr(qf_inst, "_ENGINE_MANIFEST_PATH", str(MANIFEST_PATH))
-    monkeypatch.setattr(qf_inst, "_engine_http_open", _open_win)
+    assert len(auth_calls) == 1 and auth_calls[0][1] == "MYNDEER LLC"
 
     # (f) AST mutation kill: deleting `ok_auth is not True` guard in _verify_and_commit_installed_pair breaks enforcement
     mut_wa = _load_mutated_installer(
@@ -2209,493 +2350,3 @@ def test_stage2a_pinned_pubkey_and_manifest_windows_authenticode_policy(
         authenticode_policy={"required": True, "subject_org": "MYNDEER LLC"},
     )
     assert res_mut_wa["version"] == "0.0.29"
-
-
-# ── Track 5a: ModelScope plugin / verify.json Sunset & Hardening ─────────────
-
-
-def test_sdk_real_package_bundled_manifest_and_downgrade_floor(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """5a-02 & M-5a-1: Do NOT monkeypatch _ENGINE_MANIFEST_PATH — verify real packaged path & 0.0.30 floor."""
-    from quantfunc.native._installer import manifest as m_mod
-
-    expected_path = (REPO_ROOT / "quantfunc" / "native" / "engine_manifest.json").resolve()
-    assert Path(qf_inst._ENGINE_MANIFEST_PATH).resolve() == expected_path
-    assert expected_path.is_file()
-
-    seed_v1 = bytes.fromhex(_RFC8032_VECTORS[0][0])
-    pk_v1_hex = _RFC8032_VECTORS[0][1]
-    monkeypatch.setattr(qf_inst, "_BIN_SUBDIR", "linux")
-    monkeypatch.setattr(qf_inst, "_torch_cuda_major", lambda: 13)
-    monkeypatch.setattr(qf_inst, "_driver_cuda_major", lambda: 13)
-    monkeypatch.setattr(qf_inst, "_gpu_sm", lambda idx=0: 89)
-    monkeypatch.setattr(qf_inst.platform, "machine", lambda: "x86_64")
-    monkeypatch.setattr(qf_inst, "engine_choice", lambda *_a, **_kw: (13, 89))
-    monkeypatch.setattr(qf_inst, "_MANIFEST_VERIFY_PUBKEYS", {"qf-manifest-ed25519-2026-v1": pk_v1_hex})
-    monkeypatch.delenv("QF_NATIVE_SO_PATH", raising=False)
-    monkeypatch.delenv("QF_ENGINE_BASE_URL", raising=False)
-
-    # 1. Offline mode loads real bundled manifest (not ABSENT) with 0 HTTP calls
-    monkeypatch.setenv("QF_ENGINE_OFFLINE_MANIFEST", "1")
-    http_hits: list[str] = []
-    monkeypatch.setattr(
-        qf_inst,
-        "_engine_http_open",
-        lambda u, **_kw: (http_hits.append(u), (_ for _ in ()).throw(AssertionError(u)))[1],
-    )
-    upd_off = qf_inst.check_engine_update(engine_dir=tmp_path / "real_off")
-    assert upd_off.manifest_source == "bundled" and upd_off.latest_version == BUNDLED_VERSION
-    assert http_hits == []
-    monkeypatch.delenv("QF_ENGINE_OFFLINE_MANIFEST", raising=False)
-
-    # 2. Enterprise 404 falls back to real bundled manifest (non-None, 0 version.json requests)
-    corp_base = "https://10.0.0.77/corp"
-    corp_hits: list[str] = []
-
-    def _corp_404(url: str, **_kw: Any) -> Any:
-        corp_hits.append(url)
-        raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
-
-    monkeypatch.setattr(qf_inst, "_engine_http_open", _corp_404)
-    upd_corp = qf_inst.check_engine_update(
-        engine_dir=tmp_path / "real_corp", base_url=corp_base, allow_private_mirror=True
-    )
-    assert upd_corp.manifest_source == "bundled" and upd_corp.latest_version == BUNDLED_VERSION
-    assert corp_hits == [f"{corp_base}/latest_manifest.json"]
-
-    # 3. Fresh install rejects validly signed 0.0.29 envelope against real bundled 0.0.30 floor
-    doc_29 = _make_populated_r2_manifest(engine_version="0.0.29")
-    env_29 = _make_signed_envelope(doc_29, seed_v1)
-    monkeypatch.setattr(
-        qf_inst,
-        "_engine_http_open",
-        lambda u, **_kw: _ScriptedResponse(u, [env_29], status=200, headers={"Content-Length": str(len(env_29))}),
-    )
-    with pytest.raises(RuntimeError, match="downgrade"):
-        qf_inst.install_engine(engine_dir=tmp_path / "real_floor")
-
-    # 4. Mutation M-5a-1: reverting _ENGINE_MANIFEST_PATH to parents[0] breaks offline & bypasses 0.0.30 floor
-    broken_path = str(Path(m_mod.__file__).resolve().parent / "engine_manifest.json")
-    assert not Path(broken_path).exists()
-    monkeypatch.setattr(qf_inst, "_ENGINE_MANIFEST_PATH", broken_path)
-    monkeypatch.setenv("QF_ENGINE_OFFLINE_MANIFEST", "1")
-    with pytest.raises(RuntimeError, match="ABSENT"):
-        qf_inst.check_engine_update(engine_dir=tmp_path / "mut_m5a1")
-    monkeypatch.delenv("QF_ENGINE_OFFLINE_MANIFEST", raising=False)
-    monkeypatch.setattr(
-        qf_inst,
-        "_engine_http_open",
-        lambda u, **_kw: _ScriptedResponse(u, [env_29], status=200, headers={"Content-Length": str(len(env_29))}),
-    )
-    upd_mut = qf_inst.check_engine_update(engine_dir=tmp_path / "mut_m5a1_floor")
-    assert upd_mut.latest_version == "0.0.29"
-
-
-def test_offline_strict_zero_outbound_http(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """5a-03 & M-5a-2: Complete cache succeeds offline; missing/corrupt/force fail closed with 0 HTTP & byte-identical assets."""
-    host_b = b"\x7fELF-offline-host-0030"
-    kern_b = b"\x7fELF-offline-kern-0030"
-    doc_30 = _make_populated_r2_manifest(engine_version="0.0.30", host_bytes=host_b, kern_bytes=kern_b)
-    mf_path = tmp_path / "mf30.json"
-    mf_path.write_text(json.dumps(doc_30), encoding="utf-8")
-    _setup_linux_r2_env(monkeypatch, pubkeys={"qf-manifest-ed25519-2026-v1": _RFC8032_VECTORS[0][1]}, manifest_path=mf_path)
-
-    routes = {
-        "https://releases.quantfunc.com/engine/0.0.30/linux/libquantfunc.so": host_b,
-        "https://releases.quantfunc.com/engine/0.0.30/linux/sm89/libquantfunc_kernels.so": kern_b,
-    }
-    monkeypatch.setattr(
-        qf_inst,
-        "_engine_http_open",
-        lambda u, **_kw: _ScriptedResponse(u, [routes[u]], status=200, headers={"Content-Length": str(len(routes[u]))}),
-    )
-    eng_ok = tmp_path / "off_ok"
-    installed = qf_inst.install_engine(engine_dir=eng_ok, version="0.0.30")
-    assert installed is not None and installed["version"] == "0.0.30"
-
-    http_calls: list[str] = []
-    monkeypatch.setattr(
-        qf_inst,
-        "_engine_http_open",
-        lambda u, **_kw: (http_calls.append(u), (_ for _ in ()).throw(AssertionError(f"HTTP prohibited: {u}")))[1],
-    )
-    monkeypatch.setenv("QF_ENGINE_OFFLINE_MANIFEST", "1")
-
-    # 1. Complete matching local cache succeeds offline with 0 HTTP calls
-    marker_ok = eng_ok / "linux" / ".engine-sm89-cu13.json"
-    host_ok = eng_ok / "linux" / "0.0.30-sm89-cu13" / "libquantfunc.so"
-    kern_ok = eng_ok / "linux" / "0.0.30-sm89-cu13" / "libquantfunc_kernels.so"
-    marker_bytes_before = marker_ok.read_bytes()
-    host_bytes_before = host_ok.read_bytes()
-    kern_bytes_before = kern_ok.read_bytes()
-
-    reused = qf_inst.install_engine(engine_dir=eng_ok)
-    assert reused is not None and reused["version"] == "0.0.30"
-    assert http_calls == []
-    assert marker_ok.read_bytes() == marker_bytes_before
-
-    # 2. force=True fails closed with 0 HTTP, 0 .part files, byte-identical assets & marker
-    with pytest.raises(RuntimeError, match="Offline manifest mode"):
-        qf_inst.install_engine(engine_dir=eng_ok, force=True)
-    assert http_calls == []
-    assert host_ok.read_bytes() == host_bytes_before
-    assert kern_ok.read_bytes() == kern_bytes_before
-    assert marker_ok.read_bytes() == marker_bytes_before
-    assert not list(eng_ok.rglob("*.part-*"))
-
-    # 3. Missing local cache fails closed with 0 HTTP and 0 .so/.dll/.part artifacts (only .lock allowed)
-    eng_empty = tmp_path / "off_empty"
-    with pytest.raises(RuntimeError, match="Offline manifest mode"):
-        qf_inst.install_engine(engine_dir=eng_empty)
-    assert http_calls == []
-    artifacts = [
-        p for p in eng_empty.rglob("*") if p.is_file() and p.name != ".engine-install.lock"
-    ]
-    assert artifacts == []
-
-    # 4. Corrupt cached file fails closed with 0 HTTP, 0 .part files, byte-identical corrupt file & marker
-    corrupt_bytes = b"\x7fELF-CORRUPTED-OFFLINE"
-    kern_ok.write_bytes(corrupt_bytes)
-    with pytest.raises(RuntimeError, match="Offline manifest mode"):
-        qf_inst.install_engine(engine_dir=eng_ok)
-    assert http_calls == []
-    assert kern_ok.read_bytes() == corrupt_bytes
-    assert host_ok.read_bytes() == host_bytes_before
-    assert marker_ok.read_bytes() == marker_bytes_before
-    assert not list(eng_ok.rglob("*.part-*"))
-
-    # 5. Mutation M-5a-2: removing `if eff_offline:` gate in _install_pair_from_manifest attempts outbound HTTP
-    mut_dl = _load_mutated_installer(
-        "_install_pair_from_manifest",
-        lambda n: ast.unparse(n.test) == "eff_offline",
-    )
-    mut_hits: list[str] = []
-    mut_dl._engine_fetch_to = lambda u, *_a, **_kw: (mut_hits.append(u), (_ for _ in ()).throw(RuntimeError("hit net")))[1]
-    plan = qf_inst.resolve_manifest_release(doc_30, plat_key="linux", major=13, sm=89)
-    assert plan is not None
-    with pytest.raises(RuntimeError, match="hit net"):
-        mut_dl._install_pair_from_manifest(
-            str(eng_empty / "linux"),
-            force=False,
-            engine_dir=eng_empty,
-            manifest_release=plan,
-            offline=True,
-        )
-    assert len(mut_hits) == 1
-
-
-def test_cn_download_order_and_r2_failover(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """5a-04: Track envelope_reqs vs asset_reqs, verify forced CN actual fetch success & CN->R2 failover."""
-    seed_v1 = bytes.fromhex(_RFC8032_VECTORS[0][0])
-    pk_v1_hex = _RFC8032_VECTORS[0][1]
-    host_b = b"\x7fELF-cn-host-0031"
-    kern_b = b"\x7fELF-cn-kern-0031"
-    cn_base = "https://cn-edge.quantfunc.com/engine"
-    r2_base = "https://releases.quantfunc.com/engine"
-    doc_cn = _make_populated_r2_manifest(engine_version="0.0.31", cn_base=cn_base, host_bytes=host_b, kern_bytes=kern_b)
-    env_cn = _make_signed_envelope(doc_cn, seed_v1)
-
-    pending_mf = tmp_path / "pending.json"
-    pend_doc = copy.deepcopy(doc_cn)
-    pend_doc["status"] = "PENDING_STAGE1_RELEASE"
-    pending_mf.write_text(json.dumps(pend_doc), encoding="utf-8")
-    _setup_linux_r2_env(monkeypatch, pubkeys={"qf-manifest-ed25519-2026-v1": pk_v1_hex}, manifest_path=pending_mf)
-
-    envelope_reqs: list[str] = []
-    asset_reqs: list[str] = []
-    cn_fail = {"on": False}
-
-    def _open(url: str, headers: dict[str, str] | None = None) -> _ScriptedResponse:
-        if url.endswith(("/latest_manifest.json", "/signed_manifest.json")):
-            envelope_reqs.append(url)
-            if url == f"{r2_base}/latest_manifest.json":
-                return _ScriptedResponse(url, [env_cn], status=200, headers={"Content-Length": str(len(env_cn))})
-            raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
-        asset_reqs.append(url)
-        if cn_fail["on"] and url.startswith(cn_base):
-            raise urllib.error.HTTPError(url, 503, "CN down", {}, None)
-        if url.endswith("/libquantfunc.so"):
-            return _ScriptedResponse(url, [host_b], status=200, headers={"Content-Length": str(len(host_b))})
-        if url.endswith("/libquantfunc_kernels.so"):
-            return _ScriptedResponse(url, [kern_b], status=200, headers={"Content-Length": str(len(kern_b))})
-        raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
-
-    monkeypatch.setattr(qf_inst, "_engine_http_open", _open)
-
-    # 1. Forced --source cn actually fetches both assets from cn_base and succeeds (0 asset hits to r2)
-    eng_cn = tmp_path / "cn_direct"
-    res_cn = qf_inst.install_engine(engine_dir=eng_cn, source="cn")
-    assert res_cn is not None and res_cn["version"] == "0.0.31"
-    assert envelope_reqs == [f"{r2_base}/latest_manifest.json"]
-    assert asset_reqs == [
-        f"{cn_base}/0.0.31/linux/libquantfunc.so",
-        f"{cn_base}/0.0.31/linux/sm89/libquantfunc_kernels.so",
-    ]
-    assert (eng_cn / "linux" / "0.0.31-sm89-cu13" / "libquantfunc.so").read_bytes() == host_b
-
-    # 2. --source auto --mirror cn tries CN first then fails over cleanly to R2
-    envelope_reqs.clear()
-    asset_reqs.clear()
-    cn_fail["on"] = True
-    monkeypatch.setattr("time.sleep", lambda _s: None)
-    eng_fo = tmp_path / "cn_failover"
-    res_fo = qf_inst.install_engine(engine_dir=eng_fo, source="auto", mirror="cn")
-    assert res_fo is not None and res_fo["version"] == "0.0.31"
-    assert envelope_reqs == [f"{r2_base}/latest_manifest.json"]
-    assert asset_reqs[0] == f"{cn_base}/0.0.31/linux/libquantfunc.so"
-    assert f"{r2_base}/0.0.31/linux/libquantfunc.so" in asset_reqs
-    assert f"{r2_base}/0.0.31/linux/sm89/libquantfunc_kernels.so" in asset_reqs
-
-
-def test_custom_404_ver_match_private_env_and_resolve_conflict(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """5a-05/06/M-5a-3/M-5a-4: Exact 3 URL trajectories, non-404 fail-closed, env priority & resolve_manifest_release conflict."""
-    seed_v1 = bytes.fromhex(_RFC8032_VECTORS[0][0])
-    pk_v1_hex = _RFC8032_VECTORS[0][1]
-    host_b = b"\x7fELF-corp-host-0030"
-    kern_b = b"\x7fELF-corp-kern-0030"
-    doc_30 = _make_populated_r2_manifest(engine_version="0.0.30", host_bytes=host_b, kern_bytes=kern_b)
-    mf_30 = tmp_path / "bundled30.json"
-    mf_30.write_text(json.dumps(doc_30), encoding="utf-8")
-    _setup_linux_r2_env(monkeypatch, pubkeys={"qf-manifest-ed25519-2026-v1": pk_v1_hex}, manifest_path=mf_30)
-
-    corp_base = "https://10.0.0.88/corp"
-    requested: list[str] = []
-    fault_mode: dict[str, Any] = {"exc": None}
-
-    def _open(url: str, headers: dict[str, str] | None = None) -> _ScriptedResponse:
-        requested.append(url)
-        if fault_mode["exc"] is not None:
-            raise fault_mode["exc"]
-        if url.endswith(("/latest_manifest.json", "/signed_manifest.json")):
-            raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
-        if url == f"{corp_base}/0.0.30/linux/libquantfunc.so":
-            return _ScriptedResponse(url, [host_b], status=200, headers={"Content-Length": str(len(host_b))})
-        if url == f"{corp_base}/0.0.30/linux/sm89/libquantfunc_kernels.so":
-            return _ScriptedResponse(url, [kern_b], status=200, headers={"Content-Length": str(len(kern_b))})
-        raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
-
-    monkeypatch.setattr(qf_inst, "_engine_http_open", _open)
-
-    # Trajectory 1: omitted target_version -> first request /latest_manifest.json -> 404 -> bundled 0.0.30
-    requested.clear()
-    chk1 = qf_inst.check_engine_update(engine_dir=tmp_path / "t1", base_url=corp_base, allow_private_mirror=True)
-    assert requested == [f"{corp_base}/latest_manifest.json"]
-    assert chk1.manifest_source == "bundled" and chk1.latest_version == "0.0.30"
-
-    # Trajectory 2: explicit matching version="0.0.30" -> first request /0.0.30/signed_manifest.json -> 404 -> bundled 0.0.30
-    requested.clear()
-    inst2 = qf_inst.install_engine(
-        engine_dir=tmp_path / "t2", base_url=corp_base, allow_private_mirror=True, version="0.0.30"
-    )
-    assert requested[0] == f"{corp_base}/0.0.30/signed_manifest.json"
-    assert inst2 is not None and inst2["version"] == "0.0.30"
-    assert f"{corp_base}/0.0.30/linux/libquantfunc.so" in requested
-
-    # Trajectory 3: explicit mismatching version="0.0.18" -> first request /0.0.18/signed_manifest.json -> 404 -> fail closed!
-    requested.clear()
-    eng3 = tmp_path / "t3"
-    with pytest.raises(EngineNotInstallable, match="0\\.0\\.18"):
-        qf_inst.install_engine(engine_dir=eng3, base_url=corp_base, allow_private_mirror=True, version="0.0.18")
-    assert requested == [f"{corp_base}/0.0.18/signed_manifest.json"]
-    assert not list(eng3.rglob("*.so")) and not list(eng3.rglob("*.part-*"))
-
-    # Non-404 custom mirror faults (IncompleteRead(404), URLError("port 4040"), 500, 503, TimeoutError) -> fail closed with fetch error (NOT "retired")
-    for non404 in (
-        http.client.IncompleteRead(b"x" * 404, 1000),
-        urllib.error.URLError("timeout on port 4040"),
-        urllib.error.HTTPError(f"{corp_base}/latest_manifest.json", 500, "Internal Server Error", {}, None),
-        urllib.error.HTTPError(f"{corp_base}/latest_manifest.json", 503, "Unavailable", {}, None),
-        TimeoutError("timed out"),
-    ):
-        fault_mode["exc"] = non404
-        eng_nf = tmp_path / f"nf_{type(non404).__name__}_{getattr(non404, 'code', 'err')}"
-        with pytest.raises(
-            RuntimeError, match=r"Failed to fetch signed engine manifest from custom mirror"
-        ) as exc_nf:
-            qf_inst.install_engine(engine_dir=eng_nf, base_url=corp_base, allow_private_mirror=True)
-        assert "retired" not in str(exc_nf.value).lower()
-        assert not list(eng_nf.rglob("*.so")) and not list(eng_nf.rglob("*.part-*"))
-    fault_mode["exc"] = None
-
-    # Env priority chain: QF_ENGINE_BASE_URL + QF_ALLOW_PRIVATE_MIRROR, overridden by explicit base_url
-    monkeypatch.setenv("QF_ENGINE_BASE_URL", "https://10.0.0.99/env-corp")
-    monkeypatch.setenv("QF_ALLOW_PRIVATE_MIRROR", "1")
-    monkeypatch.setenv("QF_ENGINE_MIRROR", "cn")
-    requested.clear()
-    qf_inst.check_engine_update(engine_dir=tmp_path / "env_prio1")
-    assert requested == ["https://10.0.0.99/env-corp/latest_manifest.json"]
-    requested.clear()
-    qf_inst.check_engine_update(engine_dir=tmp_path / "env_prio2", base_url=corp_base)
-    assert requested == [f"{corp_base}/latest_manifest.json"]
-    monkeypatch.delenv("QF_ENGINE_BASE_URL", raising=False)
-    monkeypatch.delenv("QF_ALLOW_PRIVATE_MIRROR", raising=False)
-    monkeypatch.delenv("QF_ENGINE_MIRROR", raising=False)
-
-    # SDK resolve_manifest_release(manifest=..., target_version=...) mismatch returns None (no breaking signature change)
-    assert qf_inst.resolve_manifest_release(doc_30, plat_key="linux", major=13, sm=89, target_version="0.0.18") is None
-    assert qf_inst.resolve_manifest_release(doc_30, plat_key="linux", major=13, sm=89, target_version="0.0.30") is not None
-
-    # Official R2 latest (version=None) 503/timeout STILL falls back to bundled 0.0.30 (anti-downgrade protected)
-    fault_mode["exc"] = urllib.error.HTTPError("https://releases.quantfunc.com/engine/latest_manifest.json", 503, "Down", {}, None)
-    chk_off_503 = qf_inst.check_engine_update(engine_dir=tmp_path / "r2_503")
-    assert chk_off_503.manifest_source == "bundled" and chk_off_503.latest_version == "0.0.30"
-    fault_mode["exc"] = TimeoutError("r2 timeout")
-    chk_off_to = qf_inst.check_engine_update(engine_dir=tmp_path / "r2_to")
-    assert chk_off_to.manifest_source == "bundled" and chk_off_to.latest_version == "0.0.30"
-
-    # Official R2 explicit target_version 503/timeout fails closed with fetch error (NOT "retired")
-    fault_mode["exc"] = urllib.error.HTTPError("https://releases.quantfunc.com/engine/0.0.99/signed_manifest.json", 503, "Down", {}, None)
-    with pytest.raises(RuntimeError, match=r"Failed to fetch signed engine manifest for requested version 0\.0\.99"):
-        qf_inst.check_engine_update(engine_dir=tmp_path / "r2_ver_503", version="0.0.99")
-    fault_mode["exc"] = TimeoutError("r2 timeout")
-    with pytest.raises(RuntimeError, match=r"Failed to fetch signed engine manifest for requested version 0\.0\.99"):
-        qf_inst.check_engine_update(engine_dir=tmp_path / "r2_ver_to", version="0.0.99")
-    fault_mode["exc"] = None
-
-    # Truncated marker sha256 dict (missing kernel entry) MUST NOT pass offline cache reuse
-    trunc_dir = tmp_path / "trunc_marker_offline"
-    bin_dir = trunc_dir / "bin" / "linux"
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    host_name = "libquantfunc_linux_x86_64.so"
-    kern_name = "libquantfunc_kernels_sm89.so"
-    host_bytes = b"HOST"
-    kern_bytes = b"KERN"
-    (bin_dir / host_name).write_bytes(host_bytes)
-    (bin_dir / kern_name).write_bytes(kern_bytes)
-    marker = bin_dir / ".engine-all-cu13.json"
-    marker.write_text(
-        json.dumps(
-            {
-                "version": "0.0.30",
-                "sha256": {host_name: hashlib.sha256(host_bytes).hexdigest()},
-                "sms": [89],
-            }
-        ),
-        encoding="utf-8",
-    )
-    fake_release = {
-        "version": "0.0.30",
-        "gpu_set": "all",
-        "cuda_major": 13,
-        "sms": [89],
-        "host": {"filename": host_name, "sha256": hashlib.sha256(host_bytes).hexdigest(), "url": "https://x/h"},
-        "kernel": {"filename": kern_name, "sha256": hashlib.sha256(kern_bytes).hexdigest(), "url": "https://x/k"},
-    }
-    from quantfunc.native._installer import download as d_mod
-
-    with pytest.raises(RuntimeError, match=r"(?i)offline"):
-        d_mod._install_pair_from_manifest(
-            str(bin_dir),
-            manifest_release=fake_release,
-            engine_dir=str(trunc_dir),
-            force=False,
-            offline=True,
-        )
-
-    # Mutation M-5a-4: removing _assert_no_bundled_downgrade from _try_bundled_custom_fallback allows 0.0.32 -> 0.0.30
-    with pytest.raises(RuntimeError, match="downgrade"):
-        qf_inst._try_bundled_custom_fallback(
-            plat_key="linux", major=13, sm=89, mirror="global", source="auto",
-            custom_base=corp_base, allow_private_mirror=True, target_version=None, installed_ver="0.0.32",
-        )
-    from quantfunc.native._installer import manifest as m_mod
-    src_m = Path(m_mod.__file__).read_text(encoding="utf-8")
-    tree_m = ast.parse(src_m)
-    mut_count = 0
-    for node in ast.walk(tree_m):
-        if isinstance(node, ast.FunctionDef) and node.name == "_try_bundled_custom_fallback":
-            for sub in ast.walk(node):
-                if isinstance(sub, ast.If) and ast.unparse(sub.test) == "plan is not None":
-                    sub.body = [ast.Pass()]
-                    mut_count += 1
-    assert mut_count == 1
-    ast.fix_missing_locations(tree_m)
-    ns_m = dict(m_mod.__dict__)
-    exec(compile(tree_m, m_mod.__file__, "exec"), ns_m)
-    ns_m["_ENGINE_MANIFEST_PATH"] = str(mf_30)
-    res_mut = ns_m["_try_bundled_custom_fallback"](
-        plat_key="linux", major=13, sm=89, mirror="global", source="auto",
-        custom_base=corp_base, allow_private_mirror=True, target_version=None, installed_ver="0.0.32",
-    )
-    assert res_mut is not None and res_mut["version"] == "0.0.30"
-
-
-def test_sunset_zero_legacy_symbols_and_sources() -> None:
-    """5a-08: Verify deleted legacy symbols are absent, retained symbols exist, and prod .py has zero legacy literals."""
-    from quantfunc.native._installer import download as d_mod
-    from quantfunc.native._installer import manifest as m_mod
-
-    deleted = (
-        "_engine_http_get",
-        "_engine_pick_version",
-        "_manifest_key",
-        "_resolve_kernel_for_set",
-        "_engine_sets",
-        "_install_addons",
-        "_validate_release_version",
-        "_check_engine_update_from_source",
-        "_install_pair",
-        "_ENGINE_ADDON_RE",
-        "_ENGINE_VERIFY_SCHEMA_MAX",
-    )
-    for mod in (qf_inst, m_mod, d_mod):
-        for sym in deleted:
-            assert not hasattr(mod, sym), f"{mod.__name__} must not define {sym}"
-    for retained in ("_cleanup_stale", "start_engine_install", "_engine_compat_version"):
-        assert hasattr(qf_inst, retained), f"retained symbol missing: {retained}"
-
-    forbidden = ("verify.json", "QuantFunc/plugin", "QuantFunc/Plugin", "sets.json", "legacy_fallback", "CUSTOM_LEGACY_")
-    for py_path in (REPO_ROOT / "quantfunc").rglob("*.py"):
-        text = py_path.read_text(encoding="utf-8")
-        for tok in forbidden:
-            assert tok not in text, f"forbidden legacy literal {tok!r} found in {py_path}"
-
-
-def test_resolve_effective_manifest_no_pubkeys_explicit_version_no_unbound_local(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """CR R2: empty _active_manifest_verify_pubkeys with target_version fails closed without UnboundLocalError."""
-    from quantfunc.native._installer import manifest as m_mod
-
-    monkeypatch.setattr(m_mod, "_active_manifest_verify_pubkeys", lambda: {})
-    with pytest.raises(RuntimeError, match="retired"):
-        m_mod._resolve_effective_manifest(
-            plat_key="linux",
-            major=13,
-            sm=89,
-            mirror="global",
-            source="auto",
-            base_url=None,
-            allow_private_mirror=False,
-            target_version="0.0.99",
-            installed_ver=None,
-        )
-
-
-def test_r2_dynamic_bundled_version_bump_to_0031_zero_hardcoded_regression(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """R2 #5: Simulating a bundled engine_manifest.json bump to '0.0.31' stays 100% green without SDK code edits."""
-    doc_31 = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
-    old_ver = str(doc_31["engine_version"])
-    raw_31 = json.dumps(doc_31).replace(old_ver, "0.0.31")
-    mf_31 = tmp_path / "engine_manifest_0031.json"
-    mf_31.write_text(raw_31, encoding="utf-8")
-
-    loaded_31 = qf_inst.load_engine_manifest(mf_31)
-    assert loaded_31["engine_version"] == "0.0.31"
-
-    # Real dual-mirror tamper + no-pubkeys tests remain green when MANIFEST_PATH & BUNDLED_VERSION switch to 0.0.31
-    with monkeypatch.context() as mp:
-        mp.setattr(sys.modules[__name__], "MANIFEST_PATH", mf_31)
-        mp.setattr(sys.modules[__name__], "BUNDLED_VERSION", "0.0.31")
-        test_dual_mirror_cn_r2_tamper_zero_fallback(tmp_path / "sim31_tamper", mp)
-        test_resolve_effective_manifest_no_pubkeys_explicit_version_no_unbound_local(mp)

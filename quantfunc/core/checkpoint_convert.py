@@ -280,16 +280,6 @@ def clear_rot_cache(device_id: int | None = None, *, cuda_only: bool = False) ->
     return removed
 
 
-def _clean_rot_cache_vram(mode: str, dev_id: int | None) -> int:
-    # clear_rot_cache returns evicted entry count (not GPU bytes); report 0 GPU bytes so
-    # unload_vram never confuses cache entry counts with reclaimed VRAM bytes.
-    clear_rot_cache(
-        device_id=dev_id,
-        cuda_only=(dev_id is None and mode != "release_all"),
-    )
-    return 0
-
-
 def _ensure_rot_cache_cleaner_registered() -> None:
     global _ROT_CACHE_CLEANER_REGISTERED
     if _ROT_CACHE_CLEANER_REGISTERED:
@@ -298,7 +288,13 @@ def _ensure_rot_cache_cleaner_registered() -> None:
         from quantfunc.core import memory as _qf_memory  # noqa: PLC0415
     except ImportError:
         return
-    _qf_memory.register_vram_cache_cleaner("checkpoint_convert", _clean_rot_cache_vram)
+    _qf_memory.register_vram_cache_cleaner(
+        "checkpoint_convert",
+        lambda mode, dev_id: clear_rot_cache(
+            device_id=dev_id,
+            cuda_only=(dev_id is None and mode != "release_all"),
+        ),
+    )
     _ROT_CACHE_CLEANER_REGISTERED = True
 
 

@@ -96,16 +96,9 @@ class QuantFuncMiniMaxH3VideoVAE(_BaseModelMixin, _BaseConfigMixin):
         native_device: torch.device | None = None,
         checkpoint_path: Path | None = None,
         defer_encoder: bool = False,
-        require_native: bool | None = None,
+        require_native: bool = False,
     ) -> None:
         super().__init__()
-        if require_native is not None and not isinstance(require_native, bool):
-            raise ValueError(f"require_native must be bool or None, got {require_native!r}")
-        if require_native is False and info.arch == "crisp":
-            raise UnsupportedError(
-                "QuantFuncMiniMaxH3VideoVAE: CrispVAE checkpoints require native CUDA execution "
-                "(require_native=False is unsupported)."
-            )
         attention_mode, norm_sparse = _hp._validate_attention_and_sparse(attention_mode, sparse_attention)
         opts_require_native = _hp._options_require_native(attention_mode, norm_sparse)
         if vram_budget_bytes is not None and (type(vram_budget_bytes) is not int or vram_budget_bytes <= 0):
@@ -146,7 +139,7 @@ class QuantFuncMiniMaxH3VideoVAE(_BaseModelMixin, _BaseConfigMixin):
         self._has_qc_bias: bool = bool(has_qc_bias)
         self._encoder_lock = threading.Lock()
         self._fallback_lock = threading.RLock()
-        self._require_native: bool = bool((require_native is True) or info.requires_native or opts_require_native)
+        self._require_native: bool = bool(require_native or info.requires_native or opts_require_native)
         self._parallel_rank_pin: int | None = None
         self._qf_is_native_vae: bool = native_handle is not None
         self.backend: str = "native" if native_handle is not None else "python"
@@ -379,13 +372,7 @@ class QuantFuncMiniMaxH3VideoVAE(_BaseModelMixin, _BaseConfigMixin):
                         old_handle = self._native_handle
                         lib = old_handle.lib
                         wpath = old_handle.weights_path
-                        resolver = getattr(old_handle, "_wire_config_resolver", None)
-                        on_before = getattr(old_handle, "_on_before_create", None)
-                        cfg = (
-                            dict(old_handle.create_cfg)
-                            if resolver is not None
-                            else _nv._build_wire_create_cfg(old_handle.create_cfg, old_handle._secret_api_key)
-                        )
+                        cfg = _nv._build_wire_create_cfg(old_handle.create_cfg, old_handle._secret_api_key)
                         self._native_handle = None
                         old_handle.destroy()
                         self._native_handle = _nv._NativeVaeHandle.create(
@@ -393,8 +380,6 @@ class QuantFuncMiniMaxH3VideoVAE(_BaseModelMixin, _BaseConfigMixin):
                             weights_path=wpath,
                             device_id=new_dev_id,
                             config_dict=cfg,
-                            on_before_create=on_before,
-                            wire_config_resolver=resolver,
                         )
                 self._native_device = torch.device("cuda", new_dev_id)
                 if not _nv._is_physical_cuda_device(self._native_device):
@@ -1506,17 +1491,6 @@ class QuantFuncMiniMaxH3VideoVAE(_BaseModelMixin, _BaseConfigMixin):
             raise
         return out_buf
 
-    def _is_decoder_only_encode_blocked(self) -> bool:
-        """Return True when encode must fail fast due to missing encoder weights."""
-        if self.encoder is not None and self.quant_conv is not None:
-            return False
-        if self.arch == "crisp" and not self._has_encoder:
-            return True
-        is_req_native = bool(
-            self._checkpoint_info is not None and self._checkpoint_info.requires_native
-        )
-        return (not is_req_native) and (not self._has_encoder)
-
     def _try_encode_native(
         self,
         x_5d: torch.Tensor,
@@ -1537,7 +1511,10 @@ class QuantFuncMiniMaxH3VideoVAE(_BaseModelMixin, _BaseConfigMixin):
             self._native_handle._require_not_closed(caller)
         elif isinstance(self._native_handle, _nv._NativeVaeHandle):
             self._native_handle._require_live(caller)
-        if self._is_decoder_only_encode_blocked():
+        is_req_native = bool(
+            self._checkpoint_info is not None and self._checkpoint_info.requires_native
+        )
+        if not is_req_native and self._checkpoint_info is not None and not self._checkpoint_info.has_encoder:
             raise RuntimeError(
                 "Cannot call encode() on a decoder-only MiniMax-H3 VAE checkpoint (missing encoder weights)."
             )
@@ -1603,7 +1580,10 @@ class QuantFuncMiniMaxH3VideoVAE(_BaseModelMixin, _BaseConfigMixin):
                 self._native_handle._require_not_closed("encode()")
             elif isinstance(self._native_handle, _nv._NativeVaeHandle):
                 self._native_handle._require_live("encode()")
-        if self._is_decoder_only_encode_blocked():
+        is_req_native = bool(
+            self._checkpoint_info is not None and self._checkpoint_info.requires_native
+        )
+        if not is_req_native and not self._has_encoder and (self.encoder is None or self.quant_conv is None):
             raise RuntimeError(
                 "Cannot call encode() on a decoder-only MiniMax-H3 VAE checkpoint (missing encoder weights)."
             )
@@ -1859,10 +1839,6 @@ class QuantFuncMiniMaxH3VideoVAE(_BaseModelMixin, _BaseConfigMixin):
 
         z_5d, was_4d = self._normalize_latent_for_decode(z, "decode()")
         self._check_compute_supported("decode()")
-        if self.arch == "crisp":
-            raise UnsupportedError(
-                "QuantFuncMiniMaxH3VideoVAE.decode(): CrispVAE requires native CUDA execution and has no Python fallback."
-            )
         self._ensure_decoder()
 
         if self.arch == "sol":
@@ -1909,8 +1885,7 @@ class QuantFuncMiniMaxH3VideoVAE(_BaseModelMixin, _BaseConfigMixin):
             if self._ensure_native_or_fallback():
                 _b, _c, t_lat, h_lat, w_lat = (int(v) for v in z_5d.shape)
                 is_native_rope_capped = (
-                    self.arch not in ("sol", "crisp")
-                    and self.sealed_arch_hint not in ("minimax_h3_sol", "minimax_h3_crisp")
+                    self.arch != "sol" and self.sealed_arch_hint != "minimax_h3_sol"
                 )
                 max_tile_lat = max(1, int(self.tile_size) // max(1, int(self.vae_ratio)))
                 if tile_x is not None or tile_y is not None:
@@ -1954,10 +1929,6 @@ class QuantFuncMiniMaxH3VideoVAE(_BaseModelMixin, _BaseConfigMixin):
                 "QuantFuncMiniMaxH3VideoVAE.decode_tiled(): native CUDA execution is required and Python fallback is disabled."
             )
 
-        if self.arch == "crisp":
-            raise UnsupportedError(
-                "QuantFuncMiniMaxH3VideoVAE.decode_tiled(): CrispVAE requires native CUDA execution and has no Python fallback."
-            )
         z_5d, was_4d = self._normalize_latent_for_decode(z, "decode_tiled()")
         self._check_compute_supported("decode_tiled()")
         self._ensure_decoder()
@@ -2092,15 +2063,6 @@ class QuantFuncMiniMaxH3VideoVAE(_BaseModelMixin, _BaseConfigMixin):
         was_4d = pixels_f.ndim == 4
         x_5d = pixels_f.unsqueeze(2) if was_4d else pixels_f
         self._validate_encode_pixels_5d(x_5d, "encode_pixels_to_normalized_latents()")
-        if self._native_handle is not None:
-            if isinstance(self._native_handle, _nv._LazyNativeVaeHandle):
-                self._native_handle._require_not_closed("encode_pixels_to_normalized_latents()")
-            elif isinstance(self._native_handle, _nv._NativeVaeHandle):
-                self._native_handle._require_live("encode_pixels_to_normalized_latents()")
-        if self._is_decoder_only_encode_blocked():
-            raise RuntimeError(
-                "Cannot call encode() on a decoder-only MiniMax-H3 VAE checkpoint (missing encoder weights)."
-            )
 
         x_norm_5d: torch.Tensor | None = None
         if not sample and self._native_handle is not None:
@@ -2161,25 +2123,12 @@ class QuantFuncMiniMaxH3VideoVAE(_BaseModelMixin, _BaseConfigMixin):
         server_url: str | None = None,
         license_path: str | os.PathLike[str] | None = None,
         backend: str = "auto",
-        require_native: bool | None = None,
         parallel: ParallelConfig | Mapping[str, Any] | None = None,
         devices: int | Sequence[int] | str | None = None,
         gpu_devices: int | Sequence[int] | str | None = None,
     ) -> QuantFuncMiniMaxH3VideoVAE:
         """Load a MiniMax-H3 Video/Image VAE from a ``.safetensors`` file or Hub repository."""
-        if require_native is not None and not isinstance(require_native, bool):
-            raise ValueError(f"require_native must be bool or None, got {require_native!r}")
         eff_backend = _nv.resolve_vae_backend(backend)
-        if require_native is True and eff_backend == "python":
-            raise UnsupportedError(
-                "QuantFuncMiniMaxH3VideoVAE: require_native=True conflicts with backend='python'."
-            )
-        if require_native is False and eff_backend == "native":
-            raise UnsupportedError(
-                "QuantFuncMiniMaxH3VideoVAE: require_native=False conflicts with backend='native'."
-            )
-        if require_native is True and eff_backend == "auto":
-            eff_backend = "native"
         eff_par = normalize_parallel_config(parallel, devices=devices, gpu_devices=gpu_devices)
         attention_mode, norm_sparse = _hp._validate_attention_and_sparse(attention_mode, sparse_attention)
         opts_require_native = _hp._options_require_native(attention_mode, norm_sparse)
@@ -2212,11 +2161,6 @@ class QuantFuncMiniMaxH3VideoVAE(_BaseModelMixin, _BaseConfigMixin):
             )
 
         info = _hp.detect_minimax_h3_vae_checkpoint(ckpt_path)
-        if require_native is False and info.requires_native:
-            raise UnsupportedError(
-                f"QuantFuncMiniMaxH3VideoVAE: this MiniMax-H3 VAE checkpoint ({info.arch}) requires "
-                "native CUDA execution (require_native=False is unsupported)."
-            )
 
         auto_cuda_candidate = False
         if device is not None:
@@ -2343,12 +2287,7 @@ class QuantFuncMiniMaxH3VideoVAE(_BaseModelMixin, _BaseConfigMixin):
                         native_handle=native_handle,
                         native_device=torch.device("cuda", native_handle.device_id),
                         checkpoint_path=ckpt_path,
-                        require_native=(
-                            (eff_backend == "native")
-                            or (require_native is True)
-                            or info.requires_native
-                            or opts_require_native
-                        ),
+                        require_native=((eff_backend == "native") or info.requires_native or opts_require_native),
                     )
                     if target_device.type != "cuda" or _nv._is_physical_cuda_device(
                         torch.device("cuda", native_handle.device_id)

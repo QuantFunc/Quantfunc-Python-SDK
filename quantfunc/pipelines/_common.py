@@ -5,8 +5,6 @@ from __future__ import annotations
 import functools
 import importlib
 import inspect
-import json
-import logging
 import math
 import os
 import threading
@@ -19,11 +17,9 @@ from typing import Any
 import torch
 
 from quantfunc.accelerate.hooks import attach_session_hooks, enable_offload
-from quantfunc.core._pipe_hooks import bind_scheduler_to_pipe
 from quantfunc.core.tensor_bytes import is_cdll_instance, tensor_cpu_bytes_view
 from quantfunc.core.config import (
     WIRE_QUALITY_RATIO_KEY,
-    _validate_vram_budget_mb,
     normalize_attention_backend,
     normalize_parallel_config,
     validate_refine_options,
@@ -47,35 +43,6 @@ _VALID_PIPELINE_SCHEDULERS: tuple[str, ...] = ("res_multistep", "euler", "lcm", 
 _VALID_PIXEL_RANGES: tuple[str, ...] = ("auto", "0_1", "neg1_1")
 _FLUX2_PATCH_FACTOR: int = 2
 _FLUX2_BN_DEFAULT_EPS: float = 1e-4
-_logger = logging.getLogger(__name__)
-
-_TRANSFORMER_LOAD_KWARGS: frozenset[str] = frozenset(
-    {
-        "lib",
-        "handle",
-        "device_id",
-        "config",
-        "preset",
-        "so_path",
-        "auto_install",
-        "vram_budget_mb",
-        "pinned_memory",
-        "cache_dir",
-        "local_files_only",
-        "subfolder",
-        "filename",
-        "api_key",
-        "server_url",
-        "weight_bit_mode",
-        "prefix_2x",
-        "cuda_graph_mode",
-        "step_cache_diff_beta",
-        "step_cache",
-        "block_cache",
-        "sol_config",
-        "quality_enhance",
-    }
-)
 
 _REFINE_CONTEXT_KEYS: tuple[str, ...] = (
     "prompt",
@@ -276,8 +243,6 @@ def validate_loader_accel_options(
     sol_config: SolConfig | str | None = None,
     quality_enhance: bool = False,
     attention_backend: str = "auto",
-    step_cache_diff_beta: float = 0.0,
-    vram_budget_mb: int = 0,
     extra_kwargs: Mapping[str, Any] | None = None,
     loader_name: str = "pipeline loader",
 ) -> tuple[str, float, float, SolConfig | None]:
@@ -296,10 +261,6 @@ def validate_loader_accel_options(
         raise ValueError(f"quality_enhance must be bool, got {quality_enhance!r}")
     eff_step = _validate_finite_nonneg_accel(step_cache, "step_cache")
     eff_block = _validate_finite_nonneg_accel(block_cache, "block_cache")
-    eff_beta = _validate_finite_nonneg_accel(step_cache_diff_beta, "step_cache_diff_beta")
-    if eff_beta > 1.0:
-        raise ValueError(f"step_cache_diff_beta must be in [0.0, 1.0], got {step_cache_diff_beta!r}")
-    _validate_vram_budget_mb(vram_budget_mb)
     if isinstance(sol_config, str):
         eff_sol: SolConfig | None = SolConfig.from_profile(sol_config)
     elif sol_config is None or isinstance(sol_config, SolConfig):
@@ -311,33 +272,6 @@ def validate_loader_accel_options(
     return norm_backend, eff_step, eff_block, eff_sol
 
 
-def build_loader_xfm_accel_kwargs(
-    *,
-    vram_budget_mb: int = 0,
-    step_cache_diff_beta: float = 0.0,
-    step_cache: float = 0.0,
-    block_cache: float = 0.0,
-    sol_config: SolConfig | str | None = None,
-    quality_enhance: bool = False,
-    include_defaults: bool = False,
-) -> dict[str, Any]:
-    """Build transformer acceleration & VRAM budget kwargs for ``from_pretrained()``."""
-    out: dict[str, Any] = {}
-    if include_defaults or quality_enhance:
-        out["quality_enhance"] = quality_enhance
-    if include_defaults or block_cache != 0.0:
-        out["block_cache"] = block_cache
-    if include_defaults or step_cache != 0.0:
-        out["step_cache"] = step_cache
-    if include_defaults or sol_config is not None:
-        out["sol_config"] = sol_config
-    if vram_budget_mb != 0:
-        out["vram_budget_mb"] = vram_budget_mb
-    if step_cache_diff_beta != 0.0:
-        out["step_cache_diff_beta"] = step_cache_diff_beta
-    return out
-
-
 def apply_loader_accel_options(
     transformer: Any,
     *,
@@ -346,8 +280,6 @@ def apply_loader_accel_options(
     sol_config: SolConfig | str | None = None,
     quality_enhance: bool = False,
     attention_backend: str = "auto",
-    step_cache_diff_beta: float = 0.0,
-    vram_budget_mb: int = 0,
 ) -> None:
     """Apply explicit canonical acceleration options onto a pre-supplied transformer without clobbering defaults."""
     norm_backend, eff_step, eff_block, eff_sol = validate_loader_accel_options(
@@ -356,43 +288,19 @@ def apply_loader_accel_options(
         sol_config=sol_config,
         quality_enhance=quality_enhance,
         attention_backend=attention_backend,
-        step_cache_diff_beta=step_cache_diff_beta,
-        vram_budget_mb=vram_budget_mb,
     )
-    eff_beta = float(step_cache_diff_beta)
-    eff_budget = int(vram_budget_mb)
-    if eff_budget > 0:
-        set_budget = getattr(transformer, "set_vram_budget_mb", None)
-        if callable(set_budget):
-            set_budget(eff_budget)
-        else:
-            cur_budget = getattr(transformer, "vram_budget_mb", None)
-            if cur_budget is None and getattr(transformer, "_engine_config", None) is not None:
-                cur_budget = getattr(transformer._engine_config, "vram_budget_mb", None)
-            if not (
-                isinstance(cur_budget, int)
-                and not isinstance(cur_budget, bool)
-                and int(cur_budget) == eff_budget
-            ):
-                raise ValueError(
-                    f"Cannot apply non-zero vram_budget_mb={eff_budget} to a pre-built transformer "
-                    f"(current vram_budget_mb={cur_budget!r}); pass vram_budget_mb when loading the transformer "
-                    "via from_pretrained() or omit transformer=."
-                )
     if norm_backend != "auto":
         set_ab = getattr(transformer, "set_attention_backend", None)
         if callable(set_ab):
             set_ab(norm_backend)
         else:
             transformer.attention_backend = norm_backend
-    if eff_step > 0.0 or eff_block > 0.0 or eff_beta > 0.0:
+    if eff_step > 0.0 or eff_block > 0.0:
         cache_kw: dict[str, float] = {}
         if eff_step > 0.0:
             cache_kw["step_cache"] = eff_step
         if eff_block > 0.0:
             cache_kw["block_cache"] = eff_block
-        if eff_beta > 0.0:
-            cache_kw["step_cache_diff_beta"] = eff_beta
         set_cache = getattr(transformer, "set_cache", None)
         if callable(set_cache):
             set_cache(**cache_kw)
@@ -401,8 +309,6 @@ def apply_loader_accel_options(
                 transformer.step_cache = cache_kw["step_cache"]
             if "block_cache" in cache_kw:
                 transformer.block_cache = cache_kw["block_cache"]
-            if "step_cache_diff_beta" in cache_kw:
-                transformer.step_cache_diff_beta = cache_kw["step_cache_diff_beta"]
     if eff_sol is not None:
         set_sol = getattr(transformer, "set_sol", None)
         if callable(set_sol):
@@ -537,26 +443,16 @@ def finalize_pipeline_load(
     eff_primary = primary_scheduler
     if eff_scheduler == "res_multistep":
         active = use_res_multistep_scheduler(pipe, primary_scheduler=primary_scheduler)
-        if (
-            isinstance(active, FlowMatchResMultistepScheduler)
-            and getattr(active, "sampler_mode", None) != "res_multistep"
-        ):
-            active.sampler_mode = "res_multistep"
         if primary_scheduler is not None:
             eff_primary = active
     elif eff_scheduler == "euler":
         target = primary_scheduler if primary_scheduler is not None else getattr(pipe, "scheduler", None)
-        if (
-            isinstance(target, FlowMatchResMultistepScheduler)
-            and getattr(target, "sampler_mode", None) != "euler"
-        ):
+        if isinstance(target, FlowMatchResMultistepScheduler):
             target.sampler_mode = "euler"
     elif eff_scheduler == "lcm":
         target = primary_scheduler if primary_scheduler is not None else getattr(pipe, "scheduler", None)
         if isinstance(target, FlowMatchResMultistepScheduler):
-            if getattr(target, "sampler_mode", None) != "lcm":
-                target.sampler_mode = "lcm"
-            bind_scheduler_to_pipe(pipe, target)
+            target.sampler_mode = "lcm"
         else:
             active = use_lcm_scheduler(pipe, primary_scheduler=primary_scheduler)
             if primary_scheduler is not None:
@@ -564,10 +460,6 @@ def finalize_pipeline_load(
 
     if attach_hooks:
         attach_session_hooks(pipe, primary_scheduler=eff_primary)
-    else:
-        live_sched = eff_primary if eff_primary is not None else getattr(pipe, "scheduler", None)
-        if live_sched is not None:
-            bind_scheduler_to_pipe(pipe, live_sched)
     if offload is not None:
         enable_offload(pipe, mode=offload)
     return pipe
@@ -700,108 +592,13 @@ def load_optional_vae(
     prefer_flux2: bool = True,
     label: str = "VAE",
     single_file_config_overrides: Mapping[str, Any] | None = None,
-    parallel: Any = None,
-    devices: int | Sequence[int] | str | None = None,
-    license_path: str | os.PathLike[str] | None = None,
-    vram_budget_mb: int = 0,
 ) -> Any | None:
-    """Load an optional VAE from a local file or directory, routing ``.safetensors`` via native ``load_vae()`` first."""
+    """Load an optional Diffusers VAE from a local file or directory."""
     if vae_path is None:
         return None
     vp = Path(os.path.expanduser(os.fspath(vae_path)))
     if not vp.exists():
         raise FileNotFoundError(f"{label} path does not exist: {vp}")
-    if vp.is_file() and vp.suffix.lower() == ".safetensors":
-        from quantfunc.models.vae import load_vae as _load_native_vae  # noqa: PLC0415
-        from quantfunc.native.errors import (  # noqa: PLC0415
-            AuthError,
-            CancelledError,
-            EngineBusyError,
-            EngineNotInstallable,
-            OutOfMemoryError,
-            UnsupportedError,
-        )
-
-        native_kw: dict[str, Any] = {
-            "backend": "native",
-            "torch_dtype": torch_dtype,
-        }
-        if parallel is not None:
-            native_kw["parallel"] = parallel
-        if devices is not None:
-            native_kw["devices"] = devices
-        if license_path is not None:
-            native_kw["license_path"] = license_path
-        if vram_budget_mb:
-            native_kw["vram_budget_mb"] = vram_budget_mb
-        if single_file_config_overrides and not prefer_flux2:
-            inferred = _single_file_vae_config_kwargs(vp)
-            if (
-                inferred
-                and inferred.get("use_quant_conv") is False
-                and inferred.get("use_post_quant_conv") is False
-            ):
-                sibling_cfg: dict[str, Any] = {}
-                sib_path = vp.parent / "config.json"
-                if sib_path.is_file():
-                    try:
-                        parsed = json.loads(sib_path.read_text(encoding="utf-8"))
-                        if isinstance(parsed, dict):
-                            sibling_cfg = parsed
-                    except (OSError, ValueError):
-                        sibling_cfg = {}
-                for cfg_k in ("scaling_factor", "shift_factor", "sample_size", "latents_mean", "latents_std"):
-                    if cfg_k in single_file_config_overrides and cfg_k not in sibling_cfg:
-                        native_kw[cfg_k] = single_file_config_overrides[cfg_k]
-        try:
-            return _load_native_vae(str(vp), **native_kw)
-        except (AuthError, OutOfMemoryError, EngineBusyError, CancelledError):
-            raise
-        except (UnsupportedError, EngineNotInstallable, ImportError, FileNotFoundError, OSError) as exc:
-            _logger.debug(
-                "%s: native FastVAE load_vae(%s) unavailable/unsupported (%s); falling back to Diffusers",
-                label,
-                vp.name,
-                exc,
-            )
-        except ValueError as exc:
-            msg_low = str(exc).lower()
-            if any(
-                tok in msg_low
-                for tok in (
-                    "auth",
-                    "license",
-                    "api key",
-                    "api_key",
-                    "vram_budget",
-                    "parallel",
-                    "device",
-                    "symlink",
-                    "nul",
-                    "security",
-                    "reparse",
-                )
-            ):
-                raise
-            _logger.debug(
-                "%s: native FastVAE load_vae(%s) checkpoint format incompatible (%s); falling back to Diffusers",
-                label,
-                vp.name,
-                exc,
-            )
-        except RuntimeError as exc:
-            msg_low = str(exc).lower()
-            if any(
-                tok in msg_low
-                for tok in ("auth", "license", "api key", "api_key", "entitlement", "forbidden", "unauthorized", "symlink")
-            ):
-                raise
-            _logger.debug(
-                "%s: native FastVAE load_vae(%s) runtime unavailable (%s); falling back to Diffusers",
-                label,
-                vp.name,
-                exc,
-            )
     diffusers = importlib.import_module("diffusers")
     auto_kl = diffusers.AutoencoderKL
     vae_cls = (getattr(diffusers, "AutoencoderKLFlux2", None) or auto_kl) if prefer_flux2 else auto_kl
@@ -2690,7 +2487,6 @@ def attach_diffusers_edit_ref_pixels_wrapper(
 __all__ = [
     "COMMON_REFINE_KWARGS",
     "COMMON_TRANSFORMER_ACCEL_KWARGS",
-    "_TRANSFORMER_LOAD_KWARGS",
     "align_canvas_up",
     "align_frame_count",
     "align_size",
@@ -2700,7 +2496,6 @@ __all__ = [
     "apply_optional_face_refine",
     "attach_diffusers_edit_ref_pixels_wrapper",
     "attach_pipeline_face_refine",
-    "build_loader_xfm_accel_kwargs",
     "close_pipeline_components",
     "encode_prompt_with_text_encoder",
     "extract_ref_pixels_list",

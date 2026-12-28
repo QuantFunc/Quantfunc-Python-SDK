@@ -30,11 +30,11 @@ quantfunc convert-int8 --in model.safetensors --out model_int8_convrot.safetenso
 python3 -m quantfunc.core.checkpoint_convert --in model.safetensors --inspect --json
 ```
 
-### 2. Supported 18 Model Targets
+### 2. Supported 8 Model Families
 
-With `--family auto` (default), the safetensors header auto-detects the architecture across all 18 supported targets (13 DiT families, 1 standalone connector target, 1 video VAE target, and 3 convolutional VAE targets) and keeps sensitive/must-stay-dense modules (`txtfusion.*`, `adaln_*`, `final_layer.*`, `to_gate_logits`, `condition_proj`, `token_refiner.*`, embeddings, 1D norms/biases) unquantized:
+With `--family auto` (default), the safetensors header auto-detects the architecture and keeps sensitive/must-stay-dense modules (`txtfusion.*`, `adaln_*`, `final_layer.*`, `to_gate_logits`, `condition_proj`, `token_refiner.*`, embeddings, 1D norms/biases) unquantized:
 
-| `--family` value | Target | Default Behavior |
+| `--family` value | Architecture | Default Behavior |
 |---|---|---|
 | `krea2` | Krea-2 DiT (BFL/Comfy & Diffusers keys) | Quantizes `blocks.*.attn.{wq,wk,wv,gate,wo}` & `mlp.{gate,up,down}` (or Diffusers equivalents); keeps/dequantizes `txtfusion.*`, `mlp.*_proj`, norms |
 | `ltx2` | LTX-2.5 DiT (with embedded connectors) | Quantizes `transformer_blocks.*` & native connector slots; skips non-native `*_embeddings_connector.transformer_blocks.*` |
@@ -44,18 +44,8 @@ With `--family auto` (default), the safetensors header auto-detects the architec
 | `qwenimage21` | Qwen-Image-2.1 DiT | Quantizes `transformer_blocks.*.{attn.{to_q,to_k,to_v,to_out.0},img_mlp.{gate_up,out}}` |
 | `moss-image` | MOSS-Image DiT | Supports both fused (`qkv`) and unfused (`q`, `k`, `v`) projections |
 | `h3-video-vae` | MiniMax-H3 Video VAE (lightweight / standard / refiner-prefixed) | Strips outer wrapper for lightweight/standard; preserves valid refiner prefix (`""` / `model.diffusion_model.` / `diffusion_model.`) |
-| `flux2` | FLUX.2 DiT (`Klein 4B` / `Klein 9B` / `Dev`) | Quantizes `double_blocks.*` & `single_blocks.*` linear slots; keeps modulation/time/guidance/final layers dense |
-| `flux3` | FLUX.3 Image DiT (`5.6B Base` / `Distilled`) | Quantizes transformer attention & feed-forward linear slots; keeps input/output embeddings and norms dense |
-| `qwen-image` | Qwen-Image / Qwen-Image-Edit 2511 (60L) DiT | Quantizes `transformer_blocks.*` attention & MLP slots; keeps modulation/embeddings/norms dense |
-| `wan` | Wan 2.2 DiT (`A14B` Dual-Expert & `TI2V-5B`) | Quantizes `blocks.*` self/cross attention & FFN linear slots; keeps embeddings/head/norms dense |
-| `ideogram46` | Ideogram 4.6 dev DiT | Quantizes transformer block linear slots; keeps ref/image indicators, embeddings, and norms dense |
-| `zimage` | Z-Image DiT (`Turbo` / `Base` / `Omni`) | Quantizes transformer attention & feed-forward slots; keeps pad tokens, embeddings, and norms dense |
-| `fibo2` | FIBO 2.0 DiT (`dev` / `edit-turbo`) | Quantizes transformer block linear slots; keeps modulation, embeddings, and norms dense |
-| `flux2-vae` | FLUX.2 32ch Image VAE | Quantizes aligned convolutional/attention slots in encoder & decoder; preserves sensitive norms and I/O layers |
-| `flux1-vae` | FLUX.1 16ch Image VAE | Quantizes aligned convolutional/attention slots in encoder & decoder; preserves sensitive norms and I/O layers |
-| `wan-vae` | Wan 2.1 / 2.2 Video VAE | Quantizes aligned 3D causal VAE linear/conv slots; preserves sensitive norms and I/O layers |
 
-> **Fail-Closed Refusals (exit code `3`, zero output written):** packed INT4 / mixed-INT4 / encrypted or proprietary quantized checkpoints, NVFP4, `A8W4`, GPTQ/AWQ, bitsandbytes, GGUF, PyTorch `.pt`/`.pth` ZIP/pickle archives, sharded `.index.json` / `-00001-of-0000N.safetensors`, LoRA/LyCORIS adapters, Audio VAE, unsupported convolutional VAEs, and unsupported legacy architectures (SDXL/SD3/FLUX.1 DiT/Wan 2.1 DiT).
+> **Fail-Closed Refusals (exit code `3`, zero output written):** packed INT4 / mixed-INT4 / encrypted or proprietary quantized checkpoints, NVFP4, `A8W4`, GPTQ/AWQ, bitsandbytes, GGUF, PyTorch `.pt`/`.pth` ZIP/pickle archives, sharded `.index.json` / `-00001-of-0000N.safetensors`, LoRA/LyCORIS adapters, Audio VAE, convolutional VAEs, and unsupported legacy architectures (Flux/SDXL/Wan/SD3).
 
 ### 3. Common Workflows
 
@@ -125,7 +115,7 @@ quantfunc convert-checkpoint \
 | `--in PATH` | required | Input `.safetensors` file path |
 | `--out PATH` | required unless `--inspect` | Output `.safetensors` path (atomic publish; refuses overwrite by default) |
 | `--inspect` | off | Header-only inspection (`torch`-free, zero file writes) |
-| `--family` | `auto` | Explicit target override (`auto` or one of the 18 targets above) |
+| `--family` | `auto` | Explicit family override (`auto` or one of the 8 families above) |
 | `--wrapper` | `auto` | Outer tensor prefix policy: `auto` / `strip` / `keep` / `model.diffusion_model.` / `transformer.` |
 | `--device` | `auto` | Execution device: `auto` (`cuda` if available else `cpu`) / `cuda` / `cpu` |
 | `--dense-dtype` | `bf16` | Target dtype when dequantizing FP8/INT8 dense or 1D weights: `bf16` / `fp16` / `fp32` |
@@ -176,11 +166,11 @@ python3 -m quantfunc.core.checkpoint_convert --in model.safetensors --inspect --
 - **转换与 `--verify`**：仅需 `torch`（无需 `safetensors`、`numpy` 或 `diffusers`）。
 - **输出规范**：QuantFunc 单一标准 `INT8 ConvRot`（256 组对称正交旋转基，`groupsize=256`，每量化槽位输出 `I8` `.weight` + 严格正 `F32 [N, 1]` `.weight_scale` + 72 字节标准 UTF-8 `.comfy_quant`；清除 `_quantization_metadata` / `quantization_config` 及 FP8 残留，必保稠密层反量化为 `--dense-dtype` 并流式分块原子发布）。
 
-### 2. 支持的 18 个模型目标
+### 2. 支持的 8 个模型家族
 
-`--family auto`（默认）会根据 safetensors 头部自动识别以下 18 个支持目标（13 个 DiT 模型家族 + 1 个独立连接器 + 1 个视频 VAE + 3 个卷积 VAE），并自动保护必须保持稠密的层（如 `txtfusion.*`、`adaln_*`、`final_layer.*`、`to_gate_logits`、`condition_proj`、`token_refiner.*`、embedding 及 1D norm/bias）：
+`--family auto`（默认）会根据 safetensors 头部自动识别以下 8 个家族，并自动保护必须保持稠密的层（如 `txtfusion.*`、`adaln_*`、`final_layer.*`、`to_gate_logits`、`condition_proj`、`token_refiner.*`、embedding 及 1D norm/bias）：
 
-| `--family` 值 | 模型目标 | 默认处理要点 |
+| `--family` 值 | 模型家族 | 默认处理要点 |
 |---|---|---|
 | `krea2` | Krea-2 DiT（BFL/Comfy & Diffusers 命名） | 仅量化 `blocks.*.attn.{wq,wk,wv,gate,wo}` & `mlp.{gate,up,down}`（或 Diffusers 对等槽位）；反量化/保留 `txtfusion.*`、`mlp.*_proj` 等稠密层 |
 | `ltx2` | LTX-2.5 DiT（含内嵌 Connectors） | 仅量化 `transformer_blocks.*` 与合法原生路径连接器；自动跳过非原生 `*_embeddings_connector.transformer_blocks.*` |
@@ -190,18 +180,8 @@ python3 -m quantfunc.core.checkpoint_convert --in model.safetensors --inspect --
 | `qwenimage21` | Qwen-Image-2.1 DiT | 量化 `transformer_blocks.*.{attn.{to_q,to_k,to_v,to_out.0},img_mlp.{gate_up,out}}` |
 | `moss-image` | MOSS-Image DiT | 兼容融合投影（`qkv`）与分离投影（`q` / `k` / `v`） |
 | `h3-video-vae` | MiniMax-H3 Video VAE（轻量 / 标准 / Refiner 前缀） | 轻量/标准自动剥离外层包装；Refiner 前缀保留合法前缀（`""` / `model.diffusion_model.` / `diffusion_model.`） |
-| `flux2` | FLUX.2 DiT（`Klein 4B` / `Klein 9B` / `Dev`） | 量化 `double_blocks.*` 与 `single_blocks.*` 线性层；保留调制/时间/引导/输出层为稠密 |
-| `flux3` | FLUX.3 Image DiT（`5.6B Base` / `Distilled`） | 量化注意力与前馈线性层；保留输入/输出嵌入与归一化层为稠密 |
-| `qwen-image` | Qwen-Image / Qwen-Image-Edit 2511（60L）DiT | 量化 `transformer_blocks.*` 注意力与 MLP 槽位；保留调制/嵌入/归一化层为稠密 |
-| `wan` | Wan 2.2 DiT（`A14B` 双专家与 `TI2V-5B`） | 量化 `blocks.*` 自注意力/交叉注意力与 FFN 线性层；保留嵌入/头/归一化层为稠密 |
-| `ideogram46` | Ideogram 4.6 dev DiT | 量化主干线性层；保留参考图指示层、嵌入与归一化层为稠密 |
-| `zimage` | Z-Image DiT（`Turbo` / `Base` / `Omni`） | 量化注意力与前馈槽位；保留填充 token、嵌入与归一化层为稠密 |
-| `fibo2` | FIBO 2.0 DiT（`dev` / `edit-turbo`） | 量化主干线性层；保留调制、嵌入与归一化层为稠密 |
-| `flux2-vae` | FLUX.2 32 通道图像 VAE | 量化编解码器中对齐的卷积/注意力槽位；保留敏感归一化与首尾输入输出层 |
-| `flux1-vae` | FLUX.1 16 通道图像 VAE | 量化编解码器中对齐的卷积/注意力槽位；保留敏感归一化与首尾输入输出层 |
-| `wan-vae` | Wan 2.1 / 2.2 视频 VAE | 量化 3D 因果 VAE 中对齐的线性/卷积槽位；保留敏感归一化与首尾输入输出层 |
 
-> **不支持且自动拒载（退出码 `3`，绝不产出坏文件）**：打包 INT4 / 混合 INT4 / 加密或专有量化模型、NVFP4、`A8W4`、GPTQ/AWQ、bitsandbytes、GGUF、PyTorch `.pt`/`.pth` pickle/ZIP、分片 `.index.json` / `-00001-of-0000N.safetensors`、LoRA/LyCORIS、Audio VAE、未列入的卷积 VAE 及旧架构（SDXL/SD3/FLUX.1 DiT/Wan 2.1 DiT）。
+> **不支持且自动拒载（退出码 `3`，绝不产出坏文件）**：打包 INT4 / 混合 INT4 / 加密或专有量化模型、NVFP4、`A8W4`、GPTQ/AWQ、bitsandbytes、GGUF、PyTorch `.pt`/`.pth` pickle/ZIP、分片 `.index.json` / `-00001-of-0000N.safetensors`、LoRA/LyCORIS、Audio VAE、传统卷积 VAE、旧架构（Flux/SDXL/Wan/SD3）。
 
 ### 3. 常见使用场景
 

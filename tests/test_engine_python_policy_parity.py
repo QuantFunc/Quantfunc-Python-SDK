@@ -251,20 +251,11 @@ def test_ut1_4_fast_clip_int8_policy_and_right_pad_truncation(tmp_path: Path) ->
 
 
 def test_ut1_5_and_1_6_allowlists_refine_wire_http_bool_and_vsr_final_flag() -> None:
-    """Allowlists=23/50, forbidden=26, H3-Image default refine=False, HTTP bool guard, VSR FINAL_STREAM_CHUNK>=0.0.30."""
+    """Allowlists=23/48, H3-Image default refine=False, HTTP bool guard, VSR FINAL_STREAM_CHUNK>=0.0.30."""
     assert len(handle.CREATE_CONFIG_ALLOWLIST) == 23
     assert "weight_bit_mode" in handle.CREATE_CONFIG_ALLOWLIST
-    assert len(handle.FORBIDDEN_CREATE_KEYS) == 26
-    assert "step_cache_diff_beta" in handle.FORBIDDEN_CREATE_KEYS
-    assert len(handle.SESSION_OPTIONS_ALLOWLIST) == 50
-    for k in (
-        "refine_steps",
-        "prefix_2x",
-        "cuda_graph_mode",
-        "allow_empty_ref_step",
-        "ref_mask_flag",
-        "step_cache_diff_beta",
-    ):
+    assert len(handle.SESSION_OPTIONS_ALLOWLIST) == 48
+    for k in ("refine_steps", "prefix_2x", "cuda_graph_mode", "allow_empty_ref_step"):
         assert k in handle.SESSION_OPTIONS_ALLOWLIST
     assert capi.QF_VSR_STEP_FLAG_FINAL_STREAM_CHUNK == (1 << 3)
     assert capi.QF_VSR_STEP_FLAGS_KNOWN_MASK == 0x0F

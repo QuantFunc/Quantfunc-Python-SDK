@@ -21,7 +21,6 @@ import torch
 from quantfunc.core.checkpoint import sniff_safetensors_header
 from quantfunc.core.config import AuthConfig, resolve_auth
 from quantfunc.models import pssr as _pssr_model_mod
-from quantfunc.models.vsr import plan_temporal_windows as _plan_temporal_windows
 from quantfunc.models.pssr import (
     PSSR_SPEC,
     QF_VSR_POST_FLAG_INPUT_IS_HOST,
@@ -100,14 +99,48 @@ def plan_pssr_temporal_windows(
     window_overlap: int = 16,
 ) -> list[dict[str, int]]:
     """Compute full 4k+1 PSSR temporal windows (with tail backtrack) and skip_leading=1 boundaries."""
-    return _plan_temporal_windows(
-        total_frames,
-        window_frames,
-        window_overlap,
-        min_window_frames=int(PSSR_SPEC["min_window_frames"]),
-        max_window_frames=int(PSSR_SPEC["max_window_frames"]),
-        window_stride=int(PSSR_SPEC["window_stride"]),
-    )
+    min_w = int(PSSR_SPEC["min_window_frames"])
+    max_w = int(PSSR_SPEC["max_window_frames"])
+    stride_w = int(PSSR_SPEC["window_stride"])
+
+    if isinstance(total_frames, bool) or not isinstance(total_frames, int) or total_frames < 1:
+        raise ValueError(f"total_frames must be a positive integer, got {total_frames!r}")
+    if (
+        isinstance(window_frames, bool)
+        or not isinstance(window_frames, int)
+        or window_frames < min_w
+        or window_frames > max_w
+        or (window_frames - 1) % stride_w != 0
+    ):
+        raise ValueError(f"window_frames must satisfy 4k+1 in [{min_w}, {max_w}], got {window_frames!r}")
+    if isinstance(window_overlap, bool) or not isinstance(window_overlap, int):
+        raise ValueError(f"window_overlap must be an integer, got {window_overlap!r}")
+    if window_overlap < 0 or window_overlap >= window_frames:
+        raise ValueError(f"window_overlap must satisfy 0 <= overlap < window_frames, got {window_overlap!r}")
+
+    if total_frames <= window_frames:
+        return [{"start": 0, "count": int(total_frames), "overlap_prev": 0, "skip_leading": 0}]
+
+    eff_step = window_frames - window_overlap
+    starts = list(range(0, total_frames - window_frames + 1, eff_step))
+    tail_start = total_frames - window_frames
+    if starts[-1] != tail_start:
+        starts.append(tail_start)
+
+    windows: list[dict[str, int]] = []
+    for idx, pos in enumerate(starts):
+        count = int(window_frames)
+        overlap_prev = 0 if idx == 0 else max(0, (windows[-1]["start"] + windows[-1]["count"]) - pos)
+        skip_leading = 1 if (pos > 0 and overlap_prev >= 2) else 0
+        windows.append(
+            {
+                "start": int(pos),
+                "count": count,
+                "overlap_prev": int(overlap_prev),
+                "skip_leading": int(skip_leading),
+            }
+        )
+    return windows
 
 
 def _pad_pssr_window_count(f_win: int, t_scale: int) -> int:
@@ -582,21 +615,6 @@ class QuantFuncPSSRPipeline(_PSSRNativeRuntimeCompatMixin, BaseQuantFuncPipeline
                             t_scale=t_scale,
                             s_scale=s_scale,
                         )
-                        if self._runtime.lib is not None and step_device.type == "cuda":
-                            from ..models.vsr import ensure_stage_cuda_headroom as _pssr_ensure_headroom
-
-                            _dit_h = getattr(self.transformer, "_handle", None)
-                            _pssr_ensure_headroom(
-                                self._runtime.lib,
-                                peer_handles=(("vae", vae_h),),
-                                device=step_device,
-                                min_bytes=0,
-                                torch_mod=torch,
-                                dit_ctx=_dit_h,
-                                dit_ws_bytes=max(0, int(getattr(_dit_h, "capacity_bytes", 0) or 0)),
-                                vram_budget_mb=max(0, int(getattr(self.transformer, "vram_budget_mb", 0) or 0)),
-                                soft_keep_backup=True,
-                            )
 
                         cur_lat = lq_lat.clone()
                         base_x0: torch.Tensor | None = None

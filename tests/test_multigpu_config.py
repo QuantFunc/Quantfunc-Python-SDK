@@ -11,7 +11,6 @@ merges ``ParallelConfig`` and multi-GPU wiring into shared SDK modules:
 from __future__ import annotations
 
 import ast
-import importlib
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -726,7 +725,7 @@ def test_sdk_base_cfg_parallel_pack_helper(
     from quantfunc.native.capi import QF_DTYPE_FP32, QFStepParams
     from quantfunc.native.errors import InvalidArgError, UnsupportedError
 
-    assert len(qf_handle.SESSION_OPTIONS_ALLOWLIST) == 50
+    assert len(qf_handle.SESSION_OPTIONS_ALLOWLIST) == 48
     assert "cfg_context_pairs" in qf_handle.SESSION_OPTIONS_ALLOWLIST
 
     ckpt = _write_mini_st(tmp_path / "s05_h3.safetensors", {"t.weight": ("F32", [2, 2])}, nonzero_f32=True)
@@ -1927,49 +1926,17 @@ def test_all_10_sdk_image_pipelines_exact_vae_forwarding(
         prefer_flux2: bool = True,
         label: str = "VAE",
         single_file_config_overrides: Any = None,
-        parallel: Any = None,
-        devices: Any = None,
-        license_path: Any = None,
-        vram_budget_mb: int = 0,
     ) -> Any:
         _ = single_file_config_overrides
-        diffusers_vae_calls.append(
-            {
-                "path": str(vae_path),
-                "label": label,
-                "torch_dtype": torch_dtype,
-                "parallel": parallel,
-                "devices": devices,
-                "license_path": license_path,
-                "vram_budget_mb": vram_budget_mb,
-            }
-        )
+        diffusers_vae_calls.append({"path": str(vae_path), "label": label, "torch_dtype": torch_dtype})
         return SimpleNamespace(kind="diffusers_vae")
 
-    def _strict_moss_optional_vae(
-        vae_path: Any,
-        *,
-        torch_dtype: Any = None,
-        parallel: Any = None,
-        devices: Any = None,
-        license_path: Any = None,
-        vram_budget_mb: int = 0,
-    ) -> Any:
-        diffusers_vae_calls.append(
-            {
-                "path": str(vae_path),
-                "label": "moss",
-                "torch_dtype": torch_dtype,
-                "parallel": parallel,
-                "devices": devices,
-                "license_path": license_path,
-                "vram_budget_mb": vram_budget_mb,
-            }
-        )
+    def _strict_moss_optional_vae(vae_path: Any, *, torch_dtype: Any = None) -> Any:
+        diffusers_vae_calls.append({"path": str(vae_path), "label": "moss", "torch_dtype": torch_dtype})
         return SimpleNamespace(kind="moss_diffusers_vae")
 
     monkeypatch.setattr(moss_pipe, "_load_optional_vae", _strict_moss_optional_vae)
-    for mod in (fibo2_pipe, flux2_pipe, flux3_pipe, ideo_pipe, zimg_pipe, krea2_pipe, qi21_pipe):
+    for mod in (fibo2_pipe, flux2_pipe, flux3_pipe, ideo_pipe, zimg_pipe):
         monkeypatch.setattr(mod, "load_optional_vae", _strict_load_optional_vae)
 
     specs: list[tuple[str, Any, Any, str]] = [
@@ -2041,9 +2008,6 @@ def test_all_10_sdk_image_pipelines_exact_vae_forwarding(
 
         if vae_mode == "diffusers_vae":
             assert len(diffusers_vae_calls) == 1, arch
-            assert diffusers_vae_calls[0]["parallel"] == par_in, arch
-            assert diffusers_vae_calls[0]["devices"] == [0, 1], arch
-            assert diffusers_vae_calls[0]["license_path"] == lic_path, arch
             assert native_vae_calls == [], arch
         elif vae_mode in ("native_load_vae", "native_h3_vae"):
             assert len(native_vae_calls) == 1, arch
@@ -2057,54 +2021,15 @@ def test_all_10_sdk_image_pipelines_exact_vae_forwarding(
         loader_fn(str(dummy_ckpt), **extra_kw)
         assert xfm_calls[-1]["parallel"] is None and xfm_calls[-1]["devices"] is None and xfm_calls[-1]["license_path"] is None
 
-    # S08-M: real production load_optional_vae forwards parallel/devices/license_path ONLY to native load_vae,
-    # and NEVER leaks them into Diffusers AutoencoderKL.from_single_file / from_pretrained on fallback!
-    from quantfunc.native.errors import UnsupportedError as _UnsupportedError
+    # S08-M: real production Diffusers VAE loaders MUST raise TypeError if parallel/license_path is ever passed
     from quantfunc.pipelines._common import load_optional_vae as prod_load_optional_vae
 
-    seen_native: list[dict[str, Any]] = []
-    seen_diffusers: list[dict[str, Any]] = []
-
-    def _fake_load_vae(vp: Any, **kw: Any) -> Any:
-        seen_native.append({"path": str(vp), **kw})
-        raise _UnsupportedError("fallback to diffusers")
-
-    class _FakeAutoKL:
-        @classmethod
-        def from_single_file(cls, vp: Any, **kw: Any) -> Any:
-            seen_diffusers.append({"method": "from_single_file", "path": str(vp), **kw})
-            return SimpleNamespace(kind="diffusers_fallback")
-
-        @classmethod
-        def from_pretrained(cls, vp: Any, **kw: Any) -> Any:
-            seen_diffusers.append({"method": "from_pretrained", "path": str(vp), **kw})
-            return SimpleNamespace(kind="diffusers_fallback")
-
-    monkeypatch.setattr(vae_mod, "load_vae", _fake_load_vae)
-    monkeypatch.setattr(
-        importlib,
-        "import_module",
-        lambda name, _orig=importlib.import_module: (
-            SimpleNamespace(AutoencoderKL=_FakeAutoKL, AutoencoderKLFlux2=_FakeAutoKL)
-            if name == "diffusers"
-            else _orig(name)
-        ),
-    )
-    out = prod_load_optional_vae(
-        str(dummy_vae),
-        torch_dtype=None,
-        parallel=par_in,
-        devices=[0, 1],
-        license_path=lic_path,
-        vram_budget_mb=4096,
-    )
-    assert out.kind == "diffusers_fallback"
-    assert seen_native[-1]["parallel"] == par_in
-    assert seen_native[-1]["devices"] == [0, 1]
-    assert seen_native[-1]["license_path"] == lic_path
-    assert seen_native[-1]["vram_budget_mb"] == 4096
-    for forbidden_k in ("parallel", "devices", "license_path", "vram_budget_mb"):
-        assert forbidden_k not in seen_diffusers[-1]
+    with pytest.raises(TypeError):
+        prod_load_optional_vae(str(dummy_vae), torch_dtype=None, parallel=par_in)  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        moss_pipe._load_optional_vae(str(dummy_vae), torch_dtype=None, parallel=par_in)  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        prod_load_optional_vae(str(dummy_vae), torch_dtype=None, license_path=lic_path)  # type: ignore[call-arg]
 
 
 def test_ltx25_and_wan_pipeline_vae_license_path_forward(

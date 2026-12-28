@@ -17,9 +17,7 @@ Normalization boundary contract (zero double-scaling):
 
 from __future__ import annotations
 
-import copy
 import ctypes
-import dataclasses
 import json
 import logging
 import math
@@ -29,8 +27,6 @@ import re
 import struct
 import sys
 import threading
-import weakref
-from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -41,9 +37,7 @@ import torch
 from quantfunc.core.checkpoint import (
     _open_regular_safetensors,
     _read_header_from_fh,
-    estimate_object_bytes,
     resolve_checkpoint,
-    stat_identity_key,
 )
 from quantfunc.core.config import (
     MAX_VRAM_BUDGET_MB,
@@ -53,15 +47,9 @@ from quantfunc.core.config import (
     normalize_parallel_config,
     resolve_auth,
     sync_native_auth_config,
-    validate_api_key,
     validate_runtime_memory_options,
 )
-from quantfunc.core.memory import (
-    cleanup_on_oom,
-    register_vram_cache_cleaner,
-    validate_unload_bytes,
-    validate_unload_mode,
-)
+from quantfunc.core.memory import cleanup_on_oom, validate_unload_bytes, validate_unload_mode
 from quantfunc.core.quant_ops import MAX_CHECKPOINT_HEADER_BYTES, MAX_COMFY_QUANT_BYTES
 from quantfunc.core.vae_tile_algebra import (
     align_decode_latent_tiles,
@@ -76,10 +64,8 @@ from quantfunc.models.minimax_h3_vae import (
     DecoderOutput,
     DiagonalGaussianDistribution,
     QuantFuncMiniMaxH3VideoVAE,
-    _has_crisp_vae_signature,
     _is_sealed_h3_video_vae_header,
     _resolve_sealed_h3_temporal_ratio,
-    detect_minimax_h3_vae_checkpoint,
 )
 from quantfunc.native import loader as _native_loader
 from quantfunc.native.capi import (
@@ -114,7 +100,7 @@ from quantfunc.native.handle import (
     NativeAudioVaeHandle,
     NativeVaeHandle,
 )
-from quantfunc.native.installer import has_ready_so, validate_https_url
+from quantfunc.native.installer import has_ready_so
 from quantfunc.native.loader import (
     _bind_optional_vae_encode as bind_optional_vae_encode,
 )
@@ -599,80 +585,11 @@ def _dominant_float_dtype(tensors: Mapping[str, Mapping[str, Any]]) -> str:
     return "F32"
 
 
-_FAST_VAE_SPEC_CACHE_MAX_ENTRIES: int = 16
-_FAST_VAE_SPEC_CACHE_MAX_BYTES: int = 10 << 20  # 10 MiB
-_FAST_VAE_SPEC_CACHE: OrderedDict[
-    tuple[str, int, int, int, int],
-    tuple[FastVAECheckpointInfo, int],
-] = OrderedDict()
-_FAST_VAE_SPEC_CACHE_CUR_BYTES: int = 0
-_FAST_VAE_SPEC_CACHE_LOCK = threading.Lock()
-
-
-def clear_fast_vae_spec_cache() -> None:
-    """Clear the bounded ``stat4``-keyed Fast VAE checkpoint spec LRU."""
-    global _FAST_VAE_SPEC_CACHE_CUR_BYTES
-    with _FAST_VAE_SPEC_CACHE_LOCK:
-        _FAST_VAE_SPEC_CACHE.clear()
-        _FAST_VAE_SPEC_CACHE_CUR_BYTES = 0
-
-
-if __name__ == "quantfunc.models.vae":
-    register_vram_cache_cleaner(
-        "fast_vae_spec_cache",
-        lambda mode, dev_id: clear_fast_vae_spec_cache() if (mode == "release_all" and dev_id is None) else None,
-    )
-
-
-def _get_cached_fast_vae_spec(
-    key: tuple[str, int, int, int, int],
-    *,
-    ckpt_path: Path,
-) -> FastVAECheckpointInfo | None:
-    with _FAST_VAE_SPEC_CACHE_LOCK:
-        entry = _FAST_VAE_SPEC_CACHE.get(key)
-        if entry is None:
-            return None
-        _FAST_VAE_SPEC_CACHE.move_to_end(key)
-        cloned = copy.deepcopy(entry[0])
-    return dataclasses.replace(cloned, path=ckpt_path)
-
-
-def _put_cached_fast_vae_spec(
-    key: tuple[str, int, int, int, int],
-    info: FastVAECheckpointInfo,
-) -> None:
-    global _FAST_VAE_SPEC_CACHE_CUR_BYTES
-    cloned = copy.deepcopy(info)
-    est_bytes = estimate_object_bytes(cloned)
-    if est_bytes <= 0 or est_bytes > _FAST_VAE_SPEC_CACHE_MAX_BYTES:
-        return
-    with _FAST_VAE_SPEC_CACHE_LOCK:
-        old = _FAST_VAE_SPEC_CACHE.pop(key, None)
-        if old is not None:
-            _FAST_VAE_SPEC_CACHE_CUR_BYTES -= old[1]
-        while _FAST_VAE_SPEC_CACHE and (
-            len(_FAST_VAE_SPEC_CACHE) >= _FAST_VAE_SPEC_CACHE_MAX_ENTRIES
-            or _FAST_VAE_SPEC_CACHE_CUR_BYTES + est_bytes > _FAST_VAE_SPEC_CACHE_MAX_BYTES
-        ):
-            _, evicted = _FAST_VAE_SPEC_CACHE.popitem(last=False)
-            _FAST_VAE_SPEC_CACHE_CUR_BYTES -= evicted[1]
-        _FAST_VAE_SPEC_CACHE[key] = (cloned, est_bytes)
-        _FAST_VAE_SPEC_CACHE_CUR_BYTES += est_bytes
-
-
 def detect_fast_vae_checkpoint(path: str | os.PathLike[str]) -> FastVAECheckpointInfo:
     """Detect and fail-closed validate a VAE safetensors checkpoint from its header."""
     ckpt_path = Path(os.fspath(path))
-    pre_key = stat_identity_key(ckpt_path, follow_symlinks=True)
-    if pre_key is not None:
-        cached = _get_cached_fast_vae_spec(pre_key, ckpt_path=ckpt_path)
-        if cached is not None:
-            return cached
-
     tensors, metadata, fh, data_base = _parse_validated_safetensors_header(ckpt_path)
-
-    def _classify_open() -> FastVAECheckpointInfo:
+    with fh:
         dom_dtype = _dominant_float_dtype(tensors)
 
         # 1. Fail-closed rejections & LTX-2.5 Audio / Video VAE detection.
@@ -695,39 +612,6 @@ def detect_fast_vae_checkpoint(path: str | os.PathLike[str]) -> FastVAECheckpoin
             for info in tensors.values()
         ):
             raise UnsupportedError("QuantFuncVAE [VF_REJ_FP8]: FP8 VAE checkpoints are not supported")
-
-        # Validate CrispVAE signatures BEFORE LTX / sealed / generic branches to prevent mixed-header bypass.
-        has_ltx_video_na = "decoder.conv_in_x_t.weight" in tensors
-        has_ltx_video_conv = "decoder.conv_in.conv.weight" in tensors
-        if _has_crisp_vae_signature(metadata, tensors):
-            if (has_ltx_aud_dec and has_ltx_voc) or has_ltx_video_na or has_ltx_video_conv:
-                raise ValueError(
-                    "Mixed LTX and CrispVAE checkpoint header is not supported (fail-closed)."
-                )
-            h3_info = detect_minimax_h3_vae_checkpoint(ckpt_path)
-            return FastVAECheckpointInfo(
-                path=ckpt_path,
-                family="h3",
-                arch="minimax_h3_crisp",
-                key_style="h3",
-                latent_channels=int(h3_info.latent_channels),
-                in_channels=int(h3_info.in_channels),
-                out_channels=int(h3_info.out_channels),
-                spatial_compression_ratio=int(h3_info.vae_ratio),
-                temporal_compression_ratio=int(h3_info.vae_ratio_t),
-                latent_dim=3,
-                is_video=True,
-                truncates_unaligned_video_frames=False,
-                pad_channel_value=None,
-                has_encoder=bool(h3_info.has_encoder),
-                has_bn=False,
-                has_quant_conv=(h3_info.quant_conv_key is not None),
-                has_post_quant_conv=(h3_info.post_quant_conv_key is not None),
-                patch_size=1,
-                temporal_kernel=1,
-                quant=str(h3_info.quant),
-                checkpoint_dtype=dom_dtype,
-            )
 
         if has_ltx_aud_dec and has_ltx_voc:
             quant_aud = _validate_conv_quant_metadata(fh, data_base, tensors, metadata)
@@ -840,8 +724,7 @@ def detect_fast_vae_checkpoint(path: str | os.PathLike[str]) -> FastVAECheckpoin
             raise UnsupportedError("QuantFuncVAE [VF_REJ_TAE]: TAESD/TAEHV checkpoints are not supported")
 
         # 2. MiniMax-H3 video/image VAE detection (for load_vae delegation).
-        # Never let sealed-header detection preempt a Crisp signature (force fail-closed Crisp validation!).
-        if _is_sealed_h3_video_vae_header(metadata, tensors) and not _has_crisp_vae_signature(metadata, tensors):
+        if _is_sealed_h3_video_vae_header(metadata, tensors):
             enc_conv_out_c = int(tensors["encoder.conv_out.weight"]["shape"][0])
             enc_in_c = int(tensors["encoder.conv_in.weight"]["shape"][1])
             ratio_t, _ = _resolve_sealed_h3_temporal_ratio(metadata, default_ratio_t=4)
@@ -1164,35 +1047,6 @@ def detect_fast_vae_checkpoint(path: str | os.PathLike[str]) -> FastVAECheckpoin
 
         raise UnsupportedError("QuantFuncVAE [VF_REJ_UNSUPPORTED]: unrecognized VAE checkpoint layout")
 
-    with fh:
-        fstat_match = False
-        if pre_key is not None:
-            try:
-                fst = os.fstat(fh.fileno())
-                if fst.st_ino != 0:
-                    fstat_s4 = (int(fst.st_dev), int(fst.st_ino), int(fst.st_size), int(fst.st_mtime_ns))
-                    fstat_match = (pre_key[1:] == fstat_s4)
-            except OSError:
-                fstat_match = False
-        info = _classify_open()
-        if fstat_match:
-            try:
-                fst_post = os.fstat(fh.fileno())
-                fstat_post_s4 = (
-                    int(fst_post.st_dev),
-                    int(fst_post.st_ino),
-                    int(fst_post.st_size),
-                    int(fst_post.st_mtime_ns),
-                )
-                fstat_match = (fst_post.st_ino != 0 and pre_key is not None and pre_key[1:] == fstat_post_s4)
-            except OSError:
-                fstat_match = False
-    if pre_key is not None and fstat_match:
-        post_key = stat_identity_key(ckpt_path, follow_symlinks=True)
-        if post_key == pre_key:
-            _put_cached_fast_vae_spec(pre_key, info)
-    return info
-
 
 # ── Provenance hook registry (global + per-instance) ─────────────────────────
 
@@ -1247,21 +1101,6 @@ def _acquire_native_lib_for_vae(dev_id: int, *, require_native: bool) -> Any | N
             raise RuntimeError(f"QuantFuncVAE: failed to load native engine: {exc}") from exc
         _logger.info("QuantFuncVAE native engine unavailable: %s", exc)
         return None
-
-
-_DEFAULT_VAE_BLOCK_OUT_CHANNELS: tuple[int, ...] = (128, 256, 512, 512)
-_DEFAULT_VAE_SAMPLE_SIZE: int = 1024
-
-
-def _default_block_out_channels(info: FastVAECheckpointInfo) -> tuple[int, ...]:
-    """Derive Diffusers-compatible ``block_out_channels`` so ``2**(len-1) == base_spatial_ratio``."""
-    base_ratio = max(1, int(info.spatial_compression_ratio) // max(1, int(info.patch_size)))
-    n_stages = max(1, int(base_ratio).bit_length())
-    if n_stages <= len(_DEFAULT_VAE_BLOCK_OUT_CHANNELS):
-        return _DEFAULT_VAE_BLOCK_OUT_CHANNELS[:n_stages]
-    return _DEFAULT_VAE_BLOCK_OUT_CHANNELS + (_DEFAULT_VAE_BLOCK_OUT_CHANNELS[-1],) * (
-        n_stages - len(_DEFAULT_VAE_BLOCK_OUT_CHANNELS)
-    )
 
 
 def _default_temperal_downsample(info: FastVAECheckpointInfo) -> list[bool]:
@@ -1390,8 +1229,6 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
         temperal_downsample: Sequence[bool] | None = None,
         auth_config: AuthConfig | None = None,
         timestep_conditioning: bool | None = None,
-        sample_size: int | None = None,
-        block_out_channels: Sequence[int] | None = None,
     ) -> None:
         super().__init__()
         self.info = info
@@ -1433,9 +1270,6 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
         self._native_device: torch.device = torch.device(device)
         self._compute_dtype: torch.dtype = compute_dtype
         self._auth_config: AuthConfig | None = auth_config
-        self._explicit_api_key: str | None = None
-        self._explicit_server_url: str | None = None
-        self._explicit_cache_dir: str | None = None
         self._parallel_rank_pin: int | None = None
         self._qf_is_native_vae: bool = True
         self.backend: str = "native"
@@ -1476,26 +1310,6 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
             raise ValueError(f"QuantFuncVAE: scaling_factor must be finite and non-zero, got {scaling_factor!r}")
         if not math.isfinite(float(shift_factor)):
             raise ValueError(f"QuantFuncVAE: shift_factor must be finite, got {shift_factor!r}")
-        if sample_size is not None:
-            if isinstance(sample_size, bool) or not isinstance(sample_size, int) or sample_size <= 0:
-                raise ValueError(f"QuantFuncVAE: sample_size must be a positive int, got {sample_size!r}")
-            eff_sample_size = int(sample_size)
-        else:
-            eff_sample_size = _DEFAULT_VAE_SAMPLE_SIZE
-        if block_out_channels is not None:
-            if (
-                not isinstance(block_out_channels, Sequence)
-                or isinstance(block_out_channels, str | bytes)
-                or not block_out_channels
-                or any(isinstance(c, bool) or not isinstance(c, int) or c <= 0 for c in block_out_channels)
-            ):
-                raise ValueError(
-                    f"QuantFuncVAE: block_out_channels must be a non-empty Sequence[int], got {block_out_channels!r}"
-                )
-            eff_block_out_channels = [int(c) for c in block_out_channels]
-        else:
-            eff_block_out_channels = list(_default_block_out_channels(info))
-        self.sample_size: int = eff_sample_size
 
         self.register_to_config(
             arch=info.arch,
@@ -1506,8 +1320,6 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
             z_dim=self.latent_channels,
             in_channels=self.in_channels,
             out_channels=self.out_channels,
-            block_out_channels=eff_block_out_channels,
-            sample_size=eff_sample_size,
             spatial_compression_ratio=self.spatial_compression_ratio,
             temporal_compression_ratio=self.temporal_compression_ratio,
             scale_factor_spatial=self.spatial_compression_ratio,
@@ -1658,19 +1470,6 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
 
     # ── Lifecycle & VRAM management ──────────────────────────────────────────
 
-    def _resolve_live_auth(self) -> AuthConfig:
-        if self._auth_config is not None:
-            return self._auth_config
-        return resolve_auth(
-            api_key=self._explicit_api_key,
-            server_url=self._explicit_server_url,
-            cache_dir=self._explicit_cache_dir,
-            required=False,
-        )
-
-    def _sync_live_auth(self, lib: Any, device_id: int = 0) -> AuthConfig:
-        return sync_native_auth_config(lib, self._resolve_live_auth(), device_id=device_id)
-
     def ensure(self) -> NativeFastVaeHandle:
         nh = self._native_handle
         if nh is None:
@@ -1680,8 +1479,8 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
                 f"QuantFuncVAE.ensure() requires a CUDA device, got {self._native_device}; move with `.to('cuda')`."
             )
         if isinstance(nh, LazyNativeFastVaeHandle):
-            if not nh.materialized and getattr(nh, "_on_before_create", None) is None:
-                self._sync_live_auth(nh.lib, device_id=nh.device_id)
+            if not nh.materialized:
+                sync_native_auth_config(nh.lib, self._auth_config, device_id=nh.device_id)
             return nh.ensure()
         nh._require_live("ensure()")
         return nh
@@ -1690,16 +1489,14 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
         nh = self._native_handle
         if nh is None:
             return ColdNeed(None, "native VAE handle closed")
+        sync_native_auth_config(nh.lib, self._auth_config, device_id=nh.device_id)
         if isinstance(nh, LazyNativeVaeHandle):
-            if getattr(nh, "_on_before_create", None) is None:
-                self._sync_live_auth(nh.lib, device_id=nh.device_id)
             return nh.estimate_vram()
         return NativeVaeHandle.estimate_vram(
             nh.lib,
             weights_path=nh.weights_path,
             device_id=nh.device_id,
             config_json=nh.create_cfg or None,
-            on_before_create=self._sync_live_auth,
         )
 
     def resident_vram_bytes(self) -> int:
@@ -1764,23 +1561,19 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
                 )
                 if nh is not None:
                     if isinstance(nh, LazyNativeFastVaeHandle):
-                        if (
-                            nh.materialized
-                            and new_dev_id != nh.device_id
-                            and getattr(nh, "_on_before_create", None) is None
-                        ):
-                            self._sync_live_auth(nh.lib, device_id=new_dev_id)
+                        if nh.materialized and new_dev_id != nh.device_id:
+                            sync_native_auth_config(nh.lib, self._auth_config, device_id=new_dev_id)
                         nh.migrate_device(new_dev_id)
                     elif new_dev_id != nh.device_id:
                         old = nh
                         self._native_handle = None
                         old.destroy()
+                        sync_native_auth_config(old.lib, self._auth_config, device_id=new_dev_id)
                         self._native_handle = NativeFastVaeHandle.create(
                             old.lib,
                             weights_path=old.weights_path,
                             device_id=new_dev_id,
                             config_dict=old.create_cfg or None,
-                            on_before_create=self._sync_live_auth,
                         )
                 self._native_device = torch.device("cuda", new_dev_id)
             else:
@@ -2685,8 +2478,6 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
         parallel: ParallelConfig | Mapping[str, Any] | None = None,
         devices: int | Sequence[int] | str | None = None,
         gpu_devices: int | Sequence[int] | str | None = None,
-        sample_size: int | None = None,
-        block_out_channels: Sequence[int] | None = None,
     ) -> QuantFuncVAE:
         """Load a universal Conv-ResNet 2D/3D Fast VAE from a local ``.safetensors`` file, Diffusers dir, or Hub repo."""
         eff_backend = _resolve_vae_backend(backend)
@@ -2728,18 +2519,6 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
             latents_std = dir_cfg["latents_std"]
         if temperal_downsample is None and "temperal_downsample" in dir_cfg:
             temperal_downsample = dir_cfg["temperal_downsample"]
-        if sample_size is None and "sample_size" in dir_cfg:
-            raw_ss = dir_cfg["sample_size"]
-            if isinstance(raw_ss, int) and not isinstance(raw_ss, bool) and raw_ss > 0:
-                sample_size = int(raw_ss)
-        if block_out_channels is None and "block_out_channels" in dir_cfg:
-            raw_boc = dir_cfg["block_out_channels"]
-            if (
-                isinstance(raw_boc, list | tuple)
-                and raw_boc
-                and all(isinstance(c, int) and not isinstance(c, bool) and c > 0 for c in raw_boc)
-            ):
-                block_out_channels = [int(c) for c in raw_boc]
 
         info = detect_fast_vae_checkpoint(ckpt_path)
         if info.family == "h3":
@@ -2852,43 +2631,18 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
                     f"license_path must be a non-empty string without NUL bytes, got {license_path!r}"
                 )
             eff_license_path = raw_lic.strip()
-        explicit_api_key: str | None = (
-            validate_api_key(str(api_key))
-            if api_key is not None and str(api_key).strip()
-            else None
-        )
-        explicit_server_url: str | None = (
-            validate_https_url(str(server_url).strip())
-            if server_url is not None and str(server_url).strip()
-            else None
-        )
-        raw_cache = os.fspath(cache_dir) if cache_dir is not None else None
-        explicit_cache_dir: str | None = (
-            os.fsdecode(os.path.abspath(os.path.expanduser(raw_cache)))
-            if raw_cache is not None and raw_cache.strip()
+        auth_cfg: AuthConfig | None = (
+            resolve_auth(
+                api_key=api_key,
+                server_url=server_url,
+                cache_dir=cache_dir,
+                required=False,
+            )
+            if any(v is not None for v in (api_key, server_url, cache_dir))
             else None
         )
         if eff_license_path is not None:
             create_cfg["license_path"] = eff_license_path
-
-        owner_ref_box: list[weakref.ReferenceType[QuantFuncVAE] | None] = [None]
-
-        def _on_before_create(target_lib: Any, device_id: int = 0) -> None:
-            owner_ref = owner_ref_box[0]
-            owner = owner_ref() if owner_ref is not None else None
-            if owner is not None:
-                owner._sync_live_auth(target_lib, device_id=device_id)
-                return
-            sync_native_auth_config(
-                target_lib,
-                resolve_auth(
-                    api_key=explicit_api_key,
-                    server_url=explicit_server_url,
-                    cache_dir=explicit_cache_dir,
-                    required=False,
-                ),
-                device_id=device_id,
-            )
 
         if lazy:
             handle: LazyNativeFastVaeHandle = LazyNativeFastVaeHandle(
@@ -2896,15 +2650,14 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
                 weights_path=ckpt_path,
                 device_id=dev_id,
                 config_dict=create_cfg,
-                on_before_create=_on_before_create,
             )
         else:
+            sync_native_auth_config(lib, auth_cfg, device_id=dev_id)
             real = NativeFastVaeHandle.create(
                 lib,
                 weights_path=ckpt_path,
                 device_id=dev_id,
                 config_dict=create_cfg,
-                on_before_create=_on_before_create,
             )
             handle = LazyNativeFastVaeHandle(
                 lib,
@@ -2912,7 +2665,6 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
                 device_id=dev_id,
                 config_dict=create_cfg,
                 real_handle=real,
-                on_before_create=_on_before_create,
             )
 
         try:
@@ -2926,14 +2678,8 @@ class QuantFuncVAE(_BaseModelMixin, _BaseConfigMixin):
                 latents_mean=latents_mean,
                 latents_std=latents_std,
                 temperal_downsample=temperal_downsample,
-                auth_config=None,
-                sample_size=sample_size,
-                block_out_channels=block_out_channels,
+                auth_config=auth_cfg,
             )
-            model._explicit_api_key = explicit_api_key
-            model._explicit_server_url = explicit_server_url
-            model._explicit_cache_dir = explicit_cache_dir
-            owner_ref_box[0] = weakref.ref(model)
             model.eval()
             return model
         except BaseException:
@@ -3239,7 +2985,6 @@ def load_vae(
     pretrained_model_name_or_path: str | os.PathLike[str],
     *,
     backend: str = "auto",
-    require_native: bool | None = None,
     dtype: torch.dtype | str | None = None,
     torch_dtype: torch.dtype | str | None = None,
     device: torch.device | str | None = None,
@@ -3263,8 +3008,6 @@ def load_vae(
     **kwargs: Any,
 ) -> QuantFuncVAE | QuantFuncMiniMaxH3VideoVAE | QuantFuncAudioVAE:
     """Universal VAE loader dispatching MiniMax-H3, LTX-2.5 3-VAE (NA / Conv3D / Audio), and Conv-ResNet 2D/3D VAEs."""
-    if require_native is not None and not isinstance(require_native, bool):
-        raise ValueError(f"require_native must be bool or None, got {require_native!r}")
     local_ckpt, dir_cfg = _resolve_local_vae_path_and_config(
         pretrained_model_name_or_path,
         filename=filename,
@@ -3288,7 +3031,6 @@ def load_vae(
         return QuantFuncMiniMaxH3VideoVAE.from_pretrained(
             ckpt_path,
             backend=backend,
-            require_native=require_native,
             dtype="auto" if dtype is None else dtype,
             torch_dtype=torch_dtype,
             device=device,
@@ -3307,10 +3049,6 @@ def load_vae(
             **kwargs,
         )
     if info.family == "ltx25_audio":
-        if require_native is False:
-            raise UnsupportedError(
-                "load_vae: LTX-2.5 Audio VAE requires native CUDA execution (require_native=False is unsupported)."
-            )
         return QuantFuncAudioVAE.from_pretrained(
             ckpt_path,
             dtype=dtype,
@@ -3325,22 +3063,8 @@ def load_vae(
             **kwargs,
         )
 
-    if require_native is False:
-        raise UnsupportedError(
-            f"load_vae: QuantFuncVAE ({info.arch}) requires native CUDA execution "
-            "(require_native=False is unsupported)."
-        )
-
     fwd_kw = dict(kwargs)
-    for cfg_key in (
-        "latents_mean",
-        "latents_std",
-        "scaling_factor",
-        "shift_factor",
-        "temperal_downsample",
-        "sample_size",
-        "block_out_channels",
-    ):
+    for cfg_key in ("latents_mean", "latents_std", "scaling_factor", "shift_factor", "temperal_downsample"):
         if cfg_key not in fwd_kw and cfg_key in dir_cfg:
             fwd_kw[cfg_key] = dir_cfg[cfg_key]
 
