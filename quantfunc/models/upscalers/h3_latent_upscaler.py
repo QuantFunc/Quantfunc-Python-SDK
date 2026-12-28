@@ -9,7 +9,11 @@ Zero top-level optional-dependency imports (``huggingface_hub`` and
 
 from __future__ import annotations
 
+import atexit
+import contextlib
 import ctypes
+import hashlib
+import inspect
 import json
 import logging
 import math
@@ -17,22 +21,30 @@ import os
 import re
 import stat
 import struct
+import sys
 import threading
+import time
+import weakref
 from collections import OrderedDict
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import torch
 
 from quantfunc.core import checkpoint as _ckpt
+from quantfunc.core import co_residency as _co_res
 from quantfunc.core import memory as _memory
 from quantfunc.core.config import (
+    AuthConfig,
     ParallelConfig,
     default_cache_dir,
     normalize_parallel_config,
+    resolve_vram_budget_mb,
     sync_native_auth_config,
 )
+from quantfunc.native.capi import QF_UINT64_MAX
 
 _log = logging.getLogger(__name__)
 
@@ -142,6 +154,282 @@ _NN_CLASSES: dict[str, type[Any]] | None = None
 _NN_LOCK = threading.Lock()
 _MODEL_CACHE: OrderedDict[tuple[str, int, int, str], Any] = OrderedDict()
 _MODEL_CACHE_LOCK = threading.Lock()
+
+_MAX_NATIVE_UPSCALER_CACHE_ENTRIES: int = 2
+_UPSCALER_MIB_SHIFT: int = 20
+_UPSCALER_DEFAULT_WEIGHT_BYTES: int = 700 << 20        # ~700 MiB fallback
+_UPSCALER_FALSY_ENV_VALUES: frozenset[str] = frozenset({"0", "false", "no", "off"})
+
+_BG_UPSCALER_PRELOAD_LOCK = threading.Lock()
+_BG_UPSCALER_UNLOAD_EPOCH: int = 0
+_BG_UPSCALER_DEVICE_UNLOAD_EPOCHS: dict[int, int] = {}
+_BG_UPSCALER_FLIGHTS: dict[tuple[Any, ...], dict[str, Any]] = {}
+
+
+@dataclass
+class _NativeUpscalerPoolEntry:
+    handle: Any
+    device_id: int
+    lock: threading.Lock
+    retired: bool = False
+    poisoned: bool = False
+    borrow_count: int = 0
+
+
+_NATIVE_UPSCALER_CACHE: OrderedDict[tuple[Any, ...], _NativeUpscalerPoolEntry] = OrderedDict()
+_NATIVE_UPSCALER_CACHE_LOCK = threading.Lock()
+
+
+def _auth_fingerprint_sha256(eff_auth: Any, device_id: int) -> str:
+    if isinstance(eff_auth, AuthConfig):
+        key_hash = hashlib.sha256((eff_auth.api_key or "").encode("utf-8")).hexdigest()
+        payload = {
+            "url": (eff_auth.server_url or "").strip(),
+            "key_sha256": key_hash,
+            "cache_dir": (eff_auth.cache_dir or "").strip(),
+            "promo": (eff_auth.plugin_promo_code or "").strip(),
+            "fallbacks": list(eff_auth.fallback_endpoints or ()),
+            "device_id": int(device_id),
+        }
+    else:
+        payload = {"default": True, "device_id": int(device_id)}
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _safe_upscaler_resident_bytes(handle: Any) -> int:
+    fn = getattr(handle, "resident_vram_bytes", None)
+    if callable(fn):
+        try:
+            val = int(fn() or 0)
+            if val >= 0:
+                return val
+        except Exception:  # noqa: BLE001
+            pass
+    return _UPSCALER_DEFAULT_WEIGHT_BYTES
+
+
+def _effective_upscaler_vram_budget_mb(node_budget_mb: int) -> int:
+    from quantfunc.models.vsr import effective_vram_budget_mb  # noqa: PLC0415
+
+    return effective_vram_budget_mb(node_budget_mb)
+
+
+def _should_keep_native_upscaler_resident(
+    run_dev: torch.device,
+    *,
+    vram_budget_mb: int,
+    upscaler_bytes: int,
+    next_stage_vram_need_bytes: int | None,
+    known_active_reserve_bytes: int = 0,
+    pending_inflight_reserve_bytes: int = 0,
+    candidate_already_resident: bool = True,
+    dxgi_dedicated_avail_bytes: int | None = None,
+    lib: Any = None,
+) -> bool:
+    raw_keep = (os.environ.get("QF_UPSCALER_KEEP_RESIDENT") or "").strip().lower()
+    if raw_keep in _UPSCALER_FALSY_ENV_VALUES:
+        return False
+    if run_dev.type != "cuda":
+        return False
+    cuda_mod = getattr(torch, "cuda", None)
+    if cuda_mod is None or not callable(getattr(cuda_mod, "mem_get_info", None)):
+        return False
+    try:
+        idx = int(run_dev.index) if run_dev.index is not None else int(cuda_mod.current_device())
+    except Exception:  # noqa: BLE001
+        return False
+    eff_budget_mb = _effective_upscaler_vram_budget_mb(vram_budget_mb)
+    cand_b = max(int(upscaler_bytes or 0), _UPSCALER_DEFAULT_WEIGHT_BYTES)
+    return _co_res.can_admit_co_residency(
+        idx,
+        candidate_bytes=cand_b,
+        known_active_reserve_bytes=max(0, int(known_active_reserve_bytes or 0)),
+        pending_inflight_reserve_bytes=max(0, int(pending_inflight_reserve_bytes or 0)),
+        next_stage_need_bytes=next_stage_vram_need_bytes,
+        unknown_next_stage=(next_stage_vram_need_bytes is None),
+        candidate_already_resident=bool(candidate_already_resident),
+        vram_budget_mb=eff_budget_mb,
+        torch_mod=torch,
+        dxgi_dedicated_avail_bytes=dxgi_dedicated_avail_bytes,
+        lib=lib,
+        require_cuda_available=False,
+    )
+
+
+def cancel_bg_upscaler_preload(*, device_id: int | None = None, wait: bool = True, timeout_s: float = 5.0) -> bool:
+    """Bump unload epoch (global or per-device), cancel active SDK background upscaler preloads, and join up to `timeout_s`."""
+    global _BG_UPSCALER_UNLOAD_EPOCH
+    targets: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    with _BG_UPSCALER_PRELOAD_LOCK:
+        if device_id is None:
+            _BG_UPSCALER_UNLOAD_EPOCH += 1
+        else:
+            dev_key = int(device_id)
+            _BG_UPSCALER_DEVICE_UNLOAD_EPOCHS[dev_key] = _BG_UPSCALER_DEVICE_UNLOAD_EPOCHS.get(dev_key, 0) + 1
+        for fkey, fl in list(_BG_UPSCALER_FLIGHTS.items()):
+            if device_id is not None and fl.get("dev_id") != int(device_id):
+                continue
+            fl["cancel_ev"].set()
+            targets.append((fkey, fl))
+    all_stopped = True
+    cur_t = threading.current_thread()
+    eff_to = max(0.0, float(timeout_s))
+    for fkey, fl in targets:
+        th = fl.get("thread")
+        if wait and th is not None and th is not cur_t:
+            th.join(timeout=eff_to)
+        alive = bool(th is not None and th.is_alive())
+        if alive:
+            all_stopped = False
+        with _BG_UPSCALER_PRELOAD_LOCK:
+            if not alive and _BG_UPSCALER_FLIGHTS.get(fkey) is fl:
+                _BG_UPSCALER_FLIGHTS.pop(fkey, None)
+    return all_stopped
+
+
+def wait_bg_upscaler_preload(*, device_id: int | None = None, timeout_s: float = 5.0) -> bool:
+    """Wait for active SDK background upscaler preload flights on `device_id`."""
+    with _BG_UPSCALER_PRELOAD_LOCK:
+        flights = [
+            fl
+            for fl in _BG_UPSCALER_FLIGHTS.values()
+            if device_id is None or fl.get("dev_id") == int(device_id)
+        ]
+    all_done = True
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    for fl in flights:
+        rem = max(0.0, deadline - time.monotonic())
+        if not fl["done_ev"].wait(timeout=rem):
+            all_done = False
+    return all_done
+
+
+def _mark_handle_retire_when_idle(handle: Any) -> None:
+    lock = getattr(handle, "_destroy_lock", None)
+    try:
+        if lock is not None:
+            with lock:
+                handle._retire_when_idle = True
+        else:
+            handle._retire_when_idle = True
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _destroy_upscaler_handle_best_effort(handle: Any) -> int:
+    res_before = 0
+    rfn = getattr(handle, "resident_vram_bytes", None)
+    if callable(rfn):
+        try:
+            res_before = max(0, int(rfn() or 0))
+        except Exception:  # noqa: BLE001
+            res_before = 0
+    dfn = getattr(handle, "destroy", None)
+    if callable(dfn):
+        try:
+            dfn()
+        except Exception as exc:  # noqa: BLE001
+            _log.debug("NativeUpscalerHandle destroy during pool eviction failed: %s", exc)
+    return res_before
+
+
+def _clean_native_upscaler_cache(
+    mode: str,
+    device_id: int | None,
+    bytes_requested: int = QF_UINT64_MAX,
+) -> int:
+    cancel_bg_upscaler_preload(device_id=device_id, wait=True)
+    total_freed = 0
+    if mode == "release_all":
+        destroy_now: list[_NativeUpscalerPoolEntry] = []
+        with _NATIVE_UPSCALER_CACHE_LOCK:
+            keys = [
+                k
+                for k, e in _NATIVE_UPSCALER_CACHE.items()
+                if device_id is None or e.device_id == device_id
+            ]
+            for k in keys:
+                entry = _NATIVE_UPSCALER_CACHE.pop(k)
+                entry.retired = True
+                if entry.borrow_count == 0:
+                    destroy_now.append(entry)
+                # Active borrower (borrow_count > 0) owns the handle until its finally: block
+                # decrements borrow_count to 0 and destroys entry.handle cleanly without aborting
+                # the in-flight execution.
+        for entry in destroy_now:
+            total_freed += _destroy_upscaler_handle_best_effort(entry.handle)
+        return int(total_freed)
+
+    if mode == "offload_to_ram":
+        req_bytes = int(bytes_requested)
+        if req_bytes <= 0:
+            return 0
+        remaining = req_bytes
+        candidates: list[tuple[tuple[Any, ...], _NativeUpscalerPoolEntry]] = []
+        with _NATIVE_UPSCALER_CACHE_LOCK:
+            for k, entry in list(_NATIVE_UPSCALER_CACHE.items()):
+                if device_id is not None and entry.device_id != device_id:
+                    continue
+                if entry.retired or entry.poisoned or entry.borrow_count > 0:
+                    continue
+                acq = getattr(entry.handle, "acquire_borrow", None)
+                if callable(acq) and not acq():
+                    continue
+                entry.borrow_count += 1
+                candidates.append((k, entry))
+        for k, entry in candidates:
+            destroy_after = False
+            got_lock = entry.lock.acquire(blocking=False)
+            try:
+                if got_lock and not entry.retired and not entry.poisoned and (req_bytes == QF_UINT64_MAX or remaining > 0):
+                    ul_fn = getattr(entry.handle, "unload_vram", None)
+                    if callable(ul_fn):
+                        # C-API fromCapiReloadableBytes: 0 = fullEvict (keeps CPU RAM backup),
+                        # (0, QF_UINT64_MAX) = EvictUpToBytes(remaining), QF_UINT64_MAX = releaseAll.
+                        call_req = 0 if req_bytes == QF_UINT64_MAX else remaining
+                        try:
+                            freed = int(ul_fn(call_req) or 0)
+                            if freed > 0:
+                                total_freed += freed
+                                if req_bytes < QF_UINT64_MAX:
+                                    remaining = max(0, remaining - freed)
+                        except Exception as exc:  # noqa: BLE001
+                            _log.debug("NativeUpscalerHandle offload_to_ram unload_vram(%d) failed: %s", call_req, exc)
+                            with _NATIVE_UPSCALER_CACHE_LOCK:
+                                entry.poisoned = True
+                                entry.retired = True
+                                if _NATIVE_UPSCALER_CACHE.get(k) is entry:
+                                    _NATIVE_UPSCALER_CACHE.pop(k, None)
+            finally:
+                if got_lock:
+                    entry.lock.release()
+                with _NATIVE_UPSCALER_CACHE_LOCK:
+                    entry.borrow_count = max(0, entry.borrow_count - 1)
+                    if entry.borrow_count == 0 and (entry.retired or entry.poisoned):
+                        destroy_after = True
+                rel = getattr(entry.handle, "release_borrow", None)
+                if callable(rel):
+                    try:
+                        rel()
+                    except Exception:  # noqa: BLE001
+                        pass
+                if destroy_after:
+                    _destroy_upscaler_handle_best_effort(entry.handle)
+        return int(total_freed)
+
+    return 0
+
+
+def _create_fn_accepts_pool_managed(create_fn: Any) -> bool:
+    try:
+        sig = inspect.signature(create_fn)
+        for p in sig.parameters.values():
+            if p.kind == inspect.Parameter.VAR_KEYWORD or p.name == "_pool_managed":
+                return True
+    except (TypeError, ValueError):
+        pass
+    return False
 
 
 def _validate_sharpness(sharpness: Any) -> int:
@@ -1478,16 +1766,27 @@ def __getattr__(name: str) -> Any:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-def clear_h3_upscaler_cache() -> None:
-    """Evict all cached CPU neural upscaler instances."""
+def _clear_cpu_model_cache() -> None:
     with _MODEL_CACHE_LOCK:
         _MODEL_CACHE.clear()
 
 
-_memory.register_vram_cache_cleaner(
-    "h3_latent_upscaler",
-    lambda mode, dev_id: clear_h3_upscaler_cache() if (mode == "release_all" and dev_id is None) else None,
-)
+def clear_h3_upscaler_cache() -> None:
+    """Evict all cached CPU and pooled native neural upscaler instances."""
+    _clear_cpu_model_cache()
+    _clean_native_upscaler_cache("release_all", None)
+
+
+if __name__ == "quantfunc.models.upscalers.h3_latent_upscaler":
+    _memory.register_vram_cache_cleaner(
+        "h3_latent_upscaler",
+        lambda mode, dev_id: _clear_cpu_model_cache() if (mode == "release_all" and dev_id is None) else None,
+    )
+    _memory.register_vram_cache_cleaner(
+        "h3_latent_upscaler.native_cache",
+        _clean_native_upscaler_cache,
+    )
+    atexit.register(clear_h3_upscaler_cache)
 
 
 def _model_in_channels(model: Any) -> int:
@@ -1701,11 +2000,11 @@ def _resolve_adaptive_chunk_frames(
 class QuantFuncH3LatentUpscalerModel:
     """Pure-PyTorch 2D/3D neural latent upscaler implementing L3 ``LatentUpscaler``.
 
-    Normalizes 24-channel video latents with MiniMax-H3 VAE statistics, always
-    runs in ``torch.float32`` by default on GPU and CPU to protect GroupNorm
-    stability, auto-detects 2D (``VideoLatentResizer``) vs 3D
-    (``LatentResizer3D``) checkpoints from safetensors headers, and preserves
-    ``bundle.audio`` by exact reference.
+    Normalizes 24-channel video latents with MiniMax-H3 VAE statistics, defaults
+    to ``torch.bfloat16`` on SM80+ CUDA GPUs and ``torch.float32`` on SM75/CPU
+    (native calls coerce unsupported dtypes to ``torch.float32``), auto-detects
+    2D (``VideoLatentResizer``) vs 3D (``LatentResizer3D``) checkpoints from
+    safetensors headers, and preserves ``bundle.audio`` by exact reference.
     """
 
     def __init__(
@@ -1810,11 +2109,51 @@ class QuantFuncH3LatentUpscalerModel:
         std_t = _validate_stat_vec(raw_std, expected_channels, "latents_std", require_positive=True)
         return mean_t, std_t
 
+    def _resolve_target_run_device(self, video_device: torch.device) -> torch.device:
+        if self.device is not None:
+            base_dev = self.device
+        elif (
+            self.parallel_config is not None
+            and self.parallel_config.devices
+            and torch.cuda.is_available()
+        ):
+            return torch.device("cuda", int(self.parallel_config.primary_device))
+        else:
+            base_dev = video_device
+        if base_dev.type == "cuda" and base_dev.index is None:
+            if self.parallel_config is not None and self.parallel_config.devices:
+                return torch.device("cuda", int(self.parallel_config.primary_device))
+            if torch.cuda.is_available():
+                return torch.device("cuda", int(torch.cuda.current_device()))
+        return base_dev
+
     def _resolve_compute_dtype(self, run_dev: torch.device) -> torch.dtype:
-        del run_dev
         if self.compute_dtype is not None:
             return self.compute_dtype
+        if run_dev.type == "cuda" and torch.cuda.is_available():
+            try:
+                if run_dev.index is not None:
+                    cap_dev = run_dev
+                elif self.parallel_config is not None and self.parallel_config.devices:
+                    cap_dev = torch.device("cuda", int(self.parallel_config.primary_device))
+                else:
+                    cap_dev = torch.device("cuda", int(torch.cuda.current_device()))
+                cap = torch.cuda.get_device_capability(cap_dev)
+                if cap and int(cap[0]) >= 8:
+                    return torch.bfloat16
+            except Exception:  # noqa: BLE001
+                pass
         return torch.float32
+
+    def _resolve_ckpt_path(self) -> Path:
+        return resolve_h3_upscaler_path(
+            self.model_path,
+            repo_id=self.repo_id,
+            subfolder=self.subfolder,
+            filename=self.filename,
+            cache_dir=self.cache_dir,
+            local_files_only=self.local_files_only,
+        )
 
     def upscale_tensor(
         self,
@@ -1822,6 +2161,7 @@ class QuantFuncH3LatentUpscalerModel:
         *,
         target_height: int | None = None,
         target_width: int | None = None,
+        _next_stage_vram_need_bytes: int | None = None,
     ) -> torch.Tensor:
         if not isinstance(video, torch.Tensor) or video.ndim != 5:
             raise ValueError(
@@ -1865,18 +2205,11 @@ class QuantFuncH3LatentUpscalerModel:
         if not bool(torch.isfinite(video).all()):
             raise ValueError("MiniMax-H3 neural upscaler: input video latent contains NaN or Inf values.")
 
-        run_dev = self.device if self.device is not None else video.device
+        run_dev = self._resolve_target_run_device(video.device)
         eff_compute_dtype = self._resolve_compute_dtype(run_dev)
         self._last_compute_dtype = eff_compute_dtype
 
-        ckpt_path = resolve_h3_upscaler_path(
-            self.model_path,
-            repo_id=self.repo_id,
-            subfolder=self.subfolder,
-            filename=self.filename,
-            cache_dir=self.cache_dir,
-            local_files_only=self.local_files_only,
-        )
+        ckpt_path = self._resolve_ckpt_path()
 
         if lat_h == in_h and lat_w == in_w:
             return video.clone()
@@ -1887,6 +2220,8 @@ class QuantFuncH3LatentUpscalerModel:
             run_dev=run_dev,
             target_hw=(lat_h, lat_w),
             norm_stats=self._resolve_norm_stats_cpu(int(c)),
+            compute_dtype=eff_compute_dtype,
+            next_stage_vram_need_bytes=_next_stage_vram_need_bytes,
         )
         if native_out is not None:
             return native_out
@@ -1966,6 +2301,233 @@ class QuantFuncH3LatentUpscalerModel:
 
         return out
 
+    def start_bg_preload(
+        self,
+        *,
+        run_dev: torch.device | None = None,
+        known_active_reserve_bytes: int = 0,
+        next_stage_vram_need_bytes: int | None = None,
+        _create_fn: Any = None,
+    ) -> bool:
+        """Start Stage-1 background native 3D Upscaler preload when proportional co-residency admits it."""
+        if sys is None or sys.is_finalizing():
+            return False
+        if self.backend == "python":
+            return False
+        if _co_res.bg_preload_env_disabled(component="upscaler"):
+            return False
+        eff_dev_obj = run_dev
+        if eff_dev_obj is None:
+            if self.device is not None:
+                eff_dev_obj = torch.device(self.device)
+                if eff_dev_obj.type == "cuda" and eff_dev_obj.index is None:
+                    if self.parallel_config is not None and self.parallel_config.devices:
+                        eff_dev_obj = torch.device("cuda", int(self.parallel_config.primary_device))
+                    else:
+                        eff_dev_obj = torch.device(
+                            "cuda", int(torch.cuda.current_device()) if torch.cuda.is_available() else 0
+                        )
+            elif self.parallel_config is not None and self.parallel_config.devices:
+                eff_dev_obj = torch.device("cuda", int(self.parallel_config.primary_device))
+            else:
+                eff_dev_obj = torch.device("cuda", 0)
+        if eff_dev_obj.type != "cuda":
+            return False
+        dev_id = int(eff_dev_obj.index) if eff_dev_obj.index is not None else 0
+        eff_dev_obj = torch.device("cuda", dev_id)
+        if not _should_keep_native_upscaler_resident(
+            eff_dev_obj,
+            vram_budget_mb=self.vram_budget_mb,
+            upscaler_bytes=_UPSCALER_DEFAULT_WEIGHT_BYTES,
+            next_stage_vram_need_bytes=next_stage_vram_need_bytes,
+            known_active_reserve_bytes=known_active_reserve_bytes,
+            candidate_already_resident=False,
+            lib=self._lib,
+        ):
+            return False
+
+        try:
+            ckpt_path = self._resolve_ckpt_path()
+        except Exception:  # noqa: BLE001
+            return False
+        fkey = (os.fspath(ckpt_path), dev_id)
+        cancel_ev = threading.Event()
+        done_ev = threading.Event()
+        with _BG_UPSCALER_PRELOAD_LOCK:
+            existing = _BG_UPSCALER_FLIGHTS.get(fkey)
+            if existing is not None and not existing["done_ev"].is_set() and not existing["cancel_ev"].is_set():
+                return True
+            start_epoch = _BG_UPSCALER_UNLOAD_EPOCH
+            start_dev_epoch = _BG_UPSCALER_DEVICE_UNLOAD_EPOCHS.get(dev_id, 0)
+            flight: dict[str, Any] = {
+                "fkey": fkey,
+                "dev_id": dev_id,
+                "cancel_ev": cancel_ev,
+                "done_ev": done_ev,
+                "thread": None,
+                "start_epoch": start_epoch,
+                "start_dev_epoch": start_dev_epoch,
+                "discarded": False,
+                "completed": False,
+            }
+            _BG_UPSCALER_FLIGHTS[fkey] = flight
+
+        def _is_aborted() -> bool:
+            with _BG_UPSCALER_PRELOAD_LOCK:
+                return bool(
+                    cancel_ev.is_set()
+                    or _BG_UPSCALER_UNLOAD_EPOCH != start_epoch
+                    or _BG_UPSCALER_DEVICE_UNLOAD_EPOCHS.get(dev_id, 0) != start_dev_epoch
+                    or sys is None
+                    or sys.is_finalizing()
+                )
+
+        def _worker() -> None:
+            new_handle: Any = None
+            try:
+                if _is_aborted():
+                    return
+                with torch.inference_mode(False), torch.no_grad():
+                    if callable(_create_fn):
+                        new_handle = _create_fn()
+                        if _is_aborted():
+                            flight["discarded"] = True
+                            if new_handle is not None:
+                                _destroy_upscaler_handle_best_effort(new_handle)
+                            return
+                        flight["completed"] = True
+                        return
+                    from quantfunc.native.handle import (  # noqa: PLC0415
+                        MIN_ENGINE_VERSION_FOR_MULTIGPU,
+                        NativeUpscalerHandle,
+                    )
+                    from quantfunc.native.installer import has_ready_so  # noqa: PLC0415
+                    from quantfunc.native.loader import (  # noqa: PLC0415
+                        has_native_upscaler_api,
+                        load_lib,
+                        resolve_effective_engine_version,
+                    )
+
+                    lib = self._lib
+                    if lib is None:
+                        if not has_ready_so(device_id=dev_id):
+                            return
+                        lib = load_lib(device_id=dev_id, auto_install=False, check_updates=False)
+                    if not has_native_upscaler_api(lib):
+                        return
+                    eff_dt = self._resolve_compute_dtype(eff_dev_obj)
+                    cfg_dt_str = (
+                        "bf16"
+                        if eff_dt == torch.bfloat16
+                        else ("fp16" if eff_dt == torch.float16 else "fp32")
+                    )
+                    eff_ver = resolve_effective_engine_version(lib)
+                    cfg: dict[str, Any] = {
+                        "offload_mode": self.offload_mode,
+                        "vram_budget_mb": self.vram_budget_mb,
+                    }
+                    if eff_ver is None or eff_ver >= (0, 0, 31):
+                        cfg["compute_dtype"] = cfg_dt_str
+                    if self.parallel_config is not None:
+                        vae_wire = self.parallel_config.to_wire_dict(role="vae")
+                        if vae_wire is not None:
+                            if eff_ver is None or eff_ver < MIN_ENGINE_VERSION_FOR_MULTIGPU:
+                                return
+                            cfg["parallel"] = vae_wire
+                    eff_auth = sync_native_auth_config(lib, device_id=dev_id)
+                    stat_key = _ckpt.stat_identity_key(ckpt_path, follow_symlinks=True)
+                    if stat_key is None:
+                        return
+                    try:
+                        lib_ref = weakref.ref(lib)
+                    except TypeError:
+                        return
+                    auth_fp = _auth_fingerprint_sha256(eff_auth, dev_id)
+                    cfg_json_str = json.dumps(cfg, sort_keys=True, separators=(",", ":"), allow_nan=False)
+                    pool_key = (lib_ref, *stat_key, int(dev_id), auth_fp, cfg_json_str)
+                    with _NATIVE_UPSCALER_CACHE_LOCK:
+                        cand = _NATIVE_UPSCALER_CACHE.get(pool_key)
+                        if cand is not None and not cand.retired and not cand.poisoned:
+                            flight["completed"] = True
+                            return
+                    if _is_aborted():
+                        return
+                    accepts_pm = _create_fn_accepts_pool_managed(NativeUpscalerHandle.create)
+                    create_kw: dict[str, Any] = {
+                        "weights_path": ckpt_path,
+                        "device_id": dev_id,
+                        "config_json": cfg,
+                    }
+                    if accepts_pm:
+                        create_kw["_pool_managed"] = True
+                    new_handle = NativeUpscalerHandle.create(lib, **create_kw)
+                    if _is_aborted():
+                        flight["discarded"] = True
+                        _destroy_upscaler_handle_best_effort(new_handle)
+                        new_handle = None
+                        return
+                    new_entry = _NativeUpscalerPoolEntry(
+                        handle=new_handle,
+                        device_id=int(dev_id),
+                        lock=threading.Lock(),
+                        borrow_count=0,
+                    )
+                    evicted_to_destroy: list[_NativeUpscalerPoolEntry] = []
+                    dup_found = False
+                    with _NATIVE_UPSCALER_CACHE_LOCK:
+                        if _is_aborted():
+                            dup_found = True
+                            flight["discarded"] = True
+                        elif (
+                            pool_key in _NATIVE_UPSCALER_CACHE
+                            and not _NATIVE_UPSCALER_CACHE[pool_key].retired
+                            and not _NATIVE_UPSCALER_CACHE[pool_key].poisoned
+                        ):
+                            dup_found = True
+                        else:
+                            _NATIVE_UPSCALER_CACHE[pool_key] = new_entry
+                            while len(_NATIVE_UPSCALER_CACHE) > _MAX_NATIVE_UPSCALER_CACHE_ENTRIES:
+                                ev_key = next((k_c for k_c in _NATIVE_UPSCALER_CACHE if k_c != pool_key), None)
+                                if ev_key is None:
+                                    break
+                                ev_entry = _NATIVE_UPSCALER_CACHE.pop(ev_key)
+                                ev_entry.retired = True
+                                if ev_entry.borrow_count == 0:
+                                    evicted_to_destroy.append(ev_entry)
+                            flight["completed"] = True
+                    for ev_entry in evicted_to_destroy:
+                        _destroy_upscaler_handle_best_effort(ev_entry.handle)
+                    if dup_found:
+                        _destroy_upscaler_handle_best_effort(new_handle)
+                    new_handle = None
+            except Exception as exc:  # noqa: BLE001
+                _log.debug("SDK Stage-1 background upscaler preload skipped: %s", exc)
+                if new_handle is not None:
+                    _destroy_upscaler_handle_best_effort(new_handle)
+            finally:
+                with _BG_UPSCALER_PRELOAD_LOCK:
+                    if _BG_UPSCALER_FLIGHTS.get(fkey) is flight:
+                        _BG_UPSCALER_FLIGHTS.pop(fkey, None)
+                done_ev.set()
+
+        th = threading.Thread(target=_worker, name=f"qf-sdk-bg-upscaler-preload-{dev_id}", daemon=True)
+        flight["thread"] = th
+        try:
+            if _is_aborted():
+                with _BG_UPSCALER_PRELOAD_LOCK:
+                    if _BG_UPSCALER_FLIGHTS.get(fkey) is flight:
+                        _BG_UPSCALER_FLIGHTS.pop(fkey, None)
+                done_ev.set()
+                return False
+            th.start()
+            return True
+        except BaseException:
+            with _BG_UPSCALER_PRELOAD_LOCK:
+                if _BG_UPSCALER_FLIGHTS.get(fkey) is flight:
+                    _BG_UPSCALER_FLIGHTS.pop(fkey, None)
+            done_ev.set()
+            return False
+
     def _try_run_native(
         self,
         video: torch.Tensor,
@@ -1974,6 +2536,8 @@ class QuantFuncH3LatentUpscalerModel:
         run_dev: torch.device,
         target_hw: tuple[int, int],
         norm_stats: tuple[torch.Tensor, torch.Tensor],
+        compute_dtype: torch.dtype | None = None,
+        next_stage_vram_need_bytes: int | None = None,
     ) -> torch.Tensor | None:
         if self.backend == "python":
             return None
@@ -2014,6 +2578,8 @@ class QuantFuncH3LatentUpscalerModel:
                 else (int(torch.cuda.current_device()) if torch.cuda.is_available() else 0)
             )
         )
+        if run_dev.type == "cuda" and run_dev.index is None:
+            run_dev = torch.device("cuda", dev_id)
         lib = self._lib
         if lib is None:
             if not has_ready_so(device_id=dev_id):
@@ -2026,14 +2592,22 @@ class QuantFuncH3LatentUpscalerModel:
                 raise UnsupportedError("Loaded QuantFunc engine lacks qf_upscaler_* C-API (#64..#71)")
             return None
 
+        eff_dt = compute_dtype if compute_dtype is not None else self._resolve_compute_dtype(run_dev)
+        dt_map = {torch.float32: QF_DTYPE_FP32, torch.float16: QF_DTYPE_FP16, torch.bfloat16: QF_DTYPE_BF16}
+        native_dt = eff_dt if eff_dt in dt_map else torch.float32
+        cfg_dt_str = "bf16" if native_dt == torch.bfloat16 else ("fp16" if native_dt == torch.float16 else "fp32")
+        eff_ver = resolve_effective_engine_version(lib)
         cfg: dict[str, Any] = {
             "offload_mode": self.offload_mode,
             "vram_budget_mb": self.vram_budget_mb,
         }
+        if eff_ver is None or eff_ver >= (0, 0, 31):
+            cfg["compute_dtype"] = cfg_dt_str
+        elif native_dt != torch.float32:
+            native_dt = torch.float32
         if self.parallel_config is not None:
             vae_wire = self.parallel_config.to_wire_dict(role="vae")
             if vae_wire is not None:
-                eff_ver = resolve_effective_engine_version(lib)
                 if eff_ver is None or eff_ver < MIN_ENGINE_VERSION_FOR_MULTIGPU:
                     raise UnsupportedError(
                         f"Multi-GPU upscaler requires QuantFunc Engine >= {MIN_ENGINE_VERSION_FOR_MULTIGPU}, "
@@ -2045,21 +2619,15 @@ class QuantFuncH3LatentUpscalerModel:
         mean_cpu, std_cpu = norm_stats
         b, c, t, in_h, in_w = video.shape
         lat_h, lat_w = target_hw
-        sync_native_auth_config(lib, device_id=dev_id)
-        handle = NativeUpscalerHandle.create(
-            lib,
-            weights_path=ckpt_path,
-            device_id=dev_id,
-            config_json=cfg,
-        )
-        try:
+        eff_auth = sync_native_auth_config(lib, device_id=dev_id)
+
+        def _exec_handle(handle: Any) -> torch.Tensor:
             with torch.no_grad():
                 norm_mean = mean_cpu.to(device=run_dev, dtype=torch.float32)
                 norm_std = std_cpu.to(device=run_dev, dtype=torch.float32)
-                x_norm = ((video.to(device=run_dev, dtype=torch.float32) - norm_mean) / norm_std).contiguous()
-                y_norm = torch.empty((b, c, t, lat_h, lat_w), device=run_dev, dtype=torch.float32)
-                dt_map = {torch.float32: QF_DTYPE_FP32, torch.float16: QF_DTYPE_FP16, torch.bfloat16: QF_DTYPE_BF16}
-                qf_dt = dt_map.get(x_norm.dtype, QF_DTYPE_FP32)
+                x_norm = ((video.to(device=run_dev, dtype=torch.float32) - norm_mean) / norm_std).to(dtype=native_dt).contiguous()
+                y_norm = torch.empty((b, c, t, lat_h, lat_w), device=run_dev, dtype=native_dt)
+                qf_dt = dt_map[native_dt]
                 if torch.cuda.is_available() and run_dev.type == "cuda":
                     raw_stream = int(torch.cuda.current_stream(run_dev).cuda_stream)
                     stream_ptr = raw_stream if raw_stream != 0 else _CUDA_STREAM_LEGACY
@@ -2091,13 +2659,170 @@ class QuantFuncH3LatentUpscalerModel:
                 run_params.producer_stream = int(stream_ptr)
                 run_params.options_json = None
                 handle.run(run_params)
-                y = y_norm * norm_std + norm_mean
+                y = y_norm.float() * norm_std + norm_mean
                 if not bool(torch.isfinite(y).all()):
                     raise RuntimeError("Native MiniMax-H3 upscaler produced non-finite values.")
                 self._last_arch = "native"
                 return y.to(device=orig_device, dtype=orig_dtype)
-        finally:
-            handle.destroy()
+
+        pool_key: tuple[Any, ...] | None = None
+        stat_key = _ckpt.stat_identity_key(ckpt_path, follow_symlinks=True)
+        if stat_key is not None:
+            try:
+                lib_ref = weakref.ref(lib)
+            except TypeError:
+                lib_ref = None
+            if lib_ref is not None:
+                auth_fp = _auth_fingerprint_sha256(eff_auth, dev_id)
+                cfg_json_str = json.dumps(cfg, sort_keys=True, separators=(",", ":"), allow_nan=False)
+                pool_key = (lib_ref, *stat_key, int(dev_id), auth_fp, cfg_json_str)
+
+        if pool_key is None:
+            handle = NativeUpscalerHandle.create(
+                lib,
+                weights_path=ckpt_path,
+                device_id=dev_id,
+                config_json=cfg,
+            )
+            try:
+                return _exec_handle(handle)
+            finally:
+                handle.destroy()
+
+        accepts_pm = _create_fn_accepts_pool_managed(NativeUpscalerHandle.create)
+        while True:
+            entry: _NativeUpscalerPoolEntry | None = None
+            with _NATIVE_UPSCALER_CACHE_LOCK:
+                cand = _NATIVE_UPSCALER_CACHE.get(pool_key)
+                if cand is not None and not cand.retired and not cand.poisoned:
+                    acq = getattr(cand.handle, "acquire_borrow", None)
+                    if callable(acq) and acq():
+                        cand.borrow_count += 1
+                        _NATIVE_UPSCALER_CACHE.move_to_end(pool_key)
+                        entry = cand
+                    else:
+                        cand.retired = True
+                        _NATIVE_UPSCALER_CACHE.pop(pool_key, None)
+
+            if entry is None:
+                create_kw: dict[str, Any] = {
+                    "weights_path": ckpt_path,
+                    "device_id": dev_id,
+                    "config_json": cfg,
+                }
+                if accepts_pm:
+                    create_kw["_pool_managed"] = True
+                new_handle = NativeUpscalerHandle.create(lib, **create_kw)
+                supports_pool_proto = (
+                    callable(getattr(new_handle, "acquire_borrow", None))
+                    and callable(getattr(new_handle, "release_borrow", None))
+                    and callable(getattr(new_handle, "unload_vram", None))
+                )
+                if not supports_pool_proto:
+                    try:
+                        return _exec_handle(new_handle)
+                    finally:
+                        new_handle.destroy()
+                if not new_handle.acquire_borrow():
+                    new_handle.destroy()
+                    continue
+                new_entry = _NativeUpscalerPoolEntry(
+                    handle=new_handle,
+                    device_id=int(dev_id),
+                    lock=threading.Lock(),
+                    borrow_count=1,
+                )
+                evicted_to_destroy: list[_NativeUpscalerPoolEntry] = []
+                dup_new_handle = False
+                with _NATIVE_UPSCALER_CACHE_LOCK:
+                    existing = _NATIVE_UPSCALER_CACHE.get(pool_key)
+                    if existing is not None and not existing.retired and not existing.poisoned:
+                        dup_new_handle = True
+                    else:
+                        if existing is not None:
+                            _NATIVE_UPSCALER_CACHE.pop(pool_key, None)
+                        _NATIVE_UPSCALER_CACHE[pool_key] = new_entry
+                        while len(_NATIVE_UPSCALER_CACHE) > _MAX_NATIVE_UPSCALER_CACHE_ENTRIES:
+                            ev_key = None
+                            for k_cand, e_cand in _NATIVE_UPSCALER_CACHE.items():
+                                if k_cand != pool_key:
+                                    ev_key = k_cand
+                                    break
+                            if ev_key is None:
+                                break
+                            ev_entry = _NATIVE_UPSCALER_CACHE.pop(ev_key)
+                            ev_entry.retired = True
+                            if ev_entry.borrow_count == 0:
+                                evicted_to_destroy.append(ev_entry)
+                            # Active borrower destroys retired ev_entry when borrow_count reaches 0.
+                        entry = new_entry
+                for ev_entry in evicted_to_destroy:
+                    _destroy_upscaler_handle_best_effort(ev_entry.handle)
+                if dup_new_handle:
+                    new_handle.release_borrow()
+                    new_handle.destroy()
+                    continue
+
+            assert entry is not None
+            retry_clean = False
+            destroy_on_exit = False
+            try:
+                with entry.lock:
+                    if entry.poisoned or entry.retired:
+                        retry_clean = True
+                    else:
+                        try:
+                            out = _exec_handle(entry.handle)
+                        except BaseException:
+                            with _NATIVE_UPSCALER_CACHE_LOCK:
+                                entry.poisoned = True
+                                entry.retired = True
+                                if _NATIVE_UPSCALER_CACHE.get(pool_key) is entry:
+                                    _NATIVE_UPSCALER_CACHE.pop(pool_key, None)
+                            _mark_handle_retire_when_idle(entry.handle)
+                            raise
+
+                        upscaler_bytes = _safe_upscaler_resident_bytes(entry.handle)
+                        keep_res = _should_keep_native_upscaler_resident(
+                            run_dev,
+                            vram_budget_mb=self.vram_budget_mb,
+                            upscaler_bytes=upscaler_bytes,
+                            next_stage_vram_need_bytes=next_stage_vram_need_bytes,
+                            lib=lib,
+                        )
+                        if not keep_res:
+                            has_ul_sym = callable(getattr(lib, "qf_upscaler_unload_vram", None))
+                            ul_fn = getattr(entry.handle, "unload_vram", None)
+                            ul_ok = False
+                            if has_ul_sym and callable(ul_fn):
+                                try:
+                                    ul_fn(0)
+                                    ul_ok = True
+                                except Exception as exc:  # noqa: BLE001
+                                    _log.debug(
+                                        "NativeUpscalerHandle post-run unload_vram(0) failed; poisoning handle: %s",
+                                        exc,
+                                    )
+                            if not ul_ok:
+                                with _NATIVE_UPSCALER_CACHE_LOCK:
+                                    entry.poisoned = True
+                                    entry.retired = True
+                                    if _NATIVE_UPSCALER_CACHE.get(pool_key) is entry:
+                                        _NATIVE_UPSCALER_CACHE.pop(pool_key, None)
+                                _mark_handle_retire_when_idle(entry.handle)
+                        return out
+            finally:
+                with _NATIVE_UPSCALER_CACHE_LOCK:
+                    entry.borrow_count = max(0, entry.borrow_count - 1)
+                    if entry.borrow_count == 0 and (entry.retired or entry.poisoned):
+                        destroy_on_exit = True
+                rel = getattr(entry.handle, "release_borrow", None)
+                if callable(rel):
+                    rel()
+                if destroy_on_exit:
+                    _destroy_upscaler_handle_best_effort(entry.handle)
+            if retry_clean:
+                continue
 
 
 __all__ = [
@@ -2114,6 +2839,8 @@ __all__ = [
     "SHARPNESS_MIN",
     "VALID_UPSCALER_BACKENDS",
     "QuantFuncH3LatentUpscalerModel",
+    "cancel_bg_upscaler_preload",
     "clear_h3_upscaler_cache",
     "resolve_h3_upscaler_path",
+    "wait_bg_upscaler_preload",
 ]

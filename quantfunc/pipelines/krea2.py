@@ -10,6 +10,7 @@ from typing import Any
 import torch
 
 from quantfunc.core.config import ParallelConfig
+from quantfunc.core.sol import SolConfig
 from quantfunc.enhance import (
     FaceRefineConfig,
     RegionRefineConfig,
@@ -19,17 +20,21 @@ from quantfunc.enhance import (
 from quantfunc.models.krea2 import QuantFuncKrea2Transformer2DModel
 from quantfunc.pipelines._common import (
     align_size,
+    apply_loader_accel_options,
     apply_loader_refine_options,
     resolve_pipeline_parallel_args,
     apply_optional_face_refine,
     attach_pipeline_face_refine,
+    build_loader_xfm_accel_kwargs,
     finalize_pipeline_load,
     import_diffusers_class,
     infer_module_device_dtype,
+    load_optional_vae,
     make_2d_serial_refine_backend,
     resolve_pipeline_execution_device,
     resolve_refine_prompt_context,
     validate_face_refine_args,
+    validate_loader_accel_options,
     validate_loader_refine_options,
 )
 from quantfunc.sampling.bundle import LatentBundle
@@ -323,9 +328,27 @@ def load_krea2_pipeline(
     cuda_graph_mode: str | None = None,
     pipeline_cls: Any | None = None,
     gpu_devices: int | Sequence[int] | str | None = None,
+    vram_budget_mb: int = 0,
+    step_cache_diff_beta: float = 0.0,
+    step_cache: float = 0.0,
+    block_cache: float = 0.0,
+    sol_config: SolConfig | str | None = None,
+    quality_enhance: bool = False,
+    vae_path: str | os.PathLike[str] | None = None,
     **kwargs: Any,
 ) -> Any:
     """Load a Krea-2 pipeline with a QuantFunc-accelerated transformer."""
+    validate_loader_accel_options(
+        step_cache=step_cache,
+        block_cache=block_cache,
+        sol_config=sol_config,
+        quality_enhance=quality_enhance,
+        attention_backend=attention_backend,
+        step_cache_diff_beta=step_cache_diff_beta,
+        vram_budget_mb=vram_budget_mb,
+        extra_kwargs=kwargs,
+        loader_name="load_krea2_pipeline()",
+    )
     validate_loader_refine_options(
         refine_steps=refine_steps,
         refine_step_pct=refine_step_pct,
@@ -333,6 +356,8 @@ def load_krea2_pipeline(
         extra_kwargs=kwargs,
         loader_name="load_krea2_pipeline()",
     )
+    if kwargs.get("vae") is not None and vae_path is not None:
+        raise ValueError("Cannot pass both 'vae' and 'vae_path' to load_krea2_pipeline().")
     cls = pipeline_cls or import_diffusers_class(
         "diffusers",
         "Krea2Pipeline",
@@ -342,6 +367,14 @@ def load_krea2_pipeline(
     eff_parallel, eff_devices = resolve_pipeline_parallel_args(parallel, devices, gpu_devices)
     transformer = kwargs.pop("transformer", None)
     if transformer is None:
+        xfm_accel_kwargs = build_loader_xfm_accel_kwargs(
+            vram_budget_mb=vram_budget_mb,
+            step_cache_diff_beta=step_cache_diff_beta,
+            step_cache=step_cache,
+            block_cache=block_cache,
+            sol_config=sol_config,
+            quality_enhance=quality_enhance,
+        )
         transformer = QuantFuncKrea2Transformer2DModel.from_pretrained(
             transformer_path or model_id_or_path,
             torch_dtype=torch_dtype,
@@ -356,8 +389,19 @@ def load_krea2_pipeline(
             weight_bit_mode=weight_bit_mode,
             prefix_2x=prefix_2x,
             cuda_graph_mode=cuda_graph_mode,
+            **xfm_accel_kwargs,
         )
     else:
+        apply_loader_accel_options(
+            transformer,
+            step_cache=step_cache,
+            block_cache=block_cache,
+            sol_config=sol_config,
+            quality_enhance=quality_enhance,
+            attention_backend=attention_backend,
+            step_cache_diff_beta=step_cache_diff_beta,
+            vram_budget_mb=vram_budget_mb,
+        )
         apply_loader_refine_options(
             transformer,
             refine_steps=refine_steps,
@@ -366,6 +410,17 @@ def load_krea2_pipeline(
         )
 
     pipe_kwargs: dict[str, Any] = dict(kwargs)
+    if vae_path is not None:
+        pipe_kwargs["vae"] = load_optional_vae(
+            vae_path,
+            torch_dtype=torch_dtype,
+            prefer_flux2=False,
+            label="Krea-2 VAE",
+            parallel=eff_parallel,
+            devices=eff_devices,
+            license_path=license_path,
+            vram_budget_mb=vram_budget_mb,
+        )
     if torch_dtype is not None:
         pipe_kwargs["torch_dtype"] = torch_dtype
     pipe = cls.from_pretrained(model_id_or_path, transformer=transformer, **pipe_kwargs)

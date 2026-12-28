@@ -167,6 +167,18 @@ def estimate_vram(lib: Any, create_params: QFXfmCreateParams) -> ColdNeed:
     return ColdNeed(None, f"status {st}: {last_err(lib)}")
 
 
+_FREE_WM_FEATURE_BIT: int = _w._FREE_WM_FEATURE_BIT
+_FREE_WM_NOTICE_LOCK = _w._FREE_WM_NOTICE_LOCK
+_reset_free_wm_notice_state = _w._reset_free_wm_notice_state
+_maybe_emit_free_wm_notice = _w._maybe_emit_free_wm_notice
+
+
+def __getattr__(name: str) -> Any:
+    if name == "_FREE_WM_NOTICE_EMITTED":
+        return _w._FREE_WM_NOTICE_EMITTED
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 def create_transformer(
     lib: Any,
     *,
@@ -210,6 +222,7 @@ def create_transformer(
     if st != QF_OK or not handle:
         eff_status = st if st != QF_OK else QF_ERR_INTERNAL
         raise_for_status(eff_status, context="qf_xfm_create", detail=last_err(lib))
+    _maybe_emit_free_wm_notice(lib, device_id=params.device_id, config_json=params.config_json)
     return handle
 
 
@@ -447,6 +460,7 @@ class QFEngineHandle:
         self._destroy_lock = threading.RLock()
         self._lock = self._destroy_lock
         self._active_native_calls: int = 0
+        self._last_resident_vram_bytes: int = 0
         self._retire_when_idle: bool = False
         self._destroying: bool = False
         self._sys = sys
@@ -601,6 +615,7 @@ class QFEngineHandle:
             xfm = self._require_live("set_api_key")
             st = self.lib.qf_auth_set_api_key(xfm, api_key.encode("utf-8"))
             raise_for_status(st, context="qf_auth_set_api_key", detail=last_err(self.lib))
+            _w.clear_auth_sync_cache(self.lib)
 
     def set_loras(self, loras: Sequence[Any] | None) -> None:
         """Hot-swap the active LoRA stack via ``qf_xfm_set_loras`` (``[]`` clears)."""
@@ -698,6 +713,9 @@ class QFEngineHandle:
             st = self.lib.qf_xfm_resident_vram_bytes(ptr, ctypes.byref(out))
             raise_for_status(st, context="qf_xfm_resident_vram_bytes", detail=last_err(self.lib))
             res_val = int(out.value)
+            owner._last_resident_vram_bytes = res_val
+            if owner is not self:
+                self._last_resident_vram_bytes = res_val
         finally:
             with lock if lock is not None else contextlib.nullcontext():
                 enqueued = owner._end_native_call_locked()

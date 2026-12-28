@@ -52,6 +52,7 @@ _CANONICAL_FIELDS: frozenset[str] = frozenset(
         "quality_enhance",
         "block_cache",
         "step_cache",
+        "step_cache_diff_beta",
         "sol",
         "refs_speedup",
         "condition_select",
@@ -76,6 +77,8 @@ RUNTIME_OVERRIDE_HTTP_KEYS: frozenset[str] = (
 def _validate_cache_threshold(value: Any, field_name: str) -> float:
     if field_name == "block_cache":
         return CacheConfig(block_cache=value).block_cache
+    if field_name == "step_cache_diff_beta":
+        return CacheConfig(step_cache_diff_beta=value).step_cache_diff_beta
     return CacheConfig(step_cache=value).step_cache
 
 
@@ -95,6 +98,7 @@ class RuntimeOverrides:
     sampler: str | _UnsetType = UNSET
     refine_steps: int | None | _UnsetType = UNSET
     refine_step_anchor: str | None | _UnsetType = UNSET
+    step_cache_diff_beta: float | _UnsetType = UNSET
 
     def __post_init__(self) -> None:
         if self.quality_enhance is not UNSET:
@@ -114,6 +118,13 @@ class RuntimeOverrides:
 
         if self.step_cache is not UNSET:
             object.__setattr__(self, "step_cache", _validate_cache_threshold(self.step_cache, "step_cache"))
+
+        if self.step_cache_diff_beta is not UNSET:
+            object.__setattr__(
+                self,
+                "step_cache_diff_beta",
+                _validate_cache_threshold(self.step_cache_diff_beta, "step_cache_diff_beta"),
+            )
 
         if self.sol is not UNSET:
             if self.sol is None or isinstance(self.sol, SolConfig):
@@ -244,6 +255,7 @@ class RuntimeOverrides:
             self.quality_enhance is UNSET
             and self.block_cache is UNSET
             and self.step_cache is UNSET
+            and self.step_cache_diff_beta is UNSET
             and self.sol is UNSET
             and self.refs_speedup is UNSET
             and self.condition_select is UNSET
@@ -264,6 +276,8 @@ class RuntimeOverrides:
             out["block_cache"] = float(self.block_cache)
         if self.step_cache is not UNSET:
             out["step_cache"] = float(self.step_cache)
+        if self.step_cache_diff_beta is not UNSET:
+            out["step_cache_diff_beta"] = float(self.step_cache_diff_beta)
         if self.sol is not UNSET:
             out["sol"] = None if self.sol is None else self.sol.to_dict()
         if self.refs_speedup is not UNSET:

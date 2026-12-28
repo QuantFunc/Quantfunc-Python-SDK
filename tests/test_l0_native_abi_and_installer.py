@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import ctypes
 import gc
 import hashlib
@@ -163,8 +164,19 @@ class _FakeHttpResponse:
         self.close()
 
 
+from _manifest_fixture import (
+    MANIFEST_PATH as _TEST_MANIFEST_BASE,
+    TEST_ED25519_PUB_HEX as _TEST_ED25519_PUB_HEX,
+    TEST_ED25519_SEED as _TEST_ED25519_SEED,
+    TEST_KEY_ID as _TEST_KEY_ID,
+    ed25519_sign as _ed25519_sign_test,
+    make_signed_envelope as _sign_manifest_doc,
+    make_signed_manifest_doc as _make_signed_manifest_doc,
+)
+
+
 def _open_mock_routes(routes: dict[str, bytes]) -> Any:
-    """Mock single-arg _engine_http_open returning 404 for unknown URLs (e.g. latest_manifest.json on legacy mirrors)."""
+    """Mock single-arg _engine_http_open returning 404 for unknown URLs."""
 
     def _open(url: str) -> _FakeHttpResponse:
         if url not in routes:
@@ -185,49 +197,50 @@ def _make_mock_release(
     kernel_needed: list[str] | None = None,
     kernel_pair_id: str | None = None,
     version_entry_extra: dict[str, Any] | None = None,
-    addons_bytes: dict[str, bytes] | None = None,
     base_url: str = "https://releases.quantfunc.example/engine",
 ) -> tuple[dict[str, bytes], bytes, bytes]:
     sms = sms or [89]
     host_name = "libquantfunc-12.so" if cuda == 12 else "libquantfunc.so"
     kernel_name = "libquantfunc_kernels-12.so" if cuda == 12 else "libquantfunc_kernels.so"
-
     host_bytes = _build_synthetic_elf(host_needed if host_needed is not None else ["libc.so.6"], pair_id=pair_id)
     kernel_bytes = _build_synthetic_elf(
         kernel_needed if kernel_needed is not None else [f"libcudart.so.{cuda}"],
         pair_id=pair_id if kernel_pair_id is None else kernel_pair_id,
     )
-    sets_bytes = json.dumps({"schema": 2, "sets": {gpu_set: sms}}).encode("utf-8")
-
-    hashes = {
-        "sets.json": hashlib.sha256(sets_bytes).hexdigest(),
-        host_name: hashlib.sha256(host_bytes).hexdigest(),
-        f"{gpu_set}/{kernel_name}": hashlib.sha256(kernel_bytes).hexdigest(),
-    }
-    routes: dict[str, bytes] = {}
-    ver_entry: dict[str, Any] = {"kernel_so": True, "comfy": "0.0.08", "lib": version}
-    if version_entry_extra:
-        ver_entry.update(version_entry_extra)
-    if addons_bytes:
-        addon_key = "addons-12" if cuda == 12 else "addons"
-        ver_entry[addon_key] = list(addons_bytes.keys())
-        for aname, abytes in addons_bytes.items():
-            hashes[f"{gpu_set}/{aname}"] = hashlib.sha256(abytes).hexdigest()
-            routes[f"{base_url}/{version}/linux/{gpu_set}/{aname}"] = abytes
-
-    version_json = json.dumps({"linux": {version: ver_entry}}).encode("utf-8")
-    verify_json = json.dumps({"schema": 1, "linux": hashes}).encode("utf-8")
-
-    routes.update(
-        {
-            f"{base_url}/version.json": version_json,
-            f"{base_url}/{version}/verify.json": verify_json,
-            f"{base_url}/{version}/linux/sets.json": sets_bytes,
-            f"{base_url}/{version}/linux/{host_name}": host_bytes,
-            f"{base_url}/{version}/linux/{gpu_set}/{kernel_name}": kernel_bytes,
-        }
+    min_sdk = str((version_entry_extra or {}).get("sdk") or "0.0.08")
+    doc = _make_signed_manifest_doc(
+        version=version,
+        plat_key="linux",
+        plat_subdir="linux",
+        cuda=cuda,
+        gpu_set=gpu_set,
+        sms=sms,
+        host_name=host_name,
+        host_bytes=host_bytes,
+        kernel_name=kernel_name,
+        kernel_bytes=kernel_bytes,
+        min_sdk=min_sdk,
     )
+    env_bytes = _sign_manifest_doc(doc)
+    routes: dict[str, bytes] = {
+        f"{base_url}/latest_manifest.json": env_bytes,
+        f"{base_url}/{version}/signed_manifest.json": env_bytes,
+        f"{base_url}/{version}/linux/{host_name}": host_bytes,
+        f"{base_url}/{version}/linux/{gpu_set}/{kernel_name}": kernel_bytes,
+    }
     return routes, host_bytes, kernel_bytes
+
+
+@pytest.fixture(autouse=True)
+def _isolate_test_manifest_pubkeys(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Provide deterministic test Ed25519 pubkey and non-blocking pending bundled manifest for legacy-base fixtures."""
+    pend_path = tmp_path / "_test_pending_manifest.json"
+    pend_doc = json.loads(_TEST_MANIFEST_BASE.read_text(encoding="utf-8"))
+    pend_doc["status"] = "PENDING_STAGE1_RELEASE"
+    pend_doc["engine_version"] = "0.0.08"
+    pend_path.write_text(json.dumps(pend_doc), encoding="utf-8")
+    monkeypatch.setattr(installer, "_MANIFEST_VERIFY_PUBKEYS", {_TEST_KEY_ID: _TEST_ED25519_PUB_HEX})
+    monkeypatch.setattr(installer, "_ENGINE_MANIFEST_PATH", str(pend_path))
 
 
 # ── Test 1: 25 symbols + 8 structs + constants ───────────────────────────────
@@ -535,7 +548,8 @@ def test_installer_security_refusals(
     # SHA-256 tamper refused with zero leftovers
     routes, _, _ = _make_mock_release(base_url=base_url)
     tampered = dict(routes)
-    tampered[f"{base_url}/0.0.18/linux/libquantfunc.so"] = b"corrupted"
+    host_url = f"{base_url}/0.0.18/linux/libquantfunc.so"
+    tampered[host_url] = b"X" * len(routes[host_url])
     monkeypatch.setattr(installer, "_engine_http_open", _open_mock_routes(tampered))
     d_tamper = tmp_path / "tamper"
     with pytest.raises(RuntimeError, match="SHA-256"):
@@ -644,6 +658,50 @@ def test_plugin_dir_posix_win_and_env_overrides(
         installer.validate_plugin_dir(wdir)
     sym_dll.unlink()
 
+    # NVIDIA CUDA runtime redistributable DLLs matching torch CUDA major are allowed alongside kernels
+    for redist_name, redist_imps in (
+        ("cudart64_13.dll", ["kernel32.dll"]),
+        ("cublas64_13.dll", ["kernel32.dll", "cublasLt64_13.dll"]),
+        ("cudnn64_9.dll", ["kernel32.dll", "cudart64_13.dll"]),
+        ("cudnn_ops64_9.dll", ["kernel32.dll", "cudart64_13.dll"]),
+        ("curand64_10.dll", ["kernel32.dll", "cudart64_13.dll"]),
+        ("cufft64_11.dll", ["kernel32.dll", "cudart64_13.dll"]),
+        ("cusolver64_11.dll", ["kernel32.dll", "cudart64_13.dll"]),
+        ("cusparse64_12.dll", ["kernel32.dll", "cudart64_13.dll"]),
+        ("nvrtc64_130_0.dll", ["kernel32.dll"]),
+        ("nvJitLink_130_0.dll", ["kernel32.dll"]),
+    ):
+        rdll = wdir / redist_name
+        rdll.write_bytes(_build_synthetic_pe(redist_imps))
+        assert installer.validate_plugin_dir(wdir) == str(wdir.resolve())
+        rdll.unlink()
+
+    # Mismatched CUDA toolkit redistributable DLL is still rejected
+    bad_cublas = wdir / "cublas64_12.dll"
+    bad_cublas.write_bytes(_build_synthetic_pe(["kernel32.dll", "cublasLt64_12.dll"]))
+    with pytest.raises(RuntimeError, match="mismatched with torch CUDA 13"):
+        installer.validate_plugin_dir(wdir)
+    bad_cublas.unlink()
+
+    # Spoofed CUDA 13 redist DLL or cuDNN library importing CUDA 12 PE is rejected
+    for spoof_name, spoof_imps, err_pat in (
+        ("cublas64_13.dll", ["kernel32.dll", "cudart64_12.dll"], "incompatible CUDA PE"),
+        ("cudnn64_9.dll", ["kernel32.dll", "cudart64_12.dll"], "incompatible CUDA PE"),
+        ("cudnn_evil_13.dll", ["kernel32.dll", "cudart64_12.dll"], "forbidden CUDA PE imports"),
+    ):
+        sdll = wdir / spoof_name
+        sdll.write_bytes(_build_synthetic_pe(spoof_imps))
+        with pytest.raises(RuntimeError, match=err_pat):
+            installer.validate_plugin_dir(wdir)
+        sdll.unlink()
+
+    # Non-PE masquerading as CUDA redist DLL is rejected
+    bad_pe_redist = wdir / "cublas64_13.dll"
+    bad_pe_redist.write_bytes(b"NOT_A_PE_HEADER")
+    with pytest.raises(RuntimeError, match="not a valid PE binary"):
+        installer.validate_plugin_dir(wdir)
+    bad_pe_redist.unlink()
+
     # Non-kernel DLL importing CUDA rejected on Windows branch
     bad_host_dll = wdir / "quantfunc.dll"
     bad_host_dll.write_bytes(_build_synthetic_pe(["kernel32.dll", "cudart64_12.dll"]))
@@ -721,8 +779,9 @@ def test_allowlists_legacy_rejection_and_json_bounds(fake_qf_lib: FakeQFLib) -> 
     assert len(handle.CREATE_CONFIG_ALLOWLIST) == 23
     assert "keep_host_backup" in handle.CREATE_CONFIG_ALLOWLIST
     assert "weight_bit_mode" in handle.CREATE_CONFIG_ALLOWLIST
-    assert len(handle.FORBIDDEN_CREATE_KEYS) == 25
-    assert len(handle.SESSION_OPTIONS_ALLOWLIST) == 48
+    assert len(handle.FORBIDDEN_CREATE_KEYS) == 26
+    assert "step_cache_diff_beta" in handle.FORBIDDEN_CREATE_KEYS
+    assert len(handle.SESSION_OPTIONS_ALLOWLIST) == 50
     assert "attn_head_chunks" in handle.SESSION_OPTIONS_ALLOWLIST
     assert handle.TRACK2_IMAGE_SESSION_KEYS.issubset(handle.SESSION_OPTIONS_ALLOWLIST)
     assert handle.T16_COND_SELECT_SESSION_KEYS.issubset(handle.SESSION_OPTIONS_ALLOWLIST)
@@ -731,6 +790,7 @@ def test_allowlists_legacy_rejection_and_json_bounds(fake_qf_lib: FakeQFLib) -> 
     assert handle.DUAL_XFM_SESSION_KEYS.issubset(handle.SESSION_OPTIONS_ALLOWLIST)
     assert handle.V028_SESSION_KEYS.issubset(handle.SESSION_OPTIONS_ALLOWLIST)
     assert handle.V030_SESSION_KEYS.issubset(handle.SESSION_OPTIONS_ALLOWLIST)
+    assert handle.V031_SESSION_KEYS.issubset(handle.SESSION_OPTIONS_ALLOWLIST)
     assert (
         len(
             handle.SESSION_OPTIONS_ALLOWLIST
@@ -738,6 +798,7 @@ def test_allowlists_legacy_rejection_and_json_bounds(fake_qf_lib: FakeQFLib) -> 
             - handle.T16_COND_SELECT_SESSION_KEYS
             - handle.V028_SESSION_KEYS
             - handle.V030_SESSION_KEYS
+            - handle.V031_SESSION_KEYS
         )
         == 26
     )
@@ -764,7 +825,7 @@ def test_allowlists_legacy_rejection_and_json_bounds(fake_qf_lib: FakeQFLib) -> 
     encoded = handle.validate_create_config(valid_create)
     assert encoded is not None
 
-    # Every one of the 25 FORBIDDEN_CREATE_KEYS is rejected even when nested inside dict/list
+    # Every one of the 26 FORBIDDEN_CREATE_KEYS is rejected even when nested inside dict/list
     for bad_key in handle.FORBIDDEN_CREATE_KEYS:
         with pytest.raises(errors.InvalidArgError):
             handle.validate_create_config({bad_key: 1})
@@ -937,20 +998,18 @@ def test_mutation_l0_security_guards(tmp_path: Path, monkeypatch: pytest.MonkeyP
 # ── Engine Update Parity Tests (ComfyUI-QuantFunc qf_engine.py alignment) ────
 
 
-def test_engine_pick_version_sdk_comfy_and_cu12(monkeypatch: pytest.MonkeyPatch) -> None:
-    versions = {
-        "0.0.15": {"kernel_so": True, "comfy": "0.0.07", "lib": "0.0.15"},
-        "0.0.18": {"kernel_so": True, "comfy": "0.0.08", "comfy-12": "0.0.08", "lib": "0.0.18", "lib-12": "0.0.18"},
-        "0.0.20": {"kernel_so": True, "sdk": "0.0.09", "comfy": "0.0.08", "lib": "0.0.20"},
-        "0.0.21": {"kernel_so": False, "sdk": "0.0.08", "lib": "0.0.21"},
-    }
-    # At compat 0.0.08, 0.0.20 requires sdk 0.0.09 so 0.0.18 wins; 0.0.21 lacks kernel_so
-    assert installer._engine_pick_version(versions, "0.0.08", 13) == "0.0.18"
-    assert installer._engine_pick_version(versions, "0.0.08", 12) == "0.0.18"
-    # At compat 0.0.09 via QF_ENGINE_COMPAT_VERSION, 0.0.20 wins
+def test_engine_compat_version_override_and_invalid(monkeypatch: pytest.MonkeyPatch) -> None:
+    """5a migration: QF_ENGINE_COMPAT_VERSION default, override, blank fallback, and invalid-value refusal."""
+    monkeypatch.delenv("QF_ENGINE_COMPAT_VERSION", raising=False)
+    assert installer._engine_compat_version() == installer.ENGINE_COMPAT_VERSION == "0.0.08"
+    monkeypatch.setenv("QF_ENGINE_COMPAT_VERSION", "   ")
+    assert installer._engine_compat_version() == "0.0.08"
     monkeypatch.setenv("QF_ENGINE_COMPAT_VERSION", "0.0.09")
     assert installer._engine_compat_version() == "0.0.09"
-    assert installer._engine_pick_version(versions, installer._engine_compat_version(), 13) == "0.0.20"
+    for bad_ver in ("bad", "0.0", "1.2.3.4", "0.0.09-beta"):
+        monkeypatch.setenv("QF_ENGINE_COMPAT_VERSION", bad_ver)
+        with pytest.raises(ValueError, match="Malformed engine compatibility version"):
+            installer._engine_compat_version()
 
 
 def test_claim_strips_superseded_sms_and_removes_old_dirs(
@@ -1065,40 +1124,26 @@ def test_windows_locked_dll_same_version_update_renames_aside(
     monkeypatch.delenv("QF_NATIVE_SO_PATH", raising=False)
 
     def _win_routes(host_b: bytes, kern_b: bytes, addons: dict[str, bytes] | None = None) -> dict[str, bytes]:
-        sets_raw = json.dumps({"schema": 2, "sets": {"sm120a": [120]}}).encode("utf-8")
-        ver_entry: dict[str, Any] = {
-            "comfy": "0.0.08",
-            "sdk": "0.0.08",
-            "lib": "0.0.18",
-            "comfy-12": "0.0.08",
-            "sdk-12": "0.0.08",
-            "lib-12": "0.0.18",
-            "kernel_so": True,
-        }
-        if addons:
-            ver_entry["addons"] = list(addons.keys())
-        ver_raw = json.dumps({"win32": {"0.0.18": ver_entry}}).encode("utf-8")
-
-        def _s256(b: bytes) -> str:
-            return hashlib.sha256(b).hexdigest()
-
-        verify_win32 = {
-            "sets.json": _s256(sets_raw),
-            "quantfunc.dll": _s256(host_b),
-            "sm120a/libquantfunc_kernels.dll": _s256(kern_b),
-        }
-        routes = {
-            f"{base_url}/version.json": ver_raw,
-            f"{base_url}/0.0.18/windows/sets.json": sets_raw,
+        _ = addons
+        doc = _make_signed_manifest_doc(
+            version="0.0.18",
+            plat_key="win32",
+            plat_subdir="windows",
+            cuda=13,
+            gpu_set="sm120a",
+            sms=[120],
+            host_name="quantfunc.dll",
+            host_bytes=host_b,
+            kernel_name="libquantfunc_kernels.dll",
+            kernel_bytes=kern_b,
+            win_auth_required=False,
+        )
+        env_bytes = _sign_manifest_doc(doc)
+        return {
+            f"{base_url}/latest_manifest.json": env_bytes,
             f"{base_url}/0.0.18/windows/quantfunc.dll": host_b,
             f"{base_url}/0.0.18/windows/sm120a/libquantfunc_kernels.dll": kern_b,
         }
-        if addons:
-            for aname, adata in addons.items():
-                verify_win32[f"sm120a/{aname}"] = _s256(adata)
-                routes[f"{base_url}/0.0.18/windows/sm120a/{aname}"] = adata
-        routes[f"{base_url}/0.0.18/verify.json"] = json.dumps({"schema": 1, "win32": verify_win32}).encode("utf-8")
-        return routes
 
     real_replace = os.replace
     real_remove = os.remove
@@ -1120,20 +1165,21 @@ def test_windows_locked_dll_same_version_update_renames_aside(
     monkeypatch.setattr(os, "replace", real_replace)
 
     eng_dir = tmp_path / "win_eng"
-    addon_map = {"helper.stale-1.dll": b"ADDON-KEEP"}
     h1, k1 = b"MZ-WIN-HOST-1", b"MZ-WIN-KERN-1"
-    r1 = _win_routes(h1, k1, addons=addon_map)
+    r1 = _win_routes(h1, k1)
     monkeypatch.setattr(installer, "_engine_http_open", _open_mock_routes(r1))
     installer.install_engine(engine_dir=eng_dir, base_url=base_url)
     host_path = Path(installer.resolve_so_path(engine_dir=eng_dir))
     pair_dir = host_path.parent
     marker_path = eng_dir / "windows" / ".engine-sm120a-cu13.json"
+    addon_file = pair_dir / "helper.stale-1.dll"
+    addon_file.write_bytes(b"ADDON-KEEP")
     assert host_path.read_bytes() == h1
-    assert (pair_dir / "helper.stale-1.dll").read_bytes() == b"ADDON-KEEP"
+    assert addon_file.read_bytes() == b"ADDON-KEEP"
 
     # Simulate Windows loaded-DLL PermissionError on os.replace AND locked stale in finally
     h2, k2 = b"MZ-WIN-HOST-2", b"MZ-WIN-KERN-2"
-    r2 = _win_routes(h2, k2, addons=addon_map)
+    r2 = _win_routes(h2, k2)
     monkeypatch.setattr(installer, "_engine_http_open", _open_mock_routes(r2))
     perm_hits = {"n": 0}
     locked_stales: set[str] = set()
@@ -1183,7 +1229,7 @@ def test_windows_locked_dll_same_version_update_renames_aside(
     pre_stale = pair_dir / ".quantfunc.dll.stale-777-deadbeef"
     pre_stale.write_bytes(b"OLD")
     h2b, k2b = b"MZ-WIN-HOST-2B", b"MZ-WIN-KERN-2B"
-    r2b = _win_routes(h2b, k2b, addons=addon_map)
+    r2b = _win_routes(h2b, k2b)
     monkeypatch.setattr(installer, "_engine_http_open", _open_mock_routes(r2b))
     installer.install_engine(engine_dir=eng_dir, base_url=base_url)
     assert not pre_stale.exists()
@@ -1289,35 +1335,6 @@ def test_linux_permission_error_does_not_rename_aside(
         installer.install_engine(engine_dir=eng_dir, base_url=base_url)
     monkeypatch.setattr(os, "replace", real_replace)
     assert not any(".stale-" in p.name for p in pair_dir.iterdir())
-
-
-def test_install_addons_and_reserved_name_rejection(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    base_url = "https://releases.quantfunc.example/engine"
-    monkeypatch.setattr(installer, "_BIN_SUBDIR", "linux")
-    monkeypatch.setattr(installer, "_torch_cuda_major", lambda: 13)
-    monkeypatch.setattr(installer, "_driver_cuda_major", lambda: 13)
-    monkeypatch.setattr(installer, "_gpu_sm", lambda idx=0: 89)
-    monkeypatch.setattr(installer.platform, "machine", lambda: "x86_64")
-    monkeypatch.delenv("QF_NATIVE_SO_PATH", raising=False)
-
-    addon_data = b"ELF-addon-payload"
-    routes, host_bytes, _ = _make_mock_release(
-        addons_bytes={"libextra_helper.so": addon_data, "libquantfunc.so": b"evil-overwrite"},
-        base_url=base_url,
-    )
-    # Restore genuine host bytes in routes so host passes ELF check
-    routes[f"{base_url}/0.0.18/linux/libquantfunc.so"] = host_bytes
-    monkeypatch.setattr(installer, "_engine_http_open", _open_mock_routes(routes))
-
-    eng_dir = tmp_path / "addons_dir"
-    installer.install_engine(engine_dir=eng_dir, base_url=base_url)
-    pair_dir = Path(installer.resolve_so_path(engine_dir=eng_dir)).parent
-    assert (pair_dir / "libextra_helper.so").read_bytes() == addon_data
-    # Reserved host name was never overwritten by addon installer
-    assert (pair_dir / "libquantfunc.so").read_bytes() == host_bytes
 
 
 def test_zero_auto_pull_no_self_heal_and_disk_corruption(
@@ -2207,7 +2224,7 @@ def test_s08_version_bump_l0_zero_torch_and_0_0_19_compat_matrix(
 ) -> None:
     import quantfunc
 
-    assert quantfunc.__version__ == "0.1.12"
+    assert quantfunc.__version__ == "0.1.13"
     assert installer.ENGINE_COMPAT_VERSION == "0.0.08"
 
     # L0 pure-stdlib direct import check with torch + all 7 optional deps blocked
@@ -2289,19 +2306,22 @@ assert eng.xfm is None and destroyed == [777]
         "win32": {"0.0.17": dict(entry_017), "0.0.18": dict(entry_018), "0.0.19": dict(entry_019)},
     }
     monkeypatch.delenv("QF_ENGINE_COMPAT_VERSION", raising=False)
+    # Signed-manifest path replaces legacy _engine_pick_version; verify min_sdk_version compatibility directly
     for plat_key in ("linux", "win32"):
-        versions = full_manifest[plat_key]
         for cu_major in (13, 12):
-            assert installer._engine_pick_version(versions, installer._engine_compat_version(), cu_major) == "0.0.19"
-            assert installer._engine_pick_version(versions, "0.0.07", cu_major) == "0.0.17"
-            assert installer._engine_pick_version({"0.0.18": entry_018, "0.0.19": entry_019}, "0.0.07", cu_major) is None
+            doc_ok = _make_signed_manifest_doc(
+                version="0.0.19", plat_key=plat_key, plat_subdir="windows" if plat_key == "win32" else "linux",
+                cuda=cu_major, gpu_set="sm89", sms=[89],
+                host_name="quantfunc.dll" if plat_key == "win32" else "libquantfunc.so", host_bytes=b"h",
+                kernel_name="libquantfunc_kernels.dll" if plat_key == "win32" else "libquantfunc_kernels.so", kernel_bytes=b"k",
+                min_sdk="0.0.08",
+            )
+            assert installer.validate_engine_manifest(doc_ok, require_hashes=True)["engine_version"] == "0.0.19"
+            doc_too_new = dict(doc_ok, min_sdk_version="9.9.9")
+            plan_new = installer._extract_manifest_plan(doc_too_new, plat_key=plat_key, major=cu_major, sm=89)
+            assert plan_new is not None and plan_new["sdk_update_required"] is True
 
-    monkeypatch.setenv("QF_ENGINE_COMPAT_VERSION", "0.0.07")
-    assert installer._engine_pick_version(full_manifest["linux"], installer._engine_compat_version(), 13) == "0.0.17"
-    assert installer._engine_pick_version({"0.0.19": entry_019}, installer._engine_compat_version(), 12) is None
-    monkeypatch.delenv("QF_ENGINE_COMPAT_VERSION", raising=False)
-
-    # End-to-end installer mock upgrade 0.0.18 -> 0.0.19 with 7-key schema (zero addons)
+    # End-to-end installer mock upgrade 0.0.18 -> 0.0.19 with signed manifest (zero addons)
     base_url = "https://releases.quantfunc.example/engine"
     monkeypatch.setattr(installer, "_BIN_SUBDIR", "linux")
     monkeypatch.setattr(installer, "_torch_cuda_major", lambda: 13)
@@ -2372,13 +2392,14 @@ _KEEP = [h.QFEngineHandle(_StubLib(), 101), h.QFEngineHandle(_StubLib(), 102)]
         monkeypatch.undo()
         _drain_live_handles_for_test()
 
-    # S-M3: mutating 0.0.19 manifest sdk requirement to "0.0.09" breaks 0.0.08 SDK resolution (S08 turns RED)
-    mutated_manifest = {
-        "0.0.18": {"comfy": "0.0.08", "sdk": "0.0.08", "lib": "0.0.18", "kernel_so": True},
-        "0.0.19": {"comfy": "0.0.08", "sdk": "0.0.09", "sdk-12": "0.0.09", "lib": "0.0.19", "lib-12": "0.0.19", "kernel_so": True},
-    }
-    assert installer._engine_pick_version(mutated_manifest, "0.0.08", 13) != "0.0.19"
-    assert installer._engine_pick_version(mutated_manifest, "0.0.08", 12) != "0.0.19"
+    # S-M3: mutating 0.0.19 signed manifest min_sdk_version > current SDK blocks install (sdk_update_required)
+    doc_019_mut = _make_signed_manifest_doc(
+        version="0.0.19", plat_key="linux", plat_subdir="linux", cuda=13, gpu_set="sm89", sms=[89],
+        host_name="libquantfunc.so", host_bytes=b"h", kernel_name="libquantfunc_kernels.so", kernel_bytes=b"k",
+        min_sdk="9.9.9",
+    )
+    mut_plan = installer._extract_manifest_plan(doc_019_mut, plat_key="linux", major=13, sm=89)
+    assert mut_plan is not None and mut_plan["sdk_update_required"] is True
     monkeypatch.setattr(installer, "ENGINE_COMPAT_VERSION", "0.0.09")
     with pytest.raises(AssertionError):
         assert installer.ENGINE_COMPAT_VERSION == "0.0.08"
@@ -4015,23 +4036,21 @@ def test_engine_0025_manifest_and_cublaslt_sidecar_resolution(
     monkeypatch.delenv("QF_NATIVE_ALLOW_UNVERIFIED_TOOLCHAIN", raising=False)
     monkeypatch.delenv("QF_KERNEL_PLUGIN_DIR", raising=False)
 
-    # 1. Version selection prefers 0.0.25 over 0.0.24 for CUDA 12/13; sdk/sdk-12 > 0.0.08 falls back to 0.0.24
+    # 1. Signed-manifest min_sdk_version gate replaces legacy _engine_pick_version for CUDA 12/13
     for cu_major in (13, 12):
-        assert installer._engine_pick_version(versions_doc, "0.0.08", cu_major) == "0.0.25"
-    incompatible_025 = {
-        "0.0.24": dict(entry_024),
-        "0.0.25": {**entry_025, "sdk": "0.0.09", "sdk-12": "0.0.09"},
-    }
-    for cu_major in (13, 12):
-        assert installer._engine_pick_version(incompatible_025, "0.0.08", cu_major) == "0.0.24"
+        doc_ok = _make_signed_manifest_doc(
+            version="0.0.25", plat_key="linux", plat_subdir="linux", cuda=cu_major, gpu_set="sm89", sms=[89],
+            host_name="libquantfunc-12.so" if cu_major == 12 else "libquantfunc.so", host_bytes=b"h",
+            kernel_name="libquantfunc_kernels-12.so" if cu_major == 12 else "libquantfunc_kernels.so", kernel_bytes=b"k",
+            min_sdk="0.0.08",
+        )
+        ok_plan = installer._extract_manifest_plan(doc_ok, plat_key="linux", major=cu_major, sm=89)
+        assert ok_plan is not None and ok_plan["sdk_update_required"] is False and ok_plan["version"] == "0.0.25"
+        incompat_plan = installer._extract_manifest_plan(dict(doc_ok, min_sdk_version="9.9.9"), plat_key="linux", major=cu_major, sm=89)
+        assert incompat_plan is not None and incompat_plan["sdk_update_required"] is True
 
-    # 2. Full Linux & Windows 0.0.25 manifest/URL/sets/pair_id resolution across sm75/sm86/sm89/sm120a & CUDA 12/13
+    # 2. Full Linux & Windows 0.0.25 signed-manifest/URL/sets/pair_id resolution across sm75/sm86/sm89/sm120a & CUDA 12/13
     sm_sets = {"sm75": [75], "sm86": [86], "sm89": [89], "sm120a": [120]}
-    sets_bytes = json.dumps({"schema": 2, "sets": sm_sets}).encode("utf-8")
-
-    def _s256(b: bytes) -> str:
-        return hashlib.sha256(b).hexdigest()
-
     real_install_lock = installer._install_lock
     for plat_subdir, plat_key, arch, is_win in (
         ("linux", "linux", "x86_64", False),
@@ -4061,16 +4080,33 @@ def test_engine_0025_manifest_and_cublaslt_sidecar_resolution(
                 host_b = _build_synthetic_elf(["libc.so.6"], pair_id=pair_id)
                 kern_b = _build_synthetic_elf([f"libcudart.so.{cu_major}", f"libcublasLt.so.{cu_major}"], pair_id=pair_id)
 
-            hashes = {"sets.json": _s256(sets_bytes), host_name: _s256(host_b)}
-            routes: dict[str, bytes] = {
-                f"{base_url}/version.json": json.dumps({plat_key: versions_doc}).encode("utf-8"),
-                f"{base_url}/0.0.25/{plat_subdir}/sets.json": sets_bytes,
-                f"{base_url}/0.0.25/{plat_subdir}/{host_name}": host_b,
-            }
+            doc_25 = _make_signed_manifest_doc(
+                version="0.0.25",
+                plat_key=plat_key,
+                plat_subdir=plat_subdir,
+                cuda=cu_major,
+                gpu_set="sm89",
+                sms=[89],
+                host_name=host_name,
+                host_bytes=host_b,
+                kernel_name=kern_name,
+                kernel_bytes=kern_b,
+                win_auth_required=False,
+            )
+            doc_25["sets"] = dict(sm_sets)
+            routes: dict[str, bytes] = {f"{base_url}/0.0.25/{plat_subdir}/{host_name}": host_b}
+            kernels_map: dict[str, Any] = {}
             for gset in sm_sets:
-                hashes[f"{gset}/{kern_name}"] = _s256(kern_b)
+                kernels_map[gset] = {
+                    "filename": kern_name,
+                    "asset_name": f"quantfunc-0.0.25-{plat_key}-{gset}-cu{cu_major}-{kern_name}",
+                    "rel_path": f"0.0.25/{plat_subdir}/{gset}/{kern_name}",
+                    "sha256": hashlib.sha256(kern_b).hexdigest(),
+                    "size_bytes": len(kern_b),
+                }
                 routes[f"{base_url}/0.0.25/{plat_subdir}/{gset}/{kern_name}"] = kern_b
-            routes[f"{base_url}/0.0.25/verify.json"] = json.dumps({"schema": 1, plat_key: hashes}).encode("utf-8")
+            doc_25["platforms"][plat_key]["cuda_majors"][str(cu_major)]["kernels"] = kernels_map
+            routes[f"{base_url}/latest_manifest.json"] = _sign_manifest_doc(doc_25)
 
             monkeypatch.setattr(installer, "_BIN_SUBDIR", plat_subdir)
             monkeypatch.setattr(installer, "_torch_cuda_major", lambda c=cu_major: c)
@@ -4515,14 +4551,15 @@ def test_native_exports_superset_and_exact_cpp_session_parity(fake_qf_lib: FakeQ
     with pytest.raises(errors.InvalidArgError, match="Unsupported model_arch"):
         handle.validate_session_options({"attention_backend": "auto"}, model_arch="qwen_image_edit", engine_version=(0, 0, 27))
 
-    # 1. rope_options: ONLY allowed on moss_image, wan, flux2, fibo2; rejected (even {}) on all other specific archs
+    # 1. rope_options: ONLY allowed on moss_image, wan, scail2, flux2, fibo2; rejected (even {}) on all other specific archs
     for ok_arch, ok_rope in (
         ("moss_image", {"scale_x": 1.0, "scale_y": 1.0, "shift_t": 0.5}),
         ("wan", {"scale_x": 1.0, "scale_y": 1.0, "scale_t": 1.2, "shift_t": 0.25}),
+        ("scail2", {"scale_x": 1.0, "scale_y": 1.0, "scale_t": 1.2, "shift_x": 120.5}),
         ("flux2", {"scale_x": 1.5, "scale_y": 0.5}),
         ("fibo2", {"scale_x": 1.0, "scale_y": 1.0, "shift_t": 0.0}),
     ):
-        raw = handle.validate_session_options({"rope_options": ok_rope}, model_arch=ok_arch, engine_version=(0, 0, 27))
+        raw = handle.validate_session_options({"rope_options": ok_rope}, model_arch=ok_arch, engine_version=(0, 0, 31))
         assert raw is not None
 
     for bad_arch in (
@@ -4574,7 +4611,7 @@ def test_native_exports_superset_and_exact_cpp_session_parity(fake_qf_lib: FakeQ
             with pytest.raises(errors.InvalidArgError, match="ref_latents_method"):
                 handle.validate_session_options({"ref_latents_method": m}, model_arch=arch, engine_version=(0, 0, 27))
 
-    for refused_arch in ("wan", "ideogram46", "zimage", "fibo2", "minimax_h3", "minimax_h3_image", "krea2", "ltx25", "qwenimage21"):
+    for refused_arch in ("wan", "scail2", "ideogram46", "zimage", "fibo2", "minimax_h3", "minimax_h3_image", "krea2", "ltx25", "qwenimage21"):
         with pytest.raises(errors.InvalidArgError, match="ref_latents_method"):
             handle.validate_session_options({"ref_latents_method": "index"}, model_arch=refused_arch, engine_version=(0, 0, 27))
 
@@ -4587,7 +4624,7 @@ def test_native_exports_superset_and_exact_cpp_session_parity(fake_qf_lib: FakeQ
         for bad_val in (-1, True, 2.5, "4", 0x80000000):
             with pytest.raises(errors.InvalidArgError, match="attn_head_chunks"):
                 handle.validate_session_options({"attn_head_chunks": bad_val}, model_arch=ok_arch, engine_version=(0, 0, 27))
-    for bad_arch in ("moss_image", "qwen_image", "wan", "ideogram46", "zimage", "fibo2", "krea2"):
+    for bad_arch in ("moss_image", "qwen_image", "wan", "scail2", "ideogram46", "zimage", "fibo2", "krea2"):
         with pytest.raises(errors.InvalidArgError, match="attn_head_chunks"):
             handle.validate_session_options({"attn_head_chunks": 2}, model_arch=bad_arch, engine_version=(0, 0, 27))
 
@@ -4603,7 +4640,7 @@ def test_native_exports_superset_and_exact_cpp_session_parity(fake_qf_lib: FakeQ
 
     # 5. All remaining native C-API per-arch capability gates (positive & negative across full concrete arch set)
     concrete_arches = sorted(qf_native.VALID_MODEL_ARCHES - {"auto"})
-    assert len(concrete_arches) == 17
+    assert len(concrete_arches) == 20
     valid_b64_4 = "BQ=="  # 4 tokens: bits 1,0,1,0 (canonical base64, non-zero)
     per_arch_matrix: list[tuple[str, dict[str, Any], set[str]]] = [
         ("sample_sigmas", {"sample_sigmas": [1.0, 0.0]}, {"minimax_h3", "minimax_h3_image", "flux3"}),
@@ -4621,7 +4658,7 @@ def test_native_exports_superset_and_exact_cpp_session_parity(fake_qf_lib: FakeQ
         ("audio_cond_noise_aug", {"audio_cond_noise_aug": 0.25}, {"minimax_h3"}),
         ("audio_dims", {"audio_dims": [1, 32, 2, 10]}, {"minimax_h3", "ltx25"}),
         ("audio_frame_t_scales", {"audio_frame_t_scales": [1.0]}, {"minimax_h3", "ltx25"}),
-        ("frame_t_scales", {"frame_t_scales": [1.0]}, {"minimax_h3", "ltx25", "wan", "pssr", "seedvr2", "relayvsr", "flashvsr"}),
+        ("frame_t_scales", {"frame_t_scales": [1.0]}, {"minimax_h3", "ltx25", "wan", "pssr", "seedvr2", "relayvsr", "flashvsr", "kandinsky_vsr"}),
         (
             "step_ref_keep_masks",
             {"step_ref_keep_masks": [{"orig_tokens": 4, "keep_mask_b64": valid_b64_4}]},
@@ -4646,19 +4683,20 @@ def test_native_exports_superset_and_exact_cpp_session_parity(fake_qf_lib: FakeQ
         ),
         ("av_conds", {"av_conds": []}, set(concrete_arches) - {"moss_image"}),
         ("text_vision_row_ranges", {"text_vision_row_ranges": [[0, 4]]}, set(concrete_arches) - {"moss_image"}),
+        ("ref_mask_flag", {"ref_mask_flag": False}, {"scail2"}),
     ]
     for opt_key, payload, allowed_arches in per_arch_matrix:
         for arch in concrete_arches:
             if arch in allowed_arches:
                 assert (
-                    handle.validate_session_options(payload, model_arch=arch, engine_version=(0, 0, 30)) is not None
+                    handle.validate_session_options(payload, model_arch=arch, engine_version=(0, 0, 31)) is not None
                 ), f"Expected {opt_key} accepted on {arch}"
             else:
                 with pytest.raises(errors.InvalidArgError, match=opt_key):
-                    handle.validate_session_options(payload, model_arch=arch, engine_version=(0, 0, 30))
+                    handle.validate_session_options(payload, model_arch=arch, engine_version=(0, 0, 31))
         # Permissive when model_arch is None or "auto"
-        assert handle.validate_session_options(payload, model_arch=None, engine_version=(0, 0, 30)) is not None
-        assert handle.validate_session_options(payload, model_arch="auto", engine_version=(0, 0, 30)) is not None
+        assert handle.validate_session_options(payload, model_arch=None, engine_version=(0, 0, 31)) is not None
+        assert handle.validate_session_options(payload, model_arch="auto", engine_version=(0, 0, 31)) is not None
 
 
 def test_fake_qf_lib_vae_encode_exact_4arg_abi(fake_qf_lib: FakeQFLib) -> None:
@@ -4843,7 +4881,7 @@ def test_v028_abi17_symbols_safe_fallback_and_refine_validation(fake_qf_lib: Fak
     )
 
     assert capi.QF_ABI_VERSION == 17
-    assert capi.QF_SDK_EXPECTED_ENGINE_VERSION == "0.0.30"
+    assert capi.QF_SDK_EXPECTED_ENGINE_VERSION == "0.0.31"
 
     # Optional v0.0.28 C-API groups must degrade cleanly to False on a 57-symbol engine
     legacy_57 = SimpleNamespace()
@@ -4928,8 +4966,8 @@ def test_v028_abi17_symbols_safe_fallback_and_refine_validation(fake_qf_lib: Fak
         )
         is not None
     )
-    # Track A / v0.0.30 frozen ABI: allowlist expanded to 48 keys; "ends" anchor gated on >= 0.0.30
-    assert len(handle.SESSION_OPTIONS_ALLOWLIST) == 48
+    # Track A / v0.0.30..v0.0.31 frozen ABI: allowlist expanded to 50 keys; "ends" anchor gated on >= 0.0.30
+    assert len(handle.SESSION_OPTIONS_ALLOWLIST) == 50
     assert "ends" in handle.VALID_REFINE_STEP_ANCHORS
     assert validate_refine_options(refine_step_pct=25.0, refine_step_anchor="ends") == {
         "refine_step_pct": 25.0,
@@ -5044,7 +5082,7 @@ def test_engine_http_open_sets_custom_user_agent_for_cloudflare_r2(monkeypatch):
 
     monkeypatch.setattr(installer.urllib.request, "build_opener", lambda *h: _FakeOpener())
     expected_ua = f"QuantFunc-SDK/{installer.QF_SDK_EXPECTED_ENGINE_VERSION}"
-    assert installer._ENGINE_HTTP_USER_AGENT == expected_ua == "QuantFunc-SDK/0.0.30"
+    assert installer._ENGINE_HTTP_USER_AGENT == expected_ua == "QuantFunc-SDK/0.0.31"
     resp = installer._engine_http_open(
         "https://releases.quantfunc.com/engine/latest_manifest.json",
         headers={"Range": "bytes=0-15"},

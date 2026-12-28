@@ -116,6 +116,7 @@ class NativeUpscalerHandle:
         weights_path: str | os.PathLike[str],
         device_id: int = 0,
         config_json: Mapping[str, Any] | str | bytes | bytearray | None = None,
+        _pool_managed: bool = False,
     ) -> NativeUpscalerHandle:
         if not bind_optional_upscaler(lib) or not has_native_upscaler_api(lib):
             raise UnsupportedError("Loaded QuantFunc engine does not expose qf_upscaler_* C-API (#64..#71)")
@@ -148,7 +149,14 @@ class NativeUpscalerHandle:
         st = lib.qf_upscaler_create(ctypes.byref(p), ctypes.byref(handle))
         if st != QF_OK or not handle:
             raise_for_status(st if st != QF_OK else QF_ERR_INTERNAL, context="qf_upscaler_create", detail=last_err(lib))
-        return cls(lib, handle, device_id=dev, weights_path=os.fspath(weights_path))
+        _w._maybe_emit_free_wm_notice(lib, device_id=dev, config_json=p.config_json)
+        return cls(
+            lib,
+            handle,
+            device_id=dev,
+            weights_path=os.fspath(weights_path),
+            _pool_managed=bool(_pool_managed),
+        )
 
     def __init__(
         self,
@@ -157,19 +165,53 @@ class NativeUpscalerHandle:
         *,
         device_id: int = 0,
         weights_path: str = "",
+        _pool_managed: bool = False,
     ) -> None:
         self.lib = lib
         self.upscaler = upscaler
         self.device_id = _w._validate_nonneg_int32(device_id, field="device_id")
         self.weights_path = weights_path
+        self._pool_managed: bool = bool(_pool_managed)
+        self._borrow_count: int = 0
         self._destroy_lock = threading.RLock()
         self._lock = self._destroy_lock
         self._active_native_calls: int = 0
+        self._last_resident_vram_bytes: int = 0
         self._retire_when_idle: bool = False
         self._destroying = False
         self._sys = sys
         if self.upscaler is not None:
             _w.register_live_handle(self)
+
+    def acquire_borrow(self) -> bool:
+        """Acquire a borrow reference preventing premature destruction while in use."""
+        lock = getattr(self, "_destroy_lock", None)
+        with lock if lock is not None else contextlib.nullcontext():
+            if (
+                self.upscaler is None
+                or getattr(self, "_destroying", False)
+                or getattr(self, "_retire_when_idle", False)
+            ):
+                return False
+            self._borrow_count = int(getattr(self, "_borrow_count", 0)) + 1
+            return True
+
+    def release_borrow(self) -> None:
+        """Release a borrow reference and complete deferred destruction if retired."""
+        lock = getattr(self, "_destroy_lock", None)
+        should_destroy = False
+        with lock if lock is not None else contextlib.nullcontext():
+            self._borrow_count = max(0, int(getattr(self, "_borrow_count", 1)) - 1)
+            if (
+                self._borrow_count == 0
+                and int(getattr(self, "_active_native_calls", 0)) == 0
+                and getattr(self, "_retire_when_idle", False)
+                and not getattr(self, "_destroying", False)
+                and self.upscaler is not None
+            ):
+                should_destroy = True
+        if should_destroy:
+            self.destroy()
 
     def reference_audio_pending(self) -> bool:
         return False
@@ -223,6 +265,7 @@ class NativeUpscalerHandle:
             st = fn(ptr, ctypes.byref(out))
             raise_for_status(st, context="qf_upscaler_resident_vram_bytes", detail=last_err(self.lib))
             res_val = int(out.value)
+            self._last_resident_vram_bytes = res_val
         finally:
             with lock if lock is not None else contextlib.nullcontext():
                 enqueued = self._end_native_call_locked()
@@ -278,7 +321,10 @@ class NativeUpscalerHandle:
             try:
                 if self._destroying or self.upscaler is None:
                     return
-                if int(getattr(self, "_active_native_calls", 0)) > 0:
+                if (
+                    int(getattr(self, "_active_native_calls", 0)) > 0
+                    or int(getattr(self, "_borrow_count", 0)) > 0
+                ):
                     self._retire_when_idle = True
                     return
                 self._destroying = True
@@ -313,6 +359,7 @@ class NativeUpscalerHandle:
         self._active_native_calls = max(0, int(getattr(self, "_active_native_calls", 1)) - 1)
         if (
             self._active_native_calls == 0
+            and int(getattr(self, "_borrow_count", 0)) == 0
             and getattr(self, "_retire_when_idle", False)
             and not getattr(self, "_destroying", False)
         ):
@@ -344,7 +391,11 @@ class NativeUpscalerHandle:
         if not acquired:
             return
         try:
-            if getattr(self, "_destroying", False) or int(getattr(self, "_active_native_calls", 0)) > 0:
+            if (
+                getattr(self, "_destroying", False)
+                or int(getattr(self, "_active_native_calls", 0)) > 0
+                or int(getattr(self, "_borrow_count", 0)) > 0
+            ):
                 return
             if getattr(self, "upscaler", None) is None:
                 self._retire_when_idle = False

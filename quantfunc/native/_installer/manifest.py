@@ -181,7 +181,7 @@ _MANIFEST_REL_PATH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,255}$", re.AS
 _EXPECTED_WINDOWS_ORG = "MYNDEER LLC"
 
 
-_ENGINE_MANIFEST_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "engine_manifest.json")
+_ENGINE_MANIFEST_PATH = str(Path(__file__).resolve().parents[1] / "engine_manifest.json")
 
 
 _ALLOW_PRIVATE_MIRROR_CTX: contextvars.ContextVar[bool] = contextvars.ContextVar(
@@ -228,16 +228,10 @@ _ENGINE_PLATFORMS: dict[str, dict[str, Any]] = {
 _CONSUMER_SMS = (75, 86, 89, 120)
 
 
-_ENGINE_ADDON_RE = re.compile(r"[A-Za-z0-9][-A-Za-z0-9_.]{0,63}\.(?:so|dll|dylib)")
-
-
 _ENGINE_VERSION_RE = re.compile(r"\d+\.\d+\.\d+")
 
 
 _ENGINE_SET_RE = re.compile(r"[a-z][a-z0-9_]{0,31}")
-
-
-_ENGINE_SETS_SCHEMA = 2
 
 
 _ENGINE_SHA256_RE = re.compile(r"[0-9a-f]{64}")
@@ -258,10 +252,13 @@ _ENGINE_LOCAL_BUILD_LOCK = ".dev_lib_lock"
 _ENGINE_INSTALL_LOCKFILE = ".engine-install.lock"
 
 
-_ENGINE_VERIFY_SCHEMA_MAX = 1
-
-
 _ENGINE_HTTP_TIMEOUT_S = 120
+
+
+_RETIRED_LEGACY_ENDPOINT_MSG = (
+    "legacy unauthenticated manifest endpoint is retired in v0.0.31; "
+    "host signed latest_manifest.json or update plugin/SDK"
+)
 
 
 _ENGINE_STATUS: dict[str, str] = {"state": "idle", "detail": ""}
@@ -1054,7 +1051,10 @@ def _resolve_manifest_gpu_set(sets_map: Mapping[str, Any], sm: int) -> tuple[str
 
 def _current_sdk_version() -> str:
     try:
-        init_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "__init__.py")
+        init_path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+            "__init__.py",
+        )
         with open(init_path, encoding="utf-8") as fh:
             for line in fh:
                 m = re.match(r'^__version__\s*=\s*["\']([^"\']+)["\']', line.strip())
@@ -1062,7 +1062,7 @@ def _current_sdk_version() -> str:
                     return m.group(1)
     except OSError:
         pass
-    return "0.1.12"
+    return "0.1.13"
 
 
 def _extract_manifest_plan(
@@ -1295,7 +1295,7 @@ def _resolve_effective_manifest(
     target_version: str | None,
     installed_ver: str | None,
 ) -> tuple[dict[str, Any] | None, str]:
-    """Single authoritative 4-state resolver for bundled, remote signed R2, custom mirror, and offline air-gap modes."""
+    """Single authoritative deterministic resolver for bundled, remote signed R2, custom mirror, and offline air-gap modes."""
     eff_mirror = _normalize_mirror(mirror)
     eff_source = _validate_engine_source(source)
     raw_custom_base = (base_url if base_url is not None else os.environ.get(_ENV_ENGINE_BASE_URL, "")).strip()
@@ -1312,7 +1312,7 @@ def _resolve_effective_manifest(
         bundled_ver = raw_bver if _ENGINE_VERSION_RE.fullmatch(raw_bver) else None
     bundled_finalized = bundled_doc is not None and bundled_status in ("RELEASED", "ACTIVE")
 
-    # Bypass #4: Strict air-gap offline mode (QF_ENGINE_OFFLINE_MANIFEST=1) — ZERO remote HTTP (incl. version.json)!
+    # State A: Strict air-gap offline mode (QF_ENGINE_OFFLINE_MANIFEST=1) — ZERO remote HTTP.
     if _offline_manifest_enabled():
         if not bundled_finalized or bundled_doc is None:
             raise RuntimeError(
@@ -1362,59 +1362,95 @@ def _resolve_effective_manifest(
             _assert_no_bundled_downgrade(bundled_ver, installed_ver, target_version)
             return plan, bundled_status
 
-    # Enterprise custom --base-url / QF_ENGINE_BASE_URL mirror path
+    # State B / C2: Enterprise custom --base-url / QF_ENGINE_BASE_URL mirror path
     if custom_base is not None:
-        if active_pubkeys:
-            env_name = (
-                f"{target_version}/{_ENGINE_VERSIONED_MANIFEST_NAME}"
-                if target_version is not None
-                else _ENGINE_LATEST_MANIFEST_NAME
+        if not active_pubkeys:
+            raise RuntimeError(_RETIRED_LEGACY_ENDPOINT_MSG)
+        env_name = (
+            f"{target_version}/{_ENGINE_VERSIONED_MANIFEST_NAME}"
+            if target_version is not None
+            else _ENGINE_LATEST_MANIFEST_NAME
+        )
+        env_url = f"{custom_base}/{env_name}"
+        remote_doc, fetch_err = _fetch_verified_remote_manifest(
+            env_url,
+            allow_private_mirror=eff_private,
+        )
+        if remote_doc is not None:
+            _enforce_remote_version_guards(
+                remote_doc,
+                target_version=target_version,
+                bundled_ver=bundled_ver,
+                installed_ver=installed_ver,
             )
-            env_url = f"{custom_base}/{env_name}"
-            remote_doc, fetch_err = _fetch_verified_remote_manifest(
-                env_url,
+            plan = _extract_manifest_plan(
+                remote_doc,
+                plat_key=plat_key,
+                major=major,
+                sm=sm,
+                mirror=eff_mirror,
+                source=eff_source,
+                target_version=target_version,
+                custom_base_url=custom_base,
                 allow_private_mirror=eff_private,
+                manifest_source="remote:custom",
             )
-            if remote_doc is not None:
-                _enforce_remote_version_guards(
-                    remote_doc,
-                    target_version=target_version,
-                    bundled_ver=bundled_ver,
-                    installed_ver=installed_ver,
+            if plan is None:
+                raise EngineNotInstallable(
+                    f"Signed manifest on custom mirror {custom_base} has no entry for "
+                    f"{plat_key}/CUDA {major}/SM {sm}"
                 )
-                plan = _extract_manifest_plan(
-                    remote_doc,
-                    plat_key=plat_key,
-                    major=major,
-                    sm=sm,
-                    mirror=eff_mirror,
-                    source=eff_source,
-                    target_version=target_version,
-                    custom_base_url=custom_base,
-                    allow_private_mirror=eff_private,
-                    manifest_source="remote:custom",
+            return plan, "REMOTE"
+        if fetch_err == "http_404":
+            bundled_fb = _try_bundled_custom_fallback(
+                plat_key=plat_key,
+                major=major,
+                sm=sm,
+                mirror=eff_mirror,
+                source=eff_source,
+                custom_base=custom_base,
+                allow_private_mirror=eff_private,
+                target_version=target_version,
+                installed_ver=installed_ver,
+            )
+            if bundled_fb is not None:
+                return bundled_fb, bundled_status
+            if target_version is not None and bundled_finalized and bundled_ver != target_version:
+                raise EngineNotInstallable(
+                    f"Requested engine version {target_version} was not found at {env_url} (HTTP 404); "
+                    f"{_RETIRED_LEGACY_ENDPOINT_MSG}"
                 )
-                if plan is None:
-                    raise EngineNotInstallable(
-                        f"Signed manifest on custom mirror {custom_base} has no entry for "
-                        f"{plat_key}/CUDA {major}/SM {sm}"
-                    )
-                return plan, "REMOTE"
-            if fetch_err == "http_404":
-                return None, "CUSTOM_LEGACY_404"
-            return None, "CUSTOM_LEGACY_NET"
-        return None, "BYPASSED"
+            raise RuntimeError(_RETIRED_LEGACY_ENDPOINT_MSG)
+        raise RuntimeError(
+            f"Failed to fetch signed engine manifest from custom mirror {env_url} ({fetch_err or 'remote_error'})"
+        )
 
-    # Bypass #3: Test global base URL override hook (_DEFAULT_ENGINE_BASE_URL != _ENGINE_SOURCES["r2"])
+    # Test global base URL override hook (_DEFAULT_ENGINE_BASE_URL != _ENGINE_SOURCES["r2"])
     if _DEFAULT_ENGINE_BASE_URL != _ENGINE_SOURCES["r2"]:
         if eff_source == "cn":
             raise ValueError(
                 "Engine source 'cn' is not currently enabled (cn_base is null); "
                 "use '--source auto' or '--source r2'."
             )
-        return None, "BYPASSED"
+        if bundled_finalized and bundled_doc is not None and (target_version is None or bundled_ver == target_version):
+            plan = _extract_manifest_plan(
+                bundled_doc,
+                plat_key=plat_key,
+                major=major,
+                sm=sm,
+                mirror=eff_mirror,
+                source=eff_source,
+                target_version=target_version,
+                manifest_source="bundled",
+            )
+            if plan is not None:
+                _assert_no_bundled_downgrade(bundled_ver, installed_ver, target_version)
+                return plan, bundled_status
+        raise RuntimeError(_RETIRED_LEGACY_ENDPOINT_MSG)
 
-    # Official R2 remote signed manifest path (State 3 / State 4a / State 4b)
+    # State B / C1: Official R2 remote signed manifest path
+    env_url: str | None = None
+    fetch_err: str | None = None
     if active_pubkeys:
         env_name = (
             f"{target_version}/{_ENGINE_VERSIONED_MANIFEST_NAME}"
@@ -1449,12 +1485,17 @@ def _resolve_effective_manifest(
                     f"{plat_key}/CUDA {major}/SM {sm}"
                 )
             return plan, "REMOTE"
-        if target_version is not None and fetch_err == "http_404" and bundled_status != "PENDING_STAGE1_RELEASE":
+        if target_version is not None and fetch_err == "http_404":
+            if eff_source == "cn" and not bundled_finalized:
+                raise ValueError(
+                    "Engine source 'cn' is not currently enabled (no active manifest with cn_base is available); "
+                    "use '--source auto' or '--source r2', or pass '--base-url <https://...>'."
+                )
             raise EngineNotInstallable(
                 f"Requested engine version {target_version} was not found at {env_url} (HTTP 404)"
             )
 
-    # State 2: Finalized bundled manifest fallback (when remote skipped, 404, or unreachable)
+    # State C1: Preserve finalized bundled fallback for official latest (guarded by anti-downgrade floor).
     if bundled_finalized and bundled_doc is not None and (target_version is None or bundled_ver == target_version):
         plan = _extract_manifest_plan(
             bundled_doc,
@@ -1470,13 +1511,17 @@ def _resolve_effective_manifest(
             _assert_no_bundled_downgrade(bundled_ver, installed_ver, target_version)
             return plan, bundled_status
 
-    # State 1 / Bypass #5: No finalized manifest with enabled cn_base available
     if eff_source == "cn":
         raise ValueError(
             "Engine source 'cn' is not currently enabled (no active manifest with cn_base is available); "
             "use '--source auto' or '--source r2', or pass '--base-url <https://...>'."
         )
-    return None, bundled_status
+    if target_version is not None and fetch_err is not None:
+        raise RuntimeError(
+            f"Failed to fetch signed engine manifest for requested version {target_version} "
+            f"from {env_url} ({fetch_err})"
+        )
+    raise RuntimeError(_RETIRED_LEGACY_ENDPOINT_MSG)
 
 
 def _try_bundled_custom_fallback(
@@ -1491,7 +1536,7 @@ def _try_bundled_custom_fallback(
     target_version: str | None,
     installed_ver: str | None = None,
 ) -> dict[str, Any] | None:
-    """Fallback for custom R2 mirrors where both signed envelope and legacy version.json return 404."""
+    """Fallback for custom mirrors whose signed manifest endpoint returns HTTP 404."""
     if not os.path.isfile(_ENGINE_MANIFEST_PATH):
         return None
     bundled_doc = load_engine_manifest(_ENGINE_MANIFEST_PATH)
@@ -1499,6 +1544,8 @@ def _try_bundled_custom_fallback(
         return None
     raw_bver = str(bundled_doc.get("engine_version") or "").strip()
     bundled_ver = raw_bver if _ENGINE_VERSION_RE.fullmatch(raw_bver) else None
+    if target_version is not None and bundled_ver != target_version:
+        return None
     plan = _extract_manifest_plan(
         bundled_doc,
         plat_key=plat_key,

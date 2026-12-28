@@ -154,6 +154,14 @@ def clear_native_mb_cache() -> None:
         _NATIVE_MB_SCORE_CACHE.clear()
 
 
+from quantfunc.core.memory import register_vram_cache_cleaner as _register_vram_cache_cleaner
+
+_register_vram_cache_cleaner(
+    "cond_select_native_mb",
+    lambda mode, dev_id: clear_native_mb_cache() if (mode == "release_all" and dev_id is None) else None,
+)
+
+
 def _release_cuda_cache_if_needed(cuda_touched: bool) -> None:
     """Return cached CUDA segments when temporary device scratch was allocated."""
     if not cuda_touched:

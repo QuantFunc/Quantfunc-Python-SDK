@@ -376,11 +376,6 @@ def _engine_http_get_limited(url: str, *, max_bytes: int) -> bytes:
         return bytes(buf)
 
 
-def _engine_http_get(url: str) -> bytes:
-    with _engine_http_open(url) as resp:
-        return resp.read()
-
-
 def _engine_fetch_to(
     url: str,
     dest: str,
@@ -711,281 +706,6 @@ def _claim(
     _a._engine_write_file(marker, json.dumps(chosen).encode("utf-8"))
 
 
-def _manifest_key(gpu_set: str, name: str) -> str:
-    plat = _m._engine_platform()
-    if plat and plat["kernel"] and name in plat["hosts"].values():
-        return name
-    return f"{gpu_set}/{name}"
-
-
-def _resolve_kernel_for_set(
-    version: str,
-    gpu_set: str,
-    sm: int,
-    major: int,
-    hashes: dict[str, str],
-) -> str:
-    cand = _b._kernel_filename(major)
-    if _m._BIN_SUBDIR == "windows":
-        prefix = f"{gpu_set}/"
-        found = [
-            k[len(prefix) :]
-            for k in hashes
-            if k.startswith(prefix) and k[len(prefix) :].lower() == cand.lower()
-        ]
-        if len(found) == 1:
-            return found[0]
-    elif _manifest_key(gpu_set, cand) in hashes:
-        return cand
-    raise RuntimeError(
-        f"Release {version} manifest has no per-SM CUDA kernel plugin for {gpu_set} (SM {sm}, CUDA {major})"
-    )
-
-
-def _engine_pick_version(
-    versions: dict[str, Any] | None,
-    compat_version: str,
-    major: int,
-) -> str | None:
-    """Select the newest compatible engine version, preferring ``sdk`` key with ``comfy`` fallback."""
-    suffix = "-12" if major == 12 else ""
-    best = best_lib = None
-    for key, info_entry in (versions or {}).items():
-        if not (
-            isinstance(key, str)
-            and _m._ENGINE_VERSION_RE.fullmatch(key)
-            and isinstance(info_entry, dict)
-            and info_entry.get("kernel_so")
-        ):
-            continue
-        req = info_entry.get(
-            "sdk" + suffix,
-            info_entry.get("sdk", info_entry.get("comfy" + suffix, info_entry.get("comfy"))),
-        )
-        lib = info_entry.get("lib" + suffix, info_entry.get("lib", key))
-        if not all(isinstance(x, str) and _m._ENGINE_VERSION_RE.fullmatch(x) for x in (req, lib)):
-            continue
-        if _m._version_key(req) <= _m._version_key(compat_version) and (
-            best is None or _m._version_key(lib) > _m._version_key(best_lib)
-        ):
-            best, best_lib = key, lib
-    return best
-
-
-def _engine_sets(version: str, hashes: dict[str, str], base_url: str) -> dict[str, list[int]]:
-    if "sets.json" not in hashes:
-        raise RuntimeError(f"Release {version} publishes no sets.json; no engine was installed")
-    raw = _engine_http_get(f"{base_url}/{version}/{_m._BIN_SUBDIR}/sets.json")
-    if hashlib.sha256(raw).hexdigest() != hashes["sets.json"]:
-        raise RuntimeError(f"Release {version} sets.json does not match its published SHA-256")
-    doc = json.loads(raw)
-    schema = doc.get("schema") if isinstance(doc, dict) else None
-    if not (type(schema) is int and schema == _m._ENGINE_SETS_SCHEMA):
-        raise RuntimeError(
-            f"Release {version} sets.json has schema {schema!r}; expected schema {_m._ENGINE_SETS_SCHEMA}"
-        )
-    sets = doc.get("sets")
-    if not (
-        isinstance(sets, dict)
-        and sets
-        and all(
-            isinstance(k, str)
-            and _m._ENGINE_SET_RE.fullmatch(k)
-            and isinstance(v, list)
-            and v
-            and all(type(s) is int for s in v)
-            for k, v in sets.items()
-        )
-    ):
-        raise RuntimeError(f"Release {version} sets.json has an invalid GPU-class map")
-    consumer = {k: [s for s in v if s in _m._CONSUMER_SMS] for k, v in sets.items()}
-    consumer = {k: v for k, v in consumer.items() if v}
-    if not consumer:
-        raise RuntimeError(f"Release {version} sets.json publishes no supported consumer GPU architectures")
-    return consumer
-
-
-def _install_addons(
-    pair: str,
-    version: str,
-    info_entry: dict[str, Any],
-    gpu_set: str,
-    major: int,
-    hashes: dict[str, str],
-    base_url: str,
-) -> None:
-    """Install optional add-on shared libraries declared in version.json without overwriting host/kernel."""
-    names = info_entry.get("addons-12" if major == 12 else "addons")
-    plat = _m._engine_platform()
-    reserved = set(plat["hosts"].values()) if plat else set()
-    kpat = _b._kernel_regex()
-    for name in names if isinstance(names, list) else ():
-        if not (isinstance(name, str) and _m._ENGINE_ADDON_RE.fullmatch(name)) or name in reserved or kpat.fullmatch(name):
-            continue
-        key = _manifest_key(gpu_set, name)
-        want = hashes.get(key)
-        if want is None:
-            continue
-        dest = os.path.join(pair, name)
-        part = _a._make_part_path(pair, name)
-        try:
-            if not os.path.islink(dest) and os.path.isfile(dest) and _a._sha256_of(dest) == want:
-                _a._harden_posix_mode(dest, 0o755)
-                continue
-            if _engine_fetch_to(f"{base_url}/{version}/{_m._BIN_SUBDIR}/{key}", part, f"engine {version}: {name}") != want:
-                raise RuntimeError(f"{key} does not match its published SHA-256")
-            os.replace(part, dest)
-        except Exception:  # noqa: BLE001
-            for leftover in (part, dest):
-                try:
-                    os.remove(leftover)
-                except OSError:
-                    pass
-
-
-def _validate_release_version(
-    versions: dict[str, Any] | None,
-    target_version: str,
-    compat_version: str,
-    major: int,
-) -> str:
-    if not isinstance(versions, dict) or target_version not in versions:
-        raise EngineNotInstallable(
-            f"Requested engine version {target_version} is not published for this platform"
-        )
-    info_entry = versions[target_version]
-    if not isinstance(info_entry, dict) or not info_entry.get("kernel_so"):
-        raise EngineNotInstallable(
-            f"Requested engine version {target_version} has no per-SM kernel layout"
-        )
-    suffix = "-12" if major == 12 else ""
-    req = info_entry.get(
-        "sdk" + suffix,
-        info_entry.get("sdk", info_entry.get("comfy" + suffix, info_entry.get("comfy"))),
-    )
-    if not isinstance(req, str) or not _m._ENGINE_VERSION_RE.fullmatch(req):
-        raise EngineNotInstallable(
-            f"Requested engine version {target_version} has invalid compatibility metadata"
-        )
-    if _m._version_key(req) > _m._version_key(compat_version):
-        raise EngineNotInstallable(
-            f"Requested engine version {target_version} requires compatibility version {req} "
-            f"(current: {compat_version})"
-        )
-    return target_version
-
-
-def _resolve_base_url(
-    base_url: str | None = None,
-    *,
-    allow_private_mirror: bool = False,
-) -> str:
-    raw = (base_url if base_url is not None else os.environ.get(_m._ENV_ENGINE_BASE_URL, "")).strip()
-    if raw:
-        eff_private = bool(allow_private_mirror or _m._allow_private_mirror_env())
-        return validate_https_url(raw, allow_private_mirror=eff_private).rstrip("/")
-    return validate_https_url(_m._DEFAULT_ENGINE_BASE_URL, allow_private_mirror=False).rstrip("/")
-
-
-def _check_engine_update_from_source(
-    *,
-    base_url: str,
-    plat: dict[str, Any],
-    major: int,
-    sm: int,
-    installed: dict[str, Any] | None,
-    installed_ver: str | None,
-    target_version: str | None,
-    engine_dir: str | os.PathLike[str] | None,
-) -> _m.UpdateInfo:
-    compat_version = _m._engine_compat_version()
-    versions = json.loads(_engine_http_get(f"{base_url}/version.json")).get(plat["key"])
-    if target_version is not None:
-        latest = _validate_release_version(versions, target_version, compat_version, major)
-    else:
-        latest = _engine_pick_version(versions, compat_version, major)
-    if latest is None:
-        return _m.UpdateInfo(
-            installed_version=installed_ver,
-            latest_version=None,
-            update_available=False,
-            cuda_major=major,
-            detail=f"No published release compatible with {compat_version} (CUDA {major})",
-            status="unavailable",
-            manifest_source="legacy_fallback",
-        )
-    manifest = json.loads(_engine_http_get(f"{base_url}/{latest}/verify.json"))
-    if not (
-        isinstance(manifest, dict)
-        and isinstance(manifest.get("schema"), int)
-        and 1 <= manifest["schema"] <= _m._ENGINE_VERIFY_SCHEMA_MAX
-        and isinstance(manifest.get(plat["key"]), dict)
-    ):
-        raise RuntimeError(f"Release {latest} verify.json is not a recognized manifest")
-    hashes = manifest[plat["key"]]
-    sets = _engine_sets(latest, hashes, base_url)
-    gpu_set = next((k for k, sms in sets.items() if sm in sms), None)
-    if gpu_set is None:
-        return _m.UpdateInfo(
-            installed_version=installed_ver,
-            latest_version=latest,
-            update_available=False,
-            cuda_major=major,
-            detail=f"No kernel plugin published for SM {sm // 10}.{sm % 10}",
-            status="unavailable",
-            manifest_source="legacy_fallback",
-        )
-
-    if installed is None:
-        return _m.UpdateInfo(
-            installed_version=None,
-            latest_version=latest,
-            update_available=True,
-            gpu_set=gpu_set,
-            cuda_major=major,
-            detail=f"Engine {latest} available for installation ({gpu_set}, CUDA {major})",
-            status="update_available",
-            manifest_source="legacy_fallback",
-        )
-
-    if installed_ver != latest:
-        return _m.UpdateInfo(
-            installed_version=installed_ver,
-            latest_version=latest,
-            update_available=True,
-            gpu_set=gpu_set,
-            cuda_major=major,
-            detail=f"Update available: {installed_ver} -> {latest} ({gpu_set}, CUDA {major})",
-            status="update_available",
-            manifest_source="legacy_fallback",
-        )
-
-    hashes_match = all(hashes.get(_manifest_key(gpu_set, n)) == h for n, h in installed["sha256"].items())
-    intact = _pair_intact(installed, engine_dir=engine_dir)
-    if not hashes_match or not intact:
-        return _m.UpdateInfo(
-            installed_version=installed_ver,
-            latest_version=latest,
-            update_available=True,
-            gpu_set=gpu_set,
-            cuda_major=major,
-            detail=f"SHA-256 refresh required for engine {latest} ({gpu_set}, CUDA {major})",
-            status="update_available",
-            manifest_source="legacy_fallback",
-        )
-
-    return _m.UpdateInfo(
-        installed_version=installed_ver,
-        latest_version=latest,
-        update_available=False,
-        gpu_set=gpu_set,
-        cuda_major=major,
-        detail=f"Engine {installed_ver} is up to date ({gpu_set}, CUDA {major})",
-        status="up_to_date",
-        manifest_source="legacy_fallback",
-    )
-
-
 def _update_info_from_manifest_plan(
     m_plan: dict[str, Any],
     *,
@@ -1097,7 +817,7 @@ def check_engine_update(
             detail=why,
             status="local",
         )
-    sources = _m._resolve_engine_sources(
+    _m._resolve_engine_sources(
         source=source,
         base_url=base_url,
         allow_private_mirror=allow_private_mirror,
@@ -1125,7 +845,7 @@ def check_engine_update(
         installed_ver if (installed is not None and _pair_intact(installed, engine_dir=engine_dir)) else None
     )
 
-    m_plan, m_status = _m._resolve_effective_manifest(
+    m_plan, _m_status = _m._resolve_effective_manifest(
         plat_key=plat["key"],
         major=major,
         sm=chosen_sm,
@@ -1136,63 +856,14 @@ def check_engine_update(
         target_version=target_version,
         installed_ver=intact_installed_ver,
     )
-    if m_plan is not None:
-        return _update_info_from_manifest_plan(
-            m_plan,
-            installed=installed,
-            installed_ver=installed_ver,
-            major=major,
-            engine_dir=engine_dir,
-        )
-
-    last_net_exc: Exception | None = None
-    for idx, (_src_name, src_url, eff_priv) in enumerate(sources):
-        try:
-            with _m._private_mirror_scope(eff_priv):
-                return _check_engine_update_from_source(
-                    base_url=src_url,
-                    plat=plat,
-                    major=major,
-                    sm=chosen_sm,
-                    installed=installed,
-                    installed_ver=installed_ver,
-                    target_version=target_version,
-                    engine_dir=engine_dir,
-                )
-        except urllib.error.HTTPError as exc:
-            if getattr(exc, "code", None) == 404 and m_status == "CUSTOM_LEGACY_404":
-                bundled_fb = _m._try_bundled_custom_fallback(
-                    plat_key=plat["key"],
-                    major=major,
-                    sm=chosen_sm,
-                    mirror=mirror,
-                    source=source,
-                    custom_base=src_url,
-                    allow_private_mirror=eff_priv,
-                    target_version=target_version,
-                    installed_ver=intact_installed_ver,
-                )
-                if bundled_fb is not None:
-                    return _update_info_from_manifest_plan(
-                        bundled_fb,
-                        installed=installed,
-                        installed_ver=installed_ver,
-                        major=major,
-                        engine_dir=engine_dir,
-                    )
-            last_net_exc = exc
-            if idx + 1 < len(sources):
-                continue
-            raise
-        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
-            if isinstance(exc, PermissionError):
-                raise
-            last_net_exc = exc
-            if idx + 1 < len(sources):
-                continue
-            raise
-    assert last_net_exc is not None  # pragma: no cover
-    raise last_net_exc
+    assert m_plan is not None
+    return _update_info_from_manifest_plan(
+        m_plan,
+        installed=installed,
+        installed_ver=installed_ver,
+        major=major,
+        engine_dir=engine_dir,
+    )
 
 
 def install_engine(
@@ -1214,7 +885,7 @@ def install_engine(
     target_version = _m._validate_explicit_version(version)
     eff_cuda = _m._normalize_cuda_major(cuda_major) if cuda_major is not None else None
     eff_sm = _m._normalize_sm(sm) if sm is not None else None
-    sources = _m._resolve_engine_sources(
+    _m._resolve_engine_sources(
         source=source,
         base_url=base_url,
         allow_private_mirror=allow_private_mirror,
@@ -1252,7 +923,7 @@ def install_engine(
         intact_installed_ver = (
             installed["version"] if (installed is not None and _pair_intact(installed, engine_dir=engine_dir)) else None
         )
-        m_plan, m_status = _m._resolve_effective_manifest(
+        m_plan, _m_status = _m._resolve_effective_manifest(
             plat_key=plat["key"],
             major=major,
             sm=chosen_sm,
@@ -1263,80 +934,22 @@ def install_engine(
             target_version=target_version,
             installed_ver=intact_installed_ver,
         )
-        if m_plan is not None:
-            if m_plan.get("sdk_update_required"):
-                req_sdk = m_plan.get("required_sdk_version")
-                notes = m_plan.get("release_notes_url")
-                notes_hint = f" Release notes: {notes}" if notes else ""
-                raise EngineNotInstallable(
-                    f"Engine {m_plan['version']} requires QuantFunc Python SDK >= {req_sdk} "
-                    f"(installed: {_m._current_sdk_version()}). Upgrade the SDK first via "
-                    f"`quantfunc update --upgrade-pkg`.{notes_hint}"
-                )
-            return _install_pair_from_manifest(
-                bin_dir,
-                force=bool(force),
-                engine_dir=engine_dir,
-                manifest_release=m_plan,
+        assert m_plan is not None
+        if m_plan.get("sdk_update_required"):
+            req_sdk = m_plan.get("required_sdk_version")
+            notes = m_plan.get("release_notes_url")
+            notes_hint = f" Release notes: {notes}" if notes else ""
+            raise EngineNotInstallable(
+                f"Engine {m_plan['version']} requires QuantFunc Python SDK >= {req_sdk} "
+                f"(installed: {_m._current_sdk_version()}). Upgrade the SDK first via "
+                f"`quantfunc update --upgrade-pkg`.{notes_hint}"
             )
-        if m_status == "PENDING_STAGE1_RELEASE":
-            _m._engine_status(
-                "fallback",
-                "engine_manifest.json status=PENDING_STAGE1_RELEASE; falling back to release mirror index",
-            )
-        last_net_exc: Exception | None = None
-        for idx, (_src_name, src_url, eff_priv) in enumerate(sources):
-            try:
-                with _m._private_mirror_scope(eff_priv):
-                    return _install_pair(
-                        bin_dir,
-                        eff_dev,
-                        force=bool(force),
-                        engine_dir=engine_dir,
-                        base_url=src_url,
-                        version=target_version,
-                        cuda_major=major,
-                        sm=chosen_sm,
-                    )
-            except urllib.error.HTTPError as exc:
-                if getattr(exc, "code", None) == 404 and m_status == "CUSTOM_LEGACY_404":
-                    bundled_fb = _m._try_bundled_custom_fallback(
-                        plat_key=plat["key"],
-                        major=major,
-                        sm=chosen_sm,
-                        mirror=mirror,
-                        source=source,
-                        custom_base=src_url,
-                        allow_private_mirror=eff_priv,
-                        target_version=target_version,
-                        installed_ver=intact_installed_ver,
-                    )
-                    if bundled_fb is not None:
-                        if bundled_fb.get("sdk_update_required"):
-                            req_sdk = bundled_fb.get("required_sdk_version")
-                            raise EngineNotInstallable(
-                                f"Engine {bundled_fb['version']} requires QuantFunc Python SDK >= {req_sdk} "
-                                f"(installed: {_m._current_sdk_version()}). Upgrade via `quantfunc update --upgrade-pkg`."
-                            ) from exc
-                        return _install_pair_from_manifest(
-                            bin_dir,
-                            force=bool(force),
-                            engine_dir=engine_dir,
-                            manifest_release=bundled_fb,
-                        )
-                last_net_exc = exc
-                if idx + 1 < len(sources):
-                    continue
-                raise
-            except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
-                if isinstance(exc, PermissionError):
-                    raise
-                last_net_exc = exc
-                if idx + 1 < len(sources):
-                    continue
-                raise
-        assert last_net_exc is not None  # pragma: no cover
-        raise last_net_exc
+        return _install_pair_from_manifest(
+            bin_dir,
+            force=bool(force),
+            engine_dir=engine_dir,
+            manifest_release=m_plan,
+        )
 
 
 def _try_reuse_cached_pair(
@@ -1351,7 +964,6 @@ def _try_reuse_cached_pair(
     engine_dir: str | os.PathLike[str] | None,
     gpu_set: str,
     major: int,
-    addons_ctx: tuple[dict[str, Any], dict[str, str], str] | None = None,
 ) -> tuple[dict[str, Any] | None, str | None, dict[str, Any] | None]:
     if have and not force and have["version"] == version:
         if hashes_match:
@@ -1363,8 +975,6 @@ def _try_reuse_cached_pair(
                     _a._harden_posix_mode(os.path.join(pair_have, n), 0o755)
                 _a._harden_posix_mode(marker, 0o644)
                 _claim(bin_dir, marker, sms, engine_dir=engine_dir)
-                if addons_ctx is not None:
-                    _install_addons(pair_have, version, addons_ctx[0], gpu_set, major, addons_ctx[1], addons_ctx[2])
                 _cleanup_stale(pair_have)
                 _m._engine_status("installed", f"engine {version} ({gpu_set}, CUDA {major})")
                 return have, None, have
@@ -1389,7 +999,6 @@ def _verify_and_commit_installed_pair(
     gpu_set: str,
     major: int,
     sms: list[int],
-    addons_ctx: tuple[dict[str, Any], dict[str, str], str] | None = None,
     authenticode_policy: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     backups: dict[str, str] = {}
@@ -1465,8 +1074,6 @@ def _verify_and_commit_installed_pair(
                 stales[n] = stale
                 replaced.append(n)
                 _a._atomic_replace_with_retry(part_path, dst)
-        info_entry, hashes, addons_base = addons_ctx if addons_ctx is not None else ({}, {}, "")
-        _install_addons(pair, version, info_entry, gpu_set, major, hashes, addons_base)
         _claim(bin_dir, marker, sms, chosen=m, engine_dir=engine_dir)
         # Publish immutable release store + active.json when host embeds a valid .qfpid pair_id
         if _m._BIN_SUBDIR == "windows":
@@ -1575,6 +1182,7 @@ def _install_pair_from_manifest(
     force: bool,
     engine_dir: str | os.PathLike[str] | None,
     manifest_release: dict[str, Any],
+    offline: bool | None = None,
 ) -> dict[str, Any]:
     """Install host+kernel pair directly from signed static ``engine_manifest.json`` entries."""
     _m._engine_status("checking")
@@ -1589,26 +1197,35 @@ def _install_pair_from_manifest(
     expected_hashes = {host: host_entry["sha256"], kernel: kernel_entry["sha256"]}
     marker = os.path.join(bin_dir, f".engine-{gpu_set}-cu{major}.json")
     have = _read_marker(marker)
-    addons_ctx = (
-        dict(manifest_release.get("addons_info") or {}),
-        dict(manifest_release.get("addons_hashes") or {}),
-        str(manifest_release.get("addons_base_url") or ""),
-    )
     reused, known_bad, have = _try_reuse_cached_pair(
         bin_dir=bin_dir,
         marker=marker,
         have=have,
         force=force,
         version=version,
-        hashes_match=bool(have and all(expected_hashes.get(n) == h for n, h in have["sha256"].items())),
+        hashes_match=bool(
+            have
+            and set(have["sha256"]) == set(expected_hashes)
+            and all(expected_hashes[n] == h for n, h in have["sha256"].items())
+        ),
         sms=sms,
         engine_dir=engine_dir,
         gpu_set=gpu_set,
         major=major,
-        addons_ctx=addons_ctx,
     )
     if reused is not None:
         return reused
+    eff_offline = _m._offline_manifest_enabled() if offline is None else bool(offline)
+    if eff_offline:
+        reason = (
+            "force=True requires network download"
+            if force
+            else ("cached engine pair is corrupt or incomplete" if known_bad else "required engine pair is not cached locally")
+        )
+        raise RuntimeError(
+            f"Offline manifest mode ({_m._ENV_OFFLINE_MANIFEST}=1): refusing outbound download "
+            f"({reason}; zero network access permitted)"
+        )
 
     pair = os.path.join(bin_dir, f"{version}-{gpu_set}-cu{major}")
     _a._refuse_symlink_dir(pair, "engine pair")
@@ -1688,134 +1305,7 @@ def _install_pair_from_manifest(
         gpu_set=gpu_set,
         major=major,
         sms=sms,
-        addons_ctx=addons_ctx,
         authenticode_policy=manifest_release.get("windows_authenticode"),
-    )
-
-
-def _install_pair(
-    bin_dir: str,
-    device_idx: int,
-    *,
-    force: bool,
-    engine_dir: str | os.PathLike[str] | None,
-    base_url: str,
-    version: str | None = None,
-    cuda_major: int | None = None,
-    sm: int | None = None,
-) -> dict[str, Any]:
-    _m._engine_status("checking")
-    if cuda_major is not None and sm is not None:
-        major, chosen_sm = int(cuda_major), int(sm)
-    else:
-        major, chosen_sm = _m.engine_choice(device_idx, cuda_major=cuda_major, sm=sm)
-    compat_version = _m._engine_compat_version()
-    plat = _m._engine_platform()
-    assert plat is not None
-    versions = json.loads(_engine_http_get(f"{base_url}/version.json")).get(plat["key"])
-    if version is not None:
-        resolved_version = _validate_release_version(versions, version, compat_version, major)
-    else:
-        resolved_version = _engine_pick_version(versions, compat_version, major)
-    if resolved_version is None:
-        raise EngineNotInstallable(
-            f"No published QuantFunc engine with per-SM layout is compatible with {compat_version} (CUDA {major})"
-        )
-    version = resolved_version
-    manifest = json.loads(_engine_http_get(f"{base_url}/{version}/verify.json"))
-    if not (
-        isinstance(manifest, dict)
-        and isinstance(manifest.get("schema"), int)
-        and 1 <= manifest["schema"] <= _m._ENGINE_VERIFY_SCHEMA_MAX
-        and isinstance(manifest.get(plat["key"]), dict)
-    ):
-        raise RuntimeError(f"Release {version} verify.json is not a recognized manifest")
-    hashes = manifest[plat["key"]]
-    sets = _engine_sets(version, hashes, base_url)
-    gpu_set = next((k for k, sms in sets.items() if chosen_sm in sms), None)
-    if gpu_set is None:
-        published = ", ".join(f"{s // 10}.{s % 10}" for s in sorted({s for v in sets.values() for s in v}))
-        raise EngineNotInstallable(
-            f"No QuantFunc engine is published for SM {chosen_sm // 10}.{chosen_sm % 10}; "
-            f"release {version} publishes SM {published}"
-        )
-    host = plat["hosts"][major]
-    marker = os.path.join(bin_dir, f".engine-{gpu_set}-cu{major}.json")
-    have = _read_marker(marker)
-    addons_ctx = (versions[version], hashes, base_url)
-    reused, known_bad, have = _try_reuse_cached_pair(
-        bin_dir=bin_dir,
-        marker=marker,
-        have=have,
-        force=force,
-        version=version,
-        hashes_match=bool(have and all(hashes.get(_manifest_key(gpu_set, n)) == h for n, h in have["sha256"].items())),
-        sms=sets[gpu_set],
-        engine_dir=engine_dir,
-        gpu_set=gpu_set,
-        major=major,
-        addons_ctx=addons_ctx,
-    )
-    if reused is not None:
-        return reused
-
-    kernel = _resolve_kernel_for_set(version, gpu_set, chosen_sm, major, hashes) if plat["kernel"] else None
-    pair = os.path.join(bin_dir, f"{version}-{gpu_set}-cu{major}")
-    _a._refuse_symlink_dir(pair, "engine pair")
-    os.makedirs(pair, exist_ok=True)
-    _a._harden_posix_mode(pair, 0o755)
-    _cleanup_stale(pair)
-    got: dict[str, str] = {}
-    part_by_name: dict[str, str] = {}
-    m = {
-        "version": version,
-        "set": gpu_set,
-        "cuda": major,
-        "sms": sets[gpu_set],
-        "host": host,
-        "kernel": kernel,
-        "sha256": got,
-    }
-    try:
-        for name in ((host, kernel) if kernel else (host,)):
-            key = _manifest_key(gpu_set, name)
-            if not _m._ENGINE_SHA256_RE.fullmatch(str(hashes.get(key, ""))):
-                raise RuntimeError(f"Release {version} manifest has no SHA-256 for {key}")
-            part_path = _a._make_part_path(pair, name)
-            part_by_name[name] = part_path
-            got[name] = _engine_fetch_to(
-                f"{base_url}/{version}/{_m._BIN_SUBDIR}/{key}",
-                part_path,
-                f"engine {version}: {name}",
-            )
-            if got[name] != hashes[key]:
-                raise RuntimeError(f"{key} does not match its published SHA-256 (download corrupt or tampered)")
-    except Exception:
-        for p in part_by_name.values():
-            try:
-                os.remove(p)
-            except OSError:
-                pass
-        raise
-
-    return _verify_and_commit_installed_pair(
-        bin_dir=bin_dir,
-        pair=pair,
-        marker=marker,
-        m=m,
-        order=([kernel] if kernel else []) + [host],
-        part_by_name=part_by_name,
-        have=have,
-        known_bad=known_bad,
-        engine_dir=engine_dir,
-        host=host,
-        kernel=kernel,
-        version=version,
-        gpu_set=gpu_set,
-        major=major,
-        sms=sets[gpu_set],
-        addons_ctx=addons_ctx,
-        authenticode_policy=None,
     )
 
 

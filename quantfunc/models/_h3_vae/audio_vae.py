@@ -23,11 +23,13 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from quantfunc.core.config import (
+    DEFAULT_SERVER_URL,
     MAX_VRAM_BUDGET_MB,
-    resolve_vram_budget_mb,
+    AuthConfig,
     ParallelConfig,
     normalize_parallel_config,
     resolve_auth,
+    resolve_vram_budget_mb,
     sync_native_auth_config,
     validate_runtime_memory_options,
 )
@@ -459,43 +461,97 @@ def _try_load_native_vae_handle(
         create_cfg["latents_mean"] = [float(v) for v in latents_mean]
         create_cfg["latents_std"] = [float(v) for v in latents_std]
 
-    has_explicit_auth = any(v is not None for v in (api_key, server_url, cache_dir, license_path))
+    explicit_api_key = api_key.strip() if isinstance(api_key, str) and api_key.strip() else None
+    explicit_server_url = server_url.strip() if isinstance(server_url, str) and server_url.strip() else None
+    explicit_cache_dir = (
+        os.fspath(cache_dir).strip()
+        if cache_dir is not None and os.fspath(cache_dir).strip()
+        else None
+    )
+    explicit_license_path = (
+        os.fspath(license_path).strip()
+        if license_path is not None and os.fspath(license_path).strip()
+        else None
+    )
+    has_explicit_auth = any(
+        v is not None
+        for v in (explicit_api_key, explicit_server_url, explicit_cache_dir, explicit_license_path)
+    )
     needs_auth = bool(info.is_sealed or info.is_4bit)
-    if needs_auth or has_explicit_auth:
-        auth_cfg = resolve_auth(
-            api_key=api_key,
-            server_url=server_url,
-            cache_dir=cache_dir,
-            required=False,
+
+    def _coerce_auth_cfg(raw_auth: Any) -> AuthConfig | None:
+        if raw_auth is None or isinstance(raw_auth, AuthConfig):
+            return raw_auth
+        raw_key = str(getattr(raw_auth, "api_key", "") or "").strip()
+        raw_url = str(getattr(raw_auth, "server_url", "") or "").strip() or DEFAULT_SERVER_URL
+        raw_cache = str(getattr(raw_auth, "cache_dir", "") or "").strip()
+        raw_src = getattr(raw_auth, "source", None)
+        if not isinstance(raw_src, str) or not raw_src:
+            raw_src = "explicit" if explicit_api_key else ("config_file" if raw_key else "none")
+        return AuthConfig(
+            api_key=raw_key,
+            server_url=raw_url,
+            cache_dir=raw_cache,
+            source=raw_src,
         )
-        eff_api_key = (
-            api_key.strip()
-            if isinstance(api_key, str) and api_key.strip()
-            else (auth_cfg.api_key if needs_auth and auth_cfg.api_key else None)
-        )
-        eff_server_url = (
-            server_url.strip()
-            if isinstance(server_url, str) and server_url.strip()
-            else (auth_cfg.server_url if needs_auth and auth_cfg.server_url else None)
-        )
-        eff_cache_dir = (
-            os.fspath(cache_dir).strip()
-            if cache_dir is not None and os.fspath(cache_dir).strip()
-            else (auth_cfg.cache_dir if needs_auth and auth_cfg.cache_dir else None)
-        )
-        eff_license_path = (
-            os.fspath(license_path).strip()
-            if license_path is not None and os.fspath(license_path).strip()
-            else (os.environ.get("QF_LICENSE_PATH", "").strip() if needs_auth else "")
-        )
-        if eff_api_key:
-            create_cfg["api_key"] = eff_api_key
-        if eff_server_url:
-            create_cfg["server_url"] = eff_server_url
-        if eff_cache_dir:
-            create_cfg["cache_dir"] = eff_cache_dir
-        if eff_license_path:
-            create_cfg["license_path"] = eff_license_path
+
+    def _resolve_and_sync_wire_cfg(
+        base_cfg: Mapping[str, Any],
+        target_lib: Any,
+        dev: int,
+    ) -> dict[str, Any]:
+        wire = dict(base_cfg)
+        if needs_auth or has_explicit_auth:
+            auth_cfg = resolve_auth(
+                api_key=explicit_api_key,
+                server_url=explicit_server_url,
+                cache_dir=explicit_cache_dir,
+                required=False,
+            )
+            sync_native_auth_config(target_lib, _coerce_auth_cfg(auth_cfg), device_id=dev)
+            eff_api_key = (
+                explicit_api_key
+                if explicit_api_key is not None
+                else (
+                    getattr(auth_cfg, "api_key", None)
+                    if needs_auth and getattr(auth_cfg, "api_key", None)
+                    else None
+                )
+            )
+            eff_server_url = (
+                explicit_server_url
+                if explicit_server_url is not None
+                else (
+                    getattr(auth_cfg, "server_url", None)
+                    if needs_auth and getattr(auth_cfg, "server_url", None)
+                    else None
+                )
+            )
+            eff_cache_dir = (
+                explicit_cache_dir
+                if explicit_cache_dir is not None
+                else (
+                    getattr(auth_cfg, "cache_dir", None)
+                    if needs_auth and getattr(auth_cfg, "cache_dir", None)
+                    else None
+                )
+            )
+            eff_license_path = (
+                explicit_license_path
+                if explicit_license_path is not None
+                else (os.environ.get("QF_LICENSE_PATH", "").strip() if needs_auth else "")
+            )
+            if eff_api_key:
+                wire["api_key"] = eff_api_key
+            if eff_server_url:
+                wire["server_url"] = eff_server_url
+            if eff_cache_dir:
+                wire["cache_dir"] = eff_cache_dir
+            if eff_license_path:
+                wire["license_path"] = eff_license_path
+        else:
+            sync_native_auth_config(target_lib, None, device_id=dev)
+        return wire
 
     if parallel_cfg is not None:
         vae_wire = parallel_cfg.to_wire_dict(role="vae")
@@ -515,7 +571,7 @@ def _try_load_native_vae_handle(
             weights_path=ckpt_path,
             device_id=dev_id,
             config_dict=create_cfg,
-            on_before_create=sync_native_auth_config,
+            wire_config_resolver=_resolve_and_sync_wire_cfg,
         )
 
     try:
@@ -524,7 +580,7 @@ def _try_load_native_vae_handle(
             weights_path=ckpt_path,
             device_id=dev_id,
             config_dict=create_cfg,
-            on_before_create=sync_native_auth_config,
+            wire_config_resolver=_resolve_and_sync_wire_cfg,
         )
     except UnsupportedError as exc:
         if info.requires_native:
@@ -539,5 +595,5 @@ def _try_load_native_vae_handle(
         device_id=dev_id,
         config_dict=create_cfg,
         real_handle=real,
-        on_before_create=sync_native_auth_config,
+        wire_config_resolver=_resolve_and_sync_wire_cfg,
     )

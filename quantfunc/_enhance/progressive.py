@@ -87,7 +87,9 @@ def solve_progressive_sigmas(
 def _as_contiguous_f32_array(tensor_or_array: Any, name: str, max_numel: int) -> np.ndarray:
     np = _abi._require_numpy()
     if type(tensor_or_array).__module__.startswith("torch") and hasattr(tensor_or_array, "detach"):
-        arr = tensor_or_array.detach().cpu().numpy()
+        if hasattr(tensor_or_array, "is_floating_point") and not tensor_or_array.is_floating_point():
+            raise ValueError(f"{name} must be floating-point, got dtype {tensor_or_array.dtype}")
+        arr = tensor_or_array.detach().float().cpu().numpy()
     elif isinstance(tensor_or_array, np.ndarray):
         arr = tensor_or_array
     else:

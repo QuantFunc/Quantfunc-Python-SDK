@@ -1368,10 +1368,10 @@ def test_p1_lazy_exports_parity_auto_edges_and_preset_invalidation(
     import quantfunc.models as qm
     import quantfunc.pipelines as qp
 
-    assert len(qm.__all__) == 52
-    assert len(qm._LAZY_SUBMODULES) == 20
-    assert len(qp.__all__) == 90
-    assert len(qp._LAZY_SUBMODULES) == 20
+    assert len(qm.__all__) == 58
+    assert len(qm._LAZY_SUBMODULES) == 22
+    assert len(qp.__all__) == 99
+    assert len(qp._LAZY_SUBMODULES) == 22
     assert "_common" not in qp._LAZY_SUBMODULES
 
     # dir() and from ... import * parity

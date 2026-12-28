@@ -24,7 +24,7 @@
 <p align="center">
   <a href="#highlights">Highlights</a> &nbsp;·&nbsp;
   <a href="#install--update">Install &amp; Update</a> &nbsp;·&nbsp;
-  <a href="#supported-model-families">Models (40 · 18 Families)</a> &nbsp;·&nbsp;
+  <a href="#supported-model-families">Models (45 · 21 Families)</a> &nbsp;·&nbsp;
   <a href="#benchmarks-vs-diffusers--comfyui">Benchmarks</a> &nbsp;·&nbsp;
   <a href="#visual-quality">Visual Quality</a> &nbsp;·&nbsp;
   <a href="#quickstart">Quickstart</a> &nbsp;·&nbsp;
@@ -39,14 +39,14 @@
 
 ## Highlights
 
-Drop-in `L0 -> L4` native C++/CUDA runtime for `torch` & `diffusers` (`py3-none-any`), powered by **Engine `0.0.30`** across **SM75 / SM86 / SM89 / SM120** (Linux & Windows, CUDA 12/13) — **1–3 lines of code** for **40 models across 18 families (13 diffusion families · 27 models + 5 native VSR/4K architectures · 13 models), plus 13/13 native FastVAE and 12 FastCLIP text encoders (7 native architectures)**.
+Drop-in `L0 -> L4` native C++/CUDA runtime for `torch` & `diffusers` (`py3-none-any`), aligned with **Engine `0.0.31`** *(bundled `engine_manifest.json` pinned to released `0.0.31`)* across **SM75 / SM86 / SM89 / SM120** (Linux & Windows, CUDA 12/13) — **1–3 lines of code** for **45 models across 21 families (14 diffusion families · 28 models + 7 native SR/VSR/4K architectures · 17 models), plus 14/14 native FastVAE and 12 FastCLIP text encoders (7 native architectures)**.
 
 | Capability | Headline Verified Numbers (4-SM Real Silicon) | Key Takeaway |
 |---|---|---|
 | **`QuantFunc INT4 v3`** *(New Algorithm & Kernels)* | **`1.41×–2.12×`** DiT blocks vs `INT8` · **`1,007.5 TFLOPS`** GEMM (`17/17`) · **`1,065 TFLOPS`** Attention (`48/48`) | Unified 4-SM checkpoint; matches/beats SM120 `NVFP4`; **legacy `INT4 v2` deprecated (not supported going forward)** |
 | **End-to-End vs Diffusers & ComfyUI** | **`1.50×–2.86×`** vs Diffusers · **`1.09×–23.46×`** vs ComfyUI · **`4.5×`** less VRAM | 33B MiniMax-H3 in **`13.8–14.6 GiB`**; **`6 GB+`** GPU zero-OOM (`11/11` verified) |
-| **FastCLIP & FastVAE (`0.0.28`)** | **`1.87×–29.41×`** `FastClipEncoder` (`7` archs, 4-SM) · **`13/13`** FastVAE (`LTX-2.5` 3-VAE `1.26×–1.43×` SM86) | `Gemma3-12B` **`881 ms`** zero-OOM on T4; `6 GB` streaming (`1.11–1.39 GiB`) |
-| **5 VSR / 4K & Multi-GPU (`0.0.28`)** | **`1.32×–7.98×`** VSR/4K (`Open-H3 4K` / `PS-SR` / `SeedVR2` / `RelayVSR` / `FlashVSR`) · **`1.85×`** (`2× L40S`) | `6 GB+` streaming zero-OOM + Face Refine v2 + 4-SM `LatentResizer3D` |
+| **FastCLIP & FastVAE (`0.0.28+`)** | **`1.87×–29.41×`** `FastClipEncoder` (`7` archs, 4-SM) · **`14/14`** FastVAE (`LTX-2.5` 3-VAE `1.26×–1.43×` SM86) | `Gemma3-12B` **`881 ms`** zero-OOM on T4; `6 GB` streaming (`1.11–1.39 GiB`) |
+| **7 SR / VSR / 4K & Multi-GPU** | **`1.32×–7.98×`** VSR/4K (`Open-H3 4K` / `PS-SR` / `SeedVR2` / `RelayVSR` / `FlashVSR`) + `Kandinsky ImageSR 2.0` & `Kandinsky 6.0 VSR 2.0` (`0.0.31`) · **`1.85×`** (`2× L40S`) | `6 GB+` streaming zero-OOM + Face Refine v2 + 4-SM `LatentResizer3D` |
 | **Serving, Offline-First & Signed R2** | **`0`** startup calls · **`100%`** offline single-GPU official formats · **`1.8 ms`** LoRA hot-swap | Signed `releases.quantfunc.com` manifest + SHA-256 (*Google Cloud & SSL.com Windows Authenticode: Coming soon*) |
 
 ### `QuantFunc INT4 v3`
@@ -60,7 +60,7 @@ Drop-in `L0 -> L4` native C++/CUDA runtime for `torch` & `diffusers` (`py3-none-
 
 ## Install & Update
 
-> **Zero background auto-pull:** `import quantfunc`, `load_lib()`, and `from_pretrained()` never download binaries in the background (`auto_install=False` by default). Explicitly install or update verified Engine `0.0.30` from **Cloudflare R2 (`https://releases.quantfunc.com/engine`)**.
+> **Zero background auto-pull:** `import quantfunc`, `load_lib()`, and `from_pretrained()` never download binaries in the background (`auto_install=False` by default). Explicitly install or update verified Engine binaries (`0.0.31` bundled manifest) from **Cloudflare R2 (`https://releases.quantfunc.com/engine`)**.
 
 ### First-Time Install
 
@@ -68,7 +68,7 @@ Drop-in `L0 -> L4` native C++/CUDA runtime for `torch` & `diffusers` (`py3-none-
 pip install "quantfunc[all] @ git+https://github.com/QuantFunc/Quantfunc-Python-SDK.git"
 # Targeted optional extras: [diffusers], [transformers], [hf], [modelscope], [video], [serve], [vae-fast]
 
-# Explicitly install cryptographically verified Engine 0.0.30 (add --mirror cn for CN mirror preference)
+# Explicitly install the latest cryptographically verified Engine release (0.0.31; add --mirror cn for CN mirror)
 quantfunc update
 
 # Inspect environment, engine status & anonymous Device ID (matches https://www.quantfunc.com/account)
@@ -86,10 +86,10 @@ quantfunc update --engine-only
 quantfunc update --check
 quantfunc update --dry-run
 quantfunc update --engine-only --mirror cn
-quantfunc update --engine-only --version 0.0.28
+quantfunc update --engine-only --version 0.0.31
 ```
 
-**Signed R2 Manifests, Cache Paths & Offline Deployment:** **Live now (`v0.0.30`):** signed single-file manifest verified offline against pinned release public keys, dual-floor anti-downgrade, strong-`ETag` HTTP Range resume (`206 Partial Content`), and whole-file SHA-256 verification before installing exclusively into a user-writable cache (never `site-packages`). **Coming soon (next release):** hardware-backed Windows Authenticode code signing co-verified by **Google Cloud & SSL.com** (`MYNDEER LLC` + RFC 3161 timestamp), automatically enforced via native Win32 `WinVerifyTrust` (zero external shell subprocesses) once flipped on in the signed release manifest — zero client update required:
+**Signed R2 Manifests, Cache Paths & Offline Deployment:** **Live now (`v0.0.31`):** signed single-file manifest verified offline against pinned release public keys, dual-floor anti-downgrade, strong-`ETag` HTTP Range resume (`206 Partial Content`), and whole-file SHA-256 verification before installing exclusively into a user-writable cache (never `site-packages`). **Coming soon (next release):** hardware-backed Windows Authenticode code signing co-verified by **Google Cloud & SSL.com** (`MYNDEER LLC` + RFC 3161 timestamp), automatically enforced via native Win32 `WinVerifyTrust` (zero external shell subprocesses) once flipped on in the signed release manifest — zero client update required:
 - **Linux:** `~/.cache/quantfunc/engine/` (or `$XDG_CACHE_HOME/quantfunc/engine/`) · **Windows:** `%LOCALAPPDATA%\quantfunc\engine\`
 - **Mirrors, Rollback & Air-Gapped:** Use `--source auto|r2|cn` (retired `github`/`modelscope` engine sources fail closed; `[modelscope]` extra remains available for optional model weights), `--version X.Y.Z` (signed R2 rollback), `--base-url <https://...>` (add `--allow-private-mirror` / `QF_ALLOW_PRIVATE_MIRROR=1` for intranet HTTPS mirrors), `QF_ENGINE_OFFLINE_MANIFEST=1` (strict zero-egress offline mode), `QF_ENGINE_DIR=<dir>`, or `QF_NATIVE_SO_PATH=<path>`. (`QF_AUTO_UPDATE=0` is kept as a deprecated compatibility no-op.)
 - **Install / Runtime Deps / Update Guides & AI Agent Skills:** Full human guide [`docs/RUNTIME_DEPS_INSTALL.md`](docs/RUNTIME_DEPS_INSTALL.md) · Install Skill [`skills/quantfunc_install/SKILL.md`](skills/quantfunc_install/SKILL.md) · Update Skill [`skills/quantfunc_update/SKILL.md`](skills/quantfunc_update/SKILL.md)
@@ -99,7 +99,7 @@ quantfunc update --engine-only --version 0.0.28
 
 ## Supported Model Families
 
-### 1. All 13 Native Diffusion Generation Families
+### 1. All 14 Native Diffusion Generation Families
 
 | # | Model Family | Key Variants & Tasks | `QuantFunc INT4` | Fast VAE & Fast CLIP (`0.0.28`) |
 |---|---|---|:---:|---|
@@ -116,6 +116,7 @@ quantfunc update --engine-only --version 0.0.28
 | 11 | **Z-Image** | **`Turbo`** / **`Base`** / **`Omni`** Multi-Ref Edit (`refs_speedup`) | *Official `INT8` / `BF16` (`INT4 v3` planned)* | `QuantFuncVAE` (`load_vae`) · `FastClipEncoder` (`Qwen3-4B`) |
 | 12 | **Ideogram 4.6 dev** | 12-step CFG-free T2I + Multi-Ref Edit *(4.6 dev only, `refs_speedup`)* | *Official BYO (Non-Commercial)* | `QuantFuncVAE` (`load_vae`) · `FastClipEncoder` (`Qwen3-VL-8B`) |
 | 13 | **FIBO 2.0** | **`dev`** & **`edit-turbo`** (4-step, `refs_speedup`) | *Official `INT8` / `BF16` (Non-Commercial)* | `QuantFuncVAE` (`load_vae`) · `FastClipEncoder` (`Qwen3-VL-4B`) |
+| 14 | **SCAIL-2** *(14B Video)* | Animation & Replacement (multi-ref, pose/mask/CLIP conditioning, 81f/5f extension, 2-GPU CFG-parallel) | *Official `INT8` / `BF16` / `FP8`* | `QuantFuncVAE` (Wan 2.1) · `FastClipEncoder` (`UMT5-XXL`) |
 
 #### Published `QuantFunc INT4 v3` Checkpoints & GPU Format Selection
 
@@ -129,9 +130,9 @@ quantfunc update --engine-only --version 0.0.28
 | [`QuantFunc/Minimax-H3-Quantfunc-4bit`](https://huggingface.co/QuantFunc/Minimax-H3-Quantfunc-4bit) | **MiniMax-H3 Video VAE** | `minimax_h3_video_vae_36L_quantfunc_int4.safetensors` · `minimax_h3_video_vae_36L_quantfunc_nvfp4.safetensors`<br>`minimax_h3_fast_vae_24L_quantfunc_int4.safetensors` · `minimax_h3_fast_vae_24L_quantfunc_nvfp4.safetensors` |
 | [`QuantFunc/Moss-Quantfunc-4bit`](https://huggingface.co/QuantFunc/Moss-Quantfunc-4bit) | **MOSS-Image 4-Step DiT** | `moss_t2i_4steps_quantfunc_int4.safetensors` · `moss_t2i_4steps_quantfunc_nvfp4.safetensors`<br>`moss_edit_4steps_quantfunc_int4.safetensors` · `moss_edit_4steps_quantfunc_nvfp4.safetensors` |
 
-### 2. All 5 Native Video Super-Resolution & 4K Upscaling Pipelines (New in SDK 0.1.9 / Engine 0.0.28)
+### 2. All 7 Native Super-Resolution & 4K Upscaling Pipelines
 
-All 5 architectures support **SM75 / SM86 / SM89 / SM120**, modular Multi-GPU (`ParallelConfig`), `6 GB+` low-VRAM streaming, and lossless RGBA / audio pass-through — full per-SM speedup, quality, and VRAM tables in [Section 5](#5-engine-0028-verified-benchmarks-fastclip-4-sm-4-bit-dit-blocks-vsr--4k-ltx-25-3-vae--multi-gpu):
+All 7 architectures support **SM75 / SM86 / SM89 / SM120**, modular Multi-GPU (`ParallelConfig`), `6 GB+` low-VRAM streaming, RGBA alpha preservation, and audio preservation on video pipelines (with frame-rate-matched audio trimming on `Kandinsky 6.0 Video SR 2.0`; `Open-H3-Regenerate`, `PS-SR`, `SeedVR2`, `RelayVSR`, and `FlashVSR` added in SDK `0.1.9` / Engine `0.0.28`; `Kandinsky ImageSR 2.0` and `Kandinsky 6.0 Video SR 2.0` added in SDK `0.1.13` / Engine `0.0.31`) — full per-SM speedup, quality, and VRAM tables in [Section 5](#5-engine-0028-verified-benchmarks-fastclip-4-sm-4-bit-dit-blocks-vsr--4k-ltx-25-3-vae--multi-gpu):
 
 | Super-Resolution / 4K Model | Variants & Modes | SDK Pipeline & Model Classes |
 |---|---|---|
@@ -140,8 +141,10 @@ All 5 architectures support **SM75 / SM86 / SM89 / SM120**, modular Multi-GPU (`
 | **`SeedVR2`** | **`3B`** / **`7B`** / **`7B-sharp`** | `QuantFuncSeedVR2Pipeline` · `QuantFuncSeedVR2Transformer` |
 | **`RelayVSR`** | **`x2`** / **`x4`** sparse-keyframe VSR | `QuantFuncRelayVSRPipeline` · `QuantFuncRelayVSRTransformer` |
 | **`FlashVSR` / `FlashVSR+`** | **`tiny_long`** / **`full`** + native **`TCDecoder`** | `QuantFuncFlashVSRPipeline` · `QuantFuncFlashVSRTransformer` |
+| **`Kandinsky ImageSR 2.0`** *(SDK `0.1.13` / Engine `0.0.31`)* | **`Base 4B`** / **`Flash 2B`** (`x1` / `x2` / `x4`, FLUX.1 16ch VAE) | `QuantFuncKandinskyImageSRPipeline` · `QuantFuncKandinskyImageSRTransformer` |
+| **`Kandinsky 6.0 Video SR 2.0`** *(SDK `0.1.13` / Engine `0.0.31`)* | **`2x`** / **`2.25x`** / **`4x`** (Distilled 2-step / Teacher, KVAE-3D + optional Latent Upscaler) | `QuantFuncKandinskyVideoSRPipeline` · `QuantFuncKandinskyVideoSRTransformer` |
 
-> **Universal Core Modules (`Engine 0.0.28` / `SDK 0.1.9`):** **`FastClipEncoder`** (`7` native text-encoder architectures, `1.87×–29.41×` across 4 SMs; `Qwen3.5-9B` not yet in Phase 1), **13/13 `QuantFuncFastVAE`** (incl. LTX-2.5 3-VAE), **Face Refine v2** (`FaceRefineConfig`), **`ParallelConfig`** multi-GPU, 4-SM **`LatentResizer3D`** (`minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors`, `2.0×` default across Python SDK & ComfyUI), and one-switch **`refs_speedup`** across all 10 reference families.
+> **Universal Core Modules (`Engine 0.0.31` / `SDK 0.1.13`):** **`FastClipEncoder`** (`7` native text-encoder architectures, `1.87×–29.41×` across 4 SMs; `Qwen3.5-9B` not yet in Phase 1), **14/14 `QuantFuncFastVAE`** (`QuantFuncVAE` / `QuantFuncMiniMaxH3VideoVAE` / `QuantFuncAudioVAE`, incl. LTX-2.5 3-VAE & `SCAIL-2`), **Face Refine v2** (`FaceRefineConfig`), **`ParallelConfig`** multi-GPU, 4-SM **`LatentResizer3D`** (`minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors`, `2.0×` default across Python SDK & ComfyUI), and one-switch **`refs_speedup`** across all 10 reference families.
 
 ---
 
@@ -569,8 +572,8 @@ import torch
 from diffusers import Krea2Pipeline
 from quantfunc import AutoQuantFuncTransformer, attach_session_hooks, enable_offload
 
-# Auto-detects all 13 model families (MiniMax-H3 / MiniMax-H3-Image / MOSS-Image / LTX-2.5 / Krea-2 /
-# Qwen-Image-2.1 / Qwen-Image 60L / Wan 2.2 / FLUX.2 / FLUX.3 / Ideogram 4.6 dev / Z-Image / FIBO 2.0)
+# Auto-detects all 14 model families (MiniMax-H3 / MiniMax-H3-Image / MOSS-Image / LTX-2.5 / Krea-2 /
+# Qwen-Image-2.1 / Qwen-Image 60L / Wan 2.2 / FLUX.2 / FLUX.3 / Ideogram 4.6 dev / Z-Image / FIBO 2.0 / SCAIL-2)
 # and format (QuantFunc INT4, official INT8 ConvRot, A8W4, or SM120 NVFP4)
 transformer = AutoQuantFuncTransformer.from_pretrained(
     "/path/to/krea2_turbo_int8_convrot.safetensors",  # 100% offline, no API key
@@ -635,7 +638,7 @@ out = server.generate("ocean waves at sunset", overrides={"loras": [{"name": "st
       <tr>
         <td align="left"><b>L0</b></td>
         <td align="left"><code>quantfunc.native</code></td>
-        <td align="left">Frozen <strong>94-symbol</strong> C-API (<strong>ABI 17</strong>, <code>Engine &gt;= 0.0.28</code>: 25 core + <code>qf_vae_*</code>/<code>qf_enhance_*</code> + AudioVAE / Upscaler / VSR / Multi-GPU / Fast CLIP <code>qf_clip_*</code> bindings), static manifest installer, Windows <code>WinVerifyTrust</code>, RAII handles</td>
+        <td align="left">Frozen <strong>97-symbol</strong> C-API (<strong>ABI 17</strong>, <code>Engine &gt;= 0.0.31</code>: 25 core + <code>qf_vae_*</code>/<code>qf_enhance_*</code> + AudioVAE / Upscaler / VSR / Multi-GPU / Fast CLIP <code>qf_clip_*</code> / checkpoint capability introspection / optional <code>#97</code> VRAM telemetry bindings), static manifest installer, Windows <code>WinVerifyTrust</code>, RAII handles</td>
       </tr>
       <tr>
         <td align="left"><b>L1</b></td>
@@ -645,7 +648,7 @@ out = server.generate("ocean waves at sunset", overrides={"loras": [{"name": "st
       <tr>
         <td align="left"><b>L2</b></td>
         <td align="left"><code>quantfunc.models</code></td>
-        <td align="left"><code>QuantFuncBaseTransformer</code> + all 13 generative families &amp; VSR/PSSR upscalers (<code>PSSR</code>, <code>SeedVR2</code>, <code>RelayVSR</code>, <code>FlashVSR</code>, <code>FLUX.2 Klein 9B</code> preset sync) + universal <code>FastClipEncoder</code> / <code>load_fast_clip</code> (7 native text-encoder architectures: Qwen3 / Qwen3-VL, Qwen2.5-VL, Mistral, Llama, Gemma-3, Gemma-4, UMT5; <code>MOSS-Image</code> <code>Qwen3.5-9B</code> not yet in Phase 1 native Fast CLIP) + universal <code>QuantFuncVAE</code> / <code>QuantFuncAudioVAE</code> (incl. LTX-2.5 3-VAE) &amp; <code>QuantFuncMiniMaxH3VideoVAE</code></td>
+        <td align="left"><code>QuantFuncBaseTransformer</code> + all 14 generative families (incl. <code>SCAIL-2</code> 14B video) &amp; 7 SR/VSR/4K upscalers (<code>Open-H3-Regenerate</code>, <code>PSSR</code>, <code>SeedVR2</code>, <code>RelayVSR</code>, <code>FlashVSR</code>, <code>Kandinsky ImageSR 2.0</code>, <code>Kandinsky 6.0 Video SR 2.0</code>) + universal <code>FastClipEncoder</code> / <code>load_fast_clip</code> (7 native text-encoder architectures: Qwen3 / Qwen3-VL, Qwen2.5-VL, Mistral, Llama, Gemma-3, Gemma-4, UMT5; <code>MOSS-Image</code> <code>Qwen3.5-9B</code> not yet in Phase 1 native Fast CLIP) + universal <code>QuantFuncVAE</code> / <code>QuantFuncAudioVAE</code> (incl. LTX-2.5 3-VAE) &amp; <code>QuantFuncMiniMaxH3VideoVAE</code></td>
       </tr>
       <tr>
         <td align="left"><b>L3</b></td>
@@ -655,14 +658,14 @@ out = server.generate("ocean waves at sunset", overrides={"loras": [{"name": "st
       <tr>
         <td align="left"><b>L4</b></td>
         <td align="left"><code>quantfunc.pipelines</code>, <code>quantfunc.cli</code></td>
-        <td align="left">All generative loaders + <code>QuantFuncPSSRPipeline</code> / <code>QuantFuncOpenH3RegeneratePipeline</code> / <code>QuantFuncSeedVR2Pipeline</code> / <code>QuantFuncRelayVSRPipeline</code> / <code>QuantFuncFlashVSRPipeline</code>, unified 3D <code>MiniMaxH3NeuralLatentUpscaler</code> (<code>minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors</code>, <code>2.0×</code> default across Python SDK &amp; ComfyUI), multi-GPU pass-through, <code>export_av_mp4</code>, <code>ServingPipeline</code>, <code>quantfunc</code> CLI</td>
+        <td align="left">All generative loaders + all 7 SR/VSR pipelines (<code>QuantFuncPSSRPipeline</code> / <code>QuantFuncOpenH3RegeneratePipeline</code> / <code>QuantFuncSeedVR2Pipeline</code> / <code>QuantFuncRelayVSRPipeline</code> / <code>QuantFuncFlashVSRPipeline</code> / <code>QuantFuncKandinskyImageSRPipeline</code> / <code>QuantFuncKandinskyVideoSRPipeline</code>), unified 3D <code>MiniMaxH3NeuralLatentUpscaler</code> (<code>minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors</code>, <code>2.0×</code> default across Python SDK &amp; ComfyUI), multi-GPU pass-through, <code>export_av_mp4</code>, <code>ServingPipeline</code>, <code>quantfunc</code> CLI</td>
       </tr>
     </tbody>
   </table>
 
   **CLI:** `quantfunc doctor [--print-gpu-id]` · `update [--mirror auto|global|cn]` · `install-engine` · `update-engine` · `clip-convert` · `license status|activate|refresh` · `convert-lora` · `convert-checkpoint` · `estimate-vram` · `render` · `serve` · `auth set-key / status / clear-key`
 
-  **Examples ([`examples/`](examples/)):** [`pssr_video_upscale.py`](examples/pssr_video_upscale.py) · [`openh3_regenerate_4k.py`](examples/openh3_regenerate_4k.py) · [`krea2_t2i.py`](examples/krea2_t2i.py) · [`krea2_t2i_two_stage.py`](examples/krea2_t2i_two_stage.py) · [`qwen_image21_t2i.py`](examples/qwen_image21_t2i.py) · [`qwen_image21_transparent.py`](examples/qwen_image21_transparent.py) · [`qwen_image21_edit.py`](examples/qwen_image21_edit.py) · [`ltx25_t2v_two_stage.py`](examples/ltx25_t2v_two_stage.py) · [`minimax_h3_fl2va.py`](examples/minimax_h3_fl2va.py) · [`minimax_h3_fl2va_two_stage.py`](examples/minimax_h3_fl2va_two_stage.py) · [`minimax_h3_ref2va.py`](examples/minimax_h3_ref2va.py) · [`minimax_h3_ref2va_two_stage.py`](examples/minimax_h3_ref2va_two_stage.py) · [`minimax_h3_image_t2i.py`](examples/minimax_h3_image_t2i.py) · [`moss_image_t2i.py`](examples/moss_image_t2i.py) · [`ideogram46_t2i.py`](examples/ideogram46_t2i.py) · [`zimage_t2i.py`](examples/zimage_t2i.py) · [`fibo2_t2i.py`](examples/fibo2_t2i.py) · [`fibo2_edit_turbo.py`](examples/fibo2_edit_turbo.py) · [`custom_multi_stage.py`](examples/custom_multi_stage.py) · [`12_http_fastapi_server.py`](examples/12_http_fastapi_server.py)
+  **Examples ([`examples/`](examples/)):** [`pssr_video_upscale.py`](examples/pssr_video_upscale.py) · [`scail2_animate.py`](examples/scail2_animate.py) · [`kandinsky_imagesr_4k.py`](examples/kandinsky_imagesr_4k.py) · [`kandinsky_vsr_video_upscale.py`](examples/kandinsky_vsr_video_upscale.py) · [`openh3_regenerate_4k.py`](examples/openh3_regenerate_4k.py) · [`krea2_t2i.py`](examples/krea2_t2i.py) · [`krea2_t2i_two_stage.py`](examples/krea2_t2i_two_stage.py) · [`qwen_image21_t2i.py`](examples/qwen_image21_t2i.py) · [`qwen_image21_transparent.py`](examples/qwen_image21_transparent.py) · [`qwen_image21_edit.py`](examples/qwen_image21_edit.py) · [`ltx25_t2v_two_stage.py`](examples/ltx25_t2v_two_stage.py) · [`minimax_h3_fl2va.py`](examples/minimax_h3_fl2va.py) · [`minimax_h3_fl2va_two_stage.py`](examples/minimax_h3_fl2va_two_stage.py) · [`minimax_h3_ref2va.py`](examples/minimax_h3_ref2va.py) · [`minimax_h3_ref2va_two_stage.py`](examples/minimax_h3_ref2va_two_stage.py) · [`minimax_h3_image_t2i.py`](examples/minimax_h3_image_t2i.py) · [`moss_image_t2i.py`](examples/moss_image_t2i.py) · [`ideogram46_t2i.py`](examples/ideogram46_t2i.py) · [`zimage_t2i.py`](examples/zimage_t2i.py) · [`fibo2_t2i.py`](examples/fibo2_t2i.py) · [`fibo2_edit_turbo.py`](examples/fibo2_edit_turbo.py) · [`custom_multi_stage.py`](examples/custom_multi_stage.py) · [`12_http_fastapi_server.py`](examples/12_http_fastapi_server.py)
 
 </details>
 
@@ -695,7 +698,7 @@ out = server.generate("ocean waves at sunset", overrides={"loras": [{"name": "st
     <tr>
       <td align="left"><b>Manual engine install / update</b></td>
       <td align="left">Explicit CLI only (HTTPS + SHA-256)</td>
-      <td align="left">Zero silent downloads on <code>import quantfunc</code>, <code>load_lib()</code>, or <code>from_pretrained()</code>; run <code>quantfunc update</code> explicitly to fetch binaries from Cloudflare R2 (<code>https://releases.quantfunc.com/engine</code>) — <b>live now (<code>v0.0.30</code>)</b>: signed single-file manifest verified offline against pinned release public keys + dual-floor anti-downgrade + strong-<code>ETag</code> HTTP Range resume (<code>206 Partial Content</code>) + whole-file SHA-256; <b>coming soon (next release)</b>: hardware-backed <b>Google Cloud &amp; SSL.com</b> Windows <code>MYNDEER LLC</code> Authenticode + RFC 3161 timestamp, automatically enforced via native Win32 <code>WinVerifyTrust</code> once flipped on in the signed release manifest (zero client update required); <code>QF_ENGINE_OFFLINE_MANIFEST=1</code> for strict air-gap; <code>QF_AUTO_UPDATE=0</code> retained as deprecated no-op; override with <code>QF_NATIVE_SO_PATH</code>.</td>
+      <td align="left">Zero silent downloads on <code>import quantfunc</code>, <code>load_lib()</code>, or <code>from_pretrained()</code>; run <code>quantfunc update</code> explicitly to fetch binaries from Cloudflare R2 (<code>https://releases.quantfunc.com/engine</code>) — <b>live now (<code>v0.0.31</code>)</b>: signed single-file manifest verified offline against pinned release public keys + dual-floor anti-downgrade + strong-<code>ETag</code> HTTP Range resume (<code>206 Partial Content</code>) + whole-file SHA-256; <b>coming soon (next release)</b>: hardware-backed <b>Google Cloud &amp; SSL.com</b> Windows <code>MYNDEER LLC</code> Authenticode + RFC 3161 timestamp, automatically enforced via native Win32 <code>WinVerifyTrust</code> once flipped on in the signed release manifest (zero client update required); <code>QF_ENGINE_OFFLINE_MANIFEST=1</code> for strict air-gap; <code>QF_AUTO_UPDATE=0</code> retained as deprecated no-op; override with <code>QF_NATIVE_SO_PATH</code>.</td>
     </tr>
   </tbody>
 </table>
@@ -720,7 +723,7 @@ Default endpoints are transparently declared in the plaintext JSON file [`quantf
 - **Upstream Model Licenses:** Users must obtain and comply with each upstream model's official license:
   - **Non-Commercial Upstream Licenses:** **Ideogram 4.6 dev** (`Ideogram 4.6 Non-Commercial License`), **Bria FIBO 2.0 / 1.5** (`FIBO 2.0` `dev`/`edit-turbo`, non-commercial / CC BY-NC 4.0 unless authorized by Bria AI), **Qwen-Image-2.1** (`Qwen Research License`), and **FLUX.2 `[dev]`** / **FLUX.2 `[klein] 9B`** (plus legacy **FLUX.1 `[dev]`** / **Kontext-dev**, FLUX Non-Commercial License).
   - **Community Licenses with Upstream Thresholds:** **FLUX.3 Image** (`FLUX Kommunity License`), **Krea-2**, **LTX-2.5**, and **MiniMax-H3** / **MiniMax-H3-Image** (`MiniMax-H3 Community License`).
-  - **Permissive Apache-2.0 Models:** **MOSS-Image**, **FLUX.2 `[klein] 4B`**, **Qwen-Image** / **Qwen-Image-2512** / **Qwen-Image-Edit-2511**, **Wan 2.2**, **Z-Image**, **PS-SR**, **SeedVR2**, **RelayVSR**, and **FlashVSR** (`TCDecoder` under MIT).
+  - **Permissive Apache-2.0 / MIT Models:** **MOSS-Image**, **FLUX.2 `[klein] 4B`**, **Qwen-Image** / **Qwen-Image-2512** / **Qwen-Image-Edit-2511**, **Wan 2.2**, **SCAIL-2** (Apache-2.0 / MIT), **Z-Image**, **PS-SR**, **SeedVR2**, **RelayVSR**, **FlashVSR** (`TCDecoder` under MIT), **Kandinsky ImageSR 2.0** (MIT; FLUX.1-schnell VAE under Apache-2.0), and **Kandinsky 6.0 Video SR 2.0** (MIT / Apache-2.0; KVAE-3D under Apache-2.0).
 - **InsightFace Non-Commercial Pretrained Weights Notice (`quantfunc.enhance` / Face Refine v2):** InsightFace upstream source code is **MIT**, whereas default pretrained ONNX weights (`2.5g_bnkps.onnx` SCRFD-2.5G & `w600k_mbf.onnx` ArcFace / `buffalo_m.zip`) are strictly **Non-Commercial Research Only** under InsightFace terms and are never bundled or auto-downloaded by this SDK.
 - **Non-Affiliation:** This SDK and QuantFunc are independent projects and are **not** affiliated with, endorsed by, or sponsored by any of the above third-party model providers (including **NVIDIA**, **Ideogram AI, Inc.**, and **InsightFace / DeepInsight**). All third-party product names, model names, and trademarks belong to their respective owners.
 
@@ -729,6 +732,12 @@ Default endpoints are transparently declared in the plaintext JSON file [`quantf
 ## Recent Updates
 
 Full bilingual release history: [`CHANGELOG.md`](CHANGELOG.md).
+
+### SDK 0.1.13 · Engine 0.0.31
+
+- **Cold-Start, Native Multimodal `FastClipEncoder`, Hardware Video Muxing & Multi-Tier Low-VRAM Stability (`0.1.13`):** Added native CUDA multimodal vision encoding & asynchronous preloading/warmup (`FastClipEncoder`), cutting MiniMax-H3 `1344×768` 362-frame audio-video cold start by **`14.0 s`** (`66.9 s → 52.9 s`) with **`38.9 s`** warm end-to-end generation on RTX PRO 6000; accelerated `export_av_mp4` with hardware `h264_nvenc` auto-probing (falling back seamlessly to `libx264` / PyAV while preserving original mono/stereo audio); and aligned adaptive `6 GB – 96 GB` Linux & Windows WDDM VRAM/Host-RAM residency (`96.5%–97.8%` active WDDM utilization, `0` OOM, `0.0 MiB` leak drift).
+- **`Kandinsky ImageSR 2.0` & `Kandinsky 6.0 Video SR 2.0` Super-Resolution Pipelines (`0.1.13`):** Added `QuantFuncKandinskyImageSRTransformer`, `QuantFuncKandinskyImageSRPipeline`, `load_kandinsky_imagesr_pipeline`, `validate_kandinsky_imagesr_checkpoint` (4B & Flash 2B, calibrated 27-entry creativity / 26-step schedule, 5-level binomial wavelet color correction) and `QuantFuncKandinskyVideoSRTransformer`, `QuantFuncKandinskyVideoSRPipeline`, `load_kandinsky_vsr_pipeline`, `validate_kandinsky_vsr_checkpoint` (2-step distilled & multi-step teacher, `2x`/`2.25x`/`4x`, KVAE-3D + optional single-handle `Kandinsky3D` latent upscaler, exact rational FPS resampling & audio preservation, per-instance `request_scope` VRAM cleanup).
+- **`SCAIL-2` Support, `Engine 0.0.31` Session Options, Live Auth Refresh & Signed Manifest Enforcement (`0.1.13`):** Added `QuantFuncScail2Transformer3DModel`, `QuantFuncScail2Pipeline`, `load_scail2_pipeline`, `build_scail2_sigmas`, and `extract_scail2_mask_to_28ch` (`SCAIL-2` 14B video-only model family); expanded `SESSION_OPTIONS_ALLOWLIST` (`48 -> 50`) with Engine `>= 0.0.31`-gated `ref_mask_flag` and `step_cache_diff_beta` (`CacheConfig.step_cache_diff_beta`, `FORBIDDEN_CREATE_KEYS=26`); added live native-library auth cache refresh after `save_api_key` / `clear_api_key` and updated trial/license diagnostic metadata; retired legacy unauthenticated manifest fallback endpoints in favor of signed manifest envelopes; and bumped `QF_SDK_EXPECTED_ENGINE_VERSION` to `"0.0.31"` (bundled `engine_manifest.json` pinned to released Engine `0.0.31`).
 
 ### SDK 0.1.12 · Engine 0.0.30
 

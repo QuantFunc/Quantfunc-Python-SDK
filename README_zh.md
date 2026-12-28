@@ -24,7 +24,7 @@
 <p align="center">
   <a href="#核心亮点">核心亮点</a> &nbsp;·&nbsp;
   <a href="#安装与更新">安装与更新</a> &nbsp;·&nbsp;
-  <a href="#支持的模型与核心能力">支持模型 (18 系列 / 40 款)</a> &nbsp;·&nbsp;
+  <a href="#支持的模型与核心能力">支持模型 (21 系列 / 45 款)</a> &nbsp;·&nbsp;
   <a href="#性能基准对比-diffusers--comfyui">性能基准</a> &nbsp;·&nbsp;
   <a href="#画质与音视频实测">画质实测</a> &nbsp;·&nbsp;
   <a href="#快速上手">快速上手</a> &nbsp;·&nbsp;
@@ -39,14 +39,14 @@
 
 ## 核心亮点
 
-面向 `torch` 与 `diffusers` 的 `L0 -> L4` 原生 C++/CUDA 加速运行时（`py3-none-any`），由 **Engine `0.0.30`** 驱动，覆盖 **SM75 / SM86 / SM89 / SM120**（Linux & Windows，CUDA 12/13）—— **1–3 行代码**原生支持 **18 大系列 / 架构、共 40 款细分模型（13 大扩散生成系列 · 27 款模型 + 5 大视频超分/4K 架构 · 13 款模型），配套全 13/13 原生 FastVAE 与 12 款具名 FastCLIP 文本编码器（7 大原生架构）**。
+面向 `torch` 与 `diffusers` 的 `L0 -> L4` 原生 C++/CUDA 加速运行时（`py3-none-any`），适配 **Engine `0.0.31`** *（随包 `engine_manifest.json` 已锚定正式发布的 `0.0.31`）*，覆盖 **SM75 / SM86 / SM89 / SM120**（Linux & Windows，CUDA 12/13）—— **1–3 行代码**原生支持 **21 大系列 / 架构、共 45 款细分模型（14 大扩散生成系列 · 28 款模型 + 7 大超分/4K 架构 · 17 款模型），配套全 14/14 原生 FastVAE 与 12 款具名 FastCLIP 文本编码器（7 大原生架构）**。
 
 | 核心能力 | 四代显卡真机实测亮点 | 关键结论 |
 |---|---|---|
 | **`QuantFunc INT4 v3`** *（新算法与融合内核）* | **`1.41×–2.12×`** DiT 分块提速（对比 `INT8`）· **`1,007.5 TFLOPS`** GEMM（`17/17`）· **`1,065 TFLOPS`** 注意力（`48/48`） | 跨 4 代 SM 统一权重；持平/反超 SM120 `NVFP4`；**旧版 `INT4 v2` 已淘汰（后续不再支持）** |
 | **端到端对比 Diffusers & ComfyUI** | **`1.50×–2.86×`** 对比 Diffusers · **`1.09×–23.46×`** 对比 ComfyUI · **`4.5×`** 显存压降 | 33B MiniMax-H3 仅 **`13.8–14.6 GiB`**；**`6 GB+`** 显卡零 OOM（实测 `11/11`） |
-| **FastCLIP 与 FastVAE（`0.0.28`）** | **`1.87×–29.41×`** `FastClipEncoder`（`7` 套架构，全 4 代卡）· **`13/13`** FastVAE（`LTX-2.5` 3-VAE `1.26×–1.43×` SM86） | `Gemma3-12B` 在 T4 仅 **`881 ms`** 零 OOM；`6 GB` 流式仅 **`1.11–1.39 GiB`** |
-| **5 大超分 / 4K 与多卡并行（`0.0.28`）** | **`1.32×–7.98×`** 超分/4K（`Open-H3 4K` / `PS-SR` / `SeedVR2` / `RelayVSR` / `FlashVSR`）· **`1.85×`**（`2× L40S`） | `6 GB+` 流式零 OOM + Face Refine v2 + 4-SM `LatentResizer3D` |
+| **FastCLIP 与 FastVAE（`0.0.28+`）** | **`1.87×–29.41×`** `FastClipEncoder`（`7` 套架构，全 4 代卡）· **`14/14`** FastVAE（`LTX-2.5` 3-VAE `1.26×–1.43×` SM86） | `Gemma3-12B` 在 T4 仅 **`881 ms`** 零 OOM；`6 GB` 流式仅 **`1.11–1.39 GiB`** |
+| **7 大超分 / 4K 与多卡并行** | **`1.32×–7.98×`** 超分/4K（`Open-H3 4K` / `PS-SR` / `SeedVR2` / `RelayVSR` / `FlashVSR`）+ `Kandinsky ImageSR 2.0` 与 `Kandinsky 6.0 VSR 2.0`（`0.0.31`）· **`1.85×`**（`2× L40S`） | `6 GB+` 流式零 OOM + Face Refine v2 + 4-SM `LatentResizer3D` |
 | **线上服务、纯离线与 R2 签名更新** | **`0`** 启动联网 · **`100%`** 单卡官方格式纯离线 · **`1.8 ms`** LoRA 热切换 | `releases.quantfunc.com` 签名清单 + SHA-256*（Google Cloud & SSL.com Windows Authenticode 即将上线）* |
 
 ### `QuantFunc INT4 v3`
@@ -60,7 +60,7 @@
 
 ## 安装与更新
 
-> **零后台自动拉取：** `import quantfunc`、`load_lib()` 与 `from_pretrained()` 默认 100% 离线、绝不静默下载或启动后台线程（`auto_install=False`）。Engine `0.0.30` 仅在你显式运行更新命令时从 **Cloudflare R2（`https://releases.quantfunc.com/engine`）** 拉取并验签。
+> **零后台自动拉取：** `import quantfunc`、`load_lib()` 与 `from_pretrained()` 默认 100% 离线、绝不静默下载或启动后台线程（`auto_install=False`）。仅在你显式运行更新命令时从 **Cloudflare R2（`https://releases.quantfunc.com/engine`）** 拉取并验签原生引擎（随包 `engine_manifest.json` 已锚定 `0.0.31`）。
 
 ### 首次安装
 
@@ -68,7 +68,7 @@
 pip install "quantfunc[all] @ git+https://github.com/QuantFunc/Quantfunc-Python-SDK.git"
 # 按需安装可选分组：[diffusers]、[transformers]、[hf]、[modelscope]、[video]、[serve]、[vae-fast]
 
-# 显式安装经签名与 SHA-256 校验的 Engine 0.0.30（国内可加 --mirror cn）
+# 显式安装最新经签名与 SHA-256 校验的原生引擎（0.0.31，国内可加 --mirror cn）
 quantfunc update
 
 # 检查环境、引擎状态与匿名 Device ID（与 https://www.quantfunc.com/account 逐字符对应）
@@ -86,10 +86,10 @@ quantfunc update --engine-only
 quantfunc update --check
 quantfunc update --dry-run
 quantfunc update --engine-only --mirror cn
-quantfunc update --engine-only --version 0.0.28
+quantfunc update --engine-only --version 0.0.31
 ```
 
-**R2 签名清单、缓存路径与离线部署：** **现已上线（`v0.0.30`）：** 自包含签名清单离线公钥验签 + 双下限防降级 + HTTP 字节区间断点续传（支持强 `ETag` 与 `206 Partial Content`）+ 全文件 SHA-256 校验，仅写入用户可写缓存目录（绝不写入 `site-packages`）。**即将上线（下个版本）：** 由 **Google Cloud 与 SSL.com** 硬件托管联合认证的 Windows Authenticode 代码签名（`MYNDEER LLC` + RFC 3161 时间戳），待签名清单开启后通过原生 Win32 `WinVerifyTrust`（零外部 Shell 子进程）自动强制校验，无需更新客户端：
+**R2 签名清单、缓存路径与离线部署：** **现已上线（`v0.0.31`）：** 自包含签名清单离线公钥验签 + 双下限防降级 + HTTP 字节区间断点续传（支持强 `ETag` 与 `206 Partial Content`）+ 全文件 SHA-256 校验，仅写入用户可写缓存目录（绝不写入 `site-packages`）。**即将上线（下个版本）：** 由 **Google Cloud 与 SSL.com** 硬件托管联合认证的 Windows Authenticode 代码签名（`MYNDEER LLC` + RFC 3161 时间戳），待签名清单开启后通过原生 Win32 `WinVerifyTrust`（零外部 Shell 子进程）自动强制校验，无需更新客户端：
 - **Linux：** `~/.cache/quantfunc/engine/`（或 `$XDG_CACHE_HOME/quantfunc/engine/`）· **Windows：** `%LOCALAPPDATA%\quantfunc\engine\`
 - **镜像源、回退与离线隔离：** 支持 `--source auto|r2|cn`（旧 `github`/`modelscope` 引擎源已退役并显式报错；可选 `[modelscope]` 分组仍保留用于按需下载模型权重）、`--version X.Y.Z`（R2 签名回退）、`--base-url <https://...>`（企业内网 HTTPS 镜像加 `--allow-private-mirror` / `QF_ALLOW_PRIVATE_MIRROR=1`）、`QF_ENGINE_OFFLINE_MANIFEST=1`（严格零外网离线模式）、`QF_ENGINE_DIR` 或 `QF_NATIVE_SO_PATH`。（`QF_AUTO_UPDATE=0` 保留为已废弃的兼容 no-op。）
 - **完整安装 / 运行依赖 / 更新指南与 AI Agent Skills：** 人工手册 [`docs/RUNTIME_DEPS_INSTALL.md`](docs/RUNTIME_DEPS_INSTALL.md) · 安装 Skill [`skills/quantfunc_install/SKILL.md`](skills/quantfunc_install/SKILL.md) · 更新 Skill [`skills/quantfunc_update/SKILL.md`](skills/quantfunc_update/SKILL.md)
@@ -99,7 +99,7 @@ quantfunc update --engine-only --version 0.0.28
 
 ## 支持的模型与核心能力
 
-### 1. 全 13 大原生扩散生成系列
+### 1. 全 14 大原生扩散生成系列
 
 | # | 模型系列 | 关键变体与任务 | `QuantFunc INT4` | 高速 VAE 与高速文本编码器（`0.0.28`） |
 |---|---|---|:---:|---|
@@ -116,6 +116,7 @@ quantfunc update --engine-only --version 0.0.28
 | 11 | **Z-Image** | **`Turbo`** / **`Base`** / **`Omni`** 多图编辑（`refs_speedup`） | *官方 `INT8` / `BF16`（后续规划 `INT4 v3`）* | `QuantFuncVAE`（`load_vae`）· `FastClipEncoder`（`Qwen3-4B`） |
 | 12 | **Ideogram 4.6 dev** | 12 步免 CFG 文生图 + 多图编辑 *（仅支持 4.6 dev，`refs_speedup`）* | *仅支持自备官方权重（非商协议）* | `QuantFuncVAE`（`load_vae`）· `FastClipEncoder`（`Qwen3-VL-8B`） |
 | 13 | **FIBO 2.0** | **`dev`** 与 **`edit-turbo`**（4 步，`refs_speedup`） | *官方 `INT8` / `BF16`（非商协议）* | `QuantFuncVAE`（`load_vae`）· `FastClipEncoder`（`Qwen3-VL-4B`） |
+| 14 | **SCAIL-2** *(14B 视频)* | 动画驱动与人物替换（多参考图、姿态/遮罩/CLIP 条件、81 帧/5 帧延续、2 卡 CFG 并行） | *官方 `INT8` / `BF16` / `FP8`* | `QuantFuncVAE`（Wan 2.1）· `FastClipEncoder`（`UMT5-XXL`） |
 
 #### 已发布 `QuantFunc INT4 v3` 公开权重清单与显卡选型指南
 
@@ -129,9 +130,9 @@ quantfunc update --engine-only --version 0.0.28
 | [`QuantFunc/Minimax-H3-Quantfunc-4bit`](https://huggingface.co/QuantFunc/Minimax-H3-Quantfunc-4bit) | **MiniMax-H3 Video VAE** | `minimax_h3_video_vae_36L_quantfunc_int4.safetensors` · `minimax_h3_video_vae_36L_quantfunc_nvfp4.safetensors`<br>`minimax_h3_fast_vae_24L_quantfunc_int4.safetensors` · `minimax_h3_fast_vae_24L_quantfunc_nvfp4.safetensors` |
 | [`QuantFunc/Moss-Quantfunc-4bit`](https://huggingface.co/QuantFunc/Moss-Quantfunc-4bit) | **MOSS-Image 4 步 DiT** | `moss_t2i_4steps_quantfunc_int4.safetensors` · `moss_t2i_4steps_quantfunc_nvfp4.safetensors`<br>`moss_edit_4steps_quantfunc_int4.safetensors` · `moss_edit_4steps_quantfunc_nvfp4.safetensors` |
 
-### 2. 全 5 大视频超分与 4K 放大管线（SDK 0.1.9 / Engine 0.0.28 新增）
+### 2. 全 7 大超分与 4K 放大管线
 
-全系支持 **SM75 / SM86 / SM89 / SM120**、模块化多卡并行（`ParallelConfig`）、`6 GB+` 低显存流式运行与无损 RGBA / 音轨透传 —— 完整分卡耗时、画质与显存实测见下方[第 5 节](#5-engine-0028-已验证基准测试fastclip-全-4-代卡4-bit-dit-分块视频超分--4kltx-25-3-vae-与多卡并行)：
+全系 7 套架构均支持 **SM75 / SM86 / SM89 / SM120**、模块化多卡并行（`ParallelConfig`）、`6 GB+` 低显存流式运行、RGBA 透明通道保留，以及视频管线音轨保留（其中 `Kandinsky 6.0 Video SR 2.0` 支持按输出帧率精确裁剪音轨；`Open-H3-Regenerate`、`PS-SR`、`SeedVR2`、`RelayVSR`、`FlashVSR` 于 SDK `0.1.9` / Engine `0.0.28` 引入，`Kandinsky ImageSR 2.0` 与 `Kandinsky 6.0 Video SR 2.0` 于 SDK `0.1.13` / Engine `0.0.31` 新增）—— 完整分卡耗时、画质与显存实测见下方[第 5 节](#5-engine-0028-已验证基准测试fastclip-全-4-代卡4-bit-dit-分块视频超分--4kltx-25-3-vae-与多卡并行)：
 
 | 视频超分 / 4K 放大模型 | 变体与模式 | SDK 管线与模型类 |
 |---|---|---|
@@ -140,8 +141,10 @@ quantfunc update --engine-only --version 0.0.28
 | **`SeedVR2`** | **`3B`** / **`7B`** / **`7B-sharp`** | `QuantFuncSeedVR2Pipeline` · `QuantFuncSeedVR2Transformer` |
 | **`RelayVSR`** | **`x2`** / **`x4`** 稀疏关键帧高清超分 | `QuantFuncRelayVSRPipeline` · `QuantFuncRelayVSRTransformer` |
 | **`FlashVSR` / `FlashVSR+`** | **`tiny_long`** / **`full`** + 原生 **`TCDecoder`** | `QuantFuncFlashVSRPipeline` · `QuantFuncFlashVSRTransformer` |
+| **`Kandinsky ImageSR 2.0`** *(SDK `0.1.13` / Engine `0.0.31`)* | **`Base 4B`** / **`Flash 2B`**（`x1` / `x2` / `x4`，FLUX.1 16 通道 VAE） | `QuantFuncKandinskyImageSRPipeline` · `QuantFuncKandinskyImageSRTransformer` |
+| **`Kandinsky 6.0 Video SR 2.0`** *(SDK `0.1.13` / Engine `0.0.31`)* | **`2x`** / **`2.25x`** / **`4x`**（2 步蒸馏 / Teacher，KVAE-3D + 可选 Latent Upscaler） | `QuantFuncKandinskyVideoSRPipeline` · `QuantFuncKandinskyVideoSRTransformer` |
 
-> **通用核心加速模块（`Engine 0.0.28` / `SDK 0.1.9`）：** **`FastClipEncoder`**（`7` 套原生文本编码器架构，全 4 代卡 `1.87×–29.41×`；`Qwen3.5-9B` 暂未纳入 Phase 1）、**13/13 `QuantFuncFastVAE`**（含 LTX-2.5 3-VAE）、**Face Refine v2**（`FaceRefineConfig`）、**`ParallelConfig`** 多卡并行、4-SM **`LatentResizer3D`**（`minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors`，Python SDK 与 ComfyUI 统一默认 `2.0×`）与全部 10 款参考模型一键 **`refs_speedup`**。
+> **通用核心加速模块（`Engine 0.0.31` / `SDK 0.1.13`）：** **`FastClipEncoder`**（`7` 套原生文本编码器架构，全 4 代卡 `1.87×–29.41×`；`Qwen3.5-9B` 暂未纳入 Phase 1）、**14/14 `QuantFuncFastVAE`**（`QuantFuncVAE` / `QuantFuncMiniMaxH3VideoVAE` / `QuantFuncAudioVAE`，含 LTX-2.5 3-VAE 与 `SCAIL-2`）、**Face Refine v2**（`FaceRefineConfig`）、**`ParallelConfig`** 多卡并行、4-SM **`LatentResizer3D`**（`minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors`，Python SDK 与 ComfyUI 统一默认 `2.0×`）与全部 10 款参考模型一键 **`refs_speedup`**。
 
 ---
 
@@ -569,8 +572,8 @@ import torch
 from diffusers import Krea2Pipeline
 from quantfunc import AutoQuantFuncTransformer, attach_session_hooks, enable_offload
 
-# 自动识别全部 13 大模型家族（MiniMax-H3 / MiniMax-H3-Image / MOSS-Image / LTX-2.5 / Krea-2 /
-# Qwen-Image-2.1 / Qwen-Image 60L / Wan 2.2 / FLUX.2 / FLUX.3 / Ideogram 4.6 dev / Z-Image / FIBO 2.0）
+# 自动识别全部 14 大模型家族（MiniMax-H3 / MiniMax-H3-Image / MOSS-Image / LTX-2.5 / Krea-2 /
+# Qwen-Image-2.1 / Qwen-Image 60L / Wan 2.2 / FLUX.2 / FLUX.3 / Ideogram 4.6 dev / Z-Image / FIBO 2.0 / SCAIL-2）
 # 与格式（QuantFunc INT4、官方 INT8 ConvRot、A8W4 或 SM120 NVFP4）
 transformer = AutoQuantFuncTransformer.from_pretrained(
     "/path/to/krea2_turbo_int8_convrot.safetensors",  # 100% 全离线，无需 API Key
@@ -635,7 +638,7 @@ out = server.generate("ocean waves at sunset", overrides={"loras": [{"name": "st
       <tr>
         <td align="left"><b>L0</b></td>
         <td align="left"><code>quantfunc.native</code></td>
-        <td align="left">冻结 <strong>94 符号</strong> C-API（<strong>ABI 17</strong>，<code>Engine &gt;= 0.0.28</code>：25 核心 + <code>qf_vae_*</code>/<code>qf_enhance_*</code> + AudioVAE / Upscaler / VSR / 多卡并行 / Fast CLIP <code>qf_clip_*</code> 绑定）、静态清单安装器、Windows 原生 <code>WinVerifyTrust</code>、RAII 句柄</td>
+        <td align="left">冻结 <strong>97 符号</strong> C-API（<strong>ABI 17</strong>，<code>Engine &gt;= 0.0.31</code>：25 核心 + <code>qf_vae_*</code>/<code>qf_enhance_*</code> + AudioVAE / Upscaler / VSR / 多卡并行 / Fast CLIP <code>qf_clip_*</code> / 权重能力自省 / 可选 <code>#97</code> 显存遥测绑定）、静态清单安装器、Windows 原生 <code>WinVerifyTrust</code>、RAII 句柄</td>
       </tr>
       <tr>
         <td align="left"><b>L1</b></td>
@@ -645,7 +648,7 @@ out = server.generate("ocean waves at sunset", overrides={"loras": [{"name": "st
       <tr>
         <td align="left"><b>L2</b></td>
         <td align="left"><code>quantfunc.models</code></td>
-        <td align="left"><code>QuantFuncBaseTransformer</code>、13 大生成模型家族与超分架构（<code>PSSR</code>、<code>SeedVR2</code>、<code>RelayVSR</code>、<code>FlashVSR</code>、<code>FLUX.2 Klein 9B</code> 预设同步）+ 通用 <code>FastClipEncoder</code> / <code>load_fast_clip</code>（7 套原生文本编码器架构：Qwen3 / Qwen3-VL、Qwen2.5-VL、Mistral、Llama、Gemma-3、Gemma-4、UMT5；<code>MOSS-Image</code> 的 <code>Qwen3.5-9B</code> 暂未纳入 Phase 1 原生 Fast CLIP）+ 通用 <code>QuantFuncVAE</code> / <code>QuantFuncAudioVAE</code>（含 LTX-2.5 3-VAE）与 <code>QuantFuncMiniMaxH3VideoVAE</code></td>
+        <td align="left"><code>QuantFuncBaseTransformer</code>、14 大生成模型家族（含 <code>SCAIL-2</code> 14B 视频）与 7 大超分/4K 架构（<code>Open-H3-Regenerate</code>、<code>PSSR</code>、<code>SeedVR2</code>、<code>RelayVSR</code>、<code>FlashVSR</code>、<code>Kandinsky ImageSR 2.0</code>、<code>Kandinsky 6.0 Video SR 2.0</code>）+ 通用 <code>FastClipEncoder</code> / <code>load_fast_clip</code>（7 套原生文本编码器架构：Qwen3 / Qwen3-VL、Qwen2.5-VL、Mistral、Llama、Gemma-3、Gemma-4、UMT5；<code>MOSS-Image</code> 的 <code>Qwen3.5-9B</code> 暂未纳入 Phase 1 原生 Fast CLIP）+ 通用 <code>QuantFuncVAE</code> / <code>QuantFuncAudioVAE</code>（含 LTX-2.5 3-VAE）与 <code>QuantFuncMiniMaxH3VideoVAE</code></td>
       </tr>
       <tr>
         <td align="left"><b>L3</b></td>
@@ -655,7 +658,7 @@ out = server.generate("ocean waves at sunset", overrides={"loras": [{"name": "st
       <tr>
         <td align="left"><b>L4</b></td>
         <td align="left"><code>quantfunc.pipelines</code>, <code>quantfunc.cli</code></td>
-        <td align="left">全部生成管线 + <code>QuantFuncPSSRPipeline</code> / <code>QuantFuncOpenH3RegeneratePipeline</code> / <code>QuantFuncSeedVR2Pipeline</code> / <code>QuantFuncRelayVSRPipeline</code> / <code>QuantFuncFlashVSRPipeline</code>、统一 3D <code>MiniMaxH3NeuralLatentUpscaler</code>（<code>minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors</code>，Python SDK 与 ComfyUI 统一默认 <code>2.0×</code>）、多卡透传、<code>export_av_mp4</code>、<code>ServingPipeline</code>、<code>quantfunc</code> 命令行</td>
+        <td align="left">全部生成管线 + 全 7 套超分/4K 管线（<code>QuantFuncPSSRPipeline</code> / <code>QuantFuncOpenH3RegeneratePipeline</code> / <code>QuantFuncSeedVR2Pipeline</code> / <code>QuantFuncRelayVSRPipeline</code> / <code>QuantFuncFlashVSRPipeline</code> / <code>QuantFuncKandinskyImageSRPipeline</code> / <code>QuantFuncKandinskyVideoSRPipeline</code>）、统一 3D <code>MiniMaxH3NeuralLatentUpscaler</code>（<code>minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors</code>，Python SDK 与 ComfyUI 统一默认 <code>2.0×</code>）、多卡透传、<code>export_av_mp4</code>、<code>ServingPipeline</code>、<code>quantfunc</code> 命令行</td>
       </tr>
     </tbody>
   </table>
@@ -695,7 +698,7 @@ out = server.generate("ocean waves at sunset", overrides={"loras": [{"name": "st
     <tr>
       <td align="left"><b>引擎手动安装 / 更新</b></td>
       <td align="left">仅显式 CLI 执行（HTTPS + SHA-256）</td>
-      <td align="left"><code>import quantfunc</code>、<code>load_lib()</code> 与 <code>from_pretrained()</code> 零自动拉取；手动运行 <code>quantfunc update</code> 从 Cloudflare R2（<code>https://releases.quantfunc.com/engine</code>）拉取并验签更新 —— <b>现已上线（<code>v0.0.30</code>）</b>：自包含签名清单离线公钥验签 + 双下限防降级 + HTTP 字节区间断点续传（支持强 <code>ETag</code> 与 <code>206 Partial Content</code>）+ 全文件 SHA-256；<b>即将上线（下个版本）</b>：<b>Google Cloud 与 SSL.com</b> 硬件托管联合认证的 Windows <code>MYNDEER LLC</code> Authenticode + RFC 3161 时间戳，待签名清单开启后通过原生 Win32 <code>WinVerifyTrust</code> 自动强制校验（无需更新客户端）；<code>QF_ENGINE_OFFLINE_MANIFEST=1</code> 严格零外网离线；<code>QF_AUTO_UPDATE=0</code> 保留为废弃兼容 no-op，可用 <code>QF_NATIVE_SO_PATH</code> 覆写。</td>
+      <td align="left"><code>import quantfunc</code>、<code>load_lib()</code> 与 <code>from_pretrained()</code> 零自动拉取；手动运行 <code>quantfunc update</code> 从 Cloudflare R2（<code>https://releases.quantfunc.com/engine</code>）拉取并验签更新 —— <b>现已上线（<code>v0.0.31</code>）</b>：自包含签名清单离线公钥验签 + 双下限防降级 + HTTP 字节区间断点续传（支持强 <code>ETag</code> 与 <code>206 Partial Content</code>）+ 全文件 SHA-256；<b>即将上线（下个版本）</b>：<b>Google Cloud 与 SSL.com</b> 硬件托管联合认证的 Windows <code>MYNDEER LLC</code> Authenticode + RFC 3161 时间戳，待签名清单开启后通过原生 Win32 <code>WinVerifyTrust</code> 自动强制校验（无需更新客户端）；<code>QF_ENGINE_OFFLINE_MANIFEST=1</code> 严格零外网离线；<code>QF_AUTO_UPDATE=0</code> 保留为废弃兼容 no-op，可用 <code>QF_NATIVE_SO_PATH</code> 覆写。</td>
     </tr>
   </tbody>
 </table>
@@ -718,7 +721,7 @@ out = server.generate("ocean waves at sunset", overrides={"loras": [{"name": "st
 - **上游模型许可说明：** 用户须自行按各自上游官方许可获取并合规使用第三方模型权重：
   - **非商用上游许可模型：** **Ideogram 4.6 dev**（`Ideogram 4.6 Non-Commercial License`）、**Bria FIBO 2.0 / 1.5**（非商业 / CC BY-NC 4.0 条款）、**Qwen-Image-2.1**（`Qwen Research License`）以及 **FLUX.2 `[dev]`** / **FLUX.2 `[klein] 9B`**（含历史 **FLUX.1 `[dev]`** / **Kontext-dev**，FLUX 非商业许可）。
   - **含上游条款的社区协议模型：** **FLUX.3 Image**（`FLUX Kommunity License`）、**Krea-2**、**LTX-2.5** 以及 **MiniMax-H3** / **MiniMax-H3-Image**（`MiniMax-H3 Community License`）。
-  - **宽松开源 Apache-2.0 模型：** **MOSS-Image**、**FLUX.2 `[klein] 4B`**、**Qwen-Image** / **Qwen-Image-2512** / **Qwen-Image-Edit-2511**、**Wan 2.2**、**Z-Image**、**PS-SR**、**SeedVR2**、**RelayVSR** 与 **FlashVSR**（其中 `TCDecoder` 为 MIT）。
+  - **宽松开源 Apache-2.0 / MIT 模型：** **MOSS-Image**、**FLUX.2 `[klein] 4B`**、**Qwen-Image** / **Qwen-Image-2512** / **Qwen-Image-Edit-2511**、**Wan 2.2**、**SCAIL-2**（Apache-2.0 / MIT）、**Z-Image**、**PS-SR**、**SeedVR2**、**RelayVSR**、**FlashVSR**（其中 `TCDecoder` 为 MIT）、**Kandinsky ImageSR 2.0**（MIT，配套 FLUX.1-schnell VAE 为 Apache-2.0）与 **Kandinsky 6.0 Video SR 2.0**（MIT / Apache-2.0，配套 KVAE-3D 为 Apache-2.0）。
 - **InsightFace 预训练权重非商声明（`quantfunc.enhance` / Face Refine v2）：** InsightFace 上游代码采用 **MIT 协议**，但对应预训练 ONNX 权重（`2.5g_bnkps.onnx` SCRFD-2.5G 检测与 `w600k_mbf.onnx` ArcFace 身份编码 / `buffalo_m.zip`）受上游 **Non-Commercial Research Only（仅限非商业研究）** 约束；本 SDK 不打包亦不自动下载任何 `.onnx` 权重。
 - **非关联声明（Non-Affiliation）：** 本 SDK 及 QuantFunc 与上述任何第三方模型提供方（包括 **NVIDIA**、**Ideogram AI, Inc.** 与 **InsightFace / DeepInsight**）均无隶属、背书或赞助关系。所有第三方产品名、模型名与商标均归各自权利人所有。
 
@@ -727,6 +730,12 @@ out = server.generate("ocean waves at sunset", overrides={"loras": [{"name": "st
 ## 最近更新
 
 完整双语更新历史见 [`CHANGELOG.md`](CHANGELOG.md)。
+
+### SDK 0.1.13 · Engine 0.0.31
+
+- **冷启动、原生多模态 `FastClipEncoder`、硬件视频混流与全档低显存稳定性（`0.1.13`）：** 在 `FastClipEncoder` 中新增原生 CUDA 多模态视觉编码与异步预加载/预热机制，RTX PRO 6000 上 MiniMax-H3 `1344×768` 362 帧音视频冷启动直降 **`14.0 秒`**（`66.9 s → 52.9 s`）、稳态端到端达 **`38.9 秒`**；`export_av_mp4` 新增硬件 `h264_nvenc` 自动探测与 `libx264` / PyAV 无缝回退（保留原始单/双声道音轨）；全面对齐 `6 GB – 96 GB` Linux 与 Windows WDDM 自适应显存/内存驻留（Windows WDDM 活跃显存利用率 `96.5%–97.8%`、`0` OOM、`0.0 MiB` 释放漂移）。
+- **`Kandinsky ImageSR 2.0` 与 `Kandinsky 6.0 Video SR 2.0` 超分管线（`0.1.13`）：** 新增 `QuantFuncKandinskyImageSRTransformer`、`QuantFuncKandinskyImageSRPipeline`、`load_kandinsky_imagesr_pipeline`、`validate_kandinsky_imagesr_checkpoint`（支持 Base 4B 与 Flash 2B、27 组默认 / 26 档时间步、5 级二项式 Wavelet 色彩校正）及 `QuantFuncKandinskyVideoSRTransformer`、`QuantFuncKandinskyVideoSRPipeline`、`load_kandinsky_vsr_pipeline`、`validate_kandinsky_vsr_checkpoint`（支持 2 步蒸馏与 Teacher 多步、`2x`/`2.25x`/`4x`、KVAE-3D + 可选单句柄 `Kandinsky3D` 潜空间放大器、有理数精确帧率重采样与音轨裁剪保留及按实例 `request_scope` 显存清理）。
+- **`SCAIL-2` 支持、`Engine 0.0.31` 会话选项、实时鉴权刷新与签名清单强制校验（`0.1.13`）：** 新增 `QuantFuncScail2Transformer3DModel`、`QuantFuncScail2Pipeline`、`load_scail2_pipeline`、`build_scail2_sigmas` 与 `extract_scail2_mask_to_28ch`（`SCAIL-2` 14B 纯视频架构）；将 `SESSION_OPTIONS_ALLOWLIST` 扩展至 `50`（新增 `Engine >= 0.0.31` 门控的 `ref_mask_flag` 与 `step_cache_diff_beta`、`CacheConfig.step_cache_diff_beta` 与 `FORBIDDEN_CREATE_KEYS=26`）；支持 `save_api_key` / `clear_api_key` 后即时刷新已加载原生库的鉴权缓存并补齐试用/授权错误引导元数据；退役旧版无签名清单回退端点，统一要求签名清单信封；升级 `QF_SDK_EXPECTED_ENGINE_VERSION` 至 `"0.0.31"`（内置 `engine_manifest.json` 已锚定正式发布的 Engine `0.0.31`）。
 
 ### SDK 0.1.12 · Engine 0.0.30
 

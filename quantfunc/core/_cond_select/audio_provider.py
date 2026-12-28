@@ -110,6 +110,14 @@ def clear_native_audio_cache() -> None:
         _NATIVE_AUDIO_SCORE_CACHE.clear()
 
 
+from quantfunc.core.memory import register_vram_cache_cleaner as _register_vram_cache_cleaner
+
+_register_vram_cache_cleaner(
+    "cond_select_native_audio",
+    lambda mode, dev_id: clear_native_audio_cache() if (mode == "release_all" and dev_id is None) else None,
+)
+
+
 def _validate_audio_sample_rate(sample_rate: Any) -> float:
     if isinstance(sample_rate, bool) or not isinstance(sample_rate, int | float):
         raise ValueError(f"sample_rate must be a finite number >= {_AUDIO_MIN_SAMPLE_RATE}, got {sample_rate!r}")

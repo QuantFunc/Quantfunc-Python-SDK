@@ -416,13 +416,23 @@ class QuantFuncPSSRTransformer3DModel(QuantFuncBaseTransformer):
             assert_pssr_engine_version(self._lib)
             sync_native_auth_config(self._lib, self._auth, device_id=primary_dev)
             if self._weights_path is not None and callable(getattr(self._lib, "qf_xfm_create", None)):
+                try:
+                    pssr_sz = max(0, int(os.path.getsize(self._weights_path)))
+                except OSError:
+                    pssr_sz = 0
                 self._handle = _handle.QFEngineHandle.create(
                     self._lib,
                     weights_path=self._weights_path,
                     device_id=primary_dev,
                     create_cfg=self.build_create_config(),
+                    capacity_bytes=pssr_sz,
+                    host_weight_bytes=pssr_sz,
                 )
                 self._native_xfm = self._handle.xfm
+
+    @property
+    def vram_budget_mb(self) -> int:
+        return max(0, int(getattr(self._engine_cfg, "vram_budget_mb", 0) or 0))
 
     @property
     def has_draft(self) -> bool:
@@ -481,7 +491,7 @@ class QuantFuncPSSRTransformer3DModel(QuantFuncBaseTransformer):
         )
 
     def build_create_config(self) -> dict[str, Any]:
-        """Construct validated ABI v17 22-key create_config payload."""
+        """Construct validated ABI v17 23-key create_config payload."""
         cfg: dict[str, Any] = {
             "model_arch": "pssr",
             "attention_backend": self._engine_cfg.attention_backend,
