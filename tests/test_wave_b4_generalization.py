@@ -135,6 +135,7 @@ def test_serve_cmds_capability_sets_parity_isolation_and_dynamic_unregister() ->
             "moss_image",
             "qwen_image",
             "wan",
+            "scail2",
             "flux2",
             "flux3",
             "ideogram46",
@@ -145,6 +146,8 @@ def test_serve_cmds_capability_sets_parity_isolation_and_dynamic_unregister() ->
             "seedvr2",
             "relayvsr",
             "flashvsr",
+            "kandinsky_imagesr",
+            "kandinsky_vsr",
         }
     )
     expected_refs_speedup = frozenset(
@@ -163,7 +166,7 @@ def test_serve_cmds_capability_sets_parity_isolation_and_dynamic_unregister() ->
         }
     )
     expected_ref_latents_method = frozenset({"moss_image", "qwen_image", "flux2", "flux3"})
-    expected_rope_scale = frozenset({"moss_image", "wan", "flux2", "fibo2"})
+    expected_rope_scale = frozenset({"moss_image", "wan", "scail2", "flux2", "fibo2"})
 
     assert serve_cmds._VAE_PATH_SUPPORTED_MODELS == expected_vae_path
     assert serve_cmds._REFS_SPEEDUP_SUPPORTED_MODELS == expected_refs_speedup

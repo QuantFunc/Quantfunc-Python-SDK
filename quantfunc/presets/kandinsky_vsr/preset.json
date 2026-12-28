@@ -1,0 +1,120 @@
+{
+  "arch": "kandinsky_vsr",
+  "display_name": "Kandinsky 6.0 Video SR 2.0 (1.41B DiT + KVAE-3D + Latent Upscaler)",
+  "modality": "video",
+  "vae_scale_factors": [4, 16, 16],
+  "spatial_compression": 16,
+  "temporal_compression": 4,
+  "default_quality_ratio": 1.0,
+  "audio_latent_channels": 0,
+  "audio_mel_bins": 0,
+  "audio_stereo_channels": 0,
+  "frame_grid": {
+    "base_frames": 1,
+    "frame_stride": 4,
+    "base_latent_t": 1,
+    "latent_t_stride": 1
+  },
+  "default_fps": 24,
+  "default_video_sigma_shift": 5.0,
+  "detect_priority": 43,
+  "min_engine_version": "0.0.31",
+  "require_header_check": true,
+  "strict_header_security": true,
+  "allowed_geometries": [
+    {
+      "variant": "distilled",
+      "dim": 1792,
+      "in_dim": 129,
+      "out_dim": 640,
+      "n_grid": 10,
+      "num_layers": 32,
+      "num_heads": 28,
+      "head_dim": 64,
+      "spatial_compression": 16,
+      "temporal_compression": 4
+    },
+    {
+      "variant": "teacher",
+      "dim": 1792,
+      "in_dim": 129,
+      "out_dim": 64,
+      "n_grid": 1,
+      "num_layers": 32,
+      "num_heads": 28,
+      "head_dim": 64,
+      "spatial_compression": 16,
+      "temporal_compression": 4
+    }
+  ],
+  "pipeline_classes": ["QuantFuncKandinskyVideoSRPipeline"],
+  "transformer_classes": ["QuantFuncKandinskyVideoSRTransformer"],
+  "file_hints": [
+    "*kandinsky*vsr*",
+    "*kandinsky*video_sr*",
+    "*kandinsky*video-sr*"
+  ],
+  "exclude_file_hints": ["*vae*", "*kvae*", "*upscaler*", "*lora*"],
+  "tensor_hints": [
+    "pooled_bias",
+    "visual_embeddings.in_layer.weight",
+    "out_layer.out_layer.weight"
+  ],
+  "required_tensor_hints": [
+    "pooled_bias",
+    "visual_embeddings.in_layer.weight",
+    "out_layer.out_layer.weight"
+  ],
+  "exclude_tensor_hints": [
+    "time_embed_table",
+    "text_transformer_blocks",
+    "vid_in.proj",
+    "encoder.conv_in"
+  ],
+  "sampling_settings": {
+    "shift": 5.0,
+    "nfe": 2,
+    "eps": 1e-6,
+    "final_step_size_scale": 0.5,
+    "num_policy_substeps": 128
+  },
+  "vsr_config": {
+    "align_multiple": 16,
+    "spatial_scale": 16,
+    "temporal_scale": 4,
+    "frame_align_stride": 8,
+    "latent_channels": 64,
+    "visual_cond_in_channels": 129,
+    "piflow_n_grid": 10,
+    "piflow_out_channels": 640,
+    "teacher_out_channels": 64,
+    "vae_arch": "kvae_3d",
+    "vae_scaling_factor": 0.910344004631042,
+    "piflow_nfe": 2,
+    "piflow_shift": 5.0,
+    "piflow_eps": 1e-6,
+    "piflow_final_step_size_scale": 0.5,
+    "piflow_num_policy_substeps": 128,
+    "euler_shift": 5.0,
+    "lq_noise_scale": 0.7,
+    "lq_noise_type": "ddpm",
+    "target_fps": 24.0,
+    "default_overlap": 0.2,
+    "default_window_frames": 121,
+    "min_window_frames": 17,
+    "max_window_frames": 361,
+    "default_window_overlap": 16,
+    "max_window_overlap": 64,
+    "base_resolutions": [[512, 512], [512, 768], [768, 512]],
+    "target_resolutions": {
+      "hd": [[720, 1280], [720, 720], [1280, 720]],
+      "fullhd": [[1080, 1920], [1080, 1080], [1920, 1080]],
+      "2k": [[1440, 2560], [1440, 1440], [2560, 1440]],
+      "4k": [[2160, 3840], [2160, 2160], [3840, 2160]]
+    },
+    "resize_frame_chunk": 8,
+    "weight_clamp_eps": 1e-20,
+    "min_resolution": 16,
+    "max_resolution": 16384
+  }
+}

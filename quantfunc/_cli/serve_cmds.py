@@ -272,6 +272,13 @@ def _is_cond_select_active_for_cli(xfm: Any, refs_speedup_flag: bool) -> bool:
             return True
     return bool(refs_speedup_flag)
 
+_SUPPORTED_CLI_MODELS_SET: frozenset[str] = frozenset(_SUPPORTED_CLI_MODELS)
+
+
+def _format_cli_capability_models(cap_models: AbstractSet[str]) -> str:
+    return ", ".join(sorted(cap_models & _SUPPORTED_CLI_MODELS_SET))
+
+
 def _normalize_cli_model(raw: str) -> str:
     if not isinstance(raw, str) or not raw.strip():
         raise ValueError(f"Unsupported model {raw!r}; expected one of {_SUPPORTED_CLI_MODELS}")
@@ -326,7 +333,7 @@ def _validate_cli_model_options(
         raise ValueError(f"--refs-speedup must be bool, got {refs_speedup!r}")
     if refs_speedup and arch not in _REFS_SPEEDUP_SUPPORTED_MODELS:
         raise ValueError(
-            f"--refs-speedup is only supported for --model {', '.join(sorted(_REFS_SPEEDUP_SUPPORTED_MODELS))}."
+            f"--refs-speedup is only supported for --model {_format_cli_capability_models(_REFS_SPEEDUP_SUPPORTED_MODELS)}."
         )
     if split_step is not None:
         if arch != "minimax_h3":
@@ -341,16 +348,16 @@ def _validate_cli_model_options(
         raise ValueError("--connectors is only supported for --model ltx25.")
     if vae_path is not None and arch not in _VAE_PATH_SUPPORTED_MODELS:
         raise ValueError(
-            f"--vae-path is only supported for --model {', '.join(sorted(_VAE_PATH_SUPPORTED_MODELS))}."
+            f"--vae-path is only supported for --model {_format_cli_capability_models(_VAE_PATH_SUPPORTED_MODELS)}."
         )
     if ref_latents_method is not None and arch not in _REF_LATENTS_METHOD_MODELS:
         raise ValueError(
-            f"--ref-latents-method is only supported for --model {', '.join(sorted(_REF_LATENTS_METHOD_MODELS))}."
+            f"--ref-latents-method is only supported for --model {_format_cli_capability_models(_REF_LATENTS_METHOD_MODELS)}."
         )
     if (rope_scale_x is not None or rope_scale_y is not None) and arch not in _ROPE_SCALE_MODELS:
         raise ValueError(
             f"--ref-latents-method, --rope-scale-x, and --rope-scale-y are only supported for "
-            f"--model {', '.join(sorted(_ROPE_SCALE_MODELS))}."
+            f"--model {_format_cli_capability_models(_ROPE_SCALE_MODELS)}."
         )
     if ref_latents_method is not None:
         try:

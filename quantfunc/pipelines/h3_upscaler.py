@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
+from collections.abc import Iterator
 from typing import Any
 
 from quantfunc.models.upscalers import h3_latent_upscaler as _h3_model_mod
@@ -25,6 +28,21 @@ from quantfunc.models.upscalers.h3_latent_upscaler import (
 from quantfunc.native._facade import build_symbol_owner_map, install_facade
 from quantfunc.sampling.bundle import LatentBundle
 
+_SCOPED_NEXT_STAGE_VRAM_NEED_BYTES: contextvars.ContextVar[int | None] = contextvars.ContextVar(
+    "qf_h3_next_stage_vram_need_bytes",
+    default=None,
+)
+
+
+@contextlib.contextmanager
+def scoped_next_stage_vram_need(need_bytes: int | None) -> Iterator[None]:
+    """Bind a per-invocation stage-2 VRAM estimate without mutating a shared upscaler instance."""
+    tok = _SCOPED_NEXT_STAGE_VRAM_NEED_BYTES.set(need_bytes)
+    try:
+        yield
+    finally:
+        _SCOPED_NEXT_STAGE_VRAM_NEED_BYTES.reset(tok)
+
 
 class MiniMaxH3NeuralLatentUpscaler(QuantFuncH3LatentUpscalerModel):
     """L4 ``LatentUpscaler`` adapter unwrapping ``LatentBundle`` onto L2 ``QuantFuncH3LatentUpscalerModel``."""
@@ -37,12 +55,20 @@ class MiniMaxH3NeuralLatentUpscaler(QuantFuncH3LatentUpscalerModel):
         target_width: int | None = None,
         **kwargs: Any,
     ) -> LatentBundle:
+        next_stage_vram_need_bytes = kwargs.pop("_next_stage_vram_need_bytes", None)
+        if next_stage_vram_need_bytes is None:
+            next_stage_vram_need_bytes = _SCOPED_NEXT_STAGE_VRAM_NEED_BYTES.get()
+        if next_stage_vram_need_bytes is None:
+            _getter = getattr(self, "_next_stage_vram_need_getter", None)
+            if callable(_getter):
+                next_stage_vram_need_bytes = _getter()
         del kwargs
         video = bundle.video_or_image
         out = self.upscale_tensor(
             video,
             target_height=target_height,
             target_width=target_width,
+            _next_stage_vram_need_bytes=next_stage_vram_need_bytes,
         )
         new_meta = dict(bundle.meta)
         new_meta["reference_latent"] = video

@@ -1000,8 +1000,8 @@ def _build_tiny_3d_h3_upscaler_ckpt(
     return path, model.eval()
 
 
-def test_h3_upscaler_compute_dtype_always_fp32(monkeypatch: pytest.MonkeyPatch) -> None:
-    """M-S2: Default compute dtype is unconditionally torch.float32 on CUDA and CPU; SHARPNESS_DEFAULT == 1."""
+def test_h3_upscaler_default_compute_dtype_by_sm(monkeypatch: pytest.MonkeyPatch) -> None:
+    """M-S2: Default compute dtype is BF16 on SM80+ CUDA, FP32 on SM75/CPU; SHARPNESS_DEFAULT == 1."""
     from quantfunc.pipelines.h3_upscaler import (
         SHARPNESS_DEFAULT,
         MiniMaxH3NeuralLatentUpscaler,
@@ -1011,26 +1011,37 @@ def test_h3_upscaler_compute_dtype_always_fp32(monkeypatch: pytest.MonkeyPatch) 
     up = MiniMaxH3NeuralLatentUpscaler()
     assert up.sharpness == 1
     assert up._resolve_compute_dtype(torch.device("cpu")) == torch.float32
-    assert up._resolve_compute_dtype(torch.device("cuda")) == torch.float32
-    assert up._resolve_compute_dtype(torch.device("cuda", 0)) == torch.float32
+
+    with monkeypatch.context() as mp:
+        mp.setattr(torch.cuda, "is_available", lambda: True)
+        mp.setattr(torch.cuda, "current_device", lambda: 0)
+        mp.setattr(torch.cuda, "get_device_capability", lambda _d: (8, 6))
+        assert up._resolve_compute_dtype(torch.device("cuda")) == torch.bfloat16
+        assert up._resolve_compute_dtype(torch.device("cuda", 0)) == torch.bfloat16
+
+        mp.setattr(torch.cuda, "get_device_capability", lambda _d: (7, 5))
+        assert up._resolve_compute_dtype(torch.device("cuda")) == torch.float32
+        assert up._resolve_compute_dtype(torch.device("cuda", 0)) == torch.float32
 
     # Explicit user override still honored
     up_explicit = MiniMaxH3NeuralLatentUpscaler(compute_dtype=torch.float16)
     assert up_explicit._resolve_compute_dtype(torch.device("cuda")) == torch.float16
 
-    # Mutation arm M-S2: reverting CUDA default back to torch.float16 MUST turn assertion RED
+    # Mutation arm M-S2: reverting SM80+ CUDA default back to torch.float32 MUST turn assertion RED
     with monkeypatch.context() as mp:
+        mp.setattr(torch.cuda, "is_available", lambda: True)
+        mp.setattr(torch.cuda, "get_device_capability", lambda _d: (8, 6))
         mp.setattr(
             MiniMaxH3NeuralLatentUpscaler,
             "_resolve_compute_dtype",
             lambda self, run_dev: (
                 self.compute_dtype
                 if self.compute_dtype is not None
-                else (torch.float32 if run_dev.type == "cpu" else torch.float16)
+                else torch.float32
             ),
         )
         with pytest.raises(AssertionError):
-            assert up._resolve_compute_dtype(torch.device("cuda")) == torch.float32
+            assert up._resolve_compute_dtype(torch.device("cuda", 0)) == torch.bfloat16
 
 
 def test_h3_upscaler_fp32_3d_caps_and_adaptive_chunking(
@@ -1207,13 +1218,16 @@ def test_h3_upscaler_fp32_3d_caps_and_adaptive_chunking(
         mp.setattr(h3_up_mod, "_try_empty_cuda_cache", lambda: empty_calls.append(1))
         mp.setattr(h3_up_mod, "_query_free_cuda_bytes", lambda _dev: 600 * 1024 * 1024)
         mp.setattr(torch.Tensor, "to", _cpu_intercept_to)
+        mp.setattr(torch.cuda, "is_available", lambda: True)
+        mp.setattr(torch.cuda, "current_device", lambda: 0)
+        mp.setattr(torch.cuda, "get_device_capability", lambda _d: (8, 6))
 
         up_fail = MiniMaxH3NeuralLatentUpscaler(ckpt_3d, device="cuda")
         with pytest.raises(RuntimeError, match="synthetic_3d_oom"):
             up_fail(LatentBundle(video_or_image=x4), target_height=128, target_width=128)
-        assert moves == ["cuda", "cpu"]
+        assert moves == ["cuda:0", "cpu"]
         assert len(empty_calls) == 1
-        assert up_fail._last_compute_dtype == torch.float32
+        assert up_fail._last_compute_dtype == torch.bfloat16
         assert up_fail._last_effective_chunk_frames is not None and up_fail._last_effective_chunk_frames >= 4
 
     clear_h3_upscaler_cache()

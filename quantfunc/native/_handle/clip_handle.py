@@ -31,6 +31,7 @@ class NativeClipHandle:
         self._lock = threading.RLock()
         self._destroy_lock = self._lock
         self._active_native_calls: int = 0
+        self._last_resident_vram_bytes: int = 0
         self._retire_when_idle: bool = False
         self._destroying: bool = False
         self._sys = sys
@@ -176,6 +177,7 @@ class NativeClipHandle:
             st = int(self.lib.qf_clip_resident_vram_bytes(ptr, ctypes.byref(out)))
             raise_for_status(st, context="qf_clip_resident_vram_bytes", detail=last_err(self.lib))
             res_val = int(out.value)
+            self._last_resident_vram_bytes = res_val
         finally:
             with self._lock:
                 enqueued = self._end_native_call_locked()

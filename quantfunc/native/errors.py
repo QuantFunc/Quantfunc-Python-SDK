@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from .capi import (
     QF_ERR_AUTH,
@@ -91,6 +91,11 @@ _DEFAULT_UPGRADE_URL = "https://www.quantfunc.com/#pricing"
 _DEFAULT_ACCOUNT_URL = "https://www.quantfunc.com/account"
 _DEFAULT_BILLING_URL = "https://www.quantfunc.com/account?tab=billing"
 _DEFAULT_INSTALL_URL = "https://www.quantfunc.com/install"
+_INVALID_API_KEY_PURCHASE_PHRASE = "purchase a valid license"
+_INVALID_API_KEY_DEFAULT_MSG = (
+    "Your QuantFunc API key is invalid or expired. "
+    f"Please sign in on the QuantFunc website to {_INVALID_API_KEY_PURCHASE_PHRASE} or update your API key."
+)
 LORA_CONVERT_URL: str = "https://www.quantfunc.com/docs/lora-convert"
 LORA_DOCS_HINT: str = f"See {LORA_CONVERT_URL}."
 LORA_CONVERT_HINT: str = (
@@ -132,7 +137,7 @@ _CODE_METADATA: dict[str, tuple[bool, str, str, str, str]] = {
         "check_api_key",
         _DEFAULT_UPGRADE_URL,
         _DEFAULT_ACCOUNT_URL,
-        "Your API key is invalid or inactive. Check your API key in account settings.",
+        _INVALID_API_KEY_DEFAULT_MSG,
     ),
     "SUBSCRIPTION_REQUIRED": (
         False,
@@ -189,6 +194,41 @@ _CODE_METADATA: dict[str, tuple[bool, str, str, str, str]] = {
         _DEFAULT_INSTALL_URL,
         _DEFAULT_ACCOUNT_URL,
         "Please select the NVFP4 checkpoint for RTX 50 / Blackwell (SM120) GPUs.",
+    ),
+    "TRIAL_ACCOUNT_LOGIN_REQUIRED": (
+        True,
+        "sign_in_and_set_api_key",
+        _DEFAULT_UPGRADE_URL,
+        _DEFAULT_ACCOUNT_URL,
+        "Please sign in to your account and configure an API key to continue your free trial.",
+    ),
+    "EMAIL_VERIFICATION_REQUIRED": (
+        False,
+        "verify_email",
+        _DEFAULT_UPGRADE_URL,
+        _DEFAULT_ACCOUNT_URL,
+        "Please verify your account email address before activating a trial.",
+    ),
+    "DISPOSABLE_EMAIL_NOT_ALLOWED": (
+        False,
+        "use_verified_email",
+        _DEFAULT_UPGRADE_URL,
+        _DEFAULT_ACCOUNT_URL,
+        "Temporary or disposable email addresses are not eligible for free trials.",
+    ),
+    "LICENSE_USER_MISMATCH": (
+        True,
+        "check_api_key",
+        _DEFAULT_UPGRADE_URL,
+        _DEFAULT_ACCOUNT_URL,
+        "This device license does not belong to the configured API key account.",
+    ),
+    "MACHINE_MISMATCH": (
+        False,
+        "manage_devices",
+        _DEFAULT_UPGRADE_URL,
+        _DEFAULT_ACCOUNT_URL,
+        "This license does not match the current device.",
     ),
 }
 
@@ -415,19 +455,39 @@ def status_to_exception(
     if code == QF_ERR_AUTH:
         guidance = parse_auth_guidance(detail)
         if guidance is not None:
+            display_msg = guidance.message
+            if (
+                guidance.error_code == "INVALID_API_KEY"
+                and display_msg != _INVALID_API_KEY_DEFAULT_MSG
+                and _INVALID_API_KEY_DEFAULT_MSG not in display_msg
+                and _INVALID_API_KEY_PURCHASE_PHRASE not in display_msg.lower()
+            ):
+                display_msg = f"{_INVALID_API_KEY_DEFAULT_MSG} ({display_msg})"
+            effective_guidance = (
+                replace(guidance, message=display_msg)
+                if display_msg != guidance.message
+                else guidance
+            )
             sanitized_detail = console_safe(
-                f"[QF_GUIDANCE:{guidance.error_code}] {guidance.message} "
-                f"(pricing: {guidance.upgrade_url} | account: {guidance.account_url})"
+                f"[QF_GUIDANCE:{effective_guidance.error_code}] {effective_guidance.message} "
+                f"(pricing: {effective_guidance.upgrade_url} | account: {effective_guidance.account_url})"
             )
             message = f"{prefix} (status={code}): {sanitized_detail}"
             return AuthError(
                 message,
                 status_code=code,
                 detail=sanitized_detail,
-                guidance=guidance,
+                guidance=effective_guidance,
             )
-        clean_detail = console_safe(redact_auth_secrets(detail)) if detail else "(none)"
-        message = f"{prefix} (status={code}): {clean_detail}"
+        clean_detail = (
+            console_safe(redact_auth_secrets(detail)).strip() if detail else ""
+        ) or "(none)"
+        detail_suffix = f" ({clean_detail})" if clean_detail != "(none)" else ""
+        guidance_msg = (
+            f"{_INVALID_API_KEY_DEFAULT_MSG}{detail_suffix} "
+            f"(pricing: {_DEFAULT_UPGRADE_URL} | account: {_DEFAULT_ACCOUNT_URL})"
+        )
+        message = f"{prefix} (status={code}): {guidance_msg}"
         return AuthError(message, status_code=code, detail=clean_detail)
     clean_detail = console_safe(detail) if detail else "(none)"
     message = f"{prefix} (status={code}): {clean_detail}"

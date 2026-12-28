@@ -31,6 +31,68 @@ def _f32(value: float) -> float:
     return struct.unpack("f", struct.pack("f", float(value)))[0]
 
 
+def _require_non_neg_int(value: Any, name: str) -> int:
+    out = _require_int(value, name)
+    if out < 0:
+        raise ValueError(f"Sol {name} must be >= 0, got {out!r}")
+    return out
+
+
+def compute_effective_dense_steps(
+    first_steps_dense: int | None = 0,
+    first_steps_dense_frac: float | None = 0.0,
+    total_steps: int | None = 0,
+) -> int:
+    """Compute effective dense leading steps with FP32-rounded fraction ceiling."""
+    fsd = 0 if first_steps_dense is None else _require_non_neg_int(first_steps_dense, "first_steps_dense")
+    if first_steps_dense_frac is None:
+        fsf = 0.0
+    else:
+        fsf = _require_finite_number(first_steps_dense_frac, "first_steps_dense_frac")
+        if fsf < 0.0 or fsf > 1.0:
+            raise ValueError(f"Sol first_steps_dense_frac must be in [0, 1], got {fsf!r}")
+    ts = 0 if total_steps is None else _require_non_neg_int(total_steps, "total_steps")
+    if fsd > 0:
+        return fsd
+    if fsf > 0.0 and ts > 0:
+        return int(math.ceil(_f32(fsf) * float(ts)))
+    return 0
+
+
+def split_stage_dense_steps(
+    first_steps_dense: int | None = 0,
+    first_steps_dense_frac: float | None = 0.0,
+    total_steps: int | None = 0,
+    split_step: int = 0,
+) -> tuple[int, int]:
+    """Split global dense prefix steps across Stage-1 and Stage-2 using exact engine FP32 rounding."""
+    split = _require_non_neg_int(split_step, "split_step")
+    eff = compute_effective_dense_steps(first_steps_dense, first_steps_dense_frac, total_steps)
+    return min(eff, split), max(0, eff - split)
+
+
+def resolve_continuation_first_layers_dense(
+    profile: str | None,
+    *,
+    is_continuation: bool,
+    eff_dense_steps: int,
+    explicit_first_layers_dense: int | None,
+) -> int | None:
+    """Resolve continuation-stage ``first_layers_dense`` aligned 1:1 with Engine E6.
+
+    - Explicit user override (``explicit_first_layers_dense is not None``) is always preserved.
+    - For ``profile == "fast"`` on a continuation stage whose effective dense leading steps
+      are ``0``, returns ``0`` so sparse attention runs from layer 0.
+    - Otherwise returns ``None`` (preserving engine defaults).
+    """
+    if explicit_first_layers_dense is not None:
+        return _require_non_neg_int(explicit_first_layers_dense, "first_layers_dense")
+    eff_ds = _require_non_neg_int(eff_dense_steps, "eff_dense_steps")
+    if is_continuation and profile is not None and _normalize_profile(profile) == "fast" and eff_ds == 0:
+        return 0
+    return None
+
+
 def _require_finite_number(value: Any, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, int | float):
         raise ValueError(f"Sol {name} must be a finite number, got {value!r}")
@@ -542,7 +604,10 @@ def from_legacy(sol_tau: float | None = None) -> SolConfig:
 __all__ = [
     "SPARSE_PROFILES",
     "SolConfig",
+    "compute_effective_dense_steps",
     "legacy_tau",
     "from_legacy",
     "percent_to_sigma",
+    "resolve_continuation_first_layers_dense",
+    "split_stage_dense_steps",
 ]

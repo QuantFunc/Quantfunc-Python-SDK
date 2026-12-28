@@ -5,6 +5,42 @@ All notable changes to **QuantFunc Python SDK** are documented in this file.
 
 ---
 
+## [0.1.13] - 2026-12-28 (Engine 0.0.31)
+
+> Release tag: `v0.1.13-engine-0.0.31` · Package version: `0.1.13` · Engine: `0.0.31` · C-API ABI: `17` (`97` symbols, incl. optional `#97 qf_get_vram_telemetry_json`)
+
+### English
+
+- **Cold-Start, Native Multimodal `FastClipEncoder`, Hardware Video Muxing & Low-VRAM Stability:**
+  - Added native CUDA multimodal vision encoding and asynchronous preloading/warmup in `FastClipEncoder` (cutting MiniMax-H3 `1344×768` 362-frame audio-video cold start by `14.0 s` to `52.9 s`, with `38.9 s` warm end-to-end on RTX PRO 6000); accelerated `export_av_mp4` with hardware `h264_nvenc` auto-probing (`libx264`/PyAV fallback, preserving mono/stereo audio); and aligned adaptive `6 GB – 96 GB` Linux & Windows WDDM VRAM/Host-RAM residency (`96.5%–97.8%` active WDDM utilization, `0` OOM, `0.0 MiB` leak drift).
+- **`Kandinsky ImageSR 2.0` & `Kandinsky 6.0 Video SR 2.0` Super-Resolution Pipelines:**
+  - Added `QuantFuncKandinskyImageSRTransformer`, `QuantFuncKandinskyImageSRPipeline`, `load_kandinsky_imagesr_pipeline`, `validate_kandinsky_imagesr_checkpoint` (Base 4B & Flash 2B, 27 creativity presets / 26 calibrated timesteps, 5-level binomial wavelet color correction) and `QuantFuncKandinskyVideoSRTransformer`, `QuantFuncKandinskyVideoSRPipeline`, `load_kandinsky_vsr_pipeline`, `validate_kandinsky_vsr_checkpoint` (Distilled 2-step & Teacher multi-step, `2x`/`2.25x`/`4x`, KVAE-3D + optional single-handle `Kandinsky3D` latent upscaler, exact rational FPS resampling & audio preservation, and per-instance `request_scope` VRAM cleanup).
+- **`SCAIL-2` Video Family & Pipeline Support:**
+  - Added `QuantFuncScail2Transformer3DModel`, `QuantFuncScail2Pipeline`, `load_scail2_pipeline`, `build_scail2_sigmas`, and `extract_scail2_mask_to_28ch` for the `SCAIL-2` 14B video-only architecture, expanding the SDK lazy export surface.
+- **`Engine 0.0.31` Session Options & Version Pin:**
+  - Expanded `SESSION_OPTIONS_ALLOWLIST` (`48 -> 50`) and `FORBIDDEN_CREATE_KEYS` (`26`) with Engine `>= 0.0.31`-gated `ref_mask_flag` and `step_cache_diff_beta` (`CacheConfig.step_cache_diff_beta`); bumped `QF_SDK_EXPECTED_ENGINE_VERSION` to `"0.0.31"` (bundled `engine_manifest.json` updated to released Engine `0.0.31`).
+- **Live Auth Refresh, License Diagnostics & Signed Manifest Enforcement:**
+  - Refreshed active native-library auth caches after `save_api_key` / `clear_api_key`, added trial/account diagnostic error metadata, and retired legacy unauthenticated manifest endpoint fallbacks in favor of signed manifest envelopes.
+- **MiniMax-H3 Neural Latent Upscaler Default `bfloat16` Precision:**
+  - `QuantFuncH3LatentUpscalerModel` now defaults to `bfloat16` compute precision on BF16-capable CUDA GPUs (compute capability `>= 8.0`, e.g., RTX 30/40/50 series) with Engine `>= 0.0.31`, while retaining `float32` on Engine `< 0.0.31`, older CUDA GPUs, and CPU.
+
+### 简体中文
+
+- **冷启动、原生多模态 `FastClipEncoder`、硬件视频混流与全档低显存稳定性：**
+  - 在 `FastClipEncoder` 中新增原生 CUDA 多模态视觉编码与异步预加载/预热（RTX PRO 6000 上 MiniMax-H3 `1344×768` 362 帧音视频冷启动直降 `14.0 秒` 至 `52.9 秒`，稳态端到端 `38.9 秒`）；`export_av_mp4` 支持硬件 `h264_nvenc` 自动探测与 `libx264`/PyAV 回退（保留原始单/双声道音轨）；全面对齐 `6 GB – 96 GB` Linux 与 Windows WDDM 自适应显存/内存驻留（Windows WDDM 活跃显存利用率 `96.5%–97.8%`、`0` OOM、`0.0 MiB` 释放漂移）。
+- **`Kandinsky ImageSR 2.0` 与 `Kandinsky 6.0 Video SR 2.0` 超分管线：**
+  - 新增 `QuantFuncKandinskyImageSRTransformer`、`QuantFuncKandinskyImageSRPipeline`、`load_kandinsky_imagesr_pipeline`、`validate_kandinsky_imagesr_checkpoint`（支持 Base 4B 与 Flash 2B、27 组默认 / 26 档时间步与 5 级二项式 Wavelet 色彩校正）以及 `QuantFuncKandinskyVideoSRTransformer`、`QuantFuncKandinskyVideoSRPipeline`、`load_kandinsky_vsr_pipeline`、`validate_kandinsky_vsr_checkpoint`（支持 2 步蒸馏与 Teacher 多步、`2x`/`2.25x`/`4x`、KVAE-3D + 可选单句柄 `Kandinsky3D` 潜空间放大器、精确有理数帧率重采样与音轨保留及按实例 `request_scope` 显存清理）。
+- **`SCAIL-2` 视频架构与管线支持：**
+  - 新增 `QuantFuncScail2Transformer3DModel`、`QuantFuncScail2Pipeline`、`load_scail2_pipeline`、`build_scail2_sigmas` 与 `extract_scail2_mask_to_28ch`，支持 `SCAIL-2` 14B 纯视频架构并扩展顶层延迟导出。
+- **`Engine 0.0.31` 会话选项与版本锚点：**
+  - 将 `SESSION_OPTIONS_ALLOWLIST` 扩展至 `50`（`FORBIDDEN_CREATE_KEYS=26`），新增 `Engine >= 0.0.31` 门控的 `ref_mask_flag` 与 `step_cache_diff_beta`（`CacheConfig.step_cache_diff_beta`），并将 `QF_SDK_EXPECTED_ENGINE_VERSION` 升级至 `"0.0.31"`（内置 `engine_manifest.json` 已更新为正式发布的 Engine `0.0.31`）。
+- **实时鉴权刷新、授权诊断与签名清单强制校验：**
+  - 支持 `save_api_key` / `clear_api_key` 后即时刷新已加载原生库的鉴权缓存，补齐试用/账户相关错误引导元数据，并退役旧版无签名清单回退端点以统一要求签名清单信封。
+- **MiniMax-H3 神经潜空间放大器默认 `bfloat16` 精度：**
+  - `QuantFuncH3LatentUpscalerModel` 在 Engine `>= 0.0.31` 且支持 BF16 的 CUDA GPU（计算能力 `>= 8.0`，如 RTX 30/40/50 系列）上默认启用 `bfloat16` 计算精度（Engine `< 0.0.31`、旧卡与 CPU 保持 `float32`）。
+
+---
+
 ## [0.1.12] - 2026-12-24 (Engine 0.0.30)
 
 > Release tag: `v0.1.12-engine-0.0.30` · Package version: `0.1.12` · Engine: `0.0.30` · C-API ABI: `17` (`96` symbols)
