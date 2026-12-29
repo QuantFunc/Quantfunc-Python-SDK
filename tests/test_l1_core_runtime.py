@@ -539,7 +539,7 @@ def test_session_cursor_indexing_empty_sigmas_and_schedule_scale(fake_qf_lib: Fa
 
 
 def test_registry_5th_model_and_presets(tmp_path: Path) -> None:
-    # All 16 bundled presets load cleanly including frame_grid, default_fps & modality fields
+    # All 20 bundled presets load cleanly including frame_grid, default_fps & modality fields
     arches = checkpoint.list_bundled_presets()
     assert set(arches) == {
         "krea2",
@@ -552,12 +552,16 @@ def test_registry_5th_model_and_presets(tmp_path: Path) -> None:
         "flux3",
         "qwen_image",
         "wan",
+        "scail2",
         "ideogram46",
         "zimage",
         "fibo2",
+        "pssr",
         "seedvr2",
         "relayvsr",
         "flashvsr",
+        "kandinsky_imagesr",
+        "kandinsky_vsr",
     }
 
     h3 = checkpoint.PresetMetadata.from_arch("minimax_h3")
@@ -2586,7 +2590,7 @@ def test_f4c_lora_safe_header_preflight_bounds_and_malformed_guards(
 
 def test_registry_6_presets_exclude_hints_and_meta_safety(tmp_path: Path) -> None:
     arches = checkpoint.list_bundled_presets()
-    assert len(arches) == 16
+    assert len(arches) == 20
     assert set(arches) == {
         "krea2",
         "ltx25",
@@ -2598,12 +2602,16 @@ def test_registry_6_presets_exclude_hints_and_meta_safety(tmp_path: Path) -> Non
         "flux3",
         "qwen_image",
         "wan",
+        "scail2",
         "ideogram46",
         "zimage",
         "fibo2",
+        "pssr",
         "seedvr2",
         "relayvsr",
         "flashvsr",
+        "kandinsky_imagesr",
+        "kandinsky_vsr",
     }
 
     # Verify v0.0.27 all_tensor_hints / require_header_check / detect_priority semantics

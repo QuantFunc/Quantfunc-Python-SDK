@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import numbers
 import os
 import warnings
 from collections.abc import Mapping, Sequence
@@ -13,6 +14,7 @@ import torch
 
 from quantfunc.accelerate.hooks import _get_hook_state, attach_session_hooks
 from quantfunc.core.cond_select import ConditionSelectConfig
+from quantfunc.core.sol import SolConfig
 from quantfunc.enhance import (
     CallbackRefineBackend,
     FaceRefineConfig,
@@ -25,12 +27,14 @@ from quantfunc.pipelines._common import (
     _callable_accepts_named_kwarg,
     align_canvas_up,
     align_frame_count,
+    apply_loader_accel_options,
     apply_loader_cond_select_options,
     apply_loader_refine_options,
     resolve_pipeline_parallel_args,
     apply_optional_face_refine,
     attach_diffusers_edit_ref_pixels_wrapper,
     attach_pipeline_face_refine,
+    build_loader_xfm_accel_kwargs,
     finalize_pipeline_load,
     import_diffusers_class,
     infer_module_device_dtype,
@@ -38,6 +42,7 @@ from quantfunc.pipelines._common import (
     resolve_refine_prompt_context,
     run_dense_euler_crop_loop,
     validate_face_refine_args,
+    validate_loader_accel_options,
     validate_loader_refine_options,
 )
 from quantfunc.sampling.bundle import LatentBundle
@@ -62,7 +67,7 @@ LTX25_STAGE1_DISTILLED_SIGMAS: tuple[float, ...] = (
     0.421875,
     0.0,
 )
-LTX25_STAGE2_SIGMAS: tuple[float, ...] = (0.85, 0.725, 0.4219, 0.0)
+LTX25_STAGE2_SIGMAS: tuple[float, ...] = (0.909375, 0.725, 0.421875, 0.0)
 _DEFAULT_STAGE2_SIGMAS: tuple[float, ...] = LTX25_STAGE2_SIGMAS
 
 
@@ -336,6 +341,19 @@ def _decode_ltx25_outputs(
     output_type: str,
     decode_timestep: float = 0.0,
 ) -> Any:
+    if isinstance(decode_timestep, bool) or not isinstance(decode_timestep, numbers.Real):
+        raise ValueError(
+            f"decode_timestep must be a real finite non-bool number in [0.0, 1.0], got {decode_timestep!r}"
+        )
+    try:
+        dt_val = float(decode_timestep)
+    except OverflowError as exc:
+        raise ValueError(
+            f"decode_timestep must be a real finite non-bool number in [0.0, 1.0], got {decode_timestep!r}"
+        ) from exc
+    if not math.isfinite(dt_val) or not (0.0 <= dt_val <= 1.0):
+        raise ValueError(f"decode_timestep must be in [0.0, 1.0], got {decode_timestep!r}")
+
     video_out: Any = video_latents
     vae = getattr(pipe, "vae", None)
     if vae is not None and callable(getattr(vae, "decode", None)):
@@ -345,7 +363,7 @@ def _decode_ltx25_outputs(
         if vae_cfg is not None and bool(getattr(vae_cfg, "timestep_conditioning", False)):
             ts = torch.full(
                 (v_in.shape[0],),
-                float(decode_timestep),
+                dt_val,
                 device=v_in.device,
                 dtype=v_in.dtype,
             )
@@ -624,11 +642,28 @@ def load_ltx25_pipeline(
     cuda_graph_mode: str | None = None,
     pipeline_cls: Any | None = None,
     gpu_devices: int | Sequence[int] | str | None = None,
+    vram_budget_mb: int = 0,
+    step_cache_diff_beta: float = 0.0,
+    step_cache: float = 0.0,
+    block_cache: float = 0.0,
+    sol_config: SolConfig | str | None = None,
+    quality_enhance: bool = False,
     **kwargs: Any,
 ) -> Any:
     """Load an LTX-2.5 AV pipeline with a QuantFunc-accelerated transformer and optional FastVAE(s)."""
     if not isinstance(refs_speedup, bool):
         raise ValueError(f"refs_speedup must be bool, got {refs_speedup!r}")
+    validate_loader_accel_options(
+        step_cache=step_cache,
+        block_cache=block_cache,
+        sol_config=sol_config,
+        quality_enhance=quality_enhance,
+        attention_backend=attention_backend,
+        step_cache_diff_beta=step_cache_diff_beta,
+        vram_budget_mb=vram_budget_mb,
+        extra_kwargs=kwargs,
+        loader_name="load_ltx25_pipeline()",
+    )
     validate_loader_refine_options(
         refine_steps=refine_steps,
         refine_step_pct=refine_step_pct,
@@ -664,6 +699,16 @@ def load_ltx25_pipeline(
             "prefix_2x": prefix_2x,
             "cuda_graph_mode": cuda_graph_mode,
         }
+        xfm_kwargs.update(
+            build_loader_xfm_accel_kwargs(
+                vram_budget_mb=vram_budget_mb,
+                step_cache_diff_beta=step_cache_diff_beta,
+                step_cache=step_cache,
+                block_cache=block_cache,
+                sol_config=sol_config,
+                quality_enhance=quality_enhance,
+            )
+        )
         if connectors_path is not None:
             xfm_kwargs["connectors_path"] = connectors_path
         transformer = QuantFuncLTX25Transformer3DModel.from_pretrained(
@@ -671,6 +716,16 @@ def load_ltx25_pipeline(
             **xfm_kwargs,
         )
     else:
+        apply_loader_accel_options(
+            transformer,
+            step_cache=step_cache,
+            block_cache=block_cache,
+            sol_config=sol_config,
+            quality_enhance=quality_enhance,
+            attention_backend=attention_backend,
+            step_cache_diff_beta=step_cache_diff_beta,
+            vram_budget_mb=vram_budget_mb,
+        )
         apply_loader_cond_select_options(
             transformer,
             refs_speedup=refs_speedup,
@@ -693,6 +748,7 @@ def load_ltx25_pipeline(
             parallel=eff_parallel,
             devices=eff_devices,
             license_path=license_path,
+            vram_budget_mb=vram_budget_mb,
         )
     if audio_vae_path is not None:
         from quantfunc.models.vae import load_vae  # noqa: PLC0415
@@ -701,6 +757,7 @@ def load_ltx25_pipeline(
             audio_vae_path,
             torch_dtype=vae_dtype if vae_dtype is not None else torch_dtype,
             license_path=license_path,
+            vram_budget_mb=vram_budget_mb,
         )
     if torch_dtype is not None:
         pipe_kwargs["torch_dtype"] = torch_dtype

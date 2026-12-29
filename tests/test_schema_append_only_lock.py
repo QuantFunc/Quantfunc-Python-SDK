@@ -278,6 +278,50 @@ def test_http_override_keys_and_aliases_preserved() -> None:
     assert http_server._OVERRIDE_KEYS == RUNTIME_OVERRIDE_HTTP_KEYS
     assert "fbcache" in http_server._OVERRIDE_KEYS
     assert "stepcache" in http_server._OVERRIDE_KEYS
+    assert "step_cache_diff_beta" in http_server._OVERRIDE_KEYS
     assert "refine_steps" in http_server._OVERRIDE_KEYS
     assert "refine_step_anchor" in http_server._OVERRIDE_KEYS
     assert "refine_step_pct" not in http_server._OVERRIDE_KEYS
+
+    req_cls = http_server._get_generate_request_cls()
+    if req_cls is not Any:
+        req_fields = set(getattr(req_cls, "model_fields", None) or getattr(req_cls, "__fields__", {}))
+        assert RUNTIME_OVERRIDE_HTTP_KEYS.issubset(req_fields)
+        req_inst = req_cls(step_cache=0.2, step_cache_diff_beta=0.25)
+        dump = (
+            req_inst.model_dump(exclude_unset=True)
+            if hasattr(req_inst, "model_dump")
+            else req_inst.dict(exclude_unset=True)
+        )
+        assert dump == {"step_cache": 0.2, "step_cache_diff_beta": 0.25}
+
+        fastapi = pytest.importorskip("fastapi")
+        _ = fastapi
+        testclient_mod = pytest.importorskip("fastapi.testclient")
+        seen_overrides: list[Any] = []
+
+        class _FakeServer:
+            def health(self) -> dict[str, Any]:
+                return {"ok": True}
+
+            def status(self) -> dict[str, Any]:
+                return {"ready": True}
+
+            async def agenerate(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+                seen_overrides.append(kwargs.get("overrides"))
+                return {"ok": True}
+
+        app = http_server.build_app(_FakeServer())  # type: ignore[arg-type]
+        client = testclient_mod.TestClient(app)
+        resp = client.post(
+            "/v1/generate",
+            json={"prompt": "test", "step_cache": 0.2, "step_cache_diff_beta": 0.25},
+        )
+        assert resp.status_code == 200, resp.text
+        assert len(seen_overrides) == 1
+        assert seen_overrides[0].step_cache == pytest.approx(0.2)
+        assert seen_overrides[0].step_cache_diff_beta == pytest.approx(0.25)
+
+        bad_resp = client.post("/v1/generate", json={"prompt": "test", "bogus_extra": 1})
+        assert bad_resp.status_code == 422
+

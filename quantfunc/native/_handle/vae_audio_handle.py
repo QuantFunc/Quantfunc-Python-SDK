@@ -199,6 +199,7 @@ class NativeVaeHandle:
         config_dict: Mapping[str, Any] | None = None,
         require_v027: bool = False,
         on_before_create: Callable[[Any, int], None] | None = None,
+        wire_config_resolver: Callable[[Mapping[str, Any], Any, int], Mapping[str, Any]] | None = None,
     ) -> NativeVaeHandle:
         if not has_native_vae_api(lib):
             raise UnsupportedError("Loaded QuantFunc engine library does not expose the native VAE C-API")
@@ -218,7 +219,17 @@ class NativeVaeHandle:
         wire_cfg: Any = eff_cfg
         if isinstance(eff_cfg, Mapping):
             safe_cfg, secret_api_key = _split_sensitive_vae_cfg(eff_cfg)
-            wire_cfg = _build_wire_vae_cfg(safe_cfg, secret_api_key)
+            if callable(wire_config_resolver):
+                wire_cfg = wire_config_resolver(safe_cfg, lib, int(device_id))
+            else:
+                wire_cfg = _build_wire_vae_cfg(safe_cfg, secret_api_key)
+        elif callable(wire_config_resolver):
+            wire_cfg = wire_config_resolver({}, lib, int(device_id))
+        wire_secret = secret_api_key
+        if isinstance(wire_cfg, Mapping):
+            raw_wire_key = wire_cfg.get("api_key")
+            if isinstance(raw_wire_key, str) and raw_wire_key:
+                wire_secret = raw_wire_key
         params = make_vae_create_params(
             lib,
             weights_path=weights_path,
@@ -232,16 +243,18 @@ class NativeVaeHandle:
         st = lib.qf_vae_create(ctypes.byref(params), ctypes.byref(handle))
         if st != QF_OK or not handle:
             eff_st = st if st != QF_OK else QF_ERR_INTERNAL
-            detail = _redact_secret_text(last_err(lib), secret_api_key)
+            detail = _redact_secret_text(last_err(lib), wire_secret)
             raise_for_status(eff_st, context="qf_vae_create", detail=detail)
+        _w._maybe_emit_free_wm_notice(lib, device_id=int(params.device_id), config_json=params.config_json)
         return cls(
             lib,
             handle,
             device_id=device_id,
             weights_path=os.fspath(weights_path),
             create_cfg=safe_cfg if isinstance(eff_cfg, Mapping) else None,
-            _secret_api_key=secret_api_key,
+            _secret_api_key=wire_secret,
             _on_before_create=on_before_create,
+            _wire_config_resolver=wire_config_resolver,
         )
 
     @staticmethod
@@ -285,15 +298,22 @@ class NativeVaeHandle:
         config_json: Mapping[str, Any] | str | bytes | bytearray | None = None,
         _secret_api_key: str | None = None,
         on_before_create: Callable[[Any, int], None] | None = None,
+        wire_config_resolver: Callable[[Mapping[str, Any], Any, int], Mapping[str, Any]] | None = None,
     ) -> ColdNeed:
+        wire_cfg: Any = config_json
+        if callable(wire_config_resolver):
+            base_map = config_json if isinstance(config_json, Mapping) else {}
+            wire_cfg = wire_config_resolver(base_map, lib, int(device_id))
         secret = _secret_api_key
-        if secret is None and isinstance(config_json, Mapping):
-            _, secret = _split_sensitive_vae_cfg(config_json)
+        if isinstance(wire_cfg, Mapping):
+            _, wire_secret = _split_sensitive_vae_cfg(wire_cfg)
+            if wire_secret:
+                secret = wire_secret
         params = make_vae_create_params(
             lib,
             weights_path=weights_path,
             device_id=device_id,
-            config_json=config_json,
+            config_json=wire_cfg,
         )
         return NativeVaeHandle._estimate_vram_with_params(
             lib,
@@ -304,16 +324,27 @@ class NativeVaeHandle:
         )
 
     def _estimate_vram_instance(self) -> ColdNeed:
+        resolver = getattr(self, "_wire_config_resolver", None)
+        if callable(resolver):
+            wire_cfg: Any = resolver(self.create_cfg, self.lib, self.device_id)
+            secret = self._secret_api_key
+            if isinstance(wire_cfg, Mapping):
+                _, wire_secret = _split_sensitive_vae_cfg(wire_cfg)
+                if wire_secret:
+                    secret = wire_secret
+        else:
+            wire_cfg = _build_wire_vae_cfg(self.create_cfg, self._secret_api_key)
+            secret = self._secret_api_key
         params = make_vae_create_params(
             self.lib,
             weights_path=self.weights_path,
             device_id=self.device_id,
-            config_json=_build_wire_vae_cfg(self.create_cfg, self._secret_api_key),
+            config_json=wire_cfg,
         )
         return self._estimate_vram_with_params(
             self.lib,
             params,
-            _secret_api_key=self._secret_api_key,
+            _secret_api_key=secret,
             on_before_create=self._on_before_create,
             raise_on_invalid_arg=False,
         )
@@ -330,6 +361,7 @@ class NativeVaeHandle:
         create_cfg: Mapping[str, Any] | None = None,
         _secret_api_key: str | None = None,
         _on_before_create: Callable[[Any, int], None] | None = None,
+        _wire_config_resolver: Callable[[Mapping[str, Any], Any, int], Mapping[str, Any]] | None = None,
     ) -> None:
         self.lib = lib
         self.vae = vae
@@ -339,9 +371,13 @@ class NativeVaeHandle:
         self.create_cfg: dict[str, Any] = safe_cfg
         self._secret_api_key: str | None = _secret_api_key or extracted_secret
         self._on_before_create: Callable[[Any, int], None] | None = _on_before_create
+        self._wire_config_resolver: Callable[[Mapping[str, Any], Any, int], Mapping[str, Any]] | None = (
+            _wire_config_resolver
+        )
         self._destroy_lock = threading.RLock()
         self._lock = self._destroy_lock
         self._active_native_calls: int = 0
+        self._last_resident_vram_bytes: int = 0
         self._retire_when_idle: bool = False
         self._destroying: bool = False
         self._sys = sys
@@ -618,6 +654,7 @@ class NativeVaeHandle:
             st = self.lib.qf_vae_resident_vram_bytes(ptr, ctypes.byref(out))
             raise_for_status(st, context="qf_vae_resident_vram_bytes", detail=self._last_err_redacted())
             res_val = int(out.value)
+            self._last_resident_vram_bytes = res_val
         finally:
             with lock if lock is not None else contextlib.nullcontext():
                 enqueued = self._end_native_call_locked()
@@ -716,6 +753,7 @@ class LazyNativeVaeHandle:
         require_v027: bool = False,
         real_handle: NativeVaeHandle | None = None,
         on_before_create: Callable[[Any, int], None] | None = None,
+        wire_config_resolver: Callable[[Mapping[str, Any], Any, int], Mapping[str, Any]] | None = None,
     ) -> None:
         eff_cfg = config_json if config_json is not None else config_dict
         safe_cfg, secret_api_key = _split_sensitive_vae_cfg(eff_cfg)
@@ -723,10 +761,19 @@ class LazyNativeVaeHandle:
         self.weights_path = os.fspath(weights_path)
         self.device_id = _w._validate_nonneg_int32(device_id, field="device_id")
         self.config_json: dict[str, Any] = safe_cfg
+        self._wire_config_resolver: Callable[[Mapping[str, Any], Any, int], Mapping[str, Any]] | None = (
+            wire_config_resolver
+            if wire_config_resolver is not None
+            else (getattr(real_handle, "_wire_config_resolver", None) if real_handle is not None else None)
+        )
         self._secret_api_key: str | None = (
             secret_api_key
             if secret_api_key is not None
-            else (getattr(real_handle, "_secret_api_key", None) if real_handle is not None else None)
+            else (
+                None
+                if self._wire_config_resolver is not None
+                else (getattr(real_handle, "_secret_api_key", None) if real_handle is not None else None)
+            )
         )
         self._on_before_create: Callable[[Any, int], None] | None = (
             on_before_create
@@ -801,13 +848,19 @@ class LazyNativeVaeHandle:
             if self._closed or (self._handle is not None and self._handle.vae is None):
                 raise RuntimeError("LazyNativeVaeHandle is already closed")
             if self._handle is None:
+                cfg_arg = (
+                    dict(self.config_json)
+                    if self._wire_config_resolver is not None
+                    else _build_wire_vae_cfg(self.config_json, self._secret_api_key)
+                )
                 created = NativeVaeHandle.create(
                     self.lib,
                     weights_path=self.weights_path,
                     device_id=self.device_id,
-                    config_json=_build_wire_vae_cfg(self.config_json, self._secret_api_key),
+                    config_json=cfg_arg,
                     require_v027=self.require_v027,
                     on_before_create=self._on_before_create,
+                    wire_config_resolver=self._wire_config_resolver,
                 )
                 if self._closed:
                     created.destroy()
@@ -831,8 +884,11 @@ class LazyNativeVaeHandle:
                 return
             lib = old_real.lib
             wpath = old_real.weights_path
-            secret = getattr(old_real, "_secret_api_key", None) or self._secret_api_key
-            cfg = _build_wire_vae_cfg(old_real.create_cfg, secret)
+            if self._wire_config_resolver is not None:
+                cfg: Any = dict(old_real.create_cfg)
+            else:
+                secret = getattr(old_real, "_secret_api_key", None) or self._secret_api_key
+                cfg = _build_wire_vae_cfg(old_real.create_cfg, secret)
             self._handle = None
             old_real.destroy()
             new_real = NativeVaeHandle.create(
@@ -842,6 +898,7 @@ class LazyNativeVaeHandle:
                 config_json=cfg,
                 require_v027=self.require_v027,
                 on_before_create=self._on_before_create,
+                wire_config_resolver=self._wire_config_resolver,
             )
             if self._closed:
                 new_real.destroy()
@@ -850,13 +907,19 @@ class LazyNativeVaeHandle:
             self._handle = new_real
 
     def estimate_vram(self) -> ColdNeed:
+        cfg_arg = (
+            dict(self.config_json)
+            if self._wire_config_resolver is not None
+            else _build_wire_vae_cfg(self.config_json, self._secret_api_key)
+        )
         return NativeVaeHandle.estimate_vram(
             self.lib,
             weights_path=self.weights_path,
             device_id=self.device_id,
-            config_json=_build_wire_vae_cfg(self.config_json, self._secret_api_key),
+            config_json=cfg_arg,
             _secret_api_key=self._secret_api_key,
             on_before_create=self._on_before_create,
+            wire_config_resolver=self._wire_config_resolver,
         )
 
     def resident_vram_bytes(self) -> int:
@@ -986,6 +1049,7 @@ class NativeAudioVaeHandle:
         st = lib.qf_audio_vae_create(ctypes.byref(p), ctypes.byref(handle))
         if st != QF_OK or not handle:
             raise_for_status(st if st != QF_OK else QF_ERR_INTERNAL, context="qf_audio_vae_create", detail=last_err(lib))
+        _w._maybe_emit_free_wm_notice(lib, device_id=dev, config_json=p.config_json)
         return cls(lib, handle, device_id=dev, weights_path=os.fspath(weights_path))
 
     def __init__(
@@ -1003,6 +1067,7 @@ class NativeAudioVaeHandle:
         self._destroy_lock = threading.RLock()
         self._lock = self._destroy_lock
         self._active_native_calls: int = 0
+        self._last_resident_vram_bytes: int = 0
         self._retire_when_idle: bool = False
         self._destroying = False
         self._sys = sys
@@ -1119,6 +1184,7 @@ class NativeAudioVaeHandle:
             st = fn(ptr, ctypes.byref(out))
             raise_for_status(st, context="qf_audio_vae_resident_vram_bytes", detail=last_err(self.lib))
             res_val = int(out.value)
+            self._last_resident_vram_bytes = res_val
         finally:
             with lock if lock is not None else contextlib.nullcontext():
                 enqueued = self._end_native_call_locked()

@@ -11,7 +11,7 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
-__version__ = "0.1.12"
+__version__ = "0.1.13"
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     # L0: quantfunc.native
@@ -98,6 +98,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "convert_lora_file": ("quantfunc.core.lora", "convert_lora_file"),
     "detect_lora_format": ("quantfunc.core.lora", "detect_lora_format"),
     "VALID_UNLOAD_MODES": ("quantfunc.core.memory", "VALID_UNLOAD_MODES"),
+    "get_vram_telemetry": ("quantfunc.core.memory", "get_vram_telemetry"),
     "unload_vram": ("quantfunc.core.memory", "unload_vram"),
     "UNSET": ("quantfunc.core.overrides", "UNSET"),
     "RuntimeOverrides": ("quantfunc.core.overrides", "RuntimeOverrides"),
@@ -169,6 +170,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
         "QuantFuncQwenImageTransformer2DModel",
     ),
     "QuantFuncWanTransformer3DModel": ("quantfunc.models.wan", "QuantFuncWanTransformer3DModel"),
+    "QuantFuncScail2Transformer3DModel": (
+        "quantfunc.models.scail2",
+        "QuantFuncScail2Transformer3DModel",
+    ),
     "Wan22DualExpertRouter": ("quantfunc.models.wan", "Wan22DualExpertRouter"),
     "QuantFuncIdeogram46Transformer2DModel": (
         "quantfunc.models.ideogram46",
@@ -184,6 +189,22 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "QuantFuncSeedVR2Transformer": ("quantfunc.models.vsr", "QuantFuncSeedVR2Transformer"),
     "QuantFuncRelayVSRTransformer": ("quantfunc.models.vsr", "QuantFuncRelayVSRTransformer"),
     "QuantFuncFlashVSRTransformer": ("quantfunc.models.vsr", "QuantFuncFlashVSRTransformer"),
+    "QuantFuncKandinskyImageSRTransformer": (
+        "quantfunc.models.kandinsky_sr",
+        "QuantFuncKandinskyImageSRTransformer",
+    ),
+    "QuantFuncKandinskyVideoSRTransformer": (
+        "quantfunc.models.kandinsky_sr",
+        "QuantFuncKandinskyVideoSRTransformer",
+    ),
+    "validate_kandinsky_imagesr_checkpoint": (
+        "quantfunc.models.kandinsky_sr",
+        "validate_kandinsky_imagesr_checkpoint",
+    ),
+    "validate_kandinsky_vsr_checkpoint": (
+        "quantfunc.models.kandinsky_sr",
+        "validate_kandinsky_vsr_checkpoint",
+    ),
     "FastVAECheckpointInfo": ("quantfunc.models.vae", "FastVAECheckpointInfo"),
     "detect_fast_vae_checkpoint": ("quantfunc.models.vae", "detect_fast_vae_checkpoint"),
     "load_vae": ("quantfunc.models.vae", "load_vae"),
@@ -315,6 +336,10 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "build_wan22_sigmas": ("quantfunc.pipelines.wan", "build_wan22_sigmas"),
     "QuantFuncWanPipeline": ("quantfunc.pipelines.wan", "QuantFuncWanPipeline"),
     "load_wan_pipeline": ("quantfunc.pipelines.wan", "load_wan_pipeline"),
+    "build_scail2_sigmas": ("quantfunc.pipelines.scail2", "build_scail2_sigmas"),
+    "extract_scail2_mask_to_28ch": ("quantfunc.pipelines.scail2", "extract_scail2_mask_to_28ch"),
+    "QuantFuncScail2Pipeline": ("quantfunc.pipelines.scail2", "QuantFuncScail2Pipeline"),
+    "load_scail2_pipeline": ("quantfunc.pipelines.scail2", "load_scail2_pipeline"),
     "QuantFuncPSSRPipeline": ("quantfunc.pipelines.pssr", "QuantFuncPSSRPipeline"),
     "load_pssr_pipeline": ("quantfunc.pipelines.pssr", "load_pssr_pipeline"),
     "QuantFuncOpenH3RegeneratePipeline": (
@@ -328,6 +353,22 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "QuantFuncSeedVR2Pipeline": ("quantfunc.pipelines.vsr", "QuantFuncSeedVR2Pipeline"),
     "QuantFuncRelayVSRPipeline": ("quantfunc.pipelines.vsr", "QuantFuncRelayVSRPipeline"),
     "QuantFuncFlashVSRPipeline": ("quantfunc.pipelines.vsr", "QuantFuncFlashVSRPipeline"),
+    "QuantFuncKandinskyImageSRPipeline": (
+        "quantfunc.pipelines.kandinsky_sr",
+        "QuantFuncKandinskyImageSRPipeline",
+    ),
+    "QuantFuncKandinskyVideoSRPipeline": (
+        "quantfunc.pipelines.kandinsky_sr",
+        "QuantFuncKandinskyVideoSRPipeline",
+    ),
+    "load_kandinsky_imagesr_pipeline": (
+        "quantfunc.pipelines.kandinsky_sr",
+        "load_kandinsky_imagesr_pipeline",
+    ),
+    "load_kandinsky_vsr_pipeline": (
+        "quantfunc.pipelines.kandinsky_sr",
+        "load_kandinsky_vsr_pipeline",
+    ),
     "build_ideogram46_sigmas": ("quantfunc.pipelines.ideogram46", "build_ideogram46_sigmas"),
     "QuantFuncIdeogram46Pipeline": ("quantfunc.pipelines.ideogram46", "QuantFuncIdeogram46Pipeline"),
     "load_ideogram46_pipeline": ("quantfunc.pipelines.ideogram46", "load_ideogram46_pipeline"),
@@ -343,6 +384,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "resolve_video_resolution": ("quantfunc.pipelines.media", "resolve_video_resolution"),
     "pil_to_tensor": ("quantfunc.pipelines.media", "pil_to_tensor"),
     "export_av_mp4": ("quantfunc.pipelines.media", "export_av_mp4"),
+    "StreamingVideoWriter": ("quantfunc.pipelines.media", "StreamingVideoWriter"),
     "ServingPipeline": ("quantfunc.pipelines.serving", "ServingPipeline"),
     "ServingHTTPController": ("quantfunc.pipelines.http_server", "ServingHTTPController"),
     "build_app": ("quantfunc.pipelines.http_server", "build_app"),

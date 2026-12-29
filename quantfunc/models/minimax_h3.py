@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import ctypes
 import logging
 import math
@@ -415,6 +416,8 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
         self._bound_av_visual_sig: Any = None
         self._bound_av_full_sig: Any = None
         self._bound_audio_cond_noise_aug: float = 1.0
+        self._regen_session_options: dict[str, Any] | None = None
+        self._regen_tile_salt: int | None = None
 
         if audio_enhance:
             self.set_audio_enhance(True)
@@ -781,9 +784,9 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
                         raise ValueError(
                             f"MiniMax-H3 refs[{idx}] image latent must have T=1, got T={int(lat.shape[2])}"
                         )
-                    if int(lat.shape[-2]) % ph != 0 or int(lat.shape[-1]) % pw != 0:
+                    if int(lat.shape[-2]) <= 0 or int(lat.shape[-1]) <= 0:
                         raise ValueError(
-                            f"MiniMax-H3 refs[{idx}] spatial dims must be divisible by patch ({ph}, {pw})"
+                            f"MiniMax-H3 refs[{idx}] spatial dims must be positive, got {tuple(lat.shape[-2:])}"
                         )
                     lat_t = int(lat.shape[2]) if lat.ndim == _RANK_5D else 1
                     if lat_t % pt != 0:
@@ -791,7 +794,11 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
                             f"MiniMax-H3 refs[{idx}] temporal dim {lat_t} must be divisible by patch_size[0]={pt}"
                         )
                     item["latent"] = lat
-                    orig_grid = (lat_t // pt, int(lat.shape[-2]) // ph, int(lat.shape[-1]) // pw)
+                    orig_grid = (
+                        lat_t // pt,
+                        (int(lat.shape[-2]) + ph - 1) // ph,
+                        (int(lat.shape[-1]) + pw - 1) // pw,
+                    )
                     km_b64 = _normalize_single_visual_keep_mask(entry, orig_grid)
                     vlm_m_ref: Sequence[bool] | None = None
                     if flat_idx in plan_by_idx:
@@ -1216,11 +1223,437 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
         view._bound_av_visual_sig = None
         view._bound_av_full_sig = None
         view._bound_audio_cond_noise_aug = float(self._audio_cond_noise_aug)
+        raw_regen_opts = getattr(self, "_regen_session_options", None)
+        view._regen_session_options = (
+            copy.deepcopy(raw_regen_opts) if raw_regen_opts is not None else None
+        )
+        view._regen_tile_salt = getattr(self, "_regen_tile_salt", None)
         return view
+
+    def _set_regen_session_options(self, options: Mapping[str, Any] | None) -> None:
+        """Bind internal Open-H3-Regenerate session options merged into step session options."""
+        self._regen_session_options = copy.deepcopy(dict(options)) if options is not None else None
+
+    def _set_regen_tile_salt(self, tile_idx: int | None) -> None:
+        """Bind optional per-tile salt mixed into cfg_context_key identity for MultiDiffusion isolation."""
+        self._regen_tile_salt = None if tile_idx is None else int(tile_idx)
+
+    def _salted_ctx_fp(self, encoder_input: Any, idx: int) -> Any:
+        fp = self._context_fingerprint(encoder_input, idx)
+        tile_salt = getattr(self, "_regen_tile_salt", None)
+        return (fp, tile_salt) if tile_salt is not None else fp
+
+    def _validate_text_context(self, encoder_hidden_states: Any, batch: int) -> torch.Tensor:
+        text_dim = self._text_dim()
+        if (
+            not torch.is_tensor(encoder_hidden_states)
+            or encoder_hidden_states.ndim != _RANK_3D
+            or int(encoder_hidden_states.shape[0]) != batch
+            or int(encoder_hidden_states.shape[1]) <= 0
+            or int(encoder_hidden_states.shape[2]) != text_dim
+        ):
+            raise ValueError(
+                f"MiniMax-H3 encoder_hidden_states shape {tuple(getattr(encoder_hidden_states, 'shape', ()))}"
+                f" must be [{batch}, S_txt>0, {text_dim}]"
+            )
+        return encoder_hidden_states
+
+    def _make_after_h3_session_begin(
+        self,
+        *,
+        supports_track6: bool,
+        template_cond: dict[str, Any] | None,
+        tmpl_has_aud: bool,
+        tmpl_vis_sig: Any,
+        tmpl_full_sig: Any,
+        eff_aug: float,
+    ) -> Any:
+        def _after_begin() -> None:
+            self._session_audio_ref_gating = bool(supports_track6)
+            self._bound_av_session_ref = getattr(self._handle, "current_session", None)
+            self._bound_av_template = template_cond
+            self._bound_av_has_audio = tmpl_has_aud
+            self._bound_av_visual_sig = tmpl_vis_sig
+            self._bound_av_full_sig = tmpl_full_sig
+            self._bound_audio_cond_noise_aug = eff_aug
+
+        return _after_begin
+
+    def _build_h3_session_opts(
+        self,
+        *,
+        item_batch: int,
+        single_cond_group: bool,
+        eff_frames: int,
+        eff_fps: float,
+        shift_v: float,
+        shift_a: float,
+        has_audio: bool,
+        aud_ch: int,
+        stereo: int,
+        audio_t: int,
+        supports_track6: bool,
+        eff_aug: float,
+        cond_list: list[dict[str, Any]],
+        vision_ranges: list[list[int]],
+        spec_tkp: Mapping[str, Any] | None,
+        spec_cps: Mapping[str, Any] | None,
+    ) -> dict[str, Any]:
+        opts = self._build_base_session_options(
+            has_refs=False,
+            batch=item_batch,
+            single_cond_group=single_cond_group,
+        )
+        opts["num_frames"] = int(eff_frames)
+        opts["fps"] = float(eff_fps)
+        opts["av_sigma_shift_video"] = float(shift_v)
+        opts["av_sigma_shift_audio"] = float(shift_a)
+        if has_audio:
+            opts["audio_dims"] = [int(item_batch), int(aud_ch), int(stereo), int(audio_t)]
+        if supports_track6:
+            opts["audio_ref_step_gating"] = True
+        if eff_aug != 1.0:
+            opts["audio_cond_noise_aug"] = eff_aug
+        if cond_list:
+            opts["av_conds"] = [dict(rec) for rec in cond_list]
+        if vision_ranges:
+            opts["text_vision_row_ranges"] = [list(r) for r in vision_ranges]
+        if spec_tkp is not None:
+            opts["text_keep_plan"] = dict(spec_tkp)
+        if spec_cps is not None:
+            opts["cond_select_schedule"] = dict(spec_cps)
+        raw_regen_opts = getattr(self, "_regen_session_options", None)
+        if raw_regen_opts:
+            for rk, rv in raw_regen_opts.items():
+                opts[rk] = copy.deepcopy(rv)
+        return opts
+
+    def _resolve_h3_cond_and_geom(
+        self,
+        *,
+        dev: torch.device,
+        t_lat: int,
+        lat_h: int,
+        lat_w: int,
+        audio_t: int,
+        shift_v: float,
+        shift_a: float,
+        eff_fps: float,
+        eff_aug: float,
+        template_cond: dict[str, Any] | None,
+        spec_is_bound: bool,
+        condition_select: ConditionSelectConfig | Mapping[str, Any] | None,
+    ) -> tuple[list[dict[str, Any]], list[list[int]], Mapping[str, Any] | None, Mapping[str, Any] | None, tuple[Any, ...]]:
+        fwd_cfg, fwd_is_auto = self._resolve_effective_condition_select(condition_select)
+        include_auto_masks = bool(fwd_cfg is not None and fwd_cfg.enabled and fwd_is_auto)
+        include_auto_audio_masks = include_auto_masks and self._engine_supports_audio_cond_select()
+        if include_auto_masks and not include_auto_audio_masks:
+            chk_spec = self._av_conditions if spec_is_bound else template_cond
+            if chk_spec and any(bool(e.get("_auto_audio_keep_mask", False)) for e in chk_spec.get("refs", ())):
+                self._warn_audio_cond_select_downgrade_once()
+        if spec_is_bound:
+            cond_list, vision_ranges = self._serialize_av_conditions(
+                dev,
+                include_auto_masks=include_auto_masks,
+                include_auto_audio_masks=include_auto_audio_masks,
+            )
+            eff_spec_meta = self._av_conditions or {}
+        else:
+            cond_list, vision_ranges = self._serialize_av_conditions(
+                dev,
+                template_cond,
+                include_auto_masks=include_auto_masks,
+                include_auto_audio_masks=include_auto_audio_masks,
+            )
+            eff_spec_meta = template_cond or {}
+        spec_tkp = eff_spec_meta.get("text_keep_plan")
+        spec_cps = eff_spec_meta.get("cond_select_schedule")
+        if spec_tkp is None and self._active_condition_keep_plan is not None:
+            spec_tkp = self._active_condition_keep_plan.text_keep_plan_wire_dict()
+        has_wire_select = (
+            any("keep_mask_b64" in c or "audio_keep_mask_b64" in c for c in cond_list)
+            or spec_tkp is not None
+        )
+        if has_wire_select:
+            if condition_select is not None and fwd_cfg is not None and fwd_cfg.enabled:
+                spec_cps = self._active_cond_select_schedule_wire(condition_select=condition_select)
+            elif spec_cps is None:
+                spec_cps = self._active_cond_select_schedule_wire(condition_select=condition_select) or {
+                    "mode": "static",
+                    "dense_tail_steps": 0,
+                }
+        else:
+            spec_cps = None
+        cond_sig = (
+            tuple(
+                (
+                    c.get("kind"),
+                    c.get("frame_index"),
+                    c.get("latent_ptr"),
+                    c.get("audio_latent_ptr"),
+                    c.get("keep_mask_b64"),
+                    c.get("audio_keep_mask_b64"),
+                )
+                for c in cond_list
+            ),
+            tuple(tuple(r) for r in vision_ranges),
+            (
+                (spec_tkp["orig_len"], spec_tkp["keep_mask_b64"], bool(spec_tkp.get("already_compacted", False)))
+                if spec_tkp is not None
+                else None
+            ),
+            (spec_cps["mode"], int(spec_cps.get("dense_tail_steps", 0))) if spec_cps is not None else None,
+        )
+        geom_key = (
+            t_lat,
+            lat_h,
+            lat_w,
+            audio_t,
+            shift_v,
+            shift_a,
+            eff_fps,
+            bool(template_cond),
+            cond_sig,
+            eff_aug,
+        )
+        return cond_list, vision_ranges, spec_tkp, spec_cps, geom_key
+
+    def _is_h3_cfg_parallel_eligible(
+        self,
+        *,
+        batch: int,
+        audio_split_detected: bool,
+        per_batch_has_audio: Sequence[bool],
+        engine_sigmas: Sequence[float],
+    ) -> bool:
+        if (
+            batch != 2
+            or not self.supports_cfg_parallel()
+            or self._parallel_rank_pin is not None
+            or audio_split_detected
+            or per_batch_has_audio[0] != per_batch_has_audio[1]
+            or engine_sigmas[0] != engine_sigmas[1]
+        ):
+            return False
+        if self._av_cond_branches is not None and len(self._av_cond_branches) == batch:
+            if _av_condition_sigs(self._av_cond_branches[0]) != _av_condition_sigs(self._av_cond_branches[1]):
+                return False
+        return True
+
+    @staticmethod
+    def _has_symmetric_h3_legacy_context(
+        ctx_in: torch.Tensor,
+        raw_attn_mask: Any,
+        batch: int,
+    ) -> bool:
+        if isinstance(raw_attn_mask, torch.Tensor) and raw_attn_mask.ndim >= 2 and int(raw_attn_mask.shape[0]) == batch:
+            if not torch.equal(raw_attn_mask[0].ne(0), raw_attn_mask[1].ne(0)):
+                return False
+        elif ctx_in.device.type == "cpu":
+            active0 = int(ctx_in[0].ne(0).any(dim=-1).sum().item())
+            active1 = int(ctx_in[1].ne(0).any(dim=-1).sum().item())
+            if active0 != active1:
+                return False
+        return True
+
+    def _begin_regen_session(
+        self,
+        *,
+        tile_latent: torch.Tensor,
+        audio_latent: torch.Tensor | None,
+        encoder_hidden_states: torch.Tensor,
+        sigma0: float,
+        num_frames: int | None = None,
+        fps: float | None = None,
+        av_sigma_shift_video: float | None = None,
+        av_sigma_shift_audio: float | None = None,
+        attention_mask: Any = None,
+        condition_select: ConditionSelectConfig | Mapping[str, Any] | None = None,
+    ) -> None:
+        """Pre-open one exact H3 session so callers can apply per-tile set_roi after session_begin."""
+        if self._handle is None:
+            raise RuntimeError("Cannot begin MiniMax-H3 session on a closed transformer")
+        batch = int(tile_latent.shape[0])
+        self._validate_text_context(encoder_hidden_states, batch)
+        shift_v, shift_a = self._resolve_sigma_shifts(av_sigma_shift_video, av_sigma_shift_audio)
+        dev = self._resolve_forward_device(tile_latent)
+        vid_gen, _, _, t_lat, lat_h, lat_w, eff_frames, spatial_scale = self._resolve_video_geometry(
+            tile_latent,
+            cond_prefix_len=None,
+            num_frames=num_frames,
+            height=None,
+            width=None,
+            timestep_indices=None,
+            video_indices=None,
+        )
+        aud_gen, _, _, audio_t = self._resolve_audio_geometry(
+            audio_latent,
+            batch=batch,
+            audio_cond_prefix_len=None,
+            audio_indices=None,
+            timestep_indices=None,
+        )
+        eff_fps = self._default_fps() if fps is None else float(fps)
+        act_dtype = (
+            self.dtype
+            if self.dtype in (torch.float16, torch.bfloat16, torch.float32)
+            else tile_latent.dtype
+        )
+        vid_in = (
+            vid_gen
+            if (vid_gen.dtype == act_dtype and vid_gen.device == dev)
+            else vid_gen.to(device=dev, dtype=act_dtype)
+        )
+        ctx_in = (
+            encoder_hidden_states
+            if (encoder_hidden_states.dtype == act_dtype and encoder_hidden_states.device == dev)
+            else encoder_hidden_states.to(device=dev, dtype=act_dtype)
+        )
+        supports_track6 = self._engine_supports_track6_av()
+        eff_aug = float(self._audio_cond_noise_aug)
+        if eff_aug != 1.0 and not supports_track6:
+            raise UnsupportedError(
+                f"MiniMax-H3 audio_cond_noise_aug={eff_aug!r} (!= 1.0) is not supported by this "
+                "engine version; update QuantFunc PC Engine."
+            )
+        template_cond = self._av_conditions
+        tmpl_vis_sig, tmpl_full_sig, tmpl_has_aud = _av_condition_sigs(template_cond)
+        cond_list, vision_ranges, spec_tkp, spec_cps, geom_key = self._resolve_h3_cond_and_geom(
+            dev=dev,
+            t_lat=t_lat,
+            lat_h=lat_h,
+            lat_w=lat_w,
+            audio_t=audio_t,
+            shift_v=shift_v,
+            shift_a=shift_a,
+            eff_fps=eff_fps,
+            eff_aug=eff_aug,
+            template_cond=template_cond,
+            spec_is_bound=True,
+            condition_select=condition_select,
+        )
+        after_begin = self._make_after_h3_session_begin(
+            supports_track6=supports_track6,
+            template_cond=template_cond,
+            tmpl_has_aud=tmpl_has_aud,
+            tmpl_vis_sig=tmpl_vis_sig,
+            tmpl_full_sig=tmpl_full_sig,
+            eff_aug=eff_aug,
+        )
+        per_batch_has_audio = (
+            list(self._av_branch_has_audio)
+            if (self._av_cond_branches is not None and len(self._av_branch_has_audio) == batch)
+            else [tmpl_has_aud] * batch
+        )
+        pixel_w = lat_w * spatial_scale
+        pixel_h = lat_h * spatial_scale
+        cond_qf_dtype = _torch_dtype_to_qf(ctx_in.dtype)
+        stream_ptr = self._producer_stream_ptr(vid_in)
+
+        def _opts(item_batch: int, single_cond_group: bool) -> dict[str, Any]:
+            return self._build_h3_session_opts(
+                item_batch=item_batch,
+                single_cond_group=single_cond_group,
+                eff_frames=eff_frames,
+                eff_fps=eff_fps,
+                shift_v=shift_v,
+                shift_a=shift_a,
+                has_audio=(aud_gen is not None),
+                aud_ch=self._audio_in_channels(),
+                stereo=self._audio_stereo_channels(),
+                audio_t=audio_t,
+                supports_track6=supports_track6,
+                eff_aug=eff_aug,
+                cond_list=cond_list,
+                vision_ranges=vision_ranges,
+                spec_tkp=spec_tkp,
+                spec_cps=spec_cps,
+            )
+
+        if self._is_h3_cfg_parallel_eligible(
+            batch=batch,
+            audio_split_detected=bool(self._av_seen_audio_split),
+            per_batch_has_audio=per_batch_has_audio,
+            engine_sigmas=[float(sigma0)] * batch,
+        ):
+            idx1 = 1 if int(encoder_hidden_states.shape[0]) > 1 else 0
+            mask_t = attention_mask if isinstance(attention_mask, torch.Tensor) else None
+            if self._engine_supports_cfg_context_pairs():
+                c0_slice, c1_slice = self._slice_b2_cfg_contexts(ctx_in, attention_mask=attention_mask)
+                opts = _opts(2, False)
+                # Do NOT mix _regen_tile_salt on b2_cfg: engine already isolates eff_ctx_key per step_roi.
+                fp0 = (self._context_fingerprint((encoder_hidden_states, mask_t), 0), int(c0_slice.shape[1]))
+                fp1 = (self._context_fingerprint((encoder_hidden_states, mask_t), idx1), int(c1_slice.shape[1]))
+                pack_res = self._pack_cfg_parallel_b2(
+                    c0=c0_slice,
+                    c1=c1_slice,
+                    sig0_id=fp0,
+                    sig1_id=fp1,
+                    sigma=float(sigma0),
+                    opts=opts,
+                    geometry_key=geom_key,
+                )
+                if pack_res is not None:
+                    packed_ctx, max_ctx_dims, pair_sig, after_b2_sync = pack_res
+
+                    def _combined_after() -> None:
+                        after_b2_sync()
+                        after_begin()
+
+                    self._ensure_session_step(
+                        width=pixel_w,
+                        height=pixel_h,
+                        sigma=float(sigma0),
+                        max_context_dims=max_ctx_dims,
+                        cond_dtype=_torch_dtype_to_qf(packed_ctx.dtype),
+                        options=opts,
+                        geometry_key=geom_key,
+                        ctx_identity_factory=lambda: pair_sig,
+                        producer_stream=stream_ptr,
+                        preserve_ctx_state_on_options_rotate=True,
+                        after_begin=_combined_after,
+                    )
+                    return
+            elif self._has_symmetric_h3_legacy_context(ctx_in, attention_mask, batch):
+                legacy_seq = int(ctx_in.shape[1])
+                self._ensure_session_step(
+                    width=pixel_w,
+                    height=pixel_h,
+                    sigma=float(sigma0),
+                    max_context_dims=self._max_context_dims_for(ctx_in.contiguous()),
+                    cond_dtype=cond_qf_dtype,
+                    options=_opts(2, False),
+                    geometry_key=geom_key,
+                    ctx_identity_factory=lambda: (
+                        "b2_cfg",
+                        self._context_fingerprint((encoder_hidden_states, mask_t), 0),
+                        self._context_fingerprint((encoder_hidden_states, mask_t), idx1),
+                        legacy_seq,
+                        legacy_seq,
+                    ),
+                    producer_stream=stream_ptr,
+                    after_begin=after_begin,
+                )
+                return
+
+        self._ensure_session_step(
+            width=pixel_w,
+            height=pixel_h,
+            sigma=float(sigma0),
+            max_context_dims=self._max_context_dims_for(ctx_in[:1].contiguous()),
+            cond_dtype=cond_qf_dtype,
+            options=_opts(1, batch == 1),
+            geometry_key=geom_key,
+            ctx_identity_factory=lambda: self._salted_ctx_fp(encoder_hidden_states, 0),
+            producer_stream=stream_ptr,
+            after_begin=after_begin,
+        )
 
     def reset_request_state(self) -> None:
         """Clear per-request session, schedule, and bound AV conditions / GPU keepalive cache."""
         super().reset_request_state()
+        self._regen_session_options = None
+        self._regen_tile_salt = None
         self.clear_av_conditions()
 
     def _end_session_if_open(self, *, preserve_cursor: bool = False) -> tuple[bool, bool]:
@@ -1868,12 +2301,7 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
             timestep_indices=timestep_indices,
         )
 
-        ctx = encoder_hidden_states
-        text_dim = self._text_dim()
-        if ctx.ndim != _RANK_3D or int(ctx.shape[0]) != batch or int(ctx.shape[2]) != text_dim:
-            raise ValueError(
-                f"MiniMax-H3 encoder_hidden_states shape {tuple(ctx.shape)} must be [{batch}, S_txt, {text_dim}]"
-            )
+        ctx = self._validate_text_context(encoder_hidden_states, batch)
 
         t_videos = self._extract_t_video(
             timestep,
@@ -1913,145 +2341,66 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
             torch.empty(aud_gen.shape, dtype=torch.float32, device=dev) if aud_gen is not None else None
         )
 
-        fwd_cfg, fwd_is_auto = self._resolve_effective_condition_select(condition_select)
-        include_auto_masks = bool(fwd_cfg is not None and fwd_cfg.enabled and fwd_is_auto)
-        include_auto_audio_masks = include_auto_masks and self._engine_supports_audio_cond_select()
-        if include_auto_masks and not include_auto_audio_masks:
-            chk_spec = self._av_conditions if spec_is_bound else template_cond
-            if chk_spec and any(bool(e.get("_auto_audio_keep_mask", False)) for e in chk_spec.get("refs", ())):
-                self._warn_audio_cond_select_downgrade_once()
-        if spec_is_bound:
-            cond_list, vision_ranges = self._serialize_av_conditions(
-                dev,
-                include_auto_masks=include_auto_masks,
-                include_auto_audio_masks=include_auto_audio_masks,
-            )
-            eff_spec_meta = self._av_conditions or {}
-        else:
-            cond_list, vision_ranges = self._serialize_av_conditions(
-                dev,
-                template_cond,
-                include_auto_masks=include_auto_masks,
-                include_auto_audio_masks=include_auto_audio_masks,
-            )
-            eff_spec_meta = template_cond or {}
-        spec_tkp = eff_spec_meta.get("text_keep_plan")
-        spec_cps = eff_spec_meta.get("cond_select_schedule")
-        if spec_tkp is None and self._active_condition_keep_plan is not None:
-            spec_tkp = self._active_condition_keep_plan.text_keep_plan_wire_dict()
-        has_wire_select = (
-            any("keep_mask_b64" in c or "audio_keep_mask_b64" in c for c in cond_list)
-            or spec_tkp is not None
-        )
-        if has_wire_select:
-            if condition_select is not None and fwd_cfg is not None and fwd_cfg.enabled:
-                spec_cps = self._active_cond_select_schedule_wire(condition_select=condition_select)
-            elif spec_cps is None:
-                spec_cps = self._active_cond_select_schedule_wire(condition_select=condition_select) or {
-                    "mode": "static",
-                    "dense_tail_steps": 0,
-                }
-        else:
-            spec_cps = None
-        cond_sig = (
-            tuple(
-                (
-                    c.get("kind"),
-                    c.get("frame_index"),
-                    c.get("latent_ptr"),
-                    c.get("audio_latent_ptr"),
-                    c.get("keep_mask_b64"),
-                    c.get("audio_keep_mask_b64"),
-                )
-                for c in cond_list
-            ),
-            tuple(tuple(r) for r in vision_ranges),
-            (
-                (spec_tkp["orig_len"], spec_tkp["keep_mask_b64"], bool(spec_tkp.get("already_compacted", False)))
-                if spec_tkp is not None
-                else None
-            ),
-            (spec_cps["mode"], int(spec_cps.get("dense_tail_steps", 0))) if spec_cps is not None else None,
-        )
-        geom_key = (
-            t_lat,
-            lat_h,
-            lat_w,
-            audio_t,
-            shift_v,
-            shift_a,
-            eff_fps,
-            bool(template_cond),
-            cond_sig,
-            eff_aug,
+        cond_list, vision_ranges, spec_tkp, spec_cps, geom_key = self._resolve_h3_cond_and_geom(
+            dev=dev,
+            t_lat=t_lat,
+            lat_h=lat_h,
+            lat_w=lat_w,
+            audio_t=audio_t,
+            shift_v=shift_v,
+            shift_a=shift_a,
+            eff_fps=eff_fps,
+            eff_aug=eff_aug,
+            template_cond=template_cond,
+            spec_is_bound=spec_is_bound,
+            condition_select=condition_select,
         )
         stream_ptr = self._producer_stream_ptr(vid_in)
         cond_qf_dtype = _torch_dtype_to_qf(ctx_in.dtype)
 
-        def _after_h3_session_begin() -> None:
-            self._session_audio_ref_gating = bool(supports_track6)
-            self._bound_av_session_ref = getattr(self._handle, "current_session", None)
-            self._bound_av_template = template_cond
-            self._bound_av_has_audio = tmpl_has_aud
-            self._bound_av_visual_sig = tmpl_vis_sig
-            self._bound_av_full_sig = tmpl_full_sig
-            self._bound_audio_cond_noise_aug = eff_aug
+        _after_h3_session_begin = self._make_after_h3_session_begin(
+            supports_track6=supports_track6,
+            template_cond=template_cond,
+            tmpl_has_aud=tmpl_has_aud,
+            tmpl_vis_sig=tmpl_vis_sig,
+            tmpl_full_sig=tmpl_full_sig,
+            eff_aug=eff_aug,
+        )
 
         raw_attn_mask = kwargs.get("attention_mask")
         if raw_attn_mask is None:
             raw_attn_mask = kwargs.get("encoder_attention_mask")
 
         def _is_cfg_parallel_base_eligible() -> bool:
-            if (
-                batch != 2
-                or not self.supports_cfg_parallel()
-                or self._parallel_rank_pin is not None
-                or audio_split_detected
-                or per_batch_has_audio[0] != per_batch_has_audio[1]
-                or engine_sigmas[0] != engine_sigmas[1]
-            ):
-                return False
-            if self._av_cond_branches is not None and len(self._av_cond_branches) == batch:
-                if _av_condition_sigs(self._av_cond_branches[0]) != _av_condition_sigs(self._av_cond_branches[1]):
-                    return False
-            return True
+            return self._is_h3_cfg_parallel_eligible(
+                batch=batch,
+                audio_split_detected=audio_split_detected,
+                per_batch_has_audio=per_batch_has_audio,
+                engine_sigmas=engine_sigmas,
+            )
 
         def _has_symmetric_legacy_context() -> bool:
-            if isinstance(raw_attn_mask, torch.Tensor) and raw_attn_mask.ndim >= 2 and int(raw_attn_mask.shape[0]) == batch:
-                if not torch.equal(raw_attn_mask[0].ne(0), raw_attn_mask[1].ne(0)):
-                    return False
-            elif ctx_in.device.type == "cpu":
-                active0 = int(ctx_in[0].ne(0).any(dim=-1).sum().item())
-                active1 = int(ctx_in[1].ne(0).any(dim=-1).sum().item())
-                if active0 != active1:
-                    return False
-            return True
+            return self._has_symmetric_h3_legacy_context(ctx_in, raw_attn_mask, batch)
 
         def _prepare_step_opts(item_batch: int, single_cond_group: bool) -> dict[str, Any]:
-            opts = self._build_base_session_options(
-                has_refs=False,
-                batch=item_batch,
+            return self._build_h3_session_opts(
+                item_batch=item_batch,
                 single_cond_group=single_cond_group,
+                eff_frames=eff_frames,
+                eff_fps=eff_fps,
+                shift_v=shift_v,
+                shift_a=shift_a,
+                has_audio=(aud_gen is not None),
+                aud_ch=aud_ch,
+                stereo=stereo,
+                audio_t=audio_t,
+                supports_track6=supports_track6,
+                eff_aug=eff_aug,
+                cond_list=cond_list,
+                vision_ranges=vision_ranges,
+                spec_tkp=spec_tkp,
+                spec_cps=spec_cps,
             )
-            opts["num_frames"] = int(eff_frames)
-            opts["fps"] = float(eff_fps)
-            opts["av_sigma_shift_video"] = float(shift_v)
-            opts["av_sigma_shift_audio"] = float(shift_a)
-            if aud_gen is not None:
-                opts["audio_dims"] = [int(item_batch), int(aud_ch), int(stereo), int(audio_t)]
-            if supports_track6:
-                opts["audio_ref_step_gating"] = True
-            if eff_aug != 1.0:
-                opts["audio_cond_noise_aug"] = eff_aug
-            if cond_list:
-                opts["av_conds"] = [dict(rec) for rec in cond_list]
-            if vision_ranges:
-                opts["text_vision_row_ranges"] = [list(r) for r in vision_ranges]
-            if spec_tkp is not None:
-                opts["text_keep_plan"] = dict(spec_tkp)
-            if spec_cps is not None:
-                opts["cond_select_schedule"] = dict(spec_cps)
-            return opts
 
         b2_dispatched = False
         if _is_cfg_parallel_base_eligible():
@@ -2064,6 +2413,7 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
                 seq1 = int(c1_slice.shape[1])
                 sig_i = engine_sigmas[0]
                 opts = _prepare_step_opts(2, False)
+                # Do NOT mix _regen_tile_salt on b2_cfg: engine already isolates eff_ctx_key per step_roi.
                 fp0 = (self._context_fingerprint((encoder_hidden_states, mask_t), 0), seq0)
                 fp1 = (self._context_fingerprint((encoder_hidden_states, mask_t), idx1), seq1)
 
@@ -2193,7 +2543,7 @@ class QuantFuncMiniMaxH3Transformer3DModel(QuantFuncBaseTransformer):
                         cond_dtype=cond_qf_dtype,
                         options=opts,
                         geometry_key=geom_key,
-                        ctx_identity_factory=lambda idx=i: self._context_fingerprint(encoder_hidden_states, idx),
+                        ctx_identity_factory=lambda idx=i: self._salted_ctx_fp(encoder_hidden_states, idx),
                         producer_stream=stream_ptr,
                         after_begin=_after_h3_session_begin,
                     )

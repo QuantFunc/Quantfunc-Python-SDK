@@ -6,7 +6,10 @@ zero hardcoded geometry integers appear in model arithmetic.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import ctypes
+import dataclasses
 import inspect
 import io
 import json
@@ -14,7 +17,10 @@ import logging
 import math
 import os
 import stat
-from collections.abc import Callable, Mapping, Sequence
+import sys
+import threading
+import weakref
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from functools import lru_cache
 from typing import Any
 
@@ -82,6 +88,10 @@ _SEEDVR2_POS_EMB_KEYS: tuple[str, ...] = (
 )
 
 VALID_VSR_ARCHES: tuple[str, ...] = ("seedvr2", "relayvsr", "flashvsr")
+VALID_KANDINSKY_SR_ARCHES: tuple[str, ...] = ("kandinsky_imagesr", "kandinsky_vsr")
+VALID_VSR_PRESET_ARCHES: tuple[str, ...] = (*VALID_VSR_ARCHES, *VALID_KANDINSKY_SR_ARCHES)
+MIN_KANDINSKY_SR_ENGINE_VERSION: tuple[int, int, int] = _handle.MIN_ENGINE_VERSION_FOR_V031_FEATURES
+_NATIVE_WAVELET_MIN_SIDE: int = 128
 VALID_OFFLOAD_MODES: tuple[str, ...] = ("auto", "resident", "block_offload")
 VALID_COLOR_MODES: tuple[str, ...] = ("none", "wavelet", "lab", "oklab", "adain")
 VALID_FLASH_MODES: tuple[str, ...] = ("tiny_long", "tiny", "full")
@@ -89,7 +99,7 @@ VALID_LQ_PROJ_MODES: tuple[str, ...] = ("causal", "buffer")
 VALID_SEEDVR2_VARIANTS: tuple[str, ...] = ("auto", "3b", "7b")
 VALID_PARALLEL_STRATEGIES: tuple[str, ...] = ("auto",)
 
-# ABI v17 22-key CREATE_CONFIG_ALLOWLIST and 44-key SESSION_OPTIONS_ALLOWLIST from L0
+# ABI v17 23-key CREATE_CONFIG_ALLOWLIST and 50-key SESSION_OPTIONS_ALLOWLIST from L0
 VSR_CREATE_CONFIG_ALLOWLIST: frozenset[str] = _handle.CREATE_CONFIG_ALLOWLIST
 VSR_SESSION_OPTIONS_ALLOWLIST: frozenset[str] = _handle.SESSION_OPTIONS_ALLOWLIST
 REJECTED_LEGACY_OPTION_KEYS: frozenset[str] = _handle.REJECTED_LEGACY_OPTION_KEYS
@@ -103,6 +113,342 @@ _COLOR_MODE_ENUM_MAP: dict[str, int] = {
 }
 
 _DIM5 = ctypes.c_int32 * 5
+_STAGE_HEADROOM_FLOOR_BYTES: int = 1 << 28  # 256 MiB
+_STAGE_HEADROOM_FACTOR: int = 4
+_STAGE_COEXIST_MARGIN_BYTES: int = 2 << 30  # 2 GiB
+_STAGE_DIT_ACT_WORKSPACE_FLOOR_BYTES: int = 512 << 20  # 512 MiB P5a DiT activation workspace floor
+_STAGE_DIT_ACT_WORKSPACE_DIVISOR: int = 5  # 20% of dit_ws_bytes (P5a)
+_STAGE_MIB_SHIFT: int = 20
+_STAGE_PEER_UNLOAD_FNS: dict[str, str] = {
+    "xfm": "qf_xfm_unload_vram",
+    "vae": "qf_vae_unload_vram",
+    "lu": "qf_upscaler_unload_vram",
+    "upscaler": "qf_upscaler_unload_vram",
+}
+_STAGE_PEER_PTR_ATTRS: dict[str, str] = {
+    "xfm": "xfm",
+    "vae": "vae",
+    "lu": "upscaler",
+    "upscaler": "upscaler",
+}
+_STAGE_KEEP_BACKUP_KINDS: frozenset[str] = frozenset({"vae", "lu", "upscaler"})
+_vsr_logger = logging.getLogger(__name__)
+
+
+def _resolve_cuda_device_index(device: Any, torch_mod: Any = None) -> int | None:
+    if getattr(device, "type", None) != "cuda":
+        return None
+    idx = getattr(device, "index", None)
+    if isinstance(idx, int) and not isinstance(idx, bool):
+        return int(idx)
+    for mod in (torch_mod, sys.modules.get("torch")):
+        if mod is None:
+            continue
+        cur_fn = getattr(getattr(mod, "cuda", None), "current_device", None)
+        if not callable(cur_fn):
+            continue
+        try:
+            val = cur_fn()
+        except Exception:  # noqa: BLE001
+            return None
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            return int(val)
+        return None
+    return None
+
+
+def _cuda_device_count_best_effort(torch_mod: Any = None) -> int:
+    for mod in (torch_mod, sys.modules.get("torch")):
+        if mod is None:
+            continue
+        cnt_fn = getattr(getattr(mod, "cuda", None), "device_count", None)
+        if not callable(cnt_fn):
+            continue
+        try:
+            val = cnt_fn()
+            if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                return int(val)
+        except Exception:  # noqa: BLE001
+            # Fail closed on device_count probe error: treat as multi-GPU.
+            return 2
+        return 2
+    return 0
+
+
+def _is_peer_same_cuda_device(target: Any, device: Any, torch_mod: Any = None) -> bool:
+    if getattr(device, "type", None) != "cuda":
+        return True
+    target_idx = _resolve_cuda_device_index(device, torch_mod)
+    peer_dev = getattr(target, "device_id", None)
+    if isinstance(peer_dev, int) and not isinstance(peer_dev, bool):
+        if isinstance(target_idx, int):
+            return peer_dev == target_idx
+        # Bare "cuda" device whose current_device() could not be resolved:
+        # fail closed unless we positively observe a single-GPU host and peer_dev == 0.
+        if _cuda_device_count_best_effort(torch_mod) == 1:
+            return peer_dev == 0
+        return False
+    # Unknown peer device_id (None / non-int): fail closed on multi-GPU, non-zero target device,
+    # or unresolved bare "cuda" device unless verified single-GPU.
+    if target_idx is None:
+        return _cuda_device_count_best_effort(torch_mod) == 1
+    if target_idx > 0:
+        return False
+    if _cuda_device_count_best_effort(torch_mod) > 1:
+        return False
+    return True
+
+
+def safe_resident_vram_bytes_or_none(obj: Any) -> int | None:
+    """Query handle resident VRAM bytes, returning ``None`` when unknown or unavailable."""
+    if obj is None:
+        return 0
+    fn = getattr(obj, "resident_vram_bytes", None)
+    if not callable(fn):
+        return None
+    try:
+        val = fn()
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            return None
+        return int(val)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _torch_cuda_reserved_bytes(torch_mod: Any, device: Any) -> int:
+    cuda_mod = getattr(torch_mod, "cuda", None)
+    fn = getattr(cuda_mod, "memory_reserved", None) if cuda_mod is not None else None
+    if not callable(fn):
+        return 0
+    try:
+        val = fn(device)
+        return max(0, int(val)) if isinstance(val, int) and not isinstance(val, bool) else 0
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def effective_vram_budget_mb(vram_budget_mb: int = 0) -> int:
+    """Return the tightest positive VRAM budget (MiB) across QF_VRAM_BUDGET_MB and node config."""
+    pos: list[int] = []
+    raw_env = (os.environ.get("QF_VRAM_BUDGET_MB") or "").strip()
+    if raw_env:
+        try:
+            env_mb = int(raw_env)
+            if env_mb > 0:
+                pos.append(env_mb)
+        except ValueError:
+            pass
+    if isinstance(vram_budget_mb, int) and not isinstance(vram_budget_mb, bool) and vram_budget_mb > 0:
+        pos.append(int(vram_budget_mb))
+    return min(pos) if pos else 0
+
+
+def _effective_stage_budget_bytes(vram_budget_mb: int) -> int:
+    eff_mb = effective_vram_budget_mb(vram_budget_mb)
+    return (eff_mb << _STAGE_MIB_SHIFT) if eff_mb > 0 else 0
+
+
+def _soft_offload_peer_keep_backup(
+    lib: Any,
+    kind: str,
+    target: Any,
+    *,
+    device: Any = None,
+    torch_mod: Any = None,
+    keep_backup: bool = True,
+) -> bool:
+    """Soft-offload a same-device peer handle, keeping Host Backup Slab (bytes_requested=0) for vae/lu/upscaler."""
+    if target is None:
+        return False
+    if not _is_peer_same_cuda_device(target, device, torch_mod):
+        return False
+    if kind == "xfm" and getattr(target, "current_session", None) is not None:
+        return False
+    req_bytes = 0 if kind in _STAGE_KEEP_BACKUP_KINDS else _capi.QF_UINT64_MAX
+    if not keep_backup:
+        req_bytes = _capi.QF_UINT64_MAX
+    ul_fn = getattr(target, "unload_vram", None)
+    if callable(ul_fn):
+        try:
+            ul_fn(req_bytes)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            _vsr_logger.debug("Best-effort peer %s keep-backup offload failed: %s", kind, exc)
+            return False
+    fn_name = _STAGE_PEER_UNLOAD_FNS.get(kind)
+    if lib is None or fn_name is None:
+        return False
+    fn = getattr(lib, fn_name, None)
+    if not callable(fn):
+        return False
+    ptr_attr = _STAGE_PEER_PTR_ATTRS.get(kind)
+    raw = getattr(target, ptr_attr) if (ptr_attr is not None and hasattr(target, ptr_attr)) else target
+    if raw is None or isinstance(raw, bool) or raw == 0:
+        return False
+    if isinstance(raw, ctypes.c_void_p):
+        if not raw.value:
+            return False
+    elif isinstance(raw, int):
+        raw = ctypes.c_void_p(raw)
+    freed = ctypes.c_uint64(0)
+    try:
+        st = fn(raw, req_bytes, ctypes.byref(freed))
+        return st is None or int(st) == _capi.QF_OK
+    except Exception as exc:  # noqa: BLE001
+        _vsr_logger.debug("Best-effort %s(req=%d) raised: %s", fn_name, req_bytes, exc)
+        return False
+
+
+def ensure_stage_cuda_headroom(
+    lib: Any,
+    *,
+    peer_handles: Sequence[tuple[str, Any]],
+    device: Any,
+    min_bytes: int,
+    torch_mod: Any,
+    dit_ctx: Any = None,
+    dit_resident_bytes: int | None = None,
+    dit_ws_bytes: int = 0,
+    vram_budget_mb: int = 0,
+    extra_peers: Sequence[tuple[str, Any]] = (),
+    soft_keep_backup: bool = False,
+    empty_cache_fn: Callable[[Any, Any], None] | None = None,
+    legacy_offload_fn: Callable[..., bool] | None = None,
+) -> bool:
+    """Single-probe stage CUDA headroom + DiT/peer coexistence guard (zero double probe)."""
+    if getattr(device, "type", None) != "cuda":
+        return False
+    cuda_mod = getattr(torch_mod, "cuda", None)
+    mem_get_info = getattr(cuda_mod, "mem_get_info", None) if cuda_mod is not None else None
+    if not callable(mem_get_info):
+        return False
+
+    def _do_empty_cache() -> None:
+        if callable(empty_cache_fn):
+            empty_cache_fn(torch_mod, device)
+            return
+        ef = getattr(cuda_mod, "empty_cache", None)
+        if not callable(ef):
+            return
+        try:
+            dev_ctx = getattr(cuda_mod, "device", None)
+            is_init = getattr(cuda_mod, "is_initialized", None)
+            if callable(dev_ctx) and (not callable(is_init) or bool(is_init())):
+                with dev_ctx(device):
+                    ef()
+            else:
+                ef()
+        except Exception:  # noqa: BLE001
+            pass
+
+    all_peers: list[tuple[str, Any]] = list(peer_handles)
+    if extra_peers:
+        all_peers.extend(extra_peers)
+
+    req_min_bytes = max(0, int(min_bytes))
+    dit_ws = max(0, int(dit_ws_bytes or 0))
+    same_dev_peers = [
+        (k, p)
+        for k, p in all_peers
+        if p is not None and _is_peer_same_cuda_device(p, device, torch_mod)
+    ]
+    peer_res_vals: list[int | None] = []
+    peer_res_by_id: dict[int, int | None] = {}
+    has_reclaimable_peer = bool(same_dev_peers)
+    if dit_ws > 0:
+        peer_res_vals = [safe_resident_vram_bytes_or_none(p) for _k, p in same_dev_peers]
+        peer_res_by_id = {id(p): v for (_k, p), v in zip(same_dev_peers, peer_res_vals)}
+        has_reclaimable_peer = any(v is None or v > 0 for v in peer_res_vals)
+        if req_min_bytes <= 0 and not has_reclaimable_peer:
+            return False
+
+    def _offload_one(kind: str, target: Any) -> bool:
+        if dit_ws > 0 and peer_res_by_id.get(id(target)) == 0:
+            return False
+        if soft_keep_backup:
+            return _soft_offload_peer_keep_backup(
+                lib, kind, target, device=device, torch_mod=torch_mod, keep_backup=True
+            )
+        if callable(legacy_offload_fn):
+            return bool(legacy_offload_fn(lib, kind, target, device=device))
+        return _soft_offload_peer_keep_backup(
+            lib, kind, target, device=device, torch_mod=torch_mod, keep_backup=False
+        )
+
+    need = max(_STAGE_HEADROOM_FLOOR_BYTES, _STAGE_HEADROOM_FACTOR * req_min_bytes)
+    try:
+        info = mem_get_info(device)
+        phys_free = max(0, int(info[0]))
+        phys_total = max(0, int(info[1])) if len(info) > 1 else 0
+    except Exception as exc:  # noqa: BLE001
+        _vsr_logger.debug("CUDA mem_get_info probe failed during stage headroom check: %s", exc)
+        return False
+
+    def _coexist_needs_reclaim(cur_phys_free: int) -> bool:
+        if dit_ws <= 0 or not same_dev_peers or not has_reclaimable_peer:
+            return False
+        if dit_resident_bytes is not None:
+            dit_res = max(0, int(dit_resident_bytes))
+        else:
+            dit_res_raw = safe_resident_vram_bytes_or_none(dit_ctx)
+            dit_res = max(0, int(dit_res_raw)) if dit_res_raw is not None else 0
+        eff_budget = _effective_stage_budget_bytes(vram_budget_mb)
+        if eff_budget > 0:
+            peer_known = (
+                dit_res
+                + sum(int(v) for v in peer_res_vals if v is not None and v > 0)
+                + _torch_cuda_reserved_bytes(torch_mod, device)
+            )
+            eff_free = min(cur_phys_free, max(0, eff_budget - peer_known))
+        else:
+            eff_free = cur_phys_free
+        is_wddm_env = (os.name == "nt") or ((os.environ.get("QF_WDDM_SIMULATE") or "").strip().lower() in ("1", "true", "yes", "on"))
+        eff_total = (
+            min(phys_total, eff_budget)
+            if (eff_budget > 0 and phys_total > 0)
+            else (eff_budget if eff_budget > 0 else phys_total)
+        )
+        coexist_margin = (
+            min(3 << 30, max(_STAGE_COEXIST_MARGIN_BYTES, (eff_total * 18) // 100))
+            if (is_wddm_env and eff_total > 0)
+            else _STAGE_COEXIST_MARGIN_BYTES
+        )
+        act_ws = max(
+            _STAGE_HEADROOM_FACTOR * req_min_bytes,
+            dit_ws // _STAGE_DIT_ACT_WORKSPACE_DIVISOR,
+            _STAGE_DIT_ACT_WORKSPACE_FLOOR_BYTES,
+        )
+        return (eff_free + dit_res) < (dit_ws + act_ws + coexist_margin)
+
+    need_stage = phys_free < need
+    need_coexist = _coexist_needs_reclaim(phys_free)
+    if not need_stage and not need_coexist:
+        return False
+
+    if not has_reclaimable_peer:
+        if need_stage:
+            _do_empty_cache()
+        return False
+
+    if need_stage and not need_coexist:
+        _do_empty_cache()
+        try:
+            phys_free = max(0, int(mem_get_info(device)[0]))
+        except Exception as exc:  # noqa: BLE001
+            _vsr_logger.debug("CUDA mem_get_info re-probe failed after empty_cache: %s", exc)
+            return False
+        need_stage = phys_free < need
+        need_coexist = _coexist_needs_reclaim(phys_free)
+        if not need_stage and not need_coexist:
+            return False
+
+    offloaded = False
+    for kind, target in same_dev_peers:
+        if _offload_one(kind, target):
+            offloaded = True
+    if offloaded:
+        _do_empty_cache()
+    return offloaded
 
 
 # ── ABI v17 C-API Structures (#75..#82) ──────────────────────────────────────
@@ -139,14 +485,25 @@ def assert_vsr_engine_version(lib: Any) -> None:
         )
 
 
+def assert_kandinsky_sr_engine_version(lib: Any) -> None:
+    """Fail-closed unless effective engine version >= 0.0.31 for Kandinsky ImageSR / VSR."""
+    eff_ver = _loader.resolve_effective_engine_version(lib)
+    if eff_ver is None or eff_ver < MIN_KANDINSKY_SR_ENGINE_VERSION:
+        ver_desc = _loader.describe_engine_version(lib, eff_ver)
+        min_str = ".".join(str(x) for x in MIN_KANDINSKY_SR_ENGINE_VERSION)
+        raise RuntimeError(f"QuantFunc Kandinsky SR requires QuantFunc Engine >= {min_str}, found {ver_desc}")
+
+
 # ── Preset Loading & Config/Validation Helpers ───────────────────────────────
 
 
-@lru_cache(maxsize=8)
+@lru_cache(maxsize=16)
 def load_vsr_preset(arch: str) -> tuple[_ckpt.PresetMetadata, dict[str, Any], dict[str, Any]]:
-    """Load ``(PresetMetadata, raw_json, vsr_config)`` for a supported VSR family."""
-    if arch not in VALID_VSR_ARCHES:
-        raise ValueError(f"Unsupported VSR architecture {arch!r}; expected one of {VALID_VSR_ARCHES}")
+    """Load ``(PresetMetadata, raw_json, vsr_config)`` for a supported VSR / Kandinsky SR family."""
+    if arch not in VALID_VSR_PRESET_ARCHES:
+        raise ValueError(
+            f"Unsupported VSR architecture {arch!r}; expected one of {VALID_VSR_PRESET_ARCHES}"
+        )
     preset_path = _ckpt.bundled_preset_dir(arch) / "preset.json"
     meta = _ckpt.PresetMetadata.from_file(preset_path)
     raw = json.loads(preset_path.read_text(encoding="utf-8"))
@@ -154,6 +511,68 @@ def load_vsr_preset(arch: str) -> tuple[_ckpt.PresetMetadata, dict[str, Any], di
     if not isinstance(vcfg, dict):
         raise ValueError(f"Preset {preset_path} is missing 'vsr_config' object")
     return meta, raw, vcfg
+
+
+def plan_temporal_windows(
+    total_frames: int,
+    window_frames: int,
+    window_overlap: int,
+    *,
+    min_window_frames: int,
+    max_window_frames: int,
+    window_stride: int,
+    overlap_stride: int = 1,
+    max_window_overlap: int | None = None,
+) -> list[dict[str, int]]:
+    """Single-truth temporal window planner with tail backtrack and ``actual_overlap_prev >= 2 -> skip=1``."""
+    if isinstance(total_frames, bool) or not isinstance(total_frames, int) or total_frames < 1:
+        raise ValueError(f"total_frames must be a positive integer, got {total_frames!r}")
+    if (
+        isinstance(window_frames, bool)
+        or not isinstance(window_frames, int)
+        or window_frames < min_window_frames
+        or window_frames > max_window_frames
+        or (window_frames - 1) % window_stride != 0
+    ):
+        raise ValueError(
+            f"window_frames must satisfy {window_stride}k+1 in [{min_window_frames}, {max_window_frames}], "
+            f"got {window_frames!r}"
+        )
+    if isinstance(window_overlap, bool) or not isinstance(window_overlap, int):
+        raise ValueError(f"window_overlap must be an integer, got {window_overlap!r}")
+    if overlap_stride > 1 and window_overlap % overlap_stride != 0:
+        raise ValueError(
+            f"window_overlap must be a multiple of {overlap_stride}, got {window_overlap!r}"
+        )
+    upper_ov = window_frames - 1 if max_window_overlap is None else min(window_frames - 1, int(max_window_overlap))
+    if window_overlap < 0 or window_overlap > upper_ov:
+        raise ValueError(
+            f"window_overlap must satisfy 0 <= overlap <= {upper_ov}, got {window_overlap!r}"
+        )
+
+    if total_frames <= window_frames:
+        return [{"start": 0, "count": int(total_frames), "overlap_prev": 0, "skip_leading": 0}]
+
+    eff_step = window_frames - window_overlap
+    starts = list(range(0, total_frames - window_frames + 1, eff_step))
+    tail_start = total_frames - window_frames
+    if starts[-1] != tail_start:
+        starts.append(tail_start)
+
+    windows: list[dict[str, int]] = []
+    for idx, pos in enumerate(starts):
+        count = int(window_frames)
+        overlap_prev = 0 if idx == 0 else max(0, (windows[-1]["start"] + windows[-1]["count"]) - pos)
+        skip_leading = 1 if (idx > 0 and overlap_prev >= 2) else 0
+        windows.append(
+            {
+                "start": int(pos),
+                "count": count,
+                "overlap_prev": int(overlap_prev),
+                "skip_leading": int(skip_leading),
+            }
+        )
+    return windows
 
 
 def color_mode_to_enum(mode: str) -> int:
@@ -234,25 +653,25 @@ def validate_seedvr2_context_emb(
 
 
 def validate_vsr_create_config(cfg: Mapping[str, Any]) -> dict[str, Any]:
-    """Validate VSR create-config dict against ABI v17 22-key allowlist and forbidden keys."""
+    """Validate VSR create-config dict against ABI v17 23-key allowlist and forbidden keys."""
     out: dict[str, Any] = {}
     for k, v in cfg.items():
         if k in _handle.FORBIDDEN_CREATE_KEYS or k in REJECTED_LEGACY_OPTION_KEYS:
             raise ValueError(f"Forbidden key {k!r} in VSR create config")
         if k not in VSR_CREATE_CONFIG_ALLOWLIST:
-            raise ValueError(f"Unknown key {k!r} rejected by 22-key VSR_CREATE_CONFIG_ALLOWLIST")
+            raise ValueError(f"Unknown key {k!r} rejected by 23-key VSR_CREATE_CONFIG_ALLOWLIST")
         out[k] = v
     return out
 
 
 def validate_vsr_session_options(opts: Mapping[str, Any]) -> dict[str, Any]:
-    """Validate VSR session options against ABI v17 44-key allowlist and bounded subkeys."""
+    """Validate VSR session options against ABI v17 50-key allowlist and bounded subkeys."""
     out: dict[str, Any] = {}
     for k, v in opts.items():
         if k in REJECTED_LEGACY_OPTION_KEYS:
             raise ValueError(f"Legacy option key {k!r} is rejected")
         if k not in VSR_SESSION_OPTIONS_ALLOWLIST:
-            raise ValueError(f"Unknown session option {k!r} rejected by 44-key VSR_SESSION_OPTIONS_ALLOWLIST")
+            raise ValueError(f"Unknown session option {k!r} rejected by 50-key VSR_SESSION_OPTIONS_ALLOWLIST")
         if k == "vsr_lcsa":
             if not isinstance(v, Mapping):
                 raise ValueError("vsr_lcsa must be a mapping")
@@ -427,6 +846,63 @@ def flashvsr_frame_plan(num_frames: int) -> tuple[int, int]:
     return int(padded_count), int(effective_frames)
 
 
+def _apply_actual_overlap_feather(rects: list[dict[str, int]]) -> None:
+    """Recompute per-side feather widths from pairwise adjacent tile overlaps."""
+    for r in rects:
+        oy0, oy1 = int(r["out_y0"]), int(r["out_y1"])
+        ox0, ox1 = int(r["out_x0"]), int(r["out_x1"])
+        tw = max(0, ox1 - ox0)
+        th = max(0, oy1 - oy0)
+        fl = max(
+            (
+                int(o["out_x1"]) - ox0
+                for o in rects
+                if o is not r
+                and int(o["out_x0"]) < ox0 < int(o["out_x1"])
+                and int(o["out_y0"]) < oy1
+                and oy0 < int(o["out_y1"])
+            ),
+            default=0,
+        )
+        fr = max(
+            (
+                ox1 - int(o["out_x0"])
+                for o in rects
+                if o is not r
+                and ox0 < int(o["out_x0"]) < ox1
+                and int(o["out_y0"]) < oy1
+                and oy0 < int(o["out_y1"])
+            ),
+            default=0,
+        )
+        ft = max(
+            (
+                int(o["out_y1"]) - oy0
+                for o in rects
+                if o is not r
+                and int(o["out_y0"]) < oy0 < int(o["out_y1"])
+                and int(o["out_x0"]) < ox1
+                and ox0 < int(o["out_x1"])
+            ),
+            default=0,
+        )
+        fb = max(
+            (
+                oy1 - int(o["out_y0"])
+                for o in rects
+                if o is not r
+                and oy0 < int(o["out_y0"]) < oy1
+                and int(o["out_x0"]) < ox1
+                and ox0 < int(o["out_x1"])
+            ),
+            default=0,
+        )
+        r["feather_left"] = min(tw, max(0, fl))
+        r["feather_right"] = min(tw, max(0, fr))
+        r["feather_top"] = min(th, max(0, ft))
+        r["feather_bottom"] = min(th, max(0, fb))
+
+
 def plan_vsr_tiles(
     full_height: int,
     full_width: int,
@@ -441,6 +917,7 @@ def plan_vsr_tiles(
     vram_budget_bytes: int = 0,
     bytes_per_out_px: int | None = None,
     lib: Any = None,
+    actual_overlap_feather: bool = False,
 ) -> tuple[int, int, list[dict[str, int]]]:
     """Plan deterministic spatial tiles via ABI v17 #82 or pure-Python fallback."""
     _, _, seed_cfg = load_vsr_preset("seedvr2")
@@ -512,6 +989,8 @@ def plan_vsr_tiles(
             }
             for i in range(count)
         ]
+        if actual_overlap_feather:
+            _apply_actual_overlap_feather(rects)
         return int(eff_h.value), int(eff_w.value), rects
 
     out_h = full_height * scale_factor
@@ -561,10 +1040,26 @@ def plan_vsr_tiles(
                     "out_y0": oy0,
                     "out_x1": ox1,
                     "out_y1": oy1,
-                    "feather_left": overlap_w if xi > 0 else 0,
-                    "feather_top": overlap_h if yi > 0 else 0,
-                    "feather_right": overlap_w if xi + 1 < len(xs) else 0,
-                    "feather_bottom": overlap_h if yi + 1 < len(ys) else 0,
+                    "feather_left": (
+                        (max(0, xs[xi - 1][1] - ox0) if xi > 0 else 0)
+                        if actual_overlap_feather
+                        else (overlap_w if xi > 0 else 0)
+                    ),
+                    "feather_top": (
+                        (max(0, ys[yi - 1][1] - oy0) if yi > 0 else 0)
+                        if actual_overlap_feather
+                        else (overlap_h if yi > 0 else 0)
+                    ),
+                    "feather_right": (
+                        (max(0, ox1 - xs[xi + 1][0]) if xi + 1 < len(xs) else 0)
+                        if actual_overlap_feather
+                        else (overlap_w if xi + 1 < len(xs) else 0)
+                    ),
+                    "feather_bottom": (
+                        (max(0, oy1 - ys[yi + 1][0]) if yi + 1 < len(ys) else 0)
+                        if actual_overlap_feather
+                        else (overlap_h if yi + 1 < len(ys) else 0)
+                    ),
                     "tile_index": idx,
                 }
             )
@@ -572,7 +1067,21 @@ def plan_vsr_tiles(
     return int(eff_th), int(eff_tw), rects
 
 
-def _wavelet_blur_2d(img_nchw: Any, radius: int, torch_mod: Any) -> Any:
+def _wavelet_blur_2d(
+    img_nchw: Any,
+    radius: int,
+    torch_mod: Any,
+    *,
+    strict_dilations: bool = False,
+) -> Any:
+    if strict_dilations:
+        k1d = img_nchw.new_tensor([0.25, 0.5, 0.25])
+        c_ch = int(img_nchw.shape[1])
+        k2d = torch_mod.outer(k1d, k1d).view(1, 1, 3, 3).repeat(c_ch, 1, 1, 1)
+        padded = torch_mod.nn.functional.pad(
+            img_nchw, (radius, radius, radius, radius), mode="replicate"
+        )
+        return torch_mod.nn.functional.conv2d(padded, k2d, dilation=radius, groups=c_ch)
     k = radius * 2 + 1
     padded = torch_mod.nn.functional.pad(img_nchw, (radius, radius, radius, radius), mode="reflect")
     return torch_mod.nn.functional.avg_pool2d(padded, kernel_size=k, stride=1)
@@ -587,6 +1096,7 @@ def _color_fix_frame_torch(
     fidelity_blend: float,
     wavelet_levels: int,
     torch_mod: Any,
+    strict_dilations: bool = False,
 ) -> Any:
     src = src_hwc.float()
     ref = ref_hwc.float()
@@ -595,17 +1105,24 @@ def _color_fix_frame_torch(
     if mode == "wavelet":
         curr_s = src.permute(2, 0, 1).unsqueeze(0)
         curr_r = ref.permute(2, 0, 1).unsqueeze(0)
-        high_s = torch_mod.zeros_like(curr_s)
-        for lvl in range(wavelet_levels):
-            r = 1 << lvl
-            if r >= min(int(src.shape[0]), int(src.shape[1])):
-                break
-            low_s = _wavelet_blur_2d(curr_s, r, torch_mod)
-            low_r = _wavelet_blur_2d(curr_r, r, torch_mod)
-            high_s = high_s + (curr_s - low_s)
-            curr_s = low_s
-            curr_r = low_r
-        matched = (high_s + curr_r).squeeze(0).permute(1, 2, 0)
+        if strict_dilations:
+            delta = curr_r - curr_s
+            for lvl in range(wavelet_levels):
+                r = 1 << lvl
+                delta = _wavelet_blur_2d(delta, r, torch_mod, strict_dilations=True)
+            matched = (curr_s + delta).clamp(0.0, 1.0).squeeze(0).permute(1, 2, 0)
+        else:
+            high_s = torch_mod.zeros_like(curr_s)
+            for lvl in range(wavelet_levels):
+                r = 1 << lvl
+                if r >= min(int(src.shape[0]), int(src.shape[1])):
+                    break
+                low_s = _wavelet_blur_2d(curr_s, r, torch_mod, strict_dilations=False)
+                low_r = _wavelet_blur_2d(curr_r, r, torch_mod, strict_dilations=False)
+                high_s = high_s + (curr_s - low_s)
+                curr_s = low_s
+                curr_r = low_r
+            matched = (high_s + curr_r).squeeze(0).permute(1, 2, 0)
     elif mode == "adain":
         s_mean = src.mean(dim=(0, 1), keepdim=True)
         s_std = src.std(dim=(0, 1), keepdim=True).clamp(min=1e-5)
@@ -644,6 +1161,9 @@ def apply_vsr_color_fix_streaming(
     luminance_weight: float = 0.8,
     fidelity_blend: float = 1.0,
     wavelet_levels: int = 5,
+    strict_dilations: bool = False,
+    native_wavelet_min_side: int | None = None,
+    use_native: bool = True,
     lib: Any = None,
     vae_ctx: Any = None,
     xfm_ctx: Any = None,
@@ -670,7 +1190,10 @@ def apply_vsr_color_fix_streaming(
 
     n_frames, h, w, c = [int(d) for d in src_frames.shape]
     out_frames = torch_mod.empty_like(src_frames)
-    use_native = lib is not None and has_vsr_capi(lib)
+    run_native = bool(use_native) and lib is not None and has_vsr_capi(lib)
+    eff_min_side = _NATIVE_WAVELET_MIN_SIDE if native_wavelet_min_side is None else int(native_wavelet_min_side)
+    if strict_dilations and norm_mode == "wavelet" and min(h, w) < eff_min_side:
+        run_native = False
     dtype_map = {
         torch_mod.float32: _capi.QF_DTYPE_FP32,
         torch_mod.float16: _capi.QF_DTYPE_FP16,
@@ -680,7 +1203,7 @@ def apply_vsr_color_fix_streaming(
     for f_idx in range(n_frames):
         src_one = src_frames[f_idx : f_idx + 1].contiguous()
         ref_one = ref_frames[f_idx : f_idx + 1].contiguous() if ref_frames is not None else None
-        if use_native:
+        if run_native:
             if src_one.dtype not in dtype_map:
                 raise ValueError(f"Unsupported tensor dtype for qf_vsr_color_fix: {src_one.dtype}")
             dst_one = torch_mod.empty_like(src_one)
@@ -733,6 +1256,7 @@ def apply_vsr_color_fix_streaming(
                 fidelity_blend=blend,
                 wavelet_levels=wavelet_levels,
                 torch_mod=torch_mod,
+                strict_dilations=strict_dilations,
             )
     return out_frames
 
@@ -1044,6 +1568,180 @@ def _decode_vsr_latent(
         raise RuntimeError(f"qf_vae_decode_cond failed (status {st_dec}){_loader.last_error_detail(lib)}")
 
 
+_VSR_TILE_STEP_CTX: contextvars.ContextVar[tuple[int, int] | None] = contextvars.ContextVar(
+    "qf_sdk_vsr_tile_step_ctx",
+    default=None,
+)
+
+
+def _resolve_vsr_step_progress(
+    stream_chunk_index: int,
+    total_stream_chunks: int | None,
+    *,
+    tile_index: int | None = None,
+    total_tiles: int | None = None,
+) -> tuple[int, int]:
+    """Return bounded ``(step_index, total_steps)`` for multi-tile or multi-chunk VSR runs."""
+    for _name, _val in (
+        ("stream_chunk_index", stream_chunk_index),
+        ("total_stream_chunks", total_stream_chunks),
+        ("tile_index", tile_index),
+        ("total_tiles", total_tiles),
+    ):
+        if isinstance(_val, bool):
+            raise ValueError(f"{_name} must be an int, got bool {_val!r}")
+    n_chunks = 0 if total_stream_chunks is None else int(total_stream_chunks)
+    if n_chunks < 0:
+        raise ValueError(f"total_stream_chunks must be >= 0, got {total_stream_chunks!r}")
+    chunk_idx = int(stream_chunk_index)
+    if n_chunks > 1:
+        if chunk_idx < 0 or chunk_idx >= n_chunks:
+            raise ValueError(
+                f"stream_chunk_index={chunk_idx} out of bounds for total_stream_chunks={n_chunks}"
+            )
+    else:
+        n_chunks = 1
+        chunk_idx = 0
+
+    if total_tiles is not None:
+        n_tiles = int(total_tiles)
+        if n_tiles < 0:
+            raise ValueError(f"total_tiles must be >= 0, got {total_tiles!r}")
+        t_pos = 0 if tile_index is None else int(tile_index)
+        if n_tiles > 1:
+            if t_pos < 0 or t_pos >= n_tiles:
+                raise ValueError(f"tile_index={t_pos} out of bounds for total_tiles={n_tiles}")
+        else:
+            n_tiles = 1
+            t_pos = 0
+    else:
+        tile_ctx = _VSR_TILE_STEP_CTX.get()
+        if tile_ctx is not None and int(tile_ctx[1]) > 1:
+            t_pos, n_tiles = int(tile_ctx[0]), int(tile_ctx[1])
+            if t_pos < 0 or t_pos >= n_tiles:
+                raise ValueError(f"tile context index={t_pos} out of bounds for total_tiles={n_tiles}")
+        else:
+            t_pos, n_tiles = 0, 1
+
+    eff_total = n_chunks * n_tiles
+    if eff_total <= 1:
+        return 0, 1
+    return chunk_idx * n_tiles + t_pos, eff_total
+
+
+def _invoke_with_tile_step(fn: Callable[..., Any], tile_pos: int, total_tiles: int, *args: Any) -> Any:
+    tok = _VSR_TILE_STEP_CTX.set((int(tile_pos), int(total_tiles)))
+    try:
+        return fn(*args)
+    finally:
+        _VSR_TILE_STEP_CTX.reset(tok)
+
+
+class _VsrSessionScopeState:
+    def __init__(
+        self,
+        max_tile_w: int = 0,
+        max_tile_h: int = 0,
+    ) -> None:
+        self.max_tile_w = max(0, int(max_tile_w))
+        self.max_tile_h = max(0, int(max_tile_h))
+        self.active_key: tuple[Any, ...] | None = None
+        self.active_handle: Any = None
+        self.active_lib: Any = None
+        self.active_sess_ptr: Any = None
+        self.active_sess_end_fn: Any = None
+        self.active_sess_w: int = 0
+        self.active_sess_h: int = 0
+
+
+_VSR_SESSION_TLS = threading.local()
+
+
+def _current_vsr_session_scope() -> _VsrSessionScopeState | None:
+    return getattr(_VSR_SESSION_TLS, "scope", None)
+
+
+def _ptr_identity(obj: Any) -> int:
+    if isinstance(obj, ctypes.c_void_p):
+        return int(obj.value or 0)
+    if isinstance(obj, int) and not isinstance(obj, bool):
+        return int(obj)
+    return id(obj)
+
+
+def _check_end_session_result(res: Any, *, lib: Any) -> None:
+    if isinstance(res, tuple) and len(res) >= 2 and bool(res[0]) and not bool(res[1]):
+        raise RuntimeError(f"Failed to end active VSR DiT session{_loader.last_error_detail(lib)}")
+
+
+def _close_vsr_scope_session(scope: _VsrSessionScopeState, *, suppress_errors: bool) -> None:
+    hdl = scope.active_handle
+    sess_ptr = scope.active_sess_ptr
+    end_fn = scope.active_sess_end_fn
+    lib = scope.active_lib
+    scope.active_key = None
+    scope.active_handle = None
+    scope.active_lib = None
+    scope.active_sess_ptr = None
+    scope.active_sess_end_fn = None
+    scope.active_sess_w = 0
+    scope.active_sess_h = 0
+    if hdl is not None:
+        try:
+            res = hdl.end_session_if_open()
+            if not suppress_errors:
+                _check_end_session_result(res, lib=lib)
+        except Exception:  # noqa: BLE001
+            if not suppress_errors:
+                raise
+        return
+    if sess_ptr is None or not callable(end_fn):
+        return
+    try:
+        st_end = int(end_fn(sess_ptr))
+    except Exception:  # noqa: BLE001
+        if not suppress_errors:
+            raise
+        return
+    if st_end != _capi.QF_OK and not suppress_errors:
+        raise RuntimeError(f"qf_xfm_session_end failed (status {st_end}){_loader.last_error_detail(lib)}")
+
+
+@contextlib.contextmanager
+def vsr_session_scope(
+    max_tile_w: int = 0,
+    max_tile_h: int = 0,
+) -> Iterator[_VsrSessionScopeState]:
+    """Hoist VSR DiT sessions across multi-tile / multi-chunk loops with exception-safe cleanup."""
+    outer = _current_vsr_session_scope()
+    if outer is not None:
+        prev_w = outer.max_tile_w
+        prev_h = outer.max_tile_h
+        outer.max_tile_w = max(prev_w, max(0, int(max_tile_w)))
+        outer.max_tile_h = max(prev_h, max(0, int(max_tile_h)))
+        try:
+            yield outer
+        finally:
+            outer.max_tile_w = prev_w
+            outer.max_tile_h = prev_h
+        return
+
+    scope = _VsrSessionScopeState(
+        max_tile_w=max_tile_w,
+        max_tile_h=max_tile_h,
+    )
+    _VSR_SESSION_TLS.scope = scope
+    exc_raised = False
+    try:
+        yield scope
+    except BaseException:
+        exc_raised = True
+        raise
+    finally:
+        _VSR_SESSION_TLS.scope = None
+        _close_vsr_scope_session(scope, suppress_errors=exc_raised)
+
+
 def execute_native_vsr_step(
     lib: Any,
     *,
@@ -1060,6 +1758,8 @@ def execute_native_vsr_step(
     total_stream_chunks: int | None = None,
     is_final_stream_chunk: bool = False,
     tile_index: int = 0,
+    total_tiles: int | None = None,
+    reuse_session: bool | None = None,
     topk_ratio: float = 0.0,
     kv_ratio: float = 0.0,
     local_range: int = 0,
@@ -1071,15 +1771,16 @@ def execute_native_vsr_step(
     cond_latent: Any | None = None,
     context_emb: Any | None = None,
     noise_amp: float | None = None,
+    vram_budget_mb: int = 0,
     sm_probe: Callable[[int], int | None] | None = None,
     torch_mod: Any = None,
 ) -> Any:
     """Invoke ABI v17 #76 qf_xfm_step_vsr (inside qf_session_t*) and VAE decode (#78 / qf_vae_decode) for one tile chunk."""
     if torch_mod is None:
         import torch as torch_mod  # noqa: PLC0415
-    assert_vsr_engine_version(lib)
     if arch not in VALID_VSR_ARCHES:
         raise ValueError(f"Unsupported VSR architecture {arch!r}; expected one of {VALID_VSR_ARCHES}")
+    assert_vsr_engine_version(lib)
     eff_arch = arch
     if context_emb is not None and eff_arch != "seedvr2":
         raise ValueError(f"context_emb is only supported for arch='seedvr2', got {eff_arch!r}")
@@ -1120,7 +1821,12 @@ def execute_native_vsr_step(
         raise ValueError(
             f"Disallowed step_vsr options_json key(s): {unknown_step_keys}; allowed={sorted(allowed_step_opt_keys)}"
         )
-    sess_opts = json.dumps({"vsr_tile_index": int(tile_index)}, sort_keys=True).encode("utf-8")
+    sess_t_lat = t_lat
+    if eff_arch == "flashvsr" and eff_vae_arch != "wan21_causal3d" and t > 1:
+        t_scale_sess = max(1, int(vcfg.get("temporal_scale", raw_preset.get("temporal_compression", 4))))
+        sess_t_lat = max(t_lat, t // t_scale_sess)
+    sess_opts_dict: dict[str, Any] = {"num_frames": int(sess_t_lat)}
+    sess_opts = json.dumps(sess_opts_dict, sort_keys=True).encode("utf-8")
     cond_bytes = json.dumps(payload, sort_keys=True).encode("utf-8") if payload else b""
     dec_bytes = json.dumps(decode_cond_json, sort_keys=True).encode("utf-8") if decode_cond_json else b""
 
@@ -1215,8 +1921,14 @@ def execute_native_vsr_step(
     sp.base.dims = _DIM5(b, c_lat, t_lat, h_lat, w_lat)
     sp.base.dtype = in_dtype
     sp.base.sigma = float(eff_sigma)
-    sp.base.step_index = 0
-    sp.base.total_steps = 1
+    eff_step_index, eff_total_steps = _resolve_vsr_step_progress(
+        stream_chunk_index,
+        total_stream_chunks,
+        tile_index=tile_index,
+        total_tiles=total_tiles,
+    )
+    sp.base.step_index = int(eff_step_index)
+    sp.base.total_steps = int(eff_total_steps)
     if ctx_staged is not None:
         sp.base.context = int(ctx_staged.data_ptr())
         sp.base.context_dims = (ctypes.c_int32 * 3)(*max_ctx_dims)
@@ -1253,61 +1965,209 @@ def execute_native_vsr_step(
     sp._opts = cond_bytes
     sp.options_json = cond_bytes if cond_bytes else None
 
-    if (
+    raw_ctx_budget = getattr(xfm_ctx, "vram_budget_mb", 0)
+    ctx_budget = (
+        int(raw_ctx_budget)
+        if isinstance(raw_ctx_budget, int) and not isinstance(raw_ctx_budget, bool) and raw_ctx_budget > 0
+        else 0
+    )
+    arg_budget = (
+        int(vram_budget_mb)
+        if isinstance(vram_budget_mb, int) and not isinstance(vram_budget_mb, bool) and vram_budget_mb > 0
+        else 0
+    )
+    eff_vram_budget_mb = arg_budget if arg_budget > 0 else ctx_budget
+    raw_scope = _current_vsr_session_scope()
+    use_handle_api = (
         callable(getattr(xfm_ctx, "session_begin", None))
         and callable(getattr(xfm_ctx, "step_vsr", None))
         and callable(getattr(xfm_ctx, "end_session_if_open", None))
-    ):
-        begin_kw: dict[str, Any] = {}
-        try:
-            sig = inspect.signature(xfm_ctx.session_begin)
-            if "producer_stream" in sig.parameters or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-            ):
-                begin_kw["producer_stream"] = step_stream_ptr
-        except (TypeError, ValueError):
-            pass
-        xfm_ctx.session_begin(
-            out_w,
-            out_h,
-            1,
-            max_ctx_dims,
-            in_dtype,
-            {"vsr_tile_index": int(tile_index)},
-            **begin_kw,
+    )
+    if reuse_session is False:
+        if raw_scope is not None and (raw_scope.active_handle is not None or raw_scope.active_sess_ptr is not None):
+            _close_vsr_scope_session(raw_scope, suppress_errors=False)
+        scope = None
+    else:
+        scope = raw_scope
+
+    eff_sess_w = max(int(scope.max_tile_w), int(out_w)) if scope is not None else int(out_w)
+    eff_sess_h = max(int(scope.max_tile_h), int(out_h)) if scope is not None else int(out_h)
+
+    reuse_key = (
+        id(lib),
+        _ptr_identity(getattr(xfm_ctx, "xfm", xfm_ctx)),
+        int(t),
+        int(in_dtype),
+        int(eff_total_steps),
+        max_ctx_dims,
+        sess_opts,
+    )
+    scope_hoist_hit = (
+        scope is not None
+        and scope.active_key == reuse_key
+        and scope.active_sess_w >= eff_sess_w
+        and scope.active_sess_h >= eff_sess_h
+        and (
+            (
+                use_handle_api
+                and scope.active_handle is xfm_ctx
+                and getattr(xfm_ctx, "current_session", None) is not None
+            )
+            or (not use_handle_api and scope.active_sess_ptr is not None)
         )
-        try:
+    )
+    external_handle_reuse = (
+        reuse_session is True
+        and scope is None
+        and use_handle_api
+        and getattr(xfm_ctx, "current_session", None) is not None
+    )
+    # Always reclaim peer VAE headroom before DiT step (even on hoisted Tile 1..N-1 after Tile 0 decode);
+    # ensure_stage_cuda_headroom only inspects dit_ctx resident bytes and never unloads the active DiT session.
+    ensure_stage_cuda_headroom(
+        lib,
+        peer_handles=(("vae", vae_ctx),) if vae_ctx is not None else (),
+        device=step_device,
+        min_bytes=0,
+        torch_mod=torch_mod,
+        dit_ctx=xfm_ctx,
+        dit_ws_bytes=max(0, int(getattr(xfm_ctx, "capacity_bytes", 0) or 0)),
+        vram_budget_mb=eff_vram_budget_mb,
+        soft_keep_backup=True,
+    )
+
+    if use_handle_api:
+        if external_handle_reuse:
             xfm_ctx.step_vsr(sp)
-        finally:
-            xfm_ctx.end_session_if_open()
+        elif scope is not None:
+            if not scope_hoist_hit:
+                if scope.active_handle is not None or scope.active_sess_ptr is not None:
+                    _close_vsr_scope_session(scope, suppress_errors=False)
+                begin_kw: dict[str, Any] = {}
+                try:
+                    sig = inspect.signature(xfm_ctx.session_begin)
+                    if "producer_stream" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                    ):
+                        begin_kw["producer_stream"] = step_stream_ptr
+                except (TypeError, ValueError):
+                    pass
+                xfm_ctx.session_begin(
+                    eff_sess_w,
+                    eff_sess_h,
+                    int(eff_total_steps),
+                    max_ctx_dims,
+                    in_dtype,
+                    sess_opts_dict,
+                    **begin_kw,
+                )
+                scope.active_key = reuse_key
+                scope.active_handle = xfm_ctx
+                scope.active_lib = lib
+                scope.active_sess_w = int(eff_sess_w)
+                scope.active_sess_h = int(eff_sess_h)
+            try:
+                xfm_ctx.step_vsr(sp)
+            except BaseException:
+                _close_vsr_scope_session(scope, suppress_errors=True)
+                raise
+        else:
+            begin_kw = {}
+            try:
+                sig = inspect.signature(xfm_ctx.session_begin)
+                if "producer_stream" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    begin_kw["producer_stream"] = step_stream_ptr
+            except (TypeError, ValueError):
+                pass
+            xfm_ctx.session_begin(
+                eff_sess_w,
+                eff_sess_h,
+                int(eff_total_steps),
+                max_ctx_dims,
+                in_dtype,
+                sess_opts_dict,
+                **begin_kw,
+            )
+            step_failed = False
+            try:
+                xfm_ctx.step_vsr(sp)
+            except BaseException:
+                step_failed = True
+                raise
+            finally:
+                res_end = xfm_ctx.end_session_if_open()
+                if not step_failed:
+                    _check_end_session_result(res_end, lib=lib)
     else:
         begin_fn = getattr(lib, "qf_xfm_session_begin", None)
         end_fn = getattr(lib, "qf_xfm_session_end", None)
         if not callable(begin_fn) or not callable(end_fn):
             raise RuntimeError("QuantFunc native runtime must expose qf_xfm_session_begin/end to invoke qf_xfm_step_vsr")
         xfm_ptr = getattr(xfm_ctx, "xfm", xfm_ctx)
-        bpx = _capi.QFSessionBeginParams()
-        ctypes.memset(ctypes.byref(bpx), 0, ctypes.sizeof(bpx))
-        bpx.struct_size = ctypes.sizeof(_capi.QFSessionBeginParams)
-        bpx.width = int(out_w)
-        bpx.height = int(out_h)
-        bpx.num_steps = 1
-        bpx.max_context_dims = (ctypes.c_int32 * 3)(*max_ctx_dims)
-        bpx.cond_dtype = int(in_dtype)
-        if step_stream_ptr and hasattr(bpx, "producer_stream"):
-            bpx.producer_stream = step_stream_ptr
-        bpx._opts = sess_opts
-        bpx.options_json = sess_opts
-        sess_ptr = ctypes.c_void_p()
-        st_beg = int(begin_fn(xfm_ptr, ctypes.byref(bpx), ctypes.byref(sess_ptr)))
-        if st_beg != _capi.QF_OK or not sess_ptr:
-            raise RuntimeError(f"qf_xfm_session_begin failed (status {st_beg}){_loader.last_error_detail(lib)}")
-        try:
-            st_step = int(lib.qf_xfm_step_vsr(sess_ptr, ctypes.byref(sp)))
-            if st_step != _capi.QF_OK:
-                raise RuntimeError(f"qf_xfm_step_vsr failed (status {st_step}){_loader.last_error_detail(lib)}")
-        finally:
-            end_fn(sess_ptr)
+        if scope is not None:
+            if not scope_hoist_hit:
+                if scope.active_handle is not None or scope.active_sess_ptr is not None:
+                    _close_vsr_scope_session(scope, suppress_errors=False)
+                bpx = _capi.QFSessionBeginParams()
+                ctypes.memset(ctypes.byref(bpx), 0, ctypes.sizeof(bpx))
+                bpx.struct_size = ctypes.sizeof(_capi.QFSessionBeginParams)
+                bpx.width = int(eff_sess_w)
+                bpx.height = int(eff_sess_h)
+                bpx.num_steps = int(eff_total_steps)
+                bpx.max_context_dims = (ctypes.c_int32 * 3)(*max_ctx_dims)
+                bpx.cond_dtype = int(in_dtype)
+                if step_stream_ptr and hasattr(bpx, "producer_stream"):
+                    bpx.producer_stream = step_stream_ptr
+                bpx._opts = sess_opts
+                bpx.options_json = sess_opts
+                sess_ptr = ctypes.c_void_p()
+                st_beg = int(begin_fn(xfm_ptr, ctypes.byref(bpx), ctypes.byref(sess_ptr)))
+                if st_beg != _capi.QF_OK or not sess_ptr:
+                    raise RuntimeError(f"qf_xfm_session_begin failed (status {st_beg}){_loader.last_error_detail(lib)}")
+                scope.active_key = reuse_key
+                scope.active_lib = lib
+                scope.active_sess_ptr = sess_ptr
+                scope.active_sess_end_fn = end_fn
+                scope.active_sess_w = int(eff_sess_w)
+                scope.active_sess_h = int(eff_sess_h)
+            try:
+                st_step = int(lib.qf_xfm_step_vsr(scope.active_sess_ptr, ctypes.byref(sp)))
+                if st_step != _capi.QF_OK:
+                    raise RuntimeError(f"qf_xfm_step_vsr failed (status {st_step}){_loader.last_error_detail(lib)}")
+            except BaseException:
+                _close_vsr_scope_session(scope, suppress_errors=True)
+                raise
+        else:
+            bpx = _capi.QFSessionBeginParams()
+            ctypes.memset(ctypes.byref(bpx), 0, ctypes.sizeof(bpx))
+            bpx.struct_size = ctypes.sizeof(_capi.QFSessionBeginParams)
+            bpx.width = int(eff_sess_w)
+            bpx.height = int(eff_sess_h)
+            bpx.num_steps = int(eff_total_steps)
+            bpx.max_context_dims = (ctypes.c_int32 * 3)(*max_ctx_dims)
+            bpx.cond_dtype = int(in_dtype)
+            if step_stream_ptr and hasattr(bpx, "producer_stream"):
+                bpx.producer_stream = step_stream_ptr
+            bpx._opts = sess_opts
+            bpx.options_json = sess_opts
+            sess_ptr = ctypes.c_void_p()
+            st_beg = int(begin_fn(xfm_ptr, ctypes.byref(bpx), ctypes.byref(sess_ptr)))
+            if st_beg != _capi.QF_OK or not sess_ptr:
+                raise RuntimeError(f"qf_xfm_session_begin failed (status {st_beg}){_loader.last_error_detail(lib)}")
+            step_failed = False
+            try:
+                st_step = int(lib.qf_xfm_step_vsr(sess_ptr, ctypes.byref(sp)))
+                if st_step != _capi.QF_OK:
+                    raise RuntimeError(f"qf_xfm_step_vsr failed (status {st_step}){_loader.last_error_detail(lib)}")
+            except BaseException:
+                step_failed = True
+                raise
+            finally:
+                st_end = int(end_fn(sess_ptr))
+                if not step_failed and st_end != _capi.QF_OK:
+                    raise RuntimeError(f"qf_xfm_session_end failed (status {st_end}){_loader.last_error_detail(lib)}")
 
     decode_latent = (latent_buf.float() - float(eff_sigma) * velocity_buf.float()).to(
         dtype=compute_dtype
@@ -1405,10 +2265,49 @@ def normalize_vsr_optional_artifact_path(path: str | os.PathLike[str] | None) ->
     return raw
 
 
+def _is_native_ctx_dead(ctx: Any) -> bool:
+    """Return True if a native handle wrapper has been destroyed/closed (e.g. by global ``release_all``)."""
+    if ctx is None:
+        return True
+    for ptr_attr in ("xfm", "vae", "upscaler"):
+        if hasattr(ctx, ptr_attr):
+            return getattr(ctx, ptr_attr) is None
+    for flag_attr in ("closed", "_destroyed"):
+        flag_val = getattr(ctx, flag_attr, None)
+        if isinstance(flag_val, bool):
+            return flag_val
+    return False
+
+
+def _resolve_live_vsr_auth(auth: _cfg.AuthConfig | None) -> _cfg.AuthConfig | None:
+    """Re-resolve non-explicit auth fields from live config/env so ``save_api_key()`` takes effect."""
+    if auth is None or _cfg._is_explicit_api_key_auth(auth):
+        return auth
+    eff = _cfg.resolve_auth(required=False)
+    exp_url = getattr(auth, "_explicit_server_url", None)
+    exp_cache = getattr(auth, "_explicit_cache_dir", None)
+    exp_fb = getattr(auth, "_explicit_fallback_endpoints", None)
+    exp_promo = getattr(auth, "_explicit_plugin_promo_code", None)
+    return dataclasses.replace(
+        eff,
+        server_url=exp_url if exp_url is not None else eff.server_url,
+        cache_dir=exp_cache if exp_cache is not None else eff.cache_dir,
+        fallback_endpoints=exp_fb if exp_fb is not None else eff.fallback_endpoints,
+        plugin_promo_code=exp_promo if exp_promo is not None else eff.plugin_promo_code,
+        _explicit_server_url=exp_url,
+        _explicit_cache_dir=exp_cache,
+        _explicit_fallback_endpoints=exp_fb,
+        _explicit_plugin_promo_code=exp_promo,
+        _from_resolve_auth=True,
+        _resolved_fallback_endpoints=eff.fallback_endpoints,
+    )
+
+
 class QuantFuncVsrTransformerBase:
-    """L2 base class for QuantFunc SeedVR2, RelayVSR, and FlashVSR native wrappers."""
+    """L2 base class for QuantFunc VSR and Kandinsky SR native wrappers."""
 
     arch: str = ""
+    _native_ctx_attrs: tuple[str, ...] = ("_xfm_ctx", "_vae_ctx")
 
     def __init__(
         self,
@@ -1452,14 +2351,60 @@ class QuantFuncVsrTransformerBase:
         if auth is not None:
             if isinstance(auth, _cfg.AuthConfig):
                 if api_key is not None or cache_dir is not None:
-                    self._auth: _cfg.AuthConfig | None = _cfg.resolve_auth(
-                        api_key=api_key if api_key is not None else (auth.api_key or None),
-                        server_url=auth.server_url or None,
-                        cache_dir=cache_dir if cache_dir is not None else (auth.cache_dir or None),
-                        plugin_promo_code=auth.plugin_promo_code or None,
-                        fallback_endpoints=auth.fallback_endpoints,
-                        required=False,
-                    )
+                    has_new_key = api_key is not None and bool(str(api_key).strip())
+                    has_new_cache = cache_dir is not None and bool(str(os.fspath(cache_dir)).strip())
+                    if (
+                        not has_new_key
+                        and bool(getattr(auth, "_custom_keyfile", False))
+                        and not (auth.api_key or "").strip()
+                    ):
+                        resolved_cache = (
+                            os.path.abspath(os.path.expanduser(os.fspath(cache_dir)))
+                            if has_new_cache
+                            else auth.cache_dir
+                        )
+                        self._auth = dataclasses.replace(
+                            auth,
+                            cache_dir=resolved_cache,
+                            _explicit_cache_dir=(
+                                resolved_cache
+                                if has_new_cache
+                                else getattr(auth, "_explicit_cache_dir", None)
+                            ),
+                        )
+                    else:
+                        eff_key = api_key if has_new_key else (auth.api_key or None)
+                        resolved_auth = _cfg.resolve_auth(
+                            api_key=eff_key,
+                            server_url=auth.server_url or None,
+                            cache_dir=cache_dir if has_new_cache else (auth.cache_dir or None),
+                            plugin_promo_code=auth.plugin_promo_code or None,
+                            fallback_endpoints=auth.fallback_endpoints,
+                            required=False,
+                        )
+                        resolved_auth = dataclasses.replace(
+                            resolved_auth,
+                            source=(
+                                resolved_auth.source
+                                if has_new_key or not (auth.api_key or "").strip()
+                                else auth.source
+                            ),
+                            _custom_keyfile=(
+                                False
+                                if has_new_key
+                                else bool(getattr(auth, "_custom_keyfile", False))
+                            ),
+                            _explicit_server_url=getattr(auth, "_explicit_server_url", None),
+                            _explicit_cache_dir=(
+                                resolved_auth._explicit_cache_dir
+                                if has_new_cache
+                                else getattr(auth, "_explicit_cache_dir", None)
+                            ),
+                            _explicit_fallback_endpoints=getattr(auth, "_explicit_fallback_endpoints", None),
+                            _explicit_plugin_promo_code=getattr(auth, "_explicit_plugin_promo_code", None),
+                            _from_resolve_auth=True,
+                        )
+                        self._auth: _cfg.AuthConfig | None = resolved_auth
                 else:
                     self._auth = auth
             elif isinstance(auth, str):
@@ -1467,7 +2412,16 @@ class QuantFuncVsrTransformerBase:
             else:
                 raise TypeError(f"auth must be AuthConfig, str, or None, got {type(auth).__name__}")
         elif api_key is not None or cache_dir is not None:
-            self._auth = _cfg.resolve_auth(api_key=api_key, cache_dir=cache_dir, required=False)
+            has_key_arg = api_key is not None and bool(str(api_key).strip())
+            has_cache_arg = cache_dir is not None and bool(str(os.fspath(cache_dir)).strip())
+            if has_key_arg or has_cache_arg:
+                self._auth = _cfg.resolve_auth(
+                    api_key=api_key if has_key_arg else None,
+                    cache_dir=cache_dir if has_cache_arg else None,
+                    required=False,
+                )
+            else:
+                self._auth = None
         else:
             self._auth = None
         create_cfg: dict[str, Any] = {
@@ -1485,6 +2439,7 @@ class QuantFuncVsrTransformerBase:
         self.create_config = validate_vsr_create_config(create_cfg)
         primary_dev = int(par_obj.primary_device) if par_obj is not None else 0
         self._primary_device: int = primary_dev
+        self._auto_load_lib: bool = bool(_auto_load_lib)
         self._lib_load_error: Exception | None = None
         if lib is None and _auto_load_lib:
             lib, self._lib_load_error = _loader.try_load_lib(device_id=primary_dev)
@@ -1496,48 +2451,154 @@ class QuantFuncVsrTransformerBase:
         )
         self._xfm_ctx: Any = None
         self._vae_ctx: Any = None
+        self._released_for_reload: bool = False
+        self._closed: bool = False
         if self._lib is not None:
-            assert_vsr_engine_version(self._lib)
-            _cfg.sync_native_auth_config(self._lib, self._auth, device_id=primary_dev)
-            if callable(getattr(self._lib, "qf_xfm_create", None)):
-                self._xfm_ctx = _handle.QFEngineHandle.create(
-                    self._lib,
-                    weights_path=self.dit_path,
-                    device_id=primary_dev,
-                    create_cfg=self.create_config,
-                )
-            if callable(getattr(self._lib, "qf_vae_create", None)) and _loader.has_native_vae_api(self._lib):
-                vae_cfg: dict[str, Any] = {"vae_arch": self.vae_arch}
-                if "upscale_factor" in self.create_config and self.vae_arch in (
-                    "relayvsr_flash",
-                    "flashvsr_tcdecoder",
-                ):
-                    vae_cfg["upscale_factor"] = int(self.create_config["upscale_factor"])
-                elif self.vae_arch == "wan21_causal3d":
-                    from quantfunc.models.vae import _WAN21_LATENTS_MEAN, _WAN21_LATENTS_STD
+            if self.arch in VALID_KANDINSKY_SR_ARCHES:
+                assert_kandinsky_sr_engine_version(self._lib)
+            else:
+                assert_vsr_engine_version(self._lib)
+            _cfg.sync_native_auth_config(self._lib, self._resolve_live_auth(), device_id=primary_dev)
+            self._create_xfm_handle()
+            try:
+                self._create_vae_handle()
+            except BaseException:
+                xfm_ctx = self._xfm_ctx
+                self._xfm_ctx = None
+                if xfm_ctx is not None:
+                    destroy_fn = getattr(xfm_ctx, "destroy", None)
+                    if callable(destroy_fn):
+                        try:
+                            destroy_fn()
+                        except Exception:  # noqa: BLE001
+                            pass
+                raise
 
-                    vae_cfg["latents_mean"] = list(_WAN21_LATENTS_MEAN)
-                    vae_cfg["latents_std"] = list(_WAN21_LATENTS_STD)
-                if par_obj is not None:
-                    vae_par = par_obj.to_wire_dict(role="vae")
-                    if vae_par is not None:
-                        vae_cfg["parallel"] = vae_par
-                if self.license_path is not None:
-                    vae_cfg["license_path"] = self.license_path
-                self._vae_ctx = _handle.NativeVaeHandle.create(
-                    self._lib,
-                    weights_path=self.vae_path,
-                    device_id=primary_dev,
-                    config_json=vae_cfg,
-                )
+    def _create_xfm_handle(self) -> Any:
+        if self._lib is None or not callable(getattr(self._lib, "qf_xfm_create", None)):
+            return None
+        try:
+            dit_sz = int(os.path.getsize(self.dit_path))
+        except OSError:
+            dit_sz = 0
+        ctx = _handle.QFEngineHandle.create(
+            self._lib,
+            weights_path=self.dit_path,
+            device_id=self._primary_device,
+            create_cfg=self.create_config,
+            capacity_bytes=dit_sz,
+            host_weight_bytes=dit_sz,
+        )
+        try:
+            ctx.vram_budget_mb = int(self.vram_budget_mb)
+        except (AttributeError, TypeError):
+            pass
+        self._xfm_ctx = ctx
+        return ctx
+
+    def _create_vae_handle(self) -> Any:
+        if self._lib is None or not (
+            callable(getattr(self._lib, "qf_vae_create", None)) and _loader.has_native_vae_api(self._lib)
+        ):
+            return None
+        vae_cfg: dict[str, Any] = {
+            "vae_arch": self.vae_arch,
+            "offload_mode": self.offload_mode,
+            "vram_budget_mb": self.vram_budget_mb,
+        }
+        if "upscale_factor" in self.create_config and self.vae_arch in (
+            "relayvsr_flash",
+            "flashvsr_tcdecoder",
+        ):
+            vae_cfg["upscale_factor"] = int(self.create_config["upscale_factor"])
+        elif self.vae_arch == "wan21_causal3d":
+            from quantfunc.models.vae import _WAN21_LATENTS_MEAN, _WAN21_LATENTS_STD
+
+            vae_cfg["latents_mean"] = list(_WAN21_LATENTS_MEAN)
+            vae_cfg["latents_std"] = list(_WAN21_LATENTS_STD)
+        vae_dev = self._primary_device
+        if self._parallel_obj is not None:
+            vae_par = self._parallel_obj.to_wire_dict(role="vae")
+            if vae_par is not None:
+                vae_cfg["parallel"] = vae_par
+                vae_devs = vae_par.get("devices")
+                if isinstance(vae_devs, list | tuple) and vae_devs:
+                    vae_dev = int(vae_devs[0])
+        if self.license_path is not None:
+            vae_cfg["license_path"] = self.license_path
+        ctx = _handle.NativeVaeHandle.create(
+            self._lib,
+            weights_path=self.vae_path,
+            device_id=vae_dev,
+            config_json=vae_cfg,
+        )
+        try:
+            ctx._vae_arch = self.vae_arch
+        except (AttributeError, TypeError):
+            pass
+        self._vae_ctx = ctx
+        return ctx
+
+    def _resolve_live_auth(self) -> _cfg.AuthConfig | None:
+        return _resolve_live_vsr_auth(self._auth)
+
+    def _ensure_native_handles(self, *, need_xfm: bool = False, need_vae: bool = False) -> None:
+        """Lazily recreate native handles destroyed by ``unload_vram(mode='release_all')`` (local or global)."""
+        if getattr(self, "_closed", False):
+            return
+        if self._lib is None:
+            return
+        released = bool(getattr(self, "_released_for_reload", False))
+        xfm_dead = (self._xfm_ctx is None and released) or (
+            self._xfm_ctx is not None and _is_native_ctx_dead(self._xfm_ctx)
+        )
+        vae_dead = (self._vae_ctx is None and released) or (
+            self._vae_ctx is not None and _is_native_ctx_dead(self._vae_ctx)
+        )
+        need_recreate_xfm = need_xfm and xfm_dead
+        need_recreate_vae = need_vae and vae_dead
+        if not (need_recreate_xfm or need_recreate_vae):
+            return
+        _cfg.sync_native_auth_config(self._lib, self._resolve_live_auth(), device_id=self._primary_device)
+        if need_recreate_xfm:
+            self._xfm_ctx = None
+            self._create_xfm_handle()
+        if need_recreate_vae:
+            self._vae_ctx = None
+            self._create_vae_handle()
+
+    def sync_runtime_lib(self, runtime: Any) -> None:
+        """Bind a runtime's native library when preparing to reload after ``release_all``."""
+        if getattr(self, "_closed", False):
+            return
+        needs_reload = bool(getattr(self, "_released_for_reload", False)) or any(
+            getattr(self, attr, None) is not None and _is_native_ctx_dead(getattr(self, attr, None))
+            for attr in self._native_ctx_attrs
+        )
+        if needs_reload and self._lib is None and getattr(runtime, "lib", None) is not None:
+            self._lib = runtime.lib
+
+    def _destroy_native_handles(self) -> None:
+        first_err: BaseException | None = None
+        for attr in reversed(self._native_ctx_attrs):
+            ctx = getattr(self, attr, None)
+            if ctx is None:
+                continue
+            setattr(self, attr, None)
+            destroy_fn = getattr(ctx, "destroy", None)
+            if callable(destroy_fn):
                 try:
-                    self._vae_ctx._vae_arch = self.vae_arch
-                except (AttributeError, TypeError):
-                    pass
+                    destroy_fn()
+                except BaseException as exc:  # noqa: BLE001
+                    if first_err is None:
+                        first_err = exc
+        if first_err is not None:
+            raise first_err
 
     def resident_vram_bytes(self) -> int:
         total = 0
-        for ctx in (self._xfm_ctx, self._vae_ctx):
+        for attr in self._native_ctx_attrs:
+            ctx = getattr(self, attr, None)
             if ctx is not None and callable(getattr(ctx, "resident_vram_bytes", None)):
                 total += int(ctx.resident_vram_bytes() or 0)
         return total
@@ -1549,13 +2610,13 @@ class QuantFuncVsrTransformerBase:
         mode: str = "offload_to_ram",
         device_id: int | None = None,
     ) -> int:
-        """Offload or release GPU VRAM held by this VSR model's ``_xfm_ctx`` and ``_vae_ctx``."""
+        """Offload or release GPU VRAM held by this VSR model's native handles."""
         eff_mode = validate_unload_mode(mode)
         req = validate_unload_bytes(bytes_requested)
         eff_dev = _validate_device_id(device_id)
 
         matched: list[tuple[str, Any]] = []
-        for attr in ("_xfm_ctx", "_vae_ctx"):
+        for attr in self._native_ctx_attrs:
             ctx = getattr(self, attr, None)
             if ctx is None:
                 continue
@@ -1590,9 +2651,11 @@ class QuantFuncVsrTransformerBase:
                     except Exception:  # noqa: BLE001
                         pass
             if eff_dev is None:
-                self.close()
+                self._released_for_reload = True
+                self._destroy_native_handles()
                 return int(before)
-            for attr, ctx in matched:
+            self._released_for_reload = True
+            for attr, ctx in reversed(matched):
                 setattr(self, attr, None)
                 destroy_fn = getattr(ctx, "destroy", None)
                 if callable(destroy_fn):
@@ -1613,7 +2676,7 @@ class QuantFuncVsrTransformerBase:
             )
         eff_req = _capi.QF_UINT64_MAX if eff_mode == "release_all" else req
         total_freed = 0
-        for _attr, ctx in matched:
+        for _attr, ctx in reversed(matched):
             try:
                 if not _close_open_session_before_unload(ctx):
                     continue
@@ -1628,21 +2691,9 @@ class QuantFuncVsrTransformerBase:
         return total_freed
 
     def close(self) -> None:
-        first_err: BaseException | None = None
-        for attr in ("_vae_ctx", "_xfm_ctx"):
-            ctx = getattr(self, attr, None)
-            if ctx is None:
-                continue
-            setattr(self, attr, None)
-            destroy_fn = getattr(ctx, "destroy", None)
-            if callable(destroy_fn):
-                try:
-                    destroy_fn()
-                except BaseException as exc:  # noqa: BLE001
-                    if first_err is None:
-                        first_err = exc
-        if first_err is not None:
-            raise first_err
+        self._closed = True
+        self._released_for_reload = False
+        self._destroy_native_handles()
 
     def __enter__(self) -> QuantFuncVsrTransformerBase:
         return self
@@ -1963,6 +3014,26 @@ class QuantFuncSeedVR2Transformer(QuantFuncVsrTransformerBase):
         )
 
 
+def _auth_sync_identity(auth: _cfg.AuthConfig | None) -> tuple[Any, ...] | None:
+    if auth is None:
+        return None
+    if not isinstance(auth, _cfg.AuthConfig):
+        return (auth,)
+    return (
+        auth.api_key,
+        auth.server_url,
+        auth.cache_dir,
+        auth.source,
+        auth.plugin_promo_code,
+        auth.fallback_endpoints,
+        bool(getattr(auth, "_custom_keyfile", False)),
+        getattr(auth, "_explicit_server_url", None),
+        getattr(auth, "_explicit_cache_dir", None),
+        getattr(auth, "_explicit_fallback_endpoints", None),
+        getattr(auth, "_explicit_plugin_promo_code", None),
+    )
+
+
 class QuantFuncVsrRuntime:
     """L2 native engine runtime adapter encapsulating VSR library resolution, step execution, and color fix."""
 
@@ -1976,13 +3047,48 @@ class QuantFuncVsrRuntime:
     ) -> None:
         self.transformer = transformer
         self._auth = auth
-        eff_lib = explicit_lib if explicit_lib is not None else getattr(transformer, "_lib", None)
+        self._auth_synced_lib: weakref.ReferenceType[Any] | None = None
+        self._auth_synced_lib_strong: Any = None
+        xfm_lib = getattr(transformer, "_lib", None)
+        eff_lib = explicit_lib if explicit_lib is not None else xfm_lib
+        loaded_in_init = False
         self._lib_load_error: Exception | None = getattr(transformer, "_lib_load_error", None)
         if eff_lib is None and not skip_autoload:
             eff_lib, self._lib_load_error = _loader.try_load_lib(device_id=self._resolve_dev_id())
+            loaded_in_init = eff_lib is not None
         self.lib = eff_lib
         if self.lib is not None:
-            assert_vsr_engine_version(self.lib)
+            if getattr(self.transformer, "arch", "") in VALID_KANDINSKY_SR_ARCHES:
+                assert_kandinsky_sr_engine_version(self.lib)
+            else:
+                assert_vsr_engine_version(self.lib)
+            xfm_auth = getattr(transformer, "_auth", None)
+            if (
+                loaded_in_init
+                or self.lib is not xfm_lib
+                or _auth_sync_identity(self._auth) != _auth_sync_identity(xfm_auth)
+            ):
+                _cfg.sync_native_auth_config(
+                    self.lib,
+                    _resolve_live_vsr_auth(self._auth),
+                    device_id=self._resolve_dev_id(),
+                )
+            self._mark_auth_synced(self.lib)
+
+    def _mark_auth_synced(self, lib: Any) -> None:
+        try:
+            self._auth_synced_lib = weakref.ref(lib)
+            self._auth_synced_lib_strong = None
+        except TypeError:
+            self._auth_synced_lib = None
+            self._auth_synced_lib_strong = lib
+
+    def _is_auth_synced_for(self, lib: Any) -> bool:
+        if lib is None:
+            return False
+        if self._auth_synced_lib is not None:
+            return self._auth_synced_lib() is lib
+        return self._auth_synced_lib_strong is lib
 
     def _resolve_dev_id(self) -> int:
         prim = getattr(self.transformer, "_primary_device", None)
@@ -1994,25 +3100,53 @@ class QuantFuncVsrRuntime:
         return 0
 
     def ensure_lib(self) -> Any:
+        is_kandinsky = getattr(self.transformer, "arch", "") in VALID_KANDINSKY_SR_ARCHES
+        dev_id = self._resolve_dev_id()
         if self.lib is None:
-            dev_id = self._resolve_dev_id()
             self.lib, load_exc = _loader.try_load_lib(device_id=dev_id)
             err = load_exc or self._lib_load_error
             if self.lib is None:
                 detail = f": {err}" if err is not None else ""
-                raise RuntimeError(f"QuantFunc native runtime (>= 0.0.28) or runner callback required{detail}") from err
-            _cfg.sync_native_auth_config(self.lib, self._auth, device_id=dev_id)
-        assert_vsr_engine_version(self.lib)
+                min_ver = "0.0.31" if is_kandinsky else "0.0.28"
+                raise RuntimeError(
+                    f"QuantFunc native runtime (>= {min_ver}) or runner callback required{detail}"
+                ) from err
+            _cfg.sync_native_auth_config(self.lib, _resolve_live_vsr_auth(self._auth), device_id=dev_id)
+            self._mark_auth_synced(self.lib)
+        if is_kandinsky:
+            assert_kandinsky_sr_engine_version(self.lib)
+        else:
+            assert_vsr_engine_version(self.lib)
+        if not self._is_auth_synced_for(self.lib):
+            _cfg.sync_native_auth_config(self.lib, _resolve_live_vsr_auth(self._auth), device_id=dev_id)
+            self._mark_auth_synced(self.lib)
         return self.lib
 
     def run_native_vsr_tile(self, *, arch: str, **step_kw: Any) -> Any:
+        if arch not in VALID_VSR_ARCHES:
+            raise ValueError(f"Unsupported VSR architecture {arch!r}; expected one of {VALID_VSR_ARCHES}")
         lib = self.ensure_lib()
+        if not getattr(self.transformer, "_closed", False):
+            need_reopen = bool(getattr(self.transformer, "_released_for_reload", False)) or (
+                self.transformer._xfm_ctx is not None and _is_native_ctx_dead(self.transformer._xfm_ctx)
+            ) or (
+                self.transformer._vae_ctx is not None and _is_native_ctx_dead(self.transformer._vae_ctx)
+            )
+            if need_reopen:
+                if self.transformer._lib is None:
+                    self.transformer._lib = lib
+                self.transformer._ensure_native_handles(need_xfm=True, need_vae=True)
         if self.transformer._xfm_ctx is None:
             raise RuntimeError(
                 f"QuantFunc VSR native transformer handle was not initialized for arch={arch!r}."
             )
         if arch == "flashvsr" and "vae_arch" not in step_kw:
             step_kw = {**step_kw, "vae_arch": getattr(self.transformer, "vae_arch", None)}
+        if "vram_budget_mb" not in step_kw:
+            step_kw = {
+                **step_kw,
+                "vram_budget_mb": max(0, int(getattr(self.transformer, "vram_budget_mb", 0) or 0)),
+            }
         return execute_native_vsr_step(
             lib,
             xfm_ctx=self.transformer._xfm_ctx,
@@ -2032,6 +3166,9 @@ class QuantFuncVsrRuntime:
         fidelity_blend: float,
         wavelet_levels: int,
         torch_mod: Any,
+        strict_dilations: bool = False,
+        native_wavelet_min_side: int | None = None,
+        use_native: bool = True,
     ) -> Any:
         return apply_vsr_color_fix_streaming(
             upscaled_f32,
@@ -2040,6 +3177,9 @@ class QuantFuncVsrRuntime:
             luminance_weight=luminance_weight,
             fidelity_blend=fidelity_blend,
             wavelet_levels=wavelet_levels,
+            strict_dilations=strict_dilations,
+            native_wavelet_min_side=native_wavelet_min_side,
+            use_native=use_native,
             lib=self.lib,
             vae_ctx=self.transformer._vae_ctx,
             xfm_ctx=self.transformer._xfm_ctx,
@@ -2146,7 +3286,7 @@ class QuantFuncFlashVSRTransformer(QuantFuncVsrTransformerBase):
         lq_proj_path: str | os.PathLike[str] | None = None,
         prompt_emb_path: str | os.PathLike[str] | None = None,
         mode: str = "tiny_long",
-        lq_proj_mode: str = "causal",
+        lq_proj_mode: str = "buffer",
         upscale_factor: int = 4,
         attention_backend: str = "auto",
         offload_mode: str = "auto",

@@ -24,7 +24,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--silence-audio", default=None, help="Optional assets/silence_audio_124f.safetensors.")
     parser.add_argument("--sharp-strength", type=float, default=1.0)
     parser.add_argument("--upscale-method", choices=("bilinear", "bicubic", "area", "bislerp"), default="bilinear")
-    parser.add_argument("--freeze-clean-audio", action="store_true")
+    parser.add_argument("--freeze-clean-audio", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--video-cond-noise-aug", type=float, default=0.999)
     parser.add_argument("--hyperflow-endpoint-mode", choices=("auto", "on", "off"), default="auto")
     parser.add_argument("--devices", default=None, help="Optional comma-separated GPU indices, e.g. '0,1'.")

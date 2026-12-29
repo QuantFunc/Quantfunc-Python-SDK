@@ -17,6 +17,7 @@ import pickle
 import re
 import stat
 import struct
+import sys
 import threading
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -24,6 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from quantfunc.core.memory import register_vram_cache_cleaner as _register_vram_cache_cleaner
 from quantfunc.native.handle import probe_checkpoint_capabilities
 from quantfunc.native.installer import _canon_cache_path, _stat4
 
@@ -117,6 +119,66 @@ def _make_st_header_cache_key(
     return (_canon_cache_path(path), *_stat4(st))
 
 
+def stat_identity_key(
+    path: str | os.PathLike[str],
+    *,
+    follow_symlinks: bool = True,
+) -> tuple[str, int, int, int, int] | None:
+    """Return ``(canon_path, st_dev, st_ino, st_size, st_mtime_ns)`` for regular files, or ``None``.
+
+    Fail-closed: returns ``None`` for non-regular files, missing paths, OSError,
+    or filesystems reporting ``st_ino == 0`` (never caches without a real inode).
+    """
+    try:
+        p = os.fspath(path)
+        if not p:
+            return None
+        st = os.stat(p) if follow_symlinks else os.lstat(p)
+        if not follow_symlinks and (stat.S_ISLNK(st.st_mode) or is_reparse_point(st)):
+            return None
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        return _make_st_header_cache_key(p, st)
+    except OSError:
+        return None
+
+
+def estimate_object_bytes(obj: Any, *, max_depth: int = 8) -> int:
+    """Estimate deep resident Python heap bytes via recursive ``sys.getsizeof`` with cycle guard."""
+    seen: set[int] = set()
+
+    def _walk(val: Any, depth: int) -> int:
+        oid = id(val)
+        if oid in seen:
+            return 0
+        seen.add(oid)
+        total = sys.getsizeof(val)
+        if depth <= 0 or val is None or isinstance(val, str | bytes | bytearray | int | float | bool):
+            return total
+        if isinstance(val, Mapping):
+            for k, v in val.items():
+                total += _walk(k, depth - 1)
+                total += _walk(v, depth - 1)
+            return total
+        if isinstance(val, list | tuple | set | frozenset):
+            for item in val:
+                total += _walk(item, depth - 1)
+            return total
+        dct = getattr(val, "__dict__", None)
+        if isinstance(dct, dict):
+            total += _walk(dct, depth - 1)
+        slots = getattr(type(val), "__slots__", None)
+        if isinstance(slots, str):
+            slots = (slots,)
+        if isinstance(slots, tuple | list):
+            for sname in slots:
+                if isinstance(sname, str) and hasattr(val, sname):
+                    total += _walk(getattr(val, sname), depth - 1)
+        return total
+
+    return int(_walk(obj, max_depth))
+
+
 def _get_cached_st_header(
     key: tuple[str, int, int, int, int],
 ) -> tuple[dict[str, Any], int, int, bool, int] | None:
@@ -163,6 +225,20 @@ def _upgrade_cached_st_header_offsets(key: tuple[str, int, int, int, int]) -> No
         entry = _ST_HEADER_CACHE.get(key)
         if entry is not None and not entry[3]:
             _ST_HEADER_CACHE[key] = (entry[0], entry[1], entry[2], True, entry[4])
+
+
+def clear_safetensors_header_cache() -> None:
+    """Clear the process-local bounded safetensors header cache."""
+    global _ST_HEADER_CACHE_CUR_BYTES
+    with _ST_HEADER_CACHE_LOCK:
+        _ST_HEADER_CACHE.clear()
+        _ST_HEADER_CACHE_CUR_BYTES = 0
+
+
+_register_vram_cache_cleaner(
+    "checkpoint_st_header",
+    lambda mode, dev_id: clear_safetensors_header_cache() if (mode == "release_all" and dev_id is None) else None,
+)
 
 
 def _stat_key_for_read(
@@ -219,6 +295,7 @@ class PresetMetadata:
     require_header_check: bool = False
     ref_patch_size: int = 1
     min_engine_version: str | None = None
+    strict_header_security: bool = False
 
     @classmethod
     def _from_mapping(cls, raw: Any, path: str | os.PathLike[str]) -> PresetMetadata:
@@ -235,6 +312,9 @@ class PresetMetadata:
         rhc_raw = raw.get("require_header_check", False)
         if not isinstance(rhc_raw, bool):
             raise ValueError(f"Invalid require_header_check in {path!r}: expected bool")
+        shs_raw = raw.get("strict_header_security", False)
+        if not isinstance(shs_raw, bool):
+            raise ValueError(f"Invalid strict_header_security in {path!r}: expected bool")
         rps_raw = raw.get("ref_patch_size", 1)
         if isinstance(rps_raw, bool) or not isinstance(rps_raw, int) or rps_raw < 1:
             raise ValueError(f"Invalid ref_patch_size in {path!r}: expected positive int, got {rps_raw!r}")
@@ -280,6 +360,7 @@ class PresetMetadata:
             exclude_file_hints=tuple(str(x) for x in (raw.get("exclude_file_hints") or ())),
             detect_priority=int(dp_raw) if dp_raw is not None else 0,
             require_header_check=rhc_raw,
+            strict_header_security=shs_raw,
             ref_patch_size=int(rps_raw),
             min_engine_version=min_engine_version,
         )
@@ -761,6 +842,7 @@ def open_safetensors_header_with_slices(
     max_total_slice_bytes: int = _MAX_ST_TOTAL_TENSOR_BYTES,
     validate_offsets: bool = True,
     follow_symlinks: bool = True,
+    _fd_identity_out: list[tuple[str, int, int, int, int] | None] | None = None,
 ) -> Iterator[tuple[dict[str, Any], dict[str, bytes], Callable[..., dict[str, bytes]]]]:
     """Open a regular safetensors file once (single FD, optional ``O_NOFOLLOW``) and yield ``(header, slices, read_tensors)``.
 
@@ -773,6 +855,7 @@ def open_safetensors_header_with_slices(
     with fh:
         fst_pre = os.fstat(fh.fileno())
         fst_pre_s4 = _stat4(fst_pre)
+        fst_post_s4: tuple[int, int, int, int] | None = None
         cached = (
             _get_cached_st_header(pre_key)
             if pre_key is not None and pre_key[1:] == fst_pre_s4
@@ -796,6 +879,7 @@ def open_safetensors_header_with_slices(
                 fh, file_size, p, max_header_bytes=max_header_bytes
             )
             fst_post = os.fstat(fh.fileno())
+            fst_post_s4 = _stat4(fst_post)
             try:
                 parsed = json.loads(raw_hdr.decode("utf-8"), parse_constant=_reject_json_constant)
             except (UnicodeDecodeError, ValueError, RecursionError) as exc:
@@ -804,14 +888,18 @@ def open_safetensors_header_with_slices(
                 raise ValueError(f"Safetensors header in {p!r} is not a JSON object")
             if validate_offsets:
                 _validate_safetensors_offsets(parsed, data_size, p)
+            post_path_key = stat_identity_key(p, follow_symlinks=follow_symlinks)
             if (
-                fst_pre.st_ino != 0
-                and fst_pre_s4 == _stat4(fst_post)
-                and (pre_key is None or pre_key[1:] == fst_pre_s4)
+                pre_key is not None
+                and post_path_key is not None
+                and fst_pre.st_ino != 0
+                and pre_key[0] == post_path_key[0]
+                and pre_key[1:] == fst_pre_s4
+                and fst_pre_s4 == fst_post_s4
+                and post_path_key[1:] == fst_post_s4
             ):
-                store_key = (_canon_cache_path(p), *fst_pre_s4)
                 _put_cached_st_header(
-                    store_key,
+                    post_path_key,
                     parsed,
                     data_base,
                     data_size,
@@ -884,6 +972,21 @@ def open_safetensors_header_with_slices(
             )
 
         yield parsed, slices, _read_tensors
+        if _fd_identity_out is not None:
+            try:
+                fst_end = os.fstat(fh.fileno())
+                fst_end_s4 = _stat4(fst_end)
+                if (
+                    fst_pre.st_ino != 0
+                    and fst_end.st_ino != 0
+                    and fst_pre_s4 == fst_end_s4
+                    and (fst_post_s4 is None or fst_pre_s4 == fst_post_s4)
+                ):
+                    _fd_identity_out.append((_canon_cache_path(p), *fst_pre_s4))
+                else:
+                    _fd_identity_out.append(None)
+            except OSError:
+                _fd_identity_out.append(None)
 
 
 def sniff_safetensors_header_with_slices(

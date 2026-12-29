@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import struct
 import sys
@@ -1022,10 +1023,57 @@ def test_ltx25_loader_order_calibrated_sigmas_no_double_shift_and_distilled(
             distilled=True,
             output_type="latent",
         )
+        assert LTX25_STAGE2_SIGMAS == (0.909375, 0.725, 0.421875, 0.0)
         assert distilled_stages[0].num_inference_steps == 8
         assert distilled_stages[0].guidance_scale == pytest.approx(1.0)
         assert distilled_stages[1].num_inference_steps == 3
-        assert distilled_stages[1].sigmas == pytest.approx((0.85, 0.725, 0.4219))
+        assert distilled_stages[1].sigmas == pytest.approx((0.909375, 0.725, 0.421875))
+
+        # UT-14: Stage-2 Step-1 2nd-order step ratio c2 >= 0.35 (vs M5 old table < 0.35)
+        h_prev_s2 = -math.log(LTX25_STAGE2_SIGMAS[1] / LTX25_STAGE2_SIGMAS[0])
+        h_cur_s2 = -math.log(LTX25_STAGE2_SIGMAS[2] / LTX25_STAGE2_SIGMAS[1])
+        c2_s2 = h_prev_s2 / h_cur_s2
+        assert c2_s2 == pytest.approx(0.41847, abs=1e-4)
+        assert c2_s2 >= 0.35
+
+        # M5 mutation arm: legacy table (0.85, 0.725, 0.4219, 0.0) has c2 < 0.35 and mismatches default
+        legacy_s2 = (0.85, 0.725, 0.4219, 0.0)
+        assert legacy_s2 != LTX25_STAGE2_SIGMAS
+        legacy_c2 = (-math.log(legacy_s2[1] / legacy_s2[0])) / (-math.log(legacy_s2[2] / legacy_s2[1]))
+        assert legacy_c2 < 0.35
+
+        # Verify SKILL.md stays in sync with LTX25_STAGE2_SIGMAS
+        skill_text = (Path(__file__).resolve().parent.parent / "skills" / "quantfunc" / "SKILL.md").read_text(
+            encoding="utf-8"
+        )
+        assert "LTX25_STAGE2_SIGMAS = (0.909375, 0.725, 0.421875, 0.0)" in skill_text
+        assert "(0.85, 0.725, 0.4219, 0.0)" not in skill_text
+
+        # Verify FlowMatchResMultistepScheduler Stage-2 Step 1 matches analytical RES_2M (<= 1e-6) and diverges from Euler
+        s2_rm = FlowMatchResMultistepScheduler(num_train_timesteps=1000, shift=1.0, sampler_mode="res_multistep")
+        s2_eu = FlowMatchResMultistepScheduler(num_train_timesteps=1000, shift=1.0, sampler_mode="euler")
+        s2_rm.set_timesteps(sigmas=list(LTX25_STAGE2_SIGMAS[:-1]))
+        s2_eu.set_timesteps(sigmas=list(LTX25_STAGE2_SIGMAS[:-1]))
+        x0 = torch.full((1, 2, 4, 4), 1.0, dtype=torch.float32)
+        x_rm = x0.clone()
+        x_eu = x0.clone()
+        for idx, vel_val in enumerate((0.2, 0.9)):
+            vel = torch.full_like(x_rm, vel_val)
+            x_rm = s2_rm.step(vel, s2_rm.timesteps[idx], x_rm, return_dict=False)[0]
+            x_eu = s2_eu.step(vel, s2_eu.timesteps[idx], x_eu, return_dict=False)[0]
+        s0, s1, s2 = LTX25_STAGE2_SIGMAS[0], LTX25_STAGE2_SIGMAS[1], LTX25_STAGE2_SIGMAS[2]
+        x1 = x0 + (s1 - s0) * 0.2
+        d0 = x0 - s0 * 0.2
+        d1 = x1 - s1 * 0.9
+        h_a = -math.log(s2) - (-math.log(s1))
+        c2_a = (-math.log(s0) - (-math.log(s1))) / h_a
+        phi1_a = (1.0 - math.exp(-h_a)) / h_a
+        phi2_a = (math.exp(-h_a) - 1.0 + h_a) / (h_a * h_a)
+        b1_a = phi1_a - phi2_a / c2_a
+        b2_a = phi2_a / c2_a
+        x2_ref = math.exp(-h_a) * x1 + h_a * (b1_a * d1 + b2_a * d0)
+        assert float((x_rm - x2_ref).abs().max().item()) <= 1e-6
+        assert float((x_rm - x_eu).abs().max().item()) > 1e-3
 
         MultiStageRunner(distilled_stages).run(_CalibPipe(sched_live, observed_sigmas), prompt="ocean")
         # Stage 1: exact 8-step calibrated distilled sigmas + single trailing 0.0 (len == 9)
@@ -1044,6 +1092,17 @@ def test_ltx25_loader_order_calibrated_sigmas_no_double_shift_and_distilled(
     assert s_non_distilled[0].num_inference_steps == 20
     assert s_non_distilled[0].guidance_scale == pytest.approx(3.0)
     assert s_non_distilled[0].sigmas is None
+    assert s_non_distilled[1].num_inference_steps == 3
+    assert s_non_distilled[1].sigmas == pytest.approx((0.909375, 0.725, 0.421875))
+
+    # Explicit stage2_sigmas override
+    s_custom_s2 = make_ltx25_two_stage_stages(
+        upscaler=_DoubleUp(),
+        distilled=True,
+        stage2_sigmas=(0.8, 0.4, 0.0),
+    )
+    assert s_custom_s2[1].num_inference_steps == 2
+    assert s_custom_s2[1].sigmas == pytest.approx((0.8, 0.4))
 
     # distilled=True + explicit stage1_steps=12 -> does NOT force 8-step table!
     s_custom_distilled = make_ltx25_two_stage_stages(upscaler=_DoubleUp(), distilled=True, stage1_steps=12)
@@ -1486,6 +1545,7 @@ def test_h3_upscaler_v028_3d_native_handle_routing(tmp_path: Path, monkeypatch: 
         )
     assert seen_native["run_params"].producer_stream == 1
     assert up_native._last_arch == "native"
+    h3_up_mod.clear_h3_upscaler_cache()
     assert seen_native["device_id"] == 0 and seen_native["destroyed"] == 2
     assert json.loads(seen_native["config_json"]) == {"offload_mode": "auto", "vram_budget_mb": 0}
     assert isinstance(seen_native["run_params"], capi.QFUpscalerRunParams)

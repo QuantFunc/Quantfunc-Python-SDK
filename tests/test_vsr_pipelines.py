@@ -172,6 +172,66 @@ def test_seedvr2_relayvsr_flashvsr_pipelines_and_video_audio(tmp_path: Path, mon
                 )
 
     # 3) FlashVSR: non-ZIP .pth TCDecoder & prompt_emb bridge + LCSA + 25f pad
+    # Default lq_proj_mode MUST be "buffer" (v1.0); explicit "causal" (v1.1) passes through; invalid rejected.
+    _, _, f_vcfg = pvsr._mvsr.load_vsr_preset("flashvsr")
+    assert f_vcfg["default_lq_proj_mode"] == "buffer"
+    assert f_vcfg["lq_proj_modes"] == ["causal", "buffer"]
+    calls.clear()
+    with pvsr.QuantFuncFlashVSRPipeline.from_pretrained(
+        dit_f,
+        tcd_f,
+        prompt_emb_path=prm_f,
+        mode="tiny_long",
+        upscale_factor=4,
+        cache_dir=cache_dir,
+        allowed_roots=[tmp_path],
+        runner=_spy_runner,
+    ) as fpipe_def:
+        assert fpipe_def.transformer.lq_proj_mode == "buffer"
+        fpipe_def(
+            torch.rand((10, 24, 32, 3)),
+            topk_ratio=2.0,
+            kv_ratio=3.0,
+            local_range=9,
+            color_correction="wavelet",
+            tile_size=128,
+            tile_overlap=0,
+        )
+        assert calls[0]["lq_proj_mode"] == "buffer"
+    calls.clear()
+    with pvsr.QuantFuncFlashVSRPipeline.from_pretrained(
+        dit_f,
+        tcd_f,
+        prompt_emb_path=prm_f,
+        mode="tiny_long",
+        lq_proj_mode="causal",
+        upscale_factor=4,
+        cache_dir=cache_dir,
+        allowed_roots=[tmp_path],
+        runner=_spy_runner,
+    ) as fpipe_causal:
+        assert fpipe_causal.transformer.lq_proj_mode == "causal"
+        fpipe_causal(
+            torch.rand((10, 24, 32, 3)),
+            topk_ratio=2.0,
+            kv_ratio=3.0,
+            local_range=9,
+            color_correction="wavelet",
+            tile_size=128,
+            tile_overlap=0,
+        )
+        assert calls[0]["lq_proj_mode"] == "causal"
+    with pytest.raises(ValueError, match="lq_proj_mode"):
+        pvsr.QuantFuncFlashVSRPipeline.from_pretrained(
+            dit_f,
+            tcd_f,
+            prompt_emb_path=prm_f,
+            lq_proj_mode="bogus",
+            cache_dir=cache_dir,
+            allowed_roots=[tmp_path],
+            runner=_spy_runner,
+        )
+
     calls.clear()
     with pvsr.QuantFuncFlashVSRPipeline.from_pretrained(
         dit_f,
@@ -990,6 +1050,34 @@ def _make_flashvsr_spy_lib() -> Any:
             return self.created_configs[-1]["config"] if self.created_configs else None
 
     return _FlashVsrCreateSpyLib()
+
+
+def test_flashvsr_transformer_default_lq_proj_mode_buffer(tmp_path: Path) -> None:
+    """Direct QuantFuncFlashVSRTransformer() defaults lq_proj_mode to 'buffer' on the wire."""
+    dit = tmp_path / "flashvsr_direct.safetensors"
+    dec = tmp_path / "flashvsr_tcdecoder_direct.safetensors"
+    _write_safetensors_with_tensors(
+        dit,
+        {
+            "patch_embedding.weight": ("BF16", [2, 2]),
+            "positive_conditioning": ("BF16", [1, 4, 16]),
+        },
+    )
+    _write_safetensors_with_tensors(dec, {"decoder.conv1.weight": ("BF16", [2, 2])})
+    direct_lib = _make_flashvsr_spy_lib()
+    xfm = mvsr.QuantFuncFlashVSRTransformer(
+        dit_path=str(dit),
+        vae_path=str(dec),
+        lib=direct_lib,
+        _auto_load_lib=False,
+    )
+    try:
+        assert xfm.lq_proj_mode == "buffer"
+        assert direct_lib.create_xfm_calls == 1
+        assert direct_lib.last_create_cfg is not None
+        assert direct_lib.last_create_cfg["lq_proj_mode"] == "buffer"
+    finally:
+        xfm.close()
 
 
 @pytest.mark.parametrize(
@@ -1864,6 +1952,350 @@ def test_torch216_restricted_legacy_nonzip_pth_security_and_seedvr2_parity(
         _ckpt._load_legacy_nonzip_pth_restricted(_craft_legacy(4, ["0"], struct.pack("<q", 2) + b"AA"), torch, max_unpacked_bytes=1 << 20)
     with pytest.raises(ValueError, match="truncated storage payload"):
         _ckpt._load_legacy_nonzip_pth_restricted(_craft_legacy(4, ["0"], struct.pack("<q", 4) + b"AA"), torch, max_unpacked_bytes=1 << 20)
+
+
+def test_seedvr2_960_raised_cosine_tail_overlap_and_other_vsr_linear(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify SeedVR2 default 960, 768px fallback tail overlap, raised_cosine, and Relay/Flash/PSSR linear parity."""
+    import ctypes
+    import math
+
+    from quantfunc.pipelines import _tile_blend as tb
+
+    # 1. SeedVR2 preset defaults to 960x960 (avoiding 1024^2 narrow edge windows)
+    _, _, seed_vcfg = mvsr.load_vsr_preset("seedvr2")
+    assert int(seed_vcfg["default_tile_h"]) == 960
+    assert int(seed_vcfg["default_tile_w"]) == 960
+
+    # 2. Pure-Python fallback: actual_overlap_feather=True computes 768px X & 656px Y on 4K tail seams; False stays 64px
+    _, _, rects_actual = mvsr.plan_vsr_tiles(
+        2160,
+        3840,
+        num_frames=1,
+        scale_factor=1,
+        align_multiple=16,
+        tile_h=960,
+        tile_w=960,
+        overlap_h=64,
+        overlap_w=64,
+        lib=None,
+        actual_overlap_feather=True,
+    )
+    assert len(rects_actual) == 15
+    y_starts = sorted({r["out_y0"] for r in rects_actual})
+    x_starts = sorted({r["out_x0"] for r in rects_actual})
+    assert y_starts == [0, 896, 1200]
+    assert x_starts == [0, 896, 1792, 2688, 2880]
+    row0 = [r for r in rects_actual if r["out_y0"] == 0]
+    assert row0[3]["feather_left"] == 64 and row0[3]["feather_right"] == 768
+    assert row0[4]["feather_left"] == 768 and row0[4]["feather_right"] == 0
+    col0 = [r for r in rects_actual if r["out_x0"] == 0]
+    assert col0[0]["feather_top"] == 0 and col0[0]["feather_bottom"] == 64
+    assert col0[1]["feather_top"] == 64 and col0[1]["feather_bottom"] == 656
+    assert col0[2]["feather_top"] == 656 and col0[2]["feather_bottom"] == 0
+
+    _, _, rects_legacy = mvsr.plan_vsr_tiles(
+        2160,
+        3840,
+        num_frames=1,
+        scale_factor=1,
+        align_multiple=16,
+        tile_h=960,
+        tile_w=960,
+        overlap_h=64,
+        overlap_w=64,
+        lib=None,
+        actual_overlap_feather=False,
+    )
+    row0_leg = [r for r in rects_legacy if r["out_y0"] == 0]
+    assert row0_leg[3]["feather_right"] == 64 and row0_leg[4]["feather_left"] == 64
+
+    # 3. Native qf_upscale_plan_tiles branch honors actual_overlap_feather consistently with Python fallback
+    class _NativeTilePlanLib:
+        _qf_engine_version = (0, 0, 28)
+
+        def __init__(self, *, multi: bool = False) -> None:
+            self._multi = multi
+
+        def qf_version(self) -> bytes:
+            return b"0.0.28"
+
+        def qf_last_error(self) -> bytes:
+            return b""
+
+        def qf_default_upscale_tile_plan_params(self) -> Any:
+            return mvsr.QFUpscaleTilePlanParams(struct_size=ctypes.sizeof(mvsr.QFUpscaleTilePlanParams))
+
+        def qf_upscale_plan_tiles(self, pp: Any) -> int:
+            p = pp._obj
+            if self._multi:
+                p.out_num_tiles.contents.value = 2
+                p.out_eff_tile_h.contents.value = 960
+                p.out_eff_tile_w.contents.value = 960
+                if p.out_tiles:
+                    t0, t1 = p.out_tiles[0], p.out_tiles[1]
+                    t0.out_x0, t0.out_y0, t0.out_x1, t0.out_y1 = 0, 0, 960, 960
+                    t0.feather_left, t0.feather_top, t0.feather_right, t0.feather_bottom = 240, 0, 240, 0
+                    t1.out_x0, t1.out_y0, t1.out_x1, t1.out_y1 = 192, 0, 1152, 960
+                    t1.feather_left, t1.feather_top, t1.feather_right, t1.feather_bottom = 240, 0, 240, 0
+                return 0
+            p.out_num_tiles.contents.value = 1
+            p.out_eff_tile_h.contents.value = 960
+            p.out_eff_tile_w.contents.value = 960
+            if p.out_tiles:
+                t = p.out_tiles[0]
+                t.out_x0, t.out_y0, t.out_x1, t.out_y1 = 0, 0, 960, 960
+                t.feather_left, t.feather_top, t.feather_right, t.feather_bottom = 240, 0, 240, 0
+            return 0
+
+    # Mark native symbols present for has_vsr_capi
+    def _wrap_native_lib(*, multi: bool = False) -> _NativeTilePlanLib:
+        nlib_obj = _NativeTilePlanLib(multi=multi)
+        for sym in (
+            "qf_default_upscale_tile_plan_params",
+            "qf_upscale_plan_tiles",
+            "qf_upscale_color_fix",
+            "qf_default_upscale_color_fix_params",
+            "qf_upscale_encode_step",
+            "qf_default_upscale_encode_params",
+            "qf_upscale_decode_step",
+            "qf_default_upscale_decode_params",
+            "qf_upscale_dit_step",
+            "qf_default_upscale_dit_step_params",
+        ):
+            if not hasattr(nlib_obj, sym):
+                setattr(nlib_obj, sym, lambda *_a, **_kw: 0)
+        return nlib_obj
+
+    nlib = _wrap_native_lib(multi=False)
+    nlib_multi = _wrap_native_lib(multi=True)
+    monkeypatch.setattr(mvsr, "has_vsr_capi", lambda _l: True)
+    # 1-tile native with actual_overlap_feather=True recomputes stale 240 -> 0
+    _, _, rects_native = mvsr.plan_vsr_tiles(
+        960,
+        960,
+        scale_factor=1,
+        tile_h=960,
+        tile_w=960,
+        overlap_h=64,
+        overlap_w=64,
+        lib=nlib,
+        actual_overlap_feather=True,
+    )
+    assert rects_native[0]["feather_left"] == 0 and rects_native[0]["feather_right"] == 0
+    # 1-tile native with actual_overlap_feather=False leaves engine-provided 240 untouched
+    _, _, rects_native_raw = mvsr.plan_vsr_tiles(
+        960,
+        960,
+        scale_factor=1,
+        tile_h=960,
+        tile_w=960,
+        overlap_h=64,
+        overlap_w=64,
+        lib=nlib,
+        actual_overlap_feather=False,
+    )
+    assert rects_native_raw[0]["feather_left"] == 240 and rects_native_raw[0]["feather_right"] == 240
+    # Multi-tile native with actual_overlap_feather=True recomputes stale 240 -> exact 768px overlap
+    _, _, rects_native_multi = mvsr.plan_vsr_tiles(
+        960,
+        1152,
+        scale_factor=1,
+        tile_h=960,
+        tile_w=960,
+        overlap_h=64,
+        overlap_w=64,
+        lib=nlib_multi,
+        actual_overlap_feather=True,
+    )
+    assert (rects_native_multi[0]["feather_left"], rects_native_multi[0]["feather_right"]) == (0, 768)
+    assert (rects_native_multi[1]["feather_left"], rects_native_multi[1]["feather_right"]) == (768, 0)
+
+    # Irregular two-row native tile layout: pairwise intersection handles both wide-spanning row & staggered seams
+    irreg_rects = [
+        {"out_x0": 0, "out_y0": 0, "out_x1": 600, "out_y1": 512, "feather_left": 9, "feather_top": 9, "feather_right": 9, "feather_bottom": 9},
+        {"out_x0": 500, "out_y0": 0, "out_x1": 1024, "out_y1": 512, "feather_left": 9, "feather_top": 9, "feather_right": 9, "feather_bottom": 9},
+        {"out_x0": 0, "out_y0": 400, "out_x1": 1024, "out_y1": 960, "feather_left": 9, "feather_top": 9, "feather_right": 9, "feather_bottom": 9},
+    ]
+    mvsr._apply_actual_overlap_feather(irreg_rects)
+    assert (irreg_rects[0]["feather_left"], irreg_rects[0]["feather_right"], irreg_rects[0]["feather_top"], irreg_rects[0]["feather_bottom"]) == (0, 100, 0, 112)
+    # tile 2 spans [0,1024)x[400,960), overlapping tile 1 [500,1024)x[0,512) -> left overlap max(100, 1024-500)=524
+    assert (irreg_rects[1]["feather_left"], irreg_rects[1]["feather_right"], irreg_rects[1]["feather_top"], irreg_rects[1]["feather_bottom"]) == (524, 0, 0, 112)
+    assert (irreg_rects[2]["feather_left"], irreg_rects[2]["feather_right"], irreg_rects[2]["feather_top"], irreg_rects[2]["feather_bottom"]) == (0, 524, 112, 0)
+    stagger_rects = [
+        {"out_x0": 0, "out_y0": 0, "out_x1": 500, "out_y1": 360, "feather_left": 0, "feather_top": 0, "feather_right": 0, "feather_bottom": 0},
+        {"out_x0": 420, "out_y0": 0, "out_x1": 900, "out_y1": 360, "feather_left": 0, "feather_top": 0, "feather_right": 0, "feather_bottom": 0},
+        {"out_x0": 0, "out_y0": 360, "out_x1": 300, "out_y1": 720, "feather_left": 0, "feather_top": 0, "feather_right": 0, "feather_bottom": 0},
+        {"out_x0": 250, "out_y0": 360, "out_x1": 900, "out_y1": 720, "feather_left": 0, "feather_top": 0, "feather_right": 0, "feather_bottom": 0},
+    ]
+    mvsr._apply_actual_overlap_feather(stagger_rects)
+    assert (stagger_rects[0]["feather_right"], stagger_rects[1]["feather_left"]) == (80, 80)
+    assert (stagger_rects[2]["feather_right"], stagger_rects[3]["feather_left"]) == (50, 50)
+    assert all(r["feather_top"] == 0 and r["feather_bottom"] == 0 for r in stagger_rects)
+    monkeypatch.undo()
+
+    # 4. RaisedCosine 2-tile complementary sum == 1.0, 3-tile & overlapping-ramp normalized constant == 1.0
+    for ov in (64, 768):
+        wa = tb.make_axis_blend_weights_1d(960, 0, ov, blend_curve="raised_cosine", min_weight=1e-6, device="cpu", torch_mod=torch)
+        wb = tb.make_axis_blend_weights_1d(960, ov, 0, blend_curve="raised_cosine", min_weight=1e-6, device="cpu", torch_mod=torch)
+        assert float((wa[960 - ov :] + wb[:ov] - 1.0).abs().max().item()) <= 1e-6
+        assert float(wa[0].item()) == pytest.approx(1.0)
+        assert float(wb[-1].item()) == pytest.approx(1.0)
+
+    # 3-tile normalized reconstruction of constant 1.0 (incl. overlapping ramps ov_start + ov_end > length)
+    w_ov = tb.make_axis_blend_weights_1d(100, 70, 70, blend_curve="raised_cosine", min_weight=1e-4, device="cpu", torch_mod=torch)
+    assert float(w_ov.min().item()) >= 1e-4
+    assert torch.allclose(w_ov, w_ov.flip(0), atol=1e-6)
+    acc = torch.zeros(220, dtype=torch.float32)
+    wt = torch.zeros(220, dtype=torch.float32)
+    spans = [(0, 100, 0, 70), (60, 160, 40, 40), (120, 220, 70, 0)]
+    for s0, s1, os_, oe_ in spans:
+        ww = tb.make_axis_blend_weights_1d(s1 - s0, os_, oe_, blend_curve="raised_cosine", min_weight=1e-4, device="cpu", torch_mod=torch)
+        acc[s0:s1] += ww
+        wt[s0:s1] += ww
+    assert float((acc / wt.clamp(min=1e-6) - 1.0).abs().max().item()) <= 1e-6
+
+    # Default linear matches legacy formula identically & honors explicit min_weight
+    w_lin = pvsr._feather_weights_1d(16, 4, 6, device="cpu", torch_mod=torch)
+    exp_head = torch.arange(1, 5, dtype=torch.float32) / 5.0
+    exp_tail = torch.arange(6, 0, -1, dtype=torch.float32) / 7.0
+    assert torch.allclose(w_lin[:4], exp_head, atol=1e-7)
+    assert torch.allclose(w_lin[4:10], torch.ones(6), atol=1e-7)
+    assert torch.allclose(w_lin[10:], exp_tail, atol=1e-7)
+    w_lin_clamped = tb.make_axis_blend_weights_1d(
+        16, 4, 6, blend_curve="linear", min_weight=0.5, device="cpu", torch_mod=torch
+    )
+    assert float(w_lin_clamped.min().item()) == pytest.approx(0.5)
+    assert torch.allclose(w_lin_clamped[:4], exp_head.clamp(min=0.5), atol=1e-7)
+    assert torch.allclose(w_lin_clamped[10:], exp_tail.clamp(min=0.5), atol=1e-7)
+
+    # axis_tile_intervals positive edge cases + negative fail-closed validation
+    assert tb.axis_tile_intervals(10, 16, 0) == [(0, 10)]
+    assert tb.axis_tile_intervals(10, 10, 0) == [(0, 10)]
+    assert tb.axis_tile_intervals(20, 10, 0) == [(0, 10), (10, 20)]
+    for bad_args in (
+        (0, 10, 0),
+        (-4, 10, 0),
+        (10, 0, 0),
+        (10, -2, 0),
+        (10, 10, -1),
+        (10, 10, 10),
+        (10, 10, 15),
+        (True, 10, 0),
+        (10, True, 0),
+        (10, 10, False),
+        (10.0, 10, 0),
+    ):
+        with pytest.raises(ValueError):
+            tb.axis_tile_intervals(*bad_args)  # type: ignore[arg-type]
+
+    # Negative validation on _tile_blend
+    for bad_kw in (
+        {"length": 0, "ov_start": 0, "ov_end": 0},
+        {"length": 16, "ov_start": -1, "ov_end": 0},
+        {"length": 16, "ov_start": 0, "ov_end": -1},
+        {"length": 16, "ov_start": 4, "ov_end": 4, "blend_curve": "quadratic"},
+        {"length": 16, "ov_start": 4, "ov_end": 4, "min_weight": float("nan")},
+        {"length": 16, "ov_start": 4, "ov_end": 4, "min_weight": float("inf")},
+        {"length": 16, "ov_start": 4, "ov_end": 4, "min_weight": -0.1},
+        {"length": 16, "ov_start": 4, "ov_end": 4, "min_weight": 1.5},
+        {"length": 16, "ov_start": 4, "ov_end": 4, "min_weight": True},
+    ):
+        with pytest.raises(ValueError):
+            tb.make_axis_blend_weights_1d(**bad_kw, torch_mod=torch)
+
+    # 5. _StrictDevTorch compatibility (NO torch.minimum, NO .abs(), tensor-on-left)
+    class _StrictTensor:
+        def __init__(self, data: torch.Tensor) -> None:
+            self._data = data
+
+        def clamp(self, *a: Any, **kw: Any) -> _StrictTensor:
+            return _StrictTensor(self._data.clamp(*a, **kw))
+
+        def __getitem__(self, k: Any) -> _StrictTensor:
+            return _StrictTensor(self._data[k])
+
+        def __setitem__(self, k: Any, v: Any) -> None:
+            self._data[k] = v._data if isinstance(v, _StrictTensor) else v
+
+        def __add__(self, o: Any) -> _StrictTensor:
+            return _StrictTensor(self._data + (o._data if isinstance(o, _StrictTensor) else o))
+
+        def __sub__(self, o: Any) -> _StrictTensor:
+            return _StrictTensor(self._data - (o._data if isinstance(o, _StrictTensor) else o))
+
+        def __rsub__(self, o: Any) -> _StrictTensor:
+            return _StrictTensor((o._data if isinstance(o, _StrictTensor) else o) - self._data)
+
+        def __mul__(self, o: Any) -> _StrictTensor:
+            return _StrictTensor(self._data * (o._data if isinstance(o, _StrictTensor) else o))
+
+        def __truediv__(self, o: Any) -> _StrictTensor:
+            return _StrictTensor(self._data / (o._data if isinstance(o, _StrictTensor) else o))
+
+    class _StrictTorch:
+        float32 = torch.float32
+
+        @staticmethod
+        def ones(n: int, *, device: Any = None, dtype: Any = None) -> _StrictTensor:
+            return _StrictTensor(torch.ones(n, dtype=dtype))
+
+        @staticmethod
+        def arange(*a: Any, device: Any = None, dtype: Any = None) -> _StrictTensor:
+            return _StrictTensor(torch.arange(*a, dtype=dtype))
+
+        @staticmethod
+        def cos(t: _StrictTensor) -> _StrictTensor:
+            return _StrictTensor(torch.cos(t._data))
+
+    for curve in ("linear", "raised_cosine"):
+        s_out = tb.make_axis_blend_weights_1d(10, 7, 7, blend_curve=curve, min_weight=1e-4, device="cpu", torch_mod=_StrictTorch)
+        r_out = tb.make_axis_blend_weights_1d(10, 7, 7, blend_curve=curve, min_weight=1e-4, device="cpu", torch_mod=torch)
+        assert torch.allclose(s_out._data, r_out, atol=1e-6)
+        assert math.isfinite(float(s_out._data.sum().item()))
+
+    # 6. Pipeline scoping: ONLY SeedVR2 enables raised_cosine + actual_overlap_feather; Relay/Flash stay linear/False
+    seen_calls: list[tuple[str, str, bool]] = []
+    orig_tiled = pvsr._run_tiled_frames
+
+    def _spy_tiled(*a: Any, **kw: Any) -> Any:
+        seen_calls.append(
+            (active_arch, str(kw.get("blend_curve", "linear")), bool(kw.get("actual_overlap_feather", False)))
+        )
+        return orig_tiled(*a, **kw)
+
+    monkeypatch.setattr(pvsr, "_run_tiled_frames", _spy_tiled)
+    dit_s = tmp_path / "seedvr2_ema_3b.safetensors"
+    vae_s = tmp_path / "seedvr2_ema_vae.safetensors"
+    dit_r = tmp_path / "relayvsr_x4.safetensors"
+    vae_r = tmp_path / "relayvsr_flash_vae.safetensors"
+    dit_f = tmp_path / "flashvsr_1_3b.safetensors"
+    tcd_f = tmp_path / "TCDecoder.pth"
+    prm_f = tmp_path / "posi_prompt_emb.pth"
+    for p in (dit_s, vae_s, dit_r, vae_r, dit_f):
+        _write_safetensors_empty(p)
+    torch.save({"dec.w": torch.ones((2, 2))}, tcd_f, _use_new_zipfile_serialization=False)
+    torch.save(torch.ones((1, 4, 16)), prm_f, _use_new_zipfile_serialization=False)
+
+    active_arch = "seedvr2"
+    with pvsr.QuantFuncSeedVR2Pipeline.from_pretrained(dit_s, vae_s, runner=_bilinear_runner) as sp:
+        sp(torch.rand((1, 32, 32, 3)), target_resolution=128, tile_size=64, tile_overlap=16, color_correction="none")
+    active_arch = "relayvsr"
+    with pvsr.QuantFuncRelayVSRPipeline.from_pretrained(dit_r, vae_r, upscale_factor=4, runner=_bilinear_runner) as rp:
+        rp(torch.rand((1, 32, 32, 3)), tile_size=64, tile_overlap=16, color_correction="none")
+    active_arch = "flashvsr"
+    with pvsr.QuantFuncFlashVSRPipeline.from_pretrained(
+        dit_f, tcd_f, prompt_emb_path=prm_f, upscale_factor=4, runner=_bilinear_runner
+    ) as fp:
+        fp(torch.rand((1, 32, 32, 3)), tile_size=128, tile_overlap=0, color_correction="none")
+
+    assert seen_calls == [
+        ("seedvr2", "raised_cosine", True),
+        ("relayvsr", "linear", False),
+        ("flashvsr", "linear", False),
+    ]
 
 
 

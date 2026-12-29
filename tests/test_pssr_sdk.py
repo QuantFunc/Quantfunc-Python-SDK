@@ -33,7 +33,7 @@ def test_pssr_registry_allowlists_and_l2_layering(tmp_path: Path) -> None:
     assert spec.engine_arch == "pssr"
     assert mpssr.PSSR_SPEC["vae_arch"] == "wan21_causal3d"
     assert len(mpssr.PSSR_CREATE_CONFIG_ALLOWLIST) == 23
-    assert len(mpssr.PSSR_SESSION_OPTIONS_ALLOWLIST) == 48
+    assert len(mpssr.PSSR_SESSION_OPTIONS_ALLOWLIST) == 50
     assert ctypes.sizeof(mpssr.QFEnhanceVsrPostprocessParams) > ctypes.sizeof(ctypes.c_size_t)
     assert ctypes.sizeof(mpssr.QFPssrTilePlanParams) > ctypes.sizeof(ctypes.c_size_t)
 

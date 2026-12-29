@@ -25,10 +25,12 @@ from quantfunc.enhance import (
 from quantfunc.models.zimage import QuantFuncZImageTransformer2DModel
 from quantfunc.pipelines.base_pipeline import BaseQuantFuncPipeline
 from quantfunc.pipelines._common import (
+    _TRANSFORMER_LOAD_KWARGS,
     _callable_accepts_kwarg,
     apply_loader_accel_options,
     apply_loader_cond_select_options,
     apply_loader_refine_options,
+    build_loader_xfm_accel_kwargs,
     resolve_pipeline_parallel_args,
     apply_optional_face_refine,
     attach_pipeline_face_refine,
@@ -67,28 +69,6 @@ _FLUX_DEFAULT_SHIFT_FACTOR: float = 0.1159
 
 _VALID_SCHEDULERS: tuple[str, ...] = ("euler", "res_multistep", "keep")
 _VALID_OUTPUT_TYPES: tuple[str, ...] = ("pil", "pt", "latent", "np")
-
-_TRANSFORMER_LOAD_KWARGS: frozenset[str] = frozenset(
-    {
-        "lib",
-        "handle",
-        "device_id",
-        "config",
-        "preset",
-        "so_path",
-        "auto_install",
-        "vram_budget_mb",
-        "pinned_memory",
-        "cache_dir",
-        "local_files_only",
-        "subfolder",
-        "filename",
-        "weight_bit_mode",
-        "prefix_2x",
-        "cuda_graph_mode",
-    }
-)
-
 
 def build_zimage_sigmas(
     num_steps: int = ZIMAGE_TURBO_DEFAULT_STEPS,
@@ -723,6 +703,8 @@ def load_zimage_pipeline(
     tokenizer: Any | None = None,
     pipeline_cls: Any | None = None,
     gpu_devices: int | Sequence[int] | str | None = None,
+    vram_budget_mb: int = 0,
+    step_cache_diff_beta: float = 0.0,
     **kwargs: Any,
 ) -> Any:
     """Load a Z-Image pipeline backed by ``QuantFuncZImageTransformer2DModel``.
@@ -739,6 +721,8 @@ def load_zimage_pipeline(
         sol_config=sol_config,
         quality_enhance=quality_enhance,
         attention_backend=attention_backend,
+        step_cache_diff_beta=step_cache_diff_beta,
+        vram_budget_mb=vram_budget_mb,
         extra_kwargs=kwargs,
         loader_name="load_zimage_pipeline()",
     )
@@ -759,6 +743,17 @@ def load_zimage_pipeline(
 
     eff_parallel, eff_devices = resolve_pipeline_parallel_args(parallel, devices, gpu_devices)
     xfm_kwargs = {k: kwargs.pop(k) for k in list(kwargs) if k in _TRANSFORMER_LOAD_KWARGS}
+    xfm_kwargs.update(
+        build_loader_xfm_accel_kwargs(
+            vram_budget_mb=vram_budget_mb,
+            step_cache_diff_beta=step_cache_diff_beta,
+            step_cache=step_cache,
+            block_cache=block_cache,
+            sol_config=sol_config,
+            quality_enhance=quality_enhance,
+            include_defaults=True,
+        )
+    )
     if transformer is None:
         src_path = transformer_path or model_id_or_path
         if src_path is None:
@@ -767,10 +762,6 @@ def load_zimage_pipeline(
             src_path,
             torch_dtype=torch_dtype,
             attention_backend=attention_backend,
-            quality_enhance=quality_enhance,
-            block_cache=block_cache,
-            step_cache=step_cache,
-            sol_config=sol_config,
             refs_speedup=refs_speedup,
             condition_select=condition_select,
             refine_steps=refine_steps,
@@ -790,6 +781,8 @@ def load_zimage_pipeline(
             sol_config=sol_config,
             quality_enhance=quality_enhance,
             attention_backend=attention_backend,
+            step_cache_diff_beta=step_cache_diff_beta,
+            vram_budget_mb=vram_budget_mb,
         )
         apply_loader_cond_select_options(
             transformer,
@@ -830,12 +823,23 @@ def load_zimage_pipeline(
                         "shift_factor": 0.1159,
                         "sample_size": 1024,
                     },
+                    parallel=eff_parallel,
+                    devices=eff_devices,
+                    license_path=license_path,
+                    vram_budget_mb=vram_budget_mb,
                 )
             elif model_id_or_path is not None:
                 cand_vae = Path(os.path.expanduser(os.fspath(model_id_or_path))) / "vae"
                 if cand_vae.is_dir():
                     vae = load_optional_vae(
-                        cand_vae, torch_dtype=torch_dtype, prefer_flux2=False, label="Z-Image VAE"
+                        cand_vae,
+                        torch_dtype=torch_dtype,
+                        prefer_flux2=False,
+                        label="Z-Image VAE",
+                        parallel=eff_parallel,
+                        devices=eff_devices,
+                        license_path=license_path,
+                        vram_budget_mb=vram_budget_mb,
                     )
         if text_encoder is None or tokenizer is None:
             auto_te, auto_tok = load_optional_text_components(

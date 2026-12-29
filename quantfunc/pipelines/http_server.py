@@ -184,6 +184,7 @@ def _get_generate_request_cls() -> Any:
         fbcache: Any = None
         step_cache: Any = None
         stepcache: Any = None
+        step_cache_diff_beta: Any = None
         sol: Any = None
         refs_speedup: Any = None
         condition_select: Any = None

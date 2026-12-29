@@ -27,6 +27,7 @@ from quantfunc.core.config import (
     normalize_parallel_config,
     resolve_auth,
 )
+from quantfunc.core.session import StagedSchedule
 from quantfunc.models import openh3_sharp as _openh3_sharp_mod
 from quantfunc.models.openh3_sharp import (
     MIN_OPENH3_REGEN_ENGINE_VERSION,
@@ -53,6 +54,12 @@ from quantfunc.native.capi import (
     QFUpscalerRunParams as QFUpscalerRunParams,
 )
 from quantfunc.pipelines._common import _callable_accepts_kwarg, resolve_pipeline_execution_device
+from quantfunc.pipelines._tile_blend import (
+    axis_tile_intervals as _axis_tile_intervals,
+)
+from quantfunc.pipelines._tile_blend import (
+    make_axis_blend_weights_1d as _make_axis_blend_weights_1d,
+)
 from quantfunc.pipelines.base_pipeline import BaseQuantFuncPipeline
 
 _CUDA_STREAM_LEGACY: int = 1
@@ -206,39 +213,84 @@ def load_silence_audio_124f(
         entries = [(k, v) for k, v in header.items() if k != "__metadata__"]
         if not entries:
             raise ValueError(f"Silence audio file {p!r} has zero tensors")
+        entry_map = dict(entries)
         _, meta = entries[0]
-        for pref in ("audio_latent", "silence_audio", "latents", "audio"):
-            for k, v in entries:
-                if k == pref:
-                    meta = v
-                    break
+        for pref in ("audio_latents", "audio_latent", "silence_audio", "latents", "audio"):
+            if pref in entry_map:
+                meta = entry_map[pref]
+                break
         dt_map = {"F32": torch.float32, "F16": torch.float16, "BF16": torch.bfloat16}
         dt_name = meta.get("dtype")
         shape = meta.get("shape")
         offs = meta.get("data_offsets")
-        if dt_name not in dt_map or not isinstance(shape, list) or len(shape) not in (2, 3):
+        if (
+            dt_name not in dt_map
+            or not isinstance(shape, list)
+            or len(shape) not in (2, 3, 4)
+            or any(isinstance(d, bool) or not isinstance(d, int) or d <= 0 for d in shape)
+        ):
             raise ValueError(f"Unsupported silence audio metadata in {p!r}")
-        begin, end = int(offs[0]), int(offs[1])
+        if (
+            not isinstance(offs, list)
+            or len(offs) != 2
+            or any(isinstance(v, bool) or not isinstance(v, int) for v in offs)
+        ):
+            raise ValueError(f"Malformed safetensors data_offsets in {p!r}")
+        begin, end = offs[0], offs[1]
+        payload_len = st.st_size - (8 + hdr_len)
+        itemsize = 4 if dt_name == "F32" else 2
+        expected_bytes = math.prod(shape) * itemsize
+        if begin < 0 or end < begin or end > payload_len or (end - begin) != expected_bytes:
+            raise ValueError(f"Malformed safetensors data_offsets in {p!r}")
         fh.seek(8 + hdr_len + begin)
         buf = bytearray(fh.read(end - begin))
+    if len(buf) != expected_bytes:
+        raise ValueError(f"Truncated silence audio payload in {p!r}")
     tensor = torch.frombuffer(buf, dtype=dt_map[dt_name]).clone().reshape(*shape)
-    if not bool(torch.isfinite(tensor).all()):
+    if not bool(torch.isfinite(tensor.float()).all()):
         raise ValueError(f"Non-finite values in silence audio {p!r}")
+
+    def _resize_axis(t: torch.Tensor, axis: int) -> torch.Tensor:
+        cur_t = int(t.shape[axis])
+        if cur_t == target_frames:
+            return t
+        if cur_t > target_frames:
+            slc = [slice(None)] * t.ndim
+            slc[axis] = slice(0, target_frames)
+            return t[tuple(slc)].contiguous()
+        tail_slc = [slice(None)] * t.ndim
+        tail_slc[axis] = slice(cur_t - 1, cur_t)
+        rep = [1] * t.ndim
+        rep[axis] = target_frames - cur_t
+        return torch.cat([t, t[tuple(tail_slc)].repeat(*rep)], dim=axis).contiguous()
+
+    # Preserve original rank & dtype for public silence audio assets while slicing along the true time axis.
+    if tensor.ndim == 4:
+        b4, c4, k4, t4 = (int(d) for d in tensor.shape)
+        if not (((c4 == 32 and k4 == 2) or (c4 == 2 and k4 == 32)) and t4 > 0):
+            raise ValueError(f"OPENH3_AUD_SHAPE: unsupported 4D silence audio shape {tuple(tensor.shape)}")
+        return _resize_axis(tensor, 3)
+    if tensor.ndim == 3:
+        d0, d1, d2 = (int(d) for d in tensor.shape)
+        if d0 == 2 and d1 == 32 and d2 > 0:
+            return _resize_axis(tensor, 2)
+        if d2 == 64 and d1 > 0:
+            return _resize_axis(tensor, 1)
+        if d2 == 32 and d1 > 0 and (d1 % 2) == 0:
+            halves = tensor.reshape(d0, 2, d1 // 2, 32)
+            resized = _resize_axis(halves, 2)
+            return resized.reshape(d0, 2 * target_frames, 32).contiguous()
+        if d1 == 64 and d2 > 0:
+            return _resize_axis(tensor, 2)
+        raise ValueError(f"OPENH3_AUD_SHAPE: unsupported 3D silence audio shape {tuple(tensor.shape)}")
     if tensor.ndim == 2:
-        tensor = tensor.unsqueeze(0)
-    t_axis = 1 if (int(tensor.shape[1]) == _DEFAULT_SILENCE_FRAMES or int(tensor.shape[2]) != _DEFAULT_SILENCE_FRAMES) else 2
-    cur_t = int(tensor.shape[t_axis])
-    if cur_t == target_frames:
-        return tensor
-    if cur_t > target_frames:
-        slc = [slice(None)] * tensor.ndim
-        slc[t_axis] = slice(0, target_frames)
-        return tensor[tuple(slc)].contiguous()
-    tail_slc = [slice(None)] * tensor.ndim
-    tail_slc[t_axis] = slice(cur_t - 1, cur_t)
-    rep = [1] * tensor.ndim
-    rep[t_axis] = target_frames - cur_t
-    return torch.cat([tensor, tensor[tuple(tail_slc)].repeat(*rep)], dim=t_axis).contiguous()
+        d0, d1 = (int(d) for d in tensor.shape)
+        if d1 == 64 and d0 > 0:
+            return _resize_axis(tensor, 0)
+        if d0 == 64 and d1 > 0:
+            return _resize_axis(tensor, 1)
+        raise ValueError(f"OPENH3_AUD_SHAPE: unsupported 2D silence audio shape {tuple(tensor.shape)}")
+    raise ValueError(f"OPENH3_AUD_SHAPE: unsupported silence audio rank {tensor.ndim}D")
 
 
 def compute_latent_padding_4k(out_w_px: int, out_h_px: int) -> dict[str, int]:
@@ -298,21 +350,230 @@ def _normalize_regen_parallel(
     return par.to_wire_dict(role=role) if par is not None else None
 
 
-def _end_transformer_session(xfm: Any) -> None:
+def _normalize_h3_audio_latent_4d(
+    audio: torch.Tensor,
+    *,
+    target_batch: int,
+    aud_ch: int,
+    stereo: int,
+    device: torch.device,
+) -> torch.Tensor:
+    """Normalize 2D/3D/4D H3 audio latent to contiguous FP32 ``[B, C, stereo, T]``."""
+    if not torch.is_tensor(audio) or not audio.is_floating_point():
+        raise ValueError(f"OPENH3_AUD_SHAPE: expected floating audio latent tensor, got {type(audio).__name__}")
+    packed = aud_ch * stereo
+    if audio.ndim == 2:
+        d0, d1 = (int(d) for d in audio.shape)
+        if d1 == packed and d0 > 0:
+            # Prefer [Ta, 2*C] so [64, 64] matches [1, 64, 64] identically.
+            out = audio.reshape(d0, stereo, aud_ch).permute(2, 1, 0).unsqueeze(0)
+        elif d0 == packed and d1 > 0:
+            # Planar stereo [2*C, Ta] -> [stereo, C, Ta] -> [1, C, stereo, Ta].
+            out = audio.reshape(stereo, aud_ch, d1).permute(1, 0, 2).unsqueeze(0)
+        else:
+            raise ValueError(
+                f"OPENH3_AUD_SHAPE: 2D audio latent {tuple(audio.shape)} incompatible with "
+                f"C={aud_ch}, stereo={stereo}"
+            )
+    elif audio.ndim == 4:
+        _b_a, c_a, k_a, t_a = (int(d) for d in audio.shape)
+        if c_a == aud_ch and k_a == stereo and t_a > 0:
+            out = audio
+        elif c_a == stereo and k_a == aud_ch and t_a > 0:
+            out = audio.permute(0, 2, 1, 3)
+        else:
+            raise ValueError(
+                f"OPENH3_AUD_SHAPE: 4D audio latent {tuple(audio.shape)} must match "
+                f"[B, {aud_ch}, {stereo}, T>0] or [B, {stereo}, {aud_ch}, T>0]"
+            )
+    elif audio.ndim == 3:
+        b_a, d1, d2 = (int(d) for d in audio.shape)
+        is_batched_payload = target_batch > 1 and b_a == target_batch and d2 in (aud_ch, packed)
+        if b_a == stereo and d1 == aud_ch and d2 > 0 and not is_batched_payload:
+            # Canonical production disk layout: [stereo=2, C=32, Ta] -> [1, 32, 2, Ta].
+            out = audio.permute(1, 0, 2).unsqueeze(0)
+        elif d2 == packed and d1 > 0:
+            # Stereo-block layout [B, Ta, 2*C] matching ComfyUI: [B, Ta, stereo, C] -> [B, C, stereo, Ta].
+            out = audio.reshape(b_a, d1, stereo, aud_ch).permute(0, 3, 2, 1)
+        elif d2 == aud_ch and d1 > 0 and (d1 % stereo) == 0:
+            # Row-concatenated stereo layout [B, stereo*Ta, C] -> [B, C, stereo, Ta].
+            out = audio.reshape(b_a, stereo, d1 // stereo, aud_ch).permute(0, 3, 1, 2)
+        elif d1 == packed and d2 > 0:
+            # Planar stereo [B, 2*C, Ta] matching ComfyUI: [B, stereo, C, Ta] -> [B, C, stereo, Ta].
+            out = audio.reshape(b_a, stereo, aud_ch, d2).permute(0, 2, 1, 3)
+        else:
+            raise ValueError(
+                f"OPENH3_AUD_SHAPE: 3D audio latent {tuple(audio.shape)} incompatible with "
+                f"C={aud_ch}, stereo={stereo}"
+            )
+    else:
+        raise ValueError(f"OPENH3_AUD_SHAPE: unsupported audio latent rank {audio.ndim}D")
+    if int(out.shape[0]) == 1 and target_batch > 1:
+        out = out.repeat(target_batch, 1, 1, 1)
+    elif int(out.shape[0]) != target_batch:
+        raise ValueError(
+            f"OPENH3_AUD_SHAPE: audio batch {int(out.shape[0])} != video batch {target_batch}"
+        )
+    out = out.to(device=device, dtype=torch.float32).contiguous()
+    if not bool(torch.isfinite(out).all()):
+        raise ValueError("OPENH3_AUD_SHAPE: audio latent contains non-finite values")
+    return out
+
+
+def _compute_ref_patch_rect(
+    py0: int,
+    py1: int,
+    px0: int,
+    px1: int,
+    full_ph: int,
+    full_pw: int,
+    ref_ph: int,
+    ref_pw: int,
+) -> tuple[int, int, int, int]:
+    """Map target patch tile ``[py0, py1) x [px0, px1)`` onto valid reference patch bounds."""
+    ry0 = min(ref_ph - 1, (py0 * ref_ph) // full_ph)
+    ry1 = min(ref_ph, max(ry0 + 1, (py1 * ref_ph + full_ph - 1) // full_ph))
+    rx0 = min(ref_pw - 1, (px0 * ref_pw) // full_pw)
+    rx1 = min(ref_pw, max(rx0 + 1, (px1 * ref_pw + full_pw - 1) // full_pw))
+    return int(ry0), int(rx0), int(ry1 - ry0), int(rx1 - rx0)
+
+
+def _build_openh3_tile_plans(
+    full_ph: int,
+    full_pw: int,
+    win_ph: int,
+    win_pw: int,
+    ov_p: int,
+    *,
+    patch: int,
+    ref_grid: tuple[int, int] | None = None,
+    device: torch.device,
+) -> list[tuple[int, int, int, int, QFStepRoi, Any]]:
+    min_w = 1e-4
+    y_intervals = _axis_tile_intervals(full_ph, win_ph, ov_p)
+    x_intervals = _axis_tile_intervals(full_pw, win_pw, ov_p)
+    plans: list[tuple[int, int, int, int, QFStepRoi, Any]] = []
+    for yi, (py0, py1) in enumerate(y_intervals):
+        y0, y1 = py0 * patch, py1 * patch
+        ov_top = max(0, (y_intervals[yi - 1][1] - py0) * patch) if yi > 0 else 0
+        ov_bot = max(0, (py1 - y_intervals[yi + 1][0]) * patch) if yi + 1 < len(y_intervals) else 0
+        wy = _make_axis_blend_weights_1d(
+            y1 - y0,
+            ov_top,
+            ov_bot,
+            blend_curve="raised_cosine",
+            min_weight=min_w,
+            device=device,
+            torch_mod=torch,
+        )
+        for xi, (px0, px1) in enumerate(x_intervals):
+            x0, x1 = px0 * patch, px1 * patch
+            ov_left = max(0, (x_intervals[xi - 1][1] - px0) * patch) if xi > 0 else 0
+            ov_right = max(0, (px1 - x_intervals[xi + 1][0]) * patch) if xi + 1 < len(x_intervals) else 0
+            wx = _make_axis_blend_weights_1d(
+                x1 - x0,
+                ov_left,
+                ov_right,
+                blend_curve="raised_cosine",
+                min_weight=min_w,
+                device=device,
+                torch_mod=torch,
+            )
+            mask_2d = (wy.view(1, 1, 1, y1 - y0, 1) * wx.view(1, 1, 1, 1, x1 - x0)).clamp(min=min_w)
+            if ref_grid is not None:
+                ry0, rx0, rh, rw = _compute_ref_patch_rect(
+                    py0, py1, px0, px1, full_ph, full_pw, int(ref_grid[0]), int(ref_grid[1])
+                )
+            else:
+                ry0, rx0, rh, rw = -1, -1, 0, 0
+            roi = make_step_roi(
+                full_ph=full_ph,
+                full_pw=full_pw,
+                target_patch_y0=py0,
+                target_patch_x0=px0,
+                ref_patch_y0=ry0,
+                ref_patch_x0=rx0,
+                ref_patch_h=rh,
+                ref_patch_w=rw,
+            )
+            plans.append((y0, y1, x0, x1, roi, mask_2d))
+    return plans
+
+
+_DEFAULT_LATENT_TILE_SIZE = 64
+_AUTO_TILE_HIGH_VRAM_MB = 20 * 1024
+_AUTO_TILE_MID_VRAM_MB = 12 * 1024
+
+
+def _query_device_vram_mb(device_id: int = 0) -> float | None:
+    """Best-effort total GPU VRAM query in MiB via torch.cuda.mem_get_info."""
+    cuda_mod = getattr(torch, "cuda", None)
+    if cuda_mod is None or not callable(getattr(cuda_mod, "is_available", None)):
+        return None
+    try:
+        if not bool(cuda_mod.is_available()):
+            return None
+        mem_info_fn = getattr(cuda_mod, "mem_get_info", None)
+        if not callable(mem_info_fn):
+            return None
+        free_b, total_b = mem_info_fn(int(device_id))
+        vram_b = int(total_b) if int(total_b) > 0 else int(free_b)
+        return (float(vram_b) / (1024.0 * 1024.0)) if vram_b > 0 else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _resolve_effective_latent_tile_size(
+    tile_mode: str,
+    latent_tile_size: int,
+    *,
+    device_id: int = 0,
+) -> int:
+    """Select VRAM-tier tile size only when tile_mode='auto' uses the default tile size."""
+    if tile_mode == "auto" and int(latent_tile_size) == _DEFAULT_LATENT_TILE_SIZE:
+        env_mb: float | None = None
+        raw = os.environ.get("QF_VRAM_BUDGET_MB", "").strip()
+        if raw:
+            try:
+                parsed = float(raw)
+                if math.isfinite(parsed) and parsed > 0.0:
+                    env_mb = parsed
+            except ValueError:
+                env_mb = None
+        hw_mb = _query_device_vram_mb(device_id)
+        if hw_mb is not None and env_mb is not None:
+            budget_mb: float | None = min(hw_mb, env_mb)
+        elif hw_mb is not None:
+            budget_mb = hw_mb
+        else:
+            budget_mb = env_mb
+        if budget_mb is not None:
+            if budget_mb >= _AUTO_TILE_HIGH_VRAM_MB:
+                return 160
+            if budget_mb >= _AUTO_TILE_MID_VRAM_MB:
+                return 112
+    return int(latent_tile_size)
+
+
+def _end_transformer_session(xfm: Any) -> tuple[bool, bool]:
     if xfm is None:
-        return
+        return (False, True)
     end_if_open = getattr(xfm, "end_session_if_open", None)
     if callable(end_if_open):
-        end_if_open()
-        return
+        ret = end_if_open()
+        return (bool(ret[0]), bool(ret[1])) if isinstance(ret, tuple) and len(ret) == 2 else (False, True)
     end_session = getattr(xfm, "end_session", None)
     if callable(end_session):
-        end_session()
-        return
+        ret = end_session()
+        if ret is False:
+            return (True, False)
+        return (bool(ret[0]), bool(ret[1])) if isinstance(ret, tuple) and len(ret) == 2 else (False, True)
     handle = getattr(xfm, "_handle", None)
     h_end = getattr(handle, "end_session_if_open", None)
     if callable(h_end):
-        h_end()
+        ret = h_end()
+        return (bool(ret[0]), bool(ret[1])) if isinstance(ret, tuple) and len(ret) == 2 else (False, True)
+    return (False, True)
 
 
 class QuantFuncOpenH3RegeneratePipeline(_OpenH3NativeRuntimeCompatMixin, BaseQuantFuncPipeline):
@@ -440,7 +701,7 @@ class QuantFuncOpenH3RegeneratePipeline(_OpenH3NativeRuntimeCompatMixin, BaseQua
         latent_tile_overlap: int = 8,
         video_cond_noise_aug: float = 0.999,
         hyperflow_endpoint_mode: str = "auto",
-        freeze_clean_audio: bool = False,
+        freeze_clean_audio: bool = True,
         has_keyframes: bool = False,
         seed: int = 42,
         parallel: Mapping[str, Any] | None = None,
@@ -453,8 +714,50 @@ class QuantFuncOpenH3RegeneratePipeline(_OpenH3NativeRuntimeCompatMixin, BaseQua
             latents = self._encode_video_frames(video_frames)
         if not torch.is_tensor(latents) or latents.ndim != 5:
             raise ValueError(f"Expected 5D video latents [B, C, T, H, W], got {getattr(latents, 'shape', None)}")
+        if not latents.is_floating_point():
+            raise ValueError(f"Expected floating-point video latents, got dtype={latents.dtype}")
         if upscale_method not in VALID_REGEN_UPSCALE_METHODS:
             raise ValueError(f"Unsupported upscale_method {upscale_method!r}")
+        if tile_mode not in ("auto", "tiled", "full"):
+            raise ValueError(f"Unsupported tile_mode {tile_mode!r}; expected ('auto', 'tiled', 'full')")
+        if (
+            isinstance(latent_tile_size, bool)
+            or not isinstance(latent_tile_size, int)
+            or latent_tile_size < _PATCH_SIZE
+        ):
+            raise ValueError(
+                f"latent_tile_size must be an integer >= {_PATCH_SIZE}, got {latent_tile_size!r}"
+            )
+        if (
+            isinstance(latent_tile_overlap, bool)
+            or not isinstance(latent_tile_overlap, int)
+            or latent_tile_overlap < 0
+        ):
+            raise ValueError(
+                f"latent_tile_overlap must be a non-negative integer, got {latent_tile_overlap!r}"
+            )
+        eff_par_obj = _normalize_regen_parallel_obj(parallel, devices=devices, sm_probe=_sm_probe) or self._parallel_obj
+        eff_par = eff_par_obj.to_wire_dict(role="transformer") if eff_par_obj is not None else self.parallel
+        raw_dev_for_tile = (
+            int(eff_par_obj.primary_device)
+            if eff_par_obj is not None
+            else (
+                int(eff_par["devices"][0])
+                if (eff_par and eff_par.get("devices"))
+                else getattr(self.transformer, "_device_id", 0)
+            )
+        )
+        dev_id_for_tile = int(raw_dev_for_tile) if raw_dev_for_tile is not None and int(raw_dev_for_tile) >= 0 else 0
+        eff_tile_size = _resolve_effective_latent_tile_size(
+            tile_mode,
+            int(latent_tile_size),
+            device_id=dev_id_for_tile,
+        )
+        if tile_mode != "full" and latent_tile_overlap >= eff_tile_size:
+            raise ValueError(
+                f"latent_tile_overlap ({latent_tile_overlap}) must be < latent_tile_size ({eff_tile_size}) "
+                f"for tile_mode={tile_mode!r}"
+            )
         if hyperflow_endpoint_mode not in VALID_HYPERFLOW_ENDPOINT_MODES:
             raise ValueError(f"Unsupported hyperflow_endpoint_mode {hyperflow_endpoint_mode!r}")
         if isinstance(sharp_strength, bool) or not math.isfinite(float(sharp_strength)) or not (0.0 <= float(sharp_strength) <= 2.0):
@@ -479,10 +782,11 @@ class QuantFuncOpenH3RegeneratePipeline(_OpenH3NativeRuntimeCompatMixin, BaseQua
         geom = compute_latent_padding_4k(out_w_px, out_h_px)
         aud = audio_latents
         if aud is None:
-            aud = load_silence_audio_124f(self.silence_audio_path, target_frames=_DEFAULT_SILENCE_FRAMES)
+            t_lat_in = int(latents.shape[2])
+            vid_num_frames = 5 if t_lat_in <= 2 else ((t_lat_in - 2 + 4) // 5) * 17 + 5
+            target_audio_t = max(1, round((vid_num_frames / 24.0) * 40.0))
+            aud = load_silence_audio_124f(self.silence_audio_path, target_frames=target_audio_t)
 
-        eff_par_obj = _normalize_regen_parallel_obj(parallel, devices=devices, sm_probe=_sm_probe) or self._parallel_obj
-        eff_par = eff_par_obj.to_wire_dict(role="transformer") if eff_par_obj is not None else self.parallel
         roi_calls: list[Any] = []
         xfm_ptr = None
         if self.transformer is not None:
@@ -493,7 +797,6 @@ class QuantFuncOpenH3RegeneratePipeline(_OpenH3NativeRuntimeCompatMixin, BaseQua
         def _set_roi(roi: QFStepRoi | None) -> None:
             self._runtime.set_step_roi(self.transformer, xfm_ptr, roi)
             roi_calls.append(roi)
-
         meta = {
             "variant": self.variant,
             "curve_id": QF_ENHANCE_CURVE_OPENH3_REGEN if self.variant == "regenerate_2k" else QF_ENHANCE_CURVE_OPENH3_REGEN_IC,
@@ -507,7 +810,7 @@ class QuantFuncOpenH3RegeneratePipeline(_OpenH3NativeRuntimeCompatMixin, BaseQua
             "upscale_method": upscale_method,
             "sharpness": int(sharpness),
             "tile_mode": tile_mode,
-            "latent_tile_size": int(latent_tile_size),
+            "latent_tile_size": eff_tile_size,
             "latent_tile_overlap": int(latent_tile_overlap),
             "video_cond_noise_aug": float(video_cond_noise_aug),
             "hyperflow_endpoint_mode": hyperflow_endpoint_mode,
@@ -516,6 +819,27 @@ class QuantFuncOpenH3RegeneratePipeline(_OpenH3NativeRuntimeCompatMixin, BaseQua
             "seed": int(seed),
             "parallel": eff_par,
         }
+
+        roi_reset_done = False
+        bound_sharp_branches = False
+        sharp_reset_done = False
+        outer_err: BaseException | None = None
+
+        def _can_clear_sharp_branches() -> bool:
+            handle = getattr(self.transformer, "_handle", None) if self.transformer is not None else None
+            if (
+                handle is not None
+                and callable(getattr(handle, "set_sharp_branches", None))
+                and getattr(handle, "xfm", None) is not None
+            ):
+                return callable(getattr(getattr(handle, "lib", None), "qf_xfm_set_sharp_branches", None))
+            return (
+                xfm_ptr is not None
+                and callable(getattr(self._runtime, "set_sharp_branches", None))
+                and callable(
+                    getattr(getattr(self._runtime, "lib", None), "qf_xfm_set_sharp_branches", None)
+                )
+            )
 
         try:
             if self._runner is not None:
@@ -540,13 +864,30 @@ class QuantFuncOpenH3RegeneratePipeline(_OpenH3NativeRuntimeCompatMixin, BaseQua
                     raise RuntimeError(
                         "Open-H3-Regenerate native execution requires upscale_model_path (.safetensors)."
                     )
-                if self.sharp_model_path is not None:
+                need_sharp_set = self.sharp_model_path is not None and float(sharp_strength) > 0.0
+                need_sharp_clear = (not need_sharp_set) and _can_clear_sharp_branches()
+                if need_sharp_set or need_sharp_clear:
+                    was_open_pre, ended_pre = _end_transformer_session(self.transformer)
+                    if was_open_pre and not ended_pre:
+                        raise RuntimeError(
+                            "Open-H3-Regenerate failed to close prior active session before updating sharp branches."
+                        )
+                if need_sharp_set:
                     self._runtime.set_sharp_branches(
                         self.transformer,
                         xfm_ptr,
                         sharp_model_path=self.sharp_model_path,
                         sharp_curve_path=self.sharp_curve_path,
                         sharp_strength=float(sharp_strength),
+                    )
+                    bound_sharp_branches = True
+                elif need_sharp_clear:
+                    self._runtime.set_sharp_branches(
+                        self.transformer,
+                        xfm_ptr,
+                        sharp_model_path=None,
+                        sharp_curve_path=None,
+                        sharp_strength=0.0,
                     )
 
                 b, c, t, in_h, in_w = (int(v) for v in latents.shape)
@@ -600,31 +941,54 @@ class QuantFuncOpenH3RegeneratePipeline(_OpenH3NativeRuntimeCompatMixin, BaseQua
                     lat_w=lat_w,
                     sharpness=int(sharpness),
                     tile_mode=tile_mode,
-                    latent_tile_size=int(latent_tile_size),
+                    latent_tile_size=eff_tile_size,
                     latent_tile_overlap=int(latent_tile_overlap),
                     up_par=up_par,
                     license_path=self.license_path,
                     auth=self._auth,
+                    vae=self.vae,
                 )
 
                 pad_h, pad_w = int(geom["pad_h"]), int(geom["pad_w"])
-                cur_lat = (
+                cur_lat_clean = (
                     torch.nn.functional.pad(up_lat, (0, pad_w, 0, pad_h, 0, 0), mode="replicate")
                     if (pad_h > 0 or pad_w > 0)
                     else up_lat
+                ).contiguous()
+                if not bool(torch.isfinite(cur_lat_clean).all()):
+                    raise RuntimeError("Open-H3-Regenerate upscaled latent contains non-finite values.")
+                full_ph = int(geom["full_ph"])
+                full_pw = int(geom["full_pw"])
+                canvas_h = full_ph * _PATCH_SIZE
+                canvas_w = full_pw * _PATCH_SIZE
+                use_tiled = tile_mode == "tiled" or (
+                    tile_mode == "auto"
+                    and (canvas_h > eff_tile_size or canvas_w > eff_tile_size)
                 )
+                win_ph = max(1, eff_tile_size // _PATCH_SIZE) if use_tiled else full_ph
+                win_pw = max(1, eff_tile_size // _PATCH_SIZE) if use_tiled else full_pw
+                ov_p = min(
+                    max(0, int(latent_tile_overlap) // _PATCH_SIZE),
+                    max(0, min(win_ph, win_pw) // 2),
+                )
+
                 s0 = float(sigmas[0]) if sigmas else 0.0
                 if s0 > 0.0:
                     noise_gen = torch.Generator(device="cpu").manual_seed(int(seed))
                     noise = torch.randn(
-                        cur_lat.shape,
+                        cur_lat_clean.shape,
                         generator=noise_gen,
                         dtype=torch.float32,
                         device="cpu",
-                    ).to(device=cur_lat.device)
-                    cur_lat = ((1.0 - s0) * cur_lat.float() + s0 * noise).to(dtype=cur_lat.dtype).contiguous()
-                roi = make_step_roi(full_ph=int(geom["full_ph"]), full_pw=int(geom["full_pw"]))
-                _set_roi(roi)
+                    ).to(device=cur_lat_clean.device)
+                    cur_lat = (
+                        ((1.0 - s0) * cur_lat_clean.float() + s0 * noise)
+                        .to(dtype=cur_lat_clean.dtype)
+                        .contiguous()
+                    )
+                else:
+                    cur_lat = cur_lat_clean
+
                 eff_prompt = prompt_embeds if prompt_embeds is not None else self.prompt_embeds
                 if eff_prompt is None:
                     txt_dim_fn = getattr(self.transformer, "_text_dim", None)
@@ -641,10 +1005,138 @@ class QuantFuncOpenH3RegeneratePipeline(_OpenH3NativeRuntimeCompatMixin, BaseQua
                     eff_prompt = torch.zeros((b, 1, txt_dim), dtype=cur_lat.dtype, device=cur_lat.device)
                 else:
                     eff_prompt = eff_prompt.to(device=cur_lat.device, dtype=cur_lat.dtype)
+
                 accepts_data_dir = _callable_accepts_kwarg(self.transformer, "data_direction")
+                accepts_audio = _callable_accepts_kwarg(self.transformer, "audio_hidden_states")
+                accepts_audio_scale = _callable_accepts_kwarg(self.transformer, "audio_scale")
+                accepts_shift_v = _callable_accepts_kwarg(self.transformer, "av_sigma_shift_video")
+                accepts_shift_a = _callable_accepts_kwarg(self.transformer, "av_sigma_shift_audio")
+
+                aud_work: torch.Tensor | None = None
+                if accepts_audio:
+                    aud_ch_fn = getattr(self.transformer, "_audio_in_channels", None)
+                    stereo_fn = getattr(self.transformer, "_audio_stereo_channels", None)
+                    aud_ch = int(aud_ch_fn()) if callable(aud_ch_fn) else 32
+                    stereo = int(stereo_fn()) if callable(stereo_fn) else 2
+                    aud_work = _normalize_h3_audio_latent_4d(
+                        aud,
+                        target_batch=b,
+                        aud_ch=aud_ch,
+                        stereo=stereo,
+                        device=cur_lat.device,
+                    )
+
+                shift_v: float | None = None
+                shift_a: float | None = None
+                resolve_shifts_fn = getattr(self.transformer, "_resolve_sigma_shifts", None)
+                if callable(resolve_shifts_fn):
+                    shift_v, shift_a = resolve_shifts_fn(None, None)
+
+                num_steps = max(1, len(sigmas) - 1)
+                regen_opts: dict[str, Any] = {
+                    "sample_sigmas": [float(s) for s in sigmas],
+                    "sharp_strength": float(sharp_strength),
+                    "video_cond_noise_aug": float(video_cond_noise_aug),
+                    "hyperflow_endpoint_mode": str(hyperflow_endpoint_mode),
+                    "freeze_clean_audio": bool(freeze_clean_audio),
+                    "block_cache_thresh": 0.0,
+                    "step_cache_thresh": 0.0,
+                    "step_cache_diff_beta": 0.0,
+                }
+                if num_steps <= 4:
+                    regen_opts["sparse"] = {"enabled": False}
+
+                set_sched_fn = getattr(self.transformer, "set_staged_schedule", None)
+                tracker_obj = getattr(self.transformer, "_session_tracker", None)
+                prev_schedule = (
+                    getattr(tracker_obj, "staged_schedule", None)
+                    if tracker_obj is not None
+                    else getattr(self.transformer, "_staged_schedule", None)
+                )
+                set_regen_opts_fn = getattr(self.transformer, "_set_regen_session_options", None)
+                has_regen_opts = callable(set_regen_opts_fn)
+                prev_regen_opts = getattr(self.transformer, "_regen_session_options", None)
+                set_tile_salt_fn = getattr(self.transformer, "_set_regen_tile_salt", None)
+                has_tile_salt = callable(set_tile_salt_fn)
+                prev_tile_salt = getattr(self.transformer, "_regen_tile_salt", None)
+
+                set_av_conds_fn = getattr(self.transformer, "set_av_conditions", None)
+                clear_av_conds_fn = getattr(self.transformer, "clear_av_conditions", None)
+                caller_av_conds = getattr(self.transformer, "_av_conditions", None)
+                caller_av_branches = getattr(self.transformer, "_av_cond_branches", None)
+                has_prev_audio_aug = hasattr(self.transformer, "_audio_cond_noise_aug")
+                prev_audio_aug = getattr(self.transformer, "_audio_cond_noise_aug", None)
+                ic_cond_ref: torch.Tensor | None = None
+                bound_ic_av_conds = False
+                updated_audio = False
+
                 loop_err: BaseException | None = None
+                cleanup_err: BaseException | None = None
                 try:
-                    for s_cur, s_next in zip(sigmas[:-1], sigmas[1:], strict=True):
+                    ref_grid: tuple[int, int] | None = None
+                    if (
+                        self.variant == "regenerate_2k_ic"
+                        and callable(set_av_conds_fn)
+                        and caller_av_conds is None
+                        and not caller_av_branches
+                    ):
+                        if b != 1:
+                            raise ValueError(
+                                "Open-H3-Regenerate-2K-IC requires batch size 1 for video reference conditioning."
+                            )
+                        # Bind original LOW-RES input latents (keep odd H/W unpadded; engine pads internally).
+                        ref_vid_lat = latents.to(device=cur_lat.device, dtype=cur_lat.dtype).contiguous()
+                        if not bool(torch.isfinite(ref_vid_lat).all()):
+                            raise ValueError(
+                                "Open-H3-Regenerate-2K-IC reference latent contains non-finite values."
+                            )
+                        ic_cond_ref = ref_vid_lat
+                        ref_grid = (
+                            (int(ref_vid_lat.shape[3]) + _PATCH_SIZE - 1) // _PATCH_SIZE,
+                            (int(ref_vid_lat.shape[4]) + _PATCH_SIZE - 1) // _PATCH_SIZE,
+                        )
+                        set_av_conds_fn(refs=[{"kind": "video", "latent": ic_cond_ref}])
+                        bound_ic_av_conds = True
+
+                    tile_plans = _build_openh3_tile_plans(
+                        full_ph,
+                        full_pw,
+                        win_ph,
+                        win_pw,
+                        ov_p,
+                        patch=_PATCH_SIZE,
+                        ref_grid=ref_grid,
+                        device=cur_lat.device,
+                    )
+
+                    if callable(set_sched_fn):
+                        set_sched_fn(
+                            StagedSchedule(
+                                sigmas=tuple(float(s) for s in sigmas),
+                                num_steps=num_steps,
+                            )
+                        )
+                    if has_regen_opts:
+                        set_regen_opts_fn(regen_opts)
+                    if has_tile_salt and len(tile_plans) > 1:
+                        set_tile_salt_fn(0)
+
+                    # Pre-open single session BEFORE tile 0 set_roi so session_begin never wipes ROI.
+                    begin_regen_fn = getattr(self.transformer, "_begin_regen_session", None)
+                    if callable(begin_regen_fn):
+                        y0_0, y1_0, x0_0, x1_0, _roi_0, _mask_0 = tile_plans[0]
+                        begin_regen_fn(
+                            tile_latent=cur_lat[:, :, :, y0_0:y1_0, x0_0:x1_0].contiguous(),
+                            audio_latent=aud_work,
+                            encoder_hidden_states=eff_prompt,
+                            sigma0=float(sigmas[0]),
+                            av_sigma_shift_video=shift_v,
+                            av_sigma_shift_audio=shift_a,
+                        )
+
+                    min_w_eps = 1e-4
+
+                    def _call_step(lat_in: torch.Tensor, s_cur: float) -> tuple[torch.Tensor, torch.Tensor | None]:
                         step_kw: dict[str, Any] = {
                             "encoder_hidden_states": eff_prompt,
                             "timestep": float(s_cur),
@@ -652,18 +1144,169 @@ class QuantFuncOpenH3RegeneratePipeline(_OpenH3NativeRuntimeCompatMixin, BaseQua
                         }
                         if accepts_data_dir:
                             step_kw["data_direction"] = False
-                        step_out = self.transformer(cur_lat, **step_kw)
-                        vel = step_out[0] if isinstance(step_out, tuple) else getattr(step_out, "sample", step_out)
-                        cur_lat = cur_lat + (float(s_next) - float(s_cur)) * vel
+                        if accepts_audio and aud_work is not None:
+                            step_kw["audio_hidden_states"] = aud_work
+                        if accepts_audio_scale:
+                            # SDK aud_work lives in native unscaled space (no ModelSamplingAV x4/div4).
+                            step_kw["audio_scale"] = 1.0
+                        if accepts_shift_v and shift_v is not None:
+                            step_kw["av_sigma_shift_video"] = shift_v
+                        if accepts_shift_a and shift_a is not None:
+                            step_kw["av_sigma_shift_audio"] = shift_a
+                        step_out = self.transformer(lat_in, **step_kw)
+                        if isinstance(step_out, tuple):
+                            vid_v = step_out[0]
+                            aud_v = (
+                                step_out[1]
+                                if (len(step_out) >= 2 and torch.is_tensor(step_out[1]))
+                                else None
+                            )
+                        else:
+                            vid_v = getattr(step_out, "sample", step_out)
+                            aud_v = None
+                        if not bool(torch.isfinite(vid_v).all()):
+                            raise RuntimeError("Open-H3-Regenerate step produced non-finite video velocity.")
+                        if aud_v is not None and not bool(torch.isfinite(aud_v).all()):
+                            raise RuntimeError("Open-H3-Regenerate step produced non-finite audio velocity.")
+                        return vid_v, aud_v
+
+                    for s_cur, s_next in zip(sigmas[:-1], sigmas[1:], strict=True):
+                        dt_step = float(s_next) - float(s_cur)
+                        if len(tile_plans) == 1:
+                            _set_roi(None)
+                            vid_vel, aud_vel = _call_step(cur_lat, float(s_cur))
+                            cur_lat = (
+                                (cur_lat.float() + dt_step * vid_vel.float())
+                                .to(dtype=cur_lat.dtype)
+                                .contiguous()
+                            )
+                            if (
+                                not freeze_clean_audio
+                                and aud_vel is not None
+                                and aud_work is not None
+                            ):
+                                aud_work = (aud_work.float() + dt_step * aud_vel.float()).contiguous()
+                                if not bool(torch.isfinite(aud_work).all()):
+                                    raise RuntimeError(
+                                        "Open-H3-Regenerate audio update produced non-finite values."
+                                    )
+                                updated_audio = True
+                        else:
+                            accum = torch.zeros(
+                                cur_lat.shape,
+                                dtype=torch.float32,
+                                device=cur_lat.device,
+                            )
+                            weights = torch.zeros(
+                                (1, 1, 1, canvas_h, canvas_w),
+                                dtype=torch.float32,
+                                device=cur_lat.device,
+                            )
+                            aud_vel_sum: torch.Tensor | None = None
+                            aud_vel_count = 0
+                            for tile_idx, (y0, y1, x0, x1, roi, mask_2d) in enumerate(tile_plans):
+                                if has_tile_salt:
+                                    set_tile_salt_fn(tile_idx)
+                                _set_roi(roi)
+                                tile_lat = cur_lat[:, :, :, y0:y1, x0:x1].contiguous()
+                                vid_vel, aud_vel = _call_step(tile_lat, float(s_cur))
+                                tile_next = tile_lat.float() + dt_step * vid_vel.float()
+                                accum[:, :, :, y0:y1, x0:x1] += tile_next * mask_2d
+                                weights[:, :, :, y0:y1, x0:x1] += mask_2d
+                                if aud_vel is not None:
+                                    aud_vel_sum = (
+                                        aud_vel.float()
+                                        if aud_vel_sum is None
+                                        else (aud_vel_sum + aud_vel.float())
+                                    )
+                                    aud_vel_count += 1
+                            cur_lat = (
+                                (accum / weights.clamp(min=min_w_eps))
+                                .to(dtype=cur_lat.dtype)
+                                .contiguous()
+                            )
+                            if (
+                                not freeze_clean_audio
+                                and aud_vel_count > 0
+                                and aud_vel_sum is not None
+                                and aud_work is not None
+                            ):
+                                avg_aud_vel = aud_vel_sum / float(aud_vel_count)
+                                aud_work = (aud_work.float() + dt_step * avg_aud_vel).contiguous()
+                                if not bool(torch.isfinite(aud_work).all()):
+                                    raise RuntimeError(
+                                        "Open-H3-Regenerate audio update produced non-finite values."
+                                    )
+                                updated_audio = True
                 except BaseException as exc:
                     loop_err = exc
                     raise
                 finally:
                     try:
-                        _end_transformer_session(self.transformer)
-                    except BaseException:
-                        if loop_err is None:
-                            raise
+                        _set_roi(None)
+                        roi_reset_done = True
+                    except BaseException as exc_roi:
+                        if cleanup_err is None:
+                            cleanup_err = exc_roi
+                    was_open_end, ended_end = True, False
+                    try:
+                        was_open_end, ended_end = _end_transformer_session(self.transformer)
+                    except BaseException as exc_end:
+                        if cleanup_err is None:
+                            cleanup_err = exc_end
+                    if was_open_end and not ended_end:
+                        sharp_reset_done = True
+                        if cleanup_err is None:
+                            cleanup_err = RuntimeError(
+                                "Open-H3-Regenerate failed to end active engine session; "
+                                "skipped sharp_bank_ clear to avoid busy error."
+                            )
+                    elif bound_sharp_branches:
+                        sharp_reset_done = True
+                        try:
+                            self._runtime.set_sharp_branches(
+                                self.transformer,
+                                xfm_ptr,
+                                sharp_model_path=None,
+                                sharp_curve_path=None,
+                                sharp_strength=0.0,
+                            )
+                        except BaseException as exc_sharp:
+                            if cleanup_err is None:
+                                cleanup_err = exc_sharp
+                    if has_tile_salt:
+                        try:
+                            set_tile_salt_fn(prev_tile_salt)
+                        except BaseException as exc_salt:
+                            if cleanup_err is None:
+                                cleanup_err = exc_salt
+                    if has_regen_opts:
+                        try:
+                            set_regen_opts_fn(prev_regen_opts)
+                        except BaseException as exc_opts:
+                            if cleanup_err is None:
+                                cleanup_err = exc_opts
+                    if callable(set_sched_fn):
+                        try:
+                            set_sched_fn(prev_schedule)
+                        except BaseException as exc_sched:
+                            if cleanup_err is None:
+                                cleanup_err = exc_sched
+                    if bound_ic_av_conds and callable(clear_av_conds_fn):
+                        try:
+                            clear_av_conds_fn()
+                        except BaseException as exc_av:
+                            if cleanup_err is None:
+                                cleanup_err = exc_av
+                    if bound_ic_av_conds and has_prev_audio_aug and prev_audio_aug is not None:
+                        try:
+                            self.transformer._audio_cond_noise_aug = prev_audio_aug
+                        except BaseException as exc_aug:
+                            if cleanup_err is None:
+                                cleanup_err = exc_aug
+                    ic_cond_ref = None
+                    if loop_err is None and cleanup_err is not None:
+                        raise cleanup_err
                 regen_lat = cur_lat[:, :, :, :lat_h, :lat_w].contiguous()
                 from quantfunc.pipelines.minimax_h3 import _decode_h3_latent_to_01
 
@@ -671,9 +1314,34 @@ class QuantFuncOpenH3RegeneratePipeline(_OpenH3NativeRuntimeCompatMixin, BaseQua
                 if not torch.is_tensor(decoded):
                     raise RuntimeError("Open-H3-Regenerate VAE decode failed to return frame tensor.")
                 frames = decoded[:, :, :, :out_h_px, :out_w_px] if decoded.ndim == 5 else decoded
-                res = {"latents": regen_lat, "audio_latents": aud, "frames": frames}
+                out_aud = (
+                    aud
+                    if (freeze_clean_audio or not updated_audio or aud_work is None)
+                    else aud_work.to(device=aud.device)
+                )
+                res = {"latents": regen_lat, "audio_latents": out_aud, "frames": frames}
+        except BaseException as exc:
+            outer_err = exc
+            raise
         finally:
-            _set_roi(None)
+            if not roi_reset_done:
+                try:
+                    _set_roi(None)
+                except BaseException:
+                    if outer_err is None:
+                        raise
+            if bound_sharp_branches and not sharp_reset_done:
+                try:
+                    self._runtime.set_sharp_branches(
+                        self.transformer,
+                        xfm_ptr,
+                        sharp_model_path=None,
+                        sharp_curve_path=None,
+                        sharp_strength=0.0,
+                    )
+                except BaseException:
+                    if outer_err is None:
+                        raise
 
         return SimpleNamespace(
             latents=res.get("latents", latents),

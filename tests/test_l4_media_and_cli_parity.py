@@ -597,21 +597,50 @@ def test_export_av_mp4_security_rejects_and_ffmpeg_error_cleanup(
     work_dir.mkdir()
     seen_wav_readable: list[bool] = []
 
-    def _fake_subproc_fail(cmd: list[str], **_kw: Any) -> SimpleNamespace:
+    class _FakeStderr:
+        def __init__(self, msg: bytes) -> None:
+            self._msg = msg
+            self._done = False
+
+        def read(self, _n: int = 4096) -> bytes:
+            if self._done:
+                return b""
+            self._done = True
+            return self._msg
+
+        def close(self) -> None:
+            return None
+
+    class _FakeStdin:
+        def write(self, _data: Any) -> int:
+            return len(_data)
+
+        def close(self) -> None:
+            return None
+
+    def _fake_popen_fail(cmd: list[str], **_kw: Any) -> Any:
         wav_args = [a for a in cmd if a.endswith(".wav")]
         assert len(wav_args) == 1
         wav_p = Path(wav_args[0])
         # Reading & opening the WAV proves its handle was closed before spawn
         seen_wav_readable.append(wav_p.is_file() and wav_p.stat().st_size > 44)
-        return SimpleNamespace(returncode=1, stderr=b"mock encoder failure")
+        return SimpleNamespace(
+            stdin=_FakeStdin(),
+            stderr=_FakeStderr(b"mock encoder failure"),
+            poll=lambda: 1,
+            kill=lambda: None,
+            wait=lambda timeout=None: 1,
+        )
 
     with monkeypatch.context() as mp:
-        mp.setattr(media_mod.subprocess, "run", _fake_subproc_fail)
+        mp.setattr(media_mod, "_probe_ffmpeg_nvenc", lambda *_a, **_kw: False)
+        mp.setattr(media_mod.subprocess, "Popen", _fake_popen_fail)
         with pytest.raises(RuntimeError, match="exited with code 1"):
             export_av_mp4(
                 valid_frames,
                 audio=valid_audio,
                 output_path=work_dir / "fail.mp4",
+                video_codec="libx264",
                 backend="ffmpeg",
             )
 
@@ -628,6 +657,7 @@ def test_export_av_mp4_security_rejects_and_ffmpeg_error_cleanup(
             valid_frames,
             audio=valid_audio,
             output_path="-testdir/out.mp4",
+            video_codec="libx264",
             backend="ffmpeg",
         )
     assert dash_out.is_file() and dash_out == (dash_dir / "out.mp4").resolve()
@@ -650,18 +680,24 @@ def test_export_av_mp4_security_rejects_and_ffmpeg_error_cleanup(
         mp.chdir(tmp_path)
         mp.setattr(media_mod.os.path, "abspath", lambda p: p)
         with pytest.raises(RuntimeError, match="ffmpeg exited with code"):
-            export_av_mp4(valid_frames, output_path="-testdir/out_mut.mp4", backend="ffmpeg")
+            export_av_mp4(valid_frames, output_path="-testdir/out_mut.mp4", video_codec="libx264", backend="ffmpeg")
 
     seen_mut_cmds: list[list[str]] = []
     with monkeypatch.context() as mp:
         mp.setattr(media_mod, "_SAFE_CODEC_RE", re.compile(r"^.+$"))
 
-        def _capture_codec_cmd(cmd: list[str], **_kw: Any) -> SimpleNamespace:
+        def _capture_codec_cmd(cmd: list[str], **_kw: Any) -> Any:
             seen_mut_cmds.append(list(cmd))
             Path(cmd[-1]).write_bytes(b"fake")
-            return SimpleNamespace(returncode=0, stderr=b"")
+            return SimpleNamespace(
+                stdin=_FakeStdin(),
+                stderr=_FakeStderr(b""),
+                poll=lambda: 0,
+                kill=lambda: None,
+                wait=lambda timeout=None: 0,
+            )
 
-        mp.setattr(media_mod.subprocess, "run", _capture_codec_cmd)
+        mp.setattr(media_mod.subprocess, "Popen", _capture_codec_cmd)
         with pytest.raises((AssertionError, pytest.fail.Exception)):
             with pytest.raises(ValueError, match="video_codec"):
                 export_av_mp4(
@@ -676,18 +712,26 @@ def test_export_av_mp4_security_rejects_and_ffmpeg_error_cleanup(
     work_m6c = tmp_path / "ff_m6c"
     work_m6c.mkdir()
 
-    def _masked_subproc(cmd: list[str], **_kw: Any) -> SimpleNamespace:
+    def _masked_popen(cmd: list[str], **_kw: Any) -> Any:
         Path(cmd[-1]).write_bytes(b"partial")
-        return SimpleNamespace(returncode=0, stderr=b"mock encoder failure")
+        return SimpleNamespace(
+            stdin=_FakeStdin(),
+            stderr=_FakeStderr(b"mock encoder failure"),
+            poll=lambda: 0,
+            kill=lambda: None,
+            wait=lambda timeout=None: 0,
+        )
 
     with monkeypatch.context() as mp:
-        mp.setattr(media_mod.subprocess, "run", _masked_subproc)
+        mp.setattr(media_mod, "_probe_ffmpeg_nvenc", lambda *_a, **_kw: False)
+        mp.setattr(media_mod.subprocess, "Popen", _masked_popen)
         with pytest.raises((AssertionError, pytest.fail.Exception)):
             with pytest.raises(RuntimeError, match="exited with code 1"):
                 export_av_mp4(
                     valid_frames,
                     audio=valid_audio,
                     output_path=work_m6c / "masked.mp4",
+                    video_codec="libx264",
                     backend="ffmpeg",
                 )
 

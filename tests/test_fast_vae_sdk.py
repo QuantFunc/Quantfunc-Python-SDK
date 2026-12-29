@@ -230,6 +230,7 @@ class FakeV027VaeLib(FakeQFLib):
         self._next_vae_id = 0x80001
         self.vae_handles: dict[int, dict[str, Any]] = {}
         self.created_records: list[dict[str, Any]] = []
+        self.query_records: list[dict[str, Any]] = []
         self.decode_records: list[dict[str, Any]] = []
         self.batch_records: list[dict[str, Any]] = []
         self.encode_records: list[dict[str, Any]] = []
@@ -346,6 +347,18 @@ class FakeV027VaeLib(FakeQFLib):
         if int(p.color_space) == QF_VAE_COLOR_RGB_NEG1_1:
             return capi.QF_ERR_INVALID_ARG
         info = self.vae_handles[hid]["info"]
+        raw_opts = bytes(p.options_json) if p.options_json else None
+        parsed_opts = json.loads(raw_opts.decode("utf-8")) if raw_opts else None
+        self.query_records.append(
+            {
+                "handle": hid,
+                "dims": tuple(int(p.dims[i]) for i in range(5)),
+                "flags": int(p.flags),
+                "options_json": parsed_opts,
+            }
+        )
+        if info.family == "ltx25_video_na" and isinstance(parsed_opts, dict) and "decode_timestep" in parsed_opts:
+            return capi.QF_ERR_INVALID_ARG
         b, _c, t, h, w = (int(p.dims[i]) for i in range(5))
         r_s = info.spatial_compression_ratio
         r_t = info.temporal_compression_ratio
@@ -362,6 +375,11 @@ class FakeV027VaeLib(FakeQFLib):
         p = _deref(p_ptr)
         if int(p.color_space) == QF_VAE_COLOR_RGB_NEG1_1:
             return capi.QF_ERR_INVALID_ARG
+        info = self.vae_handles[hid]["info"]
+        raw_opts = bytes(p.options_json) if p.options_json else None
+        parsed_opts = json.loads(raw_opts.decode("utf-8")) if raw_opts else None
+        if info.family == "ltx25_video_na" and isinstance(parsed_opts, dict) and "decode_timestep" in parsed_opts:
+            return capi.QF_ERR_INVALID_ARG
         self.decode_records.append(
             {
                 "handle": hid,
@@ -372,6 +390,7 @@ class FakeV027VaeLib(FakeQFLib):
                 "tile_w": int(p.tile_w),
                 "tile_overlap": int(p.tile_overlap),
                 "tile_t": int(p.tile_t),
+                "options_json": parsed_opts,
             }
         )
         return self.decode_rc
@@ -801,8 +820,8 @@ def test_vae_sdk_layering_geometry_and_opsec_hygiene() -> None:
     assert lh.check_layering_dag(REPO_ROOT) == []
     assert lh.check_no_hardcoded_model_geometry(REPO_ROOT) == []
 
-    # Directly audit both new exclusive files against Tier 1 and Tier 3 scanners
-    for rel in ("quantfunc/models/vae.py", "tests/test_fast_vae_sdk.py"):
+    # Directly audit exclusive VAE & latent-norm files against Tier 1 and Tier 3 scanners
+    for rel in ("quantfunc/core/_vae_latent_norm.py", "quantfunc/models/vae.py", "tests/test_fast_vae_sdk.py"):
         text = (REPO_ROOT / rel).read_text(encoding="utf-8")
         assert lh._T1_PERSONAL_PATH_RE.search(text) is None, f"personal path in {rel}"
         assert lh._T1_PRIVATE_SRC_EXT_RE.search(text) is None, f"private src ext in {rel}"
@@ -934,6 +953,158 @@ def test_quantfunc_vae_diffusers_wan_qwen_compat_and_dir_loading(
         assert vae_repo.config.latents_std == custom_std
     finally:
         vae_repo.close()
+
+    # 6. Single-file 64-ch Qwen-Image-2.1 VAE auto-populates exact canonical stats + step-wise math parity
+    import hashlib  # noqa: PLC0415
+
+    p_q21 = _write_safetensors(tmp_path / "qwen_image_2.1_vae.safetensors", _qwen_image21_tensors())
+    vae_q21 = load_vae(p_q21, device="cuda:0")
+    try:
+        assert isinstance(vae_q21, QuantFuncVAE)
+        assert vae_q21.arch == "qwen_image21_causal3d"
+        assert vae_q21.config.z_dim == 64
+        assert vae_q21.config.scale_factor_spatial == 16
+        assert vae_q21.config.scale_factor_temporal == 1
+        assert vae_q21.timestep_conditioning is False
+        assert len(vae_q21.config.latents_mean) == 64
+        assert len(vae_q21.config.latents_std) == 64
+        assert vae_q21.config.latents_mean == list(vae_mod._QWEN_IMAGE21_LATENTS_MEAN)
+        assert vae_q21.config.latents_std == list(vae_mod._QWEN_IMAGE21_LATENTS_STD)
+        assert vae_q21.config.latents_mean[0] == pytest.approx(0.5126, abs=0.0)
+        assert vae_q21.config.latents_mean[52] == pytest.approx(-5.0179, abs=0.0)
+        assert vae_q21.config.latents_mean[-1] == pytest.approx(0.0304, abs=0.0)
+        assert vae_q21.config.latents_std[0] == pytest.approx(3.2001, abs=0.0)
+        assert vae_q21.config.latents_std[52] == pytest.approx(5.5614, abs=0.0)
+        assert vae_q21.config.latents_std[-1] == pytest.approx(3.8161, abs=0.0)
+        assert all(math.isfinite(v) and v > 0.0 for v in vae_q21.config.latents_std)
+        assert (
+            hashlib.sha256(
+                json.dumps(list(vae_mod._QWEN_IMAGE21_LATENTS_MEAN), separators=(",", ":")).encode("utf-8")
+            ).hexdigest()
+            == "ee8567ea5246e90a666097453ed6d5b721378eaba317ec00cdacc68b2d425c8a"
+        )
+        assert (
+            hashlib.sha256(
+                json.dumps(list(vae_mod._QWEN_IMAGE21_LATENTS_STD), separators=(",", ":")).encode("utf-8")
+            ).hexdigest()
+            == "b0d747a2d664f7edb13f8bc222477fb593c45b046214131089c10a457bc4b23e"
+        )
+        # Step-wise exact FP32->dtype parity for 4D & 5D across FP32/FP64/FP16/BF16
+        gen = torch.Generator().manual_seed(2026)
+        base_4d = torch.randn((2, 64, 4, 4), generator=gen, dtype=torch.float32)
+        base_5d = torch.randn((1, 64, 2, 4, 4), generator=gen, dtype=torch.float32)
+        for z_src in (base_4d, base_5d):
+            view = (1, 64) + (1,) * (z_src.ndim - 2)
+            m32 = torch.tensor(vae_q21.config.latents_mean, dtype=torch.float32).view(view)
+            s32 = torch.tensor(vae_q21.config.latents_std, dtype=torch.float32).view(view)
+            for dt in (torch.float32, torch.float64, torch.float16, torch.bfloat16):
+                z_dt = z_src.to(dtype=dt)
+                sc_got = vae_q21.scale_latents(z_dt)
+                sc_ref = ((z_dt.float() - m32) / s32).to(dtype=dt)
+                assert sc_got.dtype == dt and sc_got.device == z_dt.device
+                assert not torch.allclose(sc_got.float(), z_dt.float())
+                assert torch.equal(sc_got, sc_ref)
+                un_got = vae_q21.unscale_latents(sc_got)
+                un_ref = (sc_got.float() * s32 + m32).to(dtype=dt)
+                assert un_got.dtype == dt and un_got.device == z_dt.device
+                assert torch.equal(un_got, un_ref)
+            rt_f32 = vae_q21.unscale_latents(vae_q21.scale_latents(z_src))
+            assert float((rt_f32 - z_src).abs().max().item()) < 1e-5
+    finally:
+        vae_q21.close()
+
+    # 7. Dir config.json custom 64-ch stats override canonical defaults; explicit kwargs override config.json
+    q21_dir = tmp_path / "q21_vae_dir"
+    q21_dir.mkdir()
+    _write_safetensors(q21_dir / "diffusion_pytorch_model.safetensors", _qwen_image21_tensors())
+    dir_m64 = [round(-1.0 + 0.05 * i, 4) for i in range(64)]
+    dir_s64 = [round(2.0 + 0.02 * i, 4) for i in range(64)]
+    (q21_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "latents_mean": dir_m64,
+                "latents_std": dir_s64,
+                "scaling_factor": 0.42,
+                "shift_factor": 0.08,
+                "temperal_downsample": [False, True],
+            }
+        ),
+        encoding="utf-8",
+    )
+    kw_m64 = [0.1] * 64
+    kw_s64 = [2.5] * 64
+    vae_q21_dir = load_vae(q21_dir, device="cuda:0")
+    vae_q21_kw = load_vae(
+        q21_dir,
+        device="cuda:0",
+        latents_mean=kw_m64,
+        latents_std=kw_s64,
+        scaling_factor=0.75,
+        shift_factor=-0.25,
+    )
+    vae_q21_none_load = load_vae(
+        q21_dir,
+        device="cuda:0",
+        latents_mean=None,
+        latents_std=None,
+        scaling_factor=None,
+        shift_factor=None,
+    )
+    vae_q21_none_fp = QuantFuncVAE.from_pretrained(
+        q21_dir,
+        device="cuda:0",
+        latents_mean=None,
+        latents_std=None,
+        scaling_factor=None,
+        shift_factor=None,
+    )
+    try:
+        assert vae_q21_dir.config.latents_mean == dir_m64
+        assert vae_q21_dir.config.latents_std == dir_s64
+        assert vae_q21_kw.config.latents_mean == kw_m64
+        assert vae_q21_kw.config.latents_std == kw_s64
+        assert vae_q21_kw.config.scaling_factor == pytest.approx(0.75)
+        assert vae_q21_kw.config.shift_factor == pytest.approx(-0.25)
+        # Explicit-None merge parity between load_vae(dir) and QuantFuncVAE.from_pretrained(dir)
+        assert vae_q21_none_load.config.latents_mean == dir_m64 == vae_q21_none_fp.config.latents_mean
+        assert vae_q21_none_load.config.latents_std == dir_s64 == vae_q21_none_fp.config.latents_std
+        assert vae_q21_none_load.config.scaling_factor == pytest.approx(0.42)
+        assert vae_q21_none_fp.config.scaling_factor == pytest.approx(0.42)
+        assert vae_q21_none_load.config.shift_factor == pytest.approx(0.08)
+        assert vae_q21_none_fp.config.shift_factor == pytest.approx(0.08)
+    finally:
+        vae_q21_dir.close()
+        vae_q21_kw.close()
+        vae_q21_none_load.close()
+        vae_q21_none_fp.close()
+
+    # load_vae keeps temperal_downsample=None untouched in forwarded kwargs (unlike the 4 norm keys)
+    forwarded_box: dict[str, Any] = {}
+    orig_fp = QuantFuncVAE.from_pretrained
+
+    def _spy_fp(cls: Any, path: Any, **kw: Any) -> Any:
+        forwarded_box["kw"] = dict(kw)
+        return "sentinel"
+
+    monkeypatch.setattr(QuantFuncVAE, "from_pretrained", classmethod(_spy_fp))
+    assert (
+        load_vae(
+            q21_dir,
+            device="cuda:0",
+            latents_mean=None,
+            latents_std=None,
+            scaling_factor=None,
+            shift_factor=None,
+            temperal_downsample=None,
+        )
+        == "sentinel"
+    )
+    assert forwarded_box["kw"]["latents_mean"] == dir_m64
+    assert forwarded_box["kw"]["latents_std"] == dir_s64
+    assert forwarded_box["kw"]["scaling_factor"] == 0.42
+    assert forwarded_box["kw"]["shift_factor"] == 0.08
+    assert "temperal_downsample" in forwarded_box["kw"] and forwarded_box["kw"]["temperal_downsample"] is None
+    monkeypatch.setattr(QuantFuncVAE, "from_pretrained", orig_fp)
 
 
 def test_ltx25_three_vae_single_sided_norm_audio_vae_and_rank_pin(
@@ -1096,24 +1267,126 @@ def test_ltx25_three_vae_single_sided_norm_audio_vae_and_rank_pin(
         aud_vae.close()
     assert aud_calls["destroy"] == 1
 
-    # 2. LTX-2.5 video sets APPLY_LATENT_DENORM / APPLY_LATENT_NORM, plus parallel_rank_pin forwarding
+    # 2. LTX-2.5 video capability parity (na vs conv), single-sided denorm/norm, slicing pre-validation & version gate
+    # Both ltx25_video_na and ltx25_video_conv reject Engine 0.0.27
+    fake_v027_lib._version_bytes = b"0.0.27"
+    for p_bad_ver in (p_ltx_na, p_ltx_conv):
+        with pytest.raises(UnsupportedError, match="0.0.28"):
+            load_vae(p_bad_ver, device="cuda:0")
+    fake_v027_lib._version_bytes = b"0.0.28"
+
+    fake_v027_lib.created_records.clear()
+    fake_v027_lib.query_records.clear()
     fake_v027_lib.decode_records.clear()
+    fake_v027_lib.batch_records.clear()
     fake_v027_lib.encode_records.clear()
     vae_na = load_vae(p_ltx_na, device="cuda:0", parallel={"devices": [0, 1], "strategy": "cfg_parallel"})
+    vae_conv = load_vae(p_ltx_conv, device="cuda:0", parallel={"devices": [0, 1], "strategy": "cfg_parallel"})
     try:
+        assert vae_na.timestep_conditioning is False and vae_na.config.timestep_conditioning is False
+        assert vae_conv.timestep_conditioning is True and vae_conv.config.timestep_conditioning is True
+
         z_ltx = torch.zeros((1, 128, 1, 2, 2), dtype=torch.bfloat16)
-        vae_na.decode(z_ltx, parallel_rank_pin=1)
-        rec_dec = fake_v027_lib.decode_records[-1]
-        assert (rec_dec["flags"] & capi.QF_VAE_FLAG_APPLY_LATENT_DENORM) != 0
-        # Explicitly passing apply_latent_denorm=False overrides single-sided denorm flag
+        z_ltx_b2 = torch.zeros((2, 128, 1, 2, 2), dtype=torch.bfloat16)
+        px_ltx = torch.zeros((1, 3, 1, 32, 32), dtype=torch.bfloat16)
+
+        # Strict mock rejects decode_timestep on ltx25_video_na; SDK must strip it cleanly
+        vae_na.decode(z_ltx, timestep=0.05)
+        assert fake_v027_lib.decode_records[-1]["options_json"] is None
+        assert (fake_v027_lib.decode_records[-1]["flags"] & capi.QF_VAE_FLAG_APPLY_LATENT_DENORM) != 0
+
+        vae_na.decode(z_ltx, timestep=0.05, parallel_rank_pin=1)
+        assert fake_v027_lib.decode_records[-1]["options_json"] == {"parallel_rank_pin": 1}
+
         vae_na.decode(z_ltx, apply_latent_denorm=False)
         assert (fake_v027_lib.decode_records[-1]["flags"] & capi.QF_VAE_FLAG_APPLY_LATENT_DENORM) == 0
 
-        px_ltx = torch.zeros((1, 3, 1, 32, 32), dtype=torch.bfloat16)
+        vae_na.decode_batch([z_ltx, z_ltx])
+        assert (fake_v027_lib.batch_records[-1]["flags"] & capi.QF_VAE_FLAG_APPLY_LATENT_DENORM) != 0
+
         vae_na.encode(px_ltx)
         assert (fake_v027_lib.encode_records[-1]["flags"] & capi.QF_VAE_ENC_FLAG_APPLY_LATENT_NORM) != 0
+
+        # ltx25_video_conv emits decode_timestep (including 0.0 / 1.0 boundaries) and omits when None
+        vae_conv.decode(z_ltx, timestep=0.05)
+        assert fake_v027_lib.decode_records[-1]["options_json"] == {"decode_timestep": 0.05}
+        assert (fake_v027_lib.decode_records[-1]["flags"] & capi.QF_VAE_FLAG_APPLY_LATENT_DENORM) != 0
+
+        vae_conv.decode(z_ltx, timestep=0.05, parallel_rank_pin=1)
+        assert fake_v027_lib.decode_records[-1]["options_json"] == {
+            "parallel_rank_pin": 1,
+            "decode_timestep": 0.05,
+        }
+        vae_conv.decode(z_ltx, timestep=0.0)
+        assert fake_v027_lib.decode_records[-1]["options_json"] == {"decode_timestep": 0.0}
+        vae_conv.decode(z_ltx, timestep=1.0)
+        assert fake_v027_lib.decode_records[-1]["options_json"] == {"decode_timestep": 1.0}
+        vae_conv.decode(z_ltx, timestep=None)
+        assert fake_v027_lib.decode_records[-1]["options_json"] is None
+
+        vae_conv.decode_tiled(z_ltx, tile_x=2, tile_y=2, timestep=0.05)
+        assert fake_v027_lib.decode_records[-1]["options_json"] == {"decode_timestep": 0.05}
+
+        vae_conv.decode_batch([z_ltx, z_ltx])
+        assert (fake_v027_lib.batch_records[-1]["flags"] & capi.QF_VAE_FLAG_APPLY_LATENT_DENORM) != 0
+
+        vae_conv.encode(px_ltx)
+        assert (fake_v027_lib.encode_records[-1]["flags"] & capi.QF_VAE_ENC_FLAG_APPLY_LATENT_NORM) != 0
+
+        # Non-sliced decode & direct decode_tiled reject heterogeneous timestep tensor
+        for vae_obj in (vae_na, vae_conv):
+            with pytest.raises(ValueError, match="heterogeneous"):
+                vae_obj.decode(z_ltx_b2, timestep=torch.tensor([0.05, 0.10]))
+            with pytest.raises(ValueError, match="heterogeneous"):
+                vae_obj.decode_tiled(z_ltx_b2, tile_x=2, tile_y=2, timestep=torch.tensor([0.05, 0.10]))
+            for bad_ts in (True, False, "0.0", 10**400, -0.1, 1.5, float("nan"), float("inf"), float("-inf")):
+                with pytest.raises(ValueError):
+                    vae_obj.decode(z_ltx, timestep=bad_ts)
+
+        # Sliced decode preserves valid per-sample [0.05, 0.10] with & without tiling on both variants
+        for use_tile in (False, True):
+            vae_conv.enable_slicing()
+            vae_na.enable_slicing()
+            if use_tile:
+                vae_conv.enable_tiling(tile_sample_min_height=64, tile_sample_min_width=64)
+                vae_na.enable_tiling(tile_sample_min_height=64, tile_sample_min_width=64)
+            else:
+                vae_conv.disable_tiling()
+                vae_na.disable_tiling()
+            fake_v027_lib.decode_records.clear()
+            vae_conv.decode(z_ltx_b2, timestep=torch.tensor([0.05, 0.10]))
+            assert [r["options_json"] for r in fake_v027_lib.decode_records] == [
+                {"decode_timestep": pytest.approx(0.05)},
+                {"decode_timestep": pytest.approx(0.10)},
+            ]
+            fake_v027_lib.decode_records.clear()
+            vae_na.decode(z_ltx_b2, timestep=torch.tensor([0.05, 0.10]))
+            assert [r["options_json"] for r in fake_v027_lib.decode_records] == [None, None]
     finally:
         vae_na.close()
+        vae_conv.close()
+
+    # Fresh lazy handles: sliced decode [0.05, NaN] / [0.05, 1.5] / len mismatch MUST fail with ZERO native calls
+    for bad_vec, batch_n in (
+        (torch.tensor([0.05, float("nan")]), 2),
+        (torch.tensor([0.05, 1.5]), 2),
+        (torch.tensor([0.05, 0.10]), 3),
+    ):
+        z_bad = torch.zeros((batch_n, 128, 1, 2, 2), dtype=torch.bfloat16)
+        for p_v in (p_ltx_na, p_ltx_conv):
+            fake_v027_lib.created_records.clear()
+            fake_v027_lib.query_records.clear()
+            fake_v027_lib.decode_records.clear()
+            v_lazy = load_vae(p_v, device="cuda:0", lazy=True)
+            v_lazy.enable_slicing()
+            try:
+                with pytest.raises(ValueError):
+                    v_lazy.decode(z_bad, timestep=bad_vec)
+                assert fake_v027_lib.created_records == []
+                assert fake_v027_lib.query_records == []
+                assert fake_v027_lib.decode_records == []
+            finally:
+                v_lazy.close()
 
 
 def test_detect_and_load_vae_h3_sealed_and_4bit_forwarding(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1239,5 +1512,211 @@ def test_detect_and_load_vae_h3_sealed_and_4bit_forwarding(tmp_path: Path, monke
     assert captured_kwargs["api_key"] == dummy_api_key
     assert captured_kwargs["server_url"] == "https://auth.example.test"
     assert captured_kwargs["license_path"] == lic_path
+
+
+def test_quantfunc_vae_latents_stats_validation_and_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exhaustive L2 family isolation, timestep_conditioning guards, pre-create fail-fast, and invalid stat checks."""
+    import dataclasses  # noqa: PLC0415
+
+    lib_ok = FakeV027VaeLib(version=b"0.0.28")
+    load_lib_calls = 0
+
+    def _spy_load_lib(**_kw: Any) -> Any:
+        nonlocal load_lib_calls
+        load_lib_calls += 1
+        return lib_ok
+
+    monkeypatch.setattr(vae_mod, "load_lib", _spy_load_lib)
+
+    # 1. Family isolation: 32-ch / non-Qwen 64-ch wan_causal_3d, 2D Flux1/Flux2/SDXL leave stats None
+    p_w21 = _write_safetensors(tmp_path / "w21.safetensors", _wan21_tensors())
+    p_q21 = _write_safetensors(tmp_path / "q21.safetensors", _qwen_image21_tensors())
+    p_f1 = _write_safetensors(tmp_path / "f1.safetensors", _flux1_tensors())
+    t_f2, r_f2 = _flux2_tensors()
+    p_f2 = _write_safetensors(tmp_path / "f2.safetensors", t_f2, raw_payloads=r_f2)
+    p_ltx_na = _write_safetensors(
+        tmp_path / "ltx_na_g.safetensors",
+        {
+            "decoder.conv_in_x_t.weight": ("BF16", [128, 128, 3, 3, 3]),
+            "encoder.conv_in.weight": ("BF16", [128, 3, 3, 3, 3]),
+        },
+    )
+    p_ltx_conv = _write_safetensors(
+        tmp_path / "ltx_conv_g.safetensors",
+        {
+            "decoder.conv_in.conv.weight": ("BF16", [1024, 128, 3, 3, 3]),
+            "decoder.up_blocks.0.res_blocks.0.conv1.conv.weight": ("BF16", [1024, 1024, 3, 3, 3]),
+            "encoder.conv_in.conv.weight": ("BF16", [128, 3, 3, 3, 3]),
+        },
+    )
+    info_w21 = detect_fast_vae_checkpoint(p_w21)
+    info_na = detect_fast_vae_checkpoint(p_ltx_na)
+    info_conv = detect_fast_vae_checkpoint(p_ltx_conv)
+
+    def _dummy_handle(p: Path) -> LazyNativeFastVaeHandle:
+        return LazyNativeFastVaeHandle(lib_ok, weights_path=p, device_id=0, config_dict={})
+
+    for fake_info in (
+        dataclasses.replace(info_w21, latent_channels=32),
+        dataclasses.replace(info_w21, arch="wan21_causal3d", latent_channels=64),
+        dataclasses.replace(detect_fast_vae_checkpoint(p_f1), arch="sdxl_kl2d", latent_channels=4),
+    ):
+        v = QuantFuncVAE(fake_info, native_handle=_dummy_handle(p_w21), compute_dtype=torch.float32, device=torch.device("cpu"))
+        assert v.config.latents_mean is None and v.config.latents_std is None
+        assert v.timestep_conditioning is False and v.config.timestep_conditioning is False
+
+    for p_2d in (p_f1, p_f2):
+        v2d = load_vae(p_2d, device="cuda:0")
+        try:
+            assert v2d.config.latents_mean is None and v2d.config.latents_std is None
+            assert v2d.timestep_conditioning is False
+        finally:
+            v2d.close()
+
+    # 2. QuantFuncVAE.__init__ rejects invalid info.latent_channels (True / 16.0)
+    for bad_ch in (True, 16.0, 0, -1):
+        with pytest.raises(ValueError, match="channels"):
+            QuantFuncVAE(
+                dataclasses.replace(info_w21, latent_channels=bad_ch),  # type: ignore[arg-type]
+                native_handle=_dummy_handle(p_w21),
+                compute_dtype=torch.float32,
+                device=torch.device("cpu"),
+            )
+
+    # 3. Explicit timestep_conditioning guards in __init__ and from_pretrained
+    for bad_tc in ("false", 1, 0):
+        with pytest.raises(ValueError, match="timestep_conditioning"):
+            QuantFuncVAE(
+                info_conv,
+                native_handle=_dummy_handle(p_ltx_conv),
+                compute_dtype=torch.float32,
+                device=torch.device("cpu"),
+                timestep_conditioning=bad_tc,  # type: ignore[arg-type]
+            )
+    with pytest.raises(ValueError, match="timestep_conditioning"):
+        QuantFuncVAE(
+            info_na,
+            native_handle=_dummy_handle(p_ltx_na),
+            compute_dtype=torch.float32,
+            device=torch.device("cpu"),
+            timestep_conditioning=True,
+        )
+    with pytest.raises(ValueError, match="timestep_conditioning"):
+        QuantFuncVAE(
+            info_w21,
+            native_handle=_dummy_handle(p_w21),
+            compute_dtype=torch.float32,
+            device=torch.device("cpu"),
+            timestep_conditioning=True,
+        )
+    v_conv_false = QuantFuncVAE.from_pretrained(p_ltx_conv, device="cuda:0", timestep_conditioning=False)
+    try:
+        assert v_conv_false.timestep_conditioning is False and v_conv_false.config.timestep_conditioning is False
+        lib_ok.decode_records.clear()
+        v_conv_false.decode(torch.zeros((1, 128, 1, 2, 2), dtype=torch.bfloat16), timestep=0.05)
+        assert lib_ok.decode_records[-1]["options_json"] == {"decode_timestep": 0.05}
+    finally:
+        v_conv_false.close()
+
+    # 4. Pre-create fail-fast (lazy=False): ZERO load_lib calls AND ZERO native create calls on bad config.json
+    bad_cfgs: list[dict[str, Any]] = [
+        {"scaling_factor": True},
+        {"scaling_factor": False},
+        {"shift_factor": True},
+        {"shift_factor": False},
+        {"scaling_factor": 0.0},
+        {"scaling_factor": 1e-50},
+        {"scaling_factor": 1e40},
+        {"latents_mean": [0.0] * 64},
+        {"latents_std": [1.0] * 64},
+    ]
+    for idx, cfg_body in enumerate(bad_cfgs):
+        bad_dir = tmp_path / f"bad_vae_{idx}"
+        bad_dir.mkdir()
+        _write_safetensors(bad_dir / "diffusion_pytorch_model.safetensors", _qwen_image21_tensors())
+        (bad_dir / "config.json").write_text(json.dumps(cfg_body), encoding="utf-8")
+        for loader in (load_vae, QuantFuncVAE.from_pretrained):
+            load_lib_calls = 0
+            lib_ok.created_records.clear()
+            with pytest.raises(ValueError):
+                loader(bad_dir, device="cuda:0", lazy=False)
+            assert load_lib_calls == 0, f"load_lib called for {cfg_body} via {loader}"
+            assert lib_ok.created_records == [], f"native handle created for {cfg_body} via {loader}"
+
+    load_lib_calls = 0
+    lib_ok.created_records.clear()
+    with pytest.raises(ValueError, match="timestep_conditioning"):
+        QuantFuncVAE.from_pretrained(p_ltx_na, device="cuda:0", lazy=False, timestep_conditioning=True)
+    assert load_lib_calls == 0 and lib_ok.created_records == []
+
+    # 5. QuantFuncVAE.__init__ rejects malformed stats & scale_latents/unscale_latents reject all 12 invalid z classes
+    bad_stat_kwargs: list[dict[str, Any]] = [
+        {"latents_mean": [0.0] * 16, "latents_std": None},
+        {"latents_mean": None, "latents_std": [1.0] * 16},
+        {"latents_mean": [True] * 16, "latents_std": [1.0] * 16},
+        {"latents_mean": [10**400] + [0.0] * 15, "latents_std": [1.0] * 16},
+        {"latents_mean": [1e40] + [0.0] * 15, "latents_std": [1.0] * 16},
+        {"latents_mean": [0.0] * 16, "latents_std": [1e-46] + [1.0] * 15},
+        {"latents_mean": [0.0] * 16, "latents_std": [float("nan")] + [1.0] * 15},
+        {"latents_mean": [0.0] * 16, "latents_std": [0.0] * 16},
+        {"latents_mean": [0.0] * 15, "latents_std": [1.0] * 15},
+        {"latents_mean": [], "latents_std": []},
+        {"latents_mean": "1" * 16, "latents_std": [1.0] * 16},
+        {"latents_mean": b"1" * 16, "latents_std": [1.0] * 16},
+        {"latents_mean": bytearray(b"1" * 16), "latents_std": [1.0] * 16},
+        {"latents_mean": {0: 1.0}, "latents_std": [1.0] * 16},
+        {"latents_mean": [[0.0] * 8, [0.0] * 8], "latents_std": [1.0] * 16},
+        {"latents_mean": torch.zeros((2, 8)), "latents_std": torch.ones(16)},
+        {"latents_mean": torch.zeros((1, 16, 2, 1)), "latents_std": torch.ones(16)},
+        {"latents_mean": torch.ones(16, dtype=torch.bool), "latents_std": torch.ones(16)},
+        {"latents_mean": torch.zeros(16, dtype=torch.complex64), "latents_std": torch.ones(16)},
+        {"scaling_factor": "0.5"},
+        {"shift_factor": [0.0]},
+        {"scaling_factor": 1 + 2j},
+        {"scaling_factor": 10**400},
+        {"scaling_factor": 1e40},
+        {"scaling_factor": 1e-46},
+        {"scaling_factor": 1e-40},
+        {"scaling_factor": -1e-40},
+        {"latents_mean": [0.0] * 16, "latents_std": [1e-40] + [1.0] * 15},
+        {"latents_mean": [0.0] * 16, "latents_std": torch.tensor([1e-40] + [1.0] * 15, dtype=torch.float64)},
+        {"scaling_factor": float("inf")},
+        {"shift_factor": float("nan")},
+    ]
+    for bad_kw in bad_stat_kwargs:
+        with pytest.raises(ValueError):
+            QuantFuncVAE(
+                info_w21,
+                native_handle=_dummy_handle(p_w21),
+                compute_dtype=torch.float32,
+                device=torch.device("cpu"),
+                **bad_kw,
+            )
+
+    vae_q21_ok = load_vae(p_q21, device="cuda:0")
+    try:
+        invalid_z: list[Any] = [
+            None,
+            torch.tensor(1.0),
+            torch.zeros(64),
+            torch.zeros((1, 64)),
+            torch.zeros((1, 64, 2)),
+            torch.zeros((1, 64, 1, 1, 2, 2)),
+            torch.zeros((1, 0, 2, 2)),
+            torch.zeros((1, 64, 2, 2), dtype=torch.bool),
+            torch.zeros((1, 64, 2, 2), dtype=torch.int32),
+            torch.zeros((1, 64, 2, 2), dtype=torch.int64),
+            torch.zeros((1, 64, 2, 2), dtype=torch.uint8),
+            torch.zeros((1, 64, 2, 2), dtype=torch.complex64),
+        ]
+        for z_bad in invalid_z:
+            with pytest.raises(ValueError):
+                vae_q21_ok.scale_latents(z_bad)
+            with pytest.raises(ValueError):
+                vae_q21_ok.unscale_latents(z_bad)
+    finally:
+        vae_q21_ok.close()
 
 

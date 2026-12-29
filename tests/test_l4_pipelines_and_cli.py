@@ -1430,8 +1430,10 @@ def test_qwen_image_and_wan_loaders_vae_path_uses_load_vae_without_leaking(
     import quantfunc.pipelines.wan as wan_pipe_mod
 
     fake_vae_obj = SimpleNamespace(kind="fast_vae")
-    loaded_vae_paths: list[str] = []
-    monkeypatch.setattr(vae_mod, "load_vae", lambda p, **_kw: loaded_vae_paths.append(str(p)) or fake_vae_obj)
+    loaded_vae_calls: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(
+        vae_mod, "load_vae", lambda p, **kw: loaded_vae_calls.append((str(p), dict(kw))) or fake_vae_obj
+    )
 
     seen_pipe_kwargs: list[dict[str, Any]] = []
 
@@ -1442,7 +1444,10 @@ def test_qwen_image_and_wan_loaders_vae_path_uses_load_vae_without_leaking(
             seen_pipe_kwargs.append({"model_id": model_id, **kw})
             return SimpleNamespace(transformer=kw.get("transformer"), vae=kw.get("vae"))
 
-    stub_xfm = SimpleNamespace(set_refs_speedup=lambda *_a, **_kw: None)
+    stub_xfm = SimpleNamespace(
+        set_refs_speedup=lambda *_a, **_kw: None,
+        set_vram_budget_mb=lambda *_a, **_kw: None,
+    )
     p_vae = tmp_path / "fast_vae.safetensors"
     p_vae.write_bytes(b"stub")
 
@@ -1451,24 +1456,28 @@ def test_qwen_image_and_wan_loaders_vae_path_uses_load_vae_without_leaking(
         vae_path=str(p_vae),
         transformer=stub_xfm,
         pipeline_cls=_FakeDiffusersPipe,
+        vram_budget_mb=4096,
         attach_hooks=False,
         scheduler=None,
     )
     assert q_pipe.vae is fake_vae_obj
     assert seen_pipe_kwargs[-1]["model_id"] == "Qwen/Qwen-Image"
     assert seen_pipe_kwargs[-1]["vae"] is fake_vae_obj
+    assert loaded_vae_calls[-1][1]["vram_budget_mb"] == 4096
 
     w_pipe = wan_pipe_mod.load_wan_pipeline(
         "Wan-AI/Wan2.2-T2V-A14B",
         vae_path=str(p_vae),
         transformer=stub_xfm,
         pipeline_cls=_FakeDiffusersPipe,
+        vram_budget_mb=6144,
         attach_hooks=False,
         scheduler=None,
     )
     assert w_pipe.vae is fake_vae_obj
     assert seen_pipe_kwargs[-1]["model_id"] == "Wan-AI/Wan2.2-T2V-A14B"
-    assert loaded_vae_paths == [str(p_vae), str(p_vae)]
+    assert [c[0] for c in loaded_vae_calls] == [str(p_vae), str(p_vae)]
+    assert loaded_vae_calls[-1][1]["vram_budget_mb"] == 6144
 
     # Negative: passing both vae and vae_path fails closed
     with pytest.raises(ValueError, match="Cannot pass both 'vae' and 'vae_path'"):
@@ -4144,6 +4153,9 @@ def test_h3_video_te_mutual_excl_cleanup_and_pipe_close(monkeypatch: pytest.Monk
         "vram_budget_mb": 8192,
         "unload_after_encode": True,
         "nvfp4_exec_mode": "w4a16",
+        "config_json": None,
+        "vision_config": None,
+        "allow_minimax_vision_fallback": True,
     }
     assert pipe.text_encoder.eval() is pipe.text_encoder
     assert pipe.text_encoder.to("cpu") is pipe.text_encoder

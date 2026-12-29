@@ -31,6 +31,7 @@ QF_DTYPE_INT32 = 4
 QF_DTYPE_FP8_E4M3 = 5
 QF_DTYPE_INT4_PACKED = 6
 QF_DTYPE_E2M1_PACKED = 7
+QF_DTYPE_FP4_E2M1_PACKED = 7
 QF_DTYPE_UINT8 = 9
 QF_FP32, QF_FP16, QF_BF16 = QF_DTYPE_FP32, QF_DTYPE_FP16, QF_DTYPE_BF16
 
@@ -570,7 +571,7 @@ _OPTIONAL_AUDIO_VAE_CAPI_SIGNATURES = (
 # ── ABI v17 / v0.0.28 Additive Constants & Structs (#58..#85 + v2 Enhance) ───
 
 QF_ABI_VERSION = 17
-QF_SDK_EXPECTED_ENGINE_VERSION = "0.0.30"
+QF_SDK_EXPECTED_ENGINE_VERSION = "0.0.31"
 
 # Enhance v2 additive flag bits & Open-H3-Regen presets (#54..#57 compatible)
 QF_ENHANCE_PLAN_FLAG_V2_TRACKER = 1 << 1
@@ -1068,7 +1069,8 @@ QF_CLIP_FLAG_FORCE_DENSE = 1 << 3
 QF_CLIP_FLAG_HAS_MROPE_3D = 1 << 4
 QF_CLIP_FLAG_OUTPUT_ALL_STACK = 1 << 5
 QF_CLIP_FLAG_TRUNCATE_RIGHT_PAD = 1 << 6
-QF_CLIP_FLAG_KNOWN_MASK = 0x7F
+QF_CLIP_FLAG_VISION_ENCODE = 1 << 7
+QF_CLIP_FLAG_KNOWN_MASK = 0xFF
 
 
 class QFClipConfig(ctypes.Structure):
@@ -1129,6 +1131,25 @@ class QFClipEncodeParams(ctypes.Structure):
     ]
 
 
+class QFClipEncodeParamsV2(ctypes.Structure):
+    """Additive v0.0.31 V2 vision-encode extension of QFClipEncodeParams (200 B, LP64/LLP64 zero-hole)."""
+
+    _fields_ = [
+        ("base", QFClipEncodeParams),
+        ("vision_patches_ptr", ctypes.c_void_p),
+        ("vision_patches_bytes", ctypes.c_size_t),
+        ("vision_patches_count", ctypes.c_int32),
+        ("vision_patches_dtype", ctypes.c_uint32),
+        ("vision_patches_is_host", ctypes.c_uint32),
+        ("num_vision_grids", ctypes.c_int32),
+        ("vision_grid_thw_host", ctypes.POINTER(ctypes.c_int32)),
+        ("vision_out_deepstack_dev", ctypes.POINTER(ctypes.c_void_p)),
+        ("vision_out_deepstack_bytes_each", ctypes.c_size_t),
+        ("vision_out_num_deepstack", ctypes.c_int32),
+        ("vision_flags", ctypes.c_uint32),
+    ]
+
+
 _OPTIONAL_CLIP_CAPI_SIGNATURES = (
     ("qf_clip_probe", ctypes.c_int, [ctypes.c_char_p, ctypes.POINTER(QFClipConfig), ctypes.POINTER(QFClipInfo)]),
     ("qf_clip_create", ctypes.c_int, [ctypes.c_char_p, ctypes.POINTER(QFClipConfig), ctypes.POINTER(_V)]),
@@ -1175,6 +1196,21 @@ _OPTIONAL_INTROSPECTION_CAPI_SIGNATURES = (
     ),
 )
 
+# #97: v0.0.31 Append-Only Per-Component VRAM & Runtime Telemetry (independent optional
+# group so 96-symbol v0.0.30 engines preserve #95/#96 introspection intact).
+_OPTIONAL_VRAM_TELEMETRY_CAPI_SIGNATURES = (
+    (
+        "qf_get_vram_telemetry_json",
+        ctypes.c_int,
+        [
+            ctypes.c_int32,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_size_t),
+        ],
+    ),
+)
+
 __all__ = [
     "QF_ABI_VERSION",
     "QF_SDK_EXPECTED_ENGINE_VERSION",
@@ -1197,6 +1233,7 @@ __all__ = [
     "QF_DTYPE_FP8_E4M3",
     "QF_DTYPE_INT4_PACKED",
     "QF_DTYPE_E2M1_PACKED",
+    "QF_DTYPE_FP4_E2M1_PACKED",
     "QF_DTYPE_UINT8",
     "QF_FP32",
     "QF_FP16",
@@ -1337,6 +1374,7 @@ __all__ = [
     "QF_CLIP_FLAG_HAS_MROPE_3D",
     "QF_CLIP_FLAG_OUTPUT_ALL_STACK",
     "QF_CLIP_FLAG_TRUNCATE_RIGHT_PAD",
+    "QF_CLIP_FLAG_VISION_ENCODE",
     "QF_CLIP_FLAG_KNOWN_MASK",
     "QFAuthConfig",
     "QFDeviceCaps",
@@ -1377,6 +1415,7 @@ __all__ = [
     "QFClipConfig",
     "QFClipInfo",
     "QFClipEncodeParams",
+    "QFClipEncodeParamsV2",
     "ColdNeed",
     "QF_CANCEL_CB_TYPE",
     "_CAPI_SIGNATURES",
@@ -1394,4 +1433,5 @@ __all__ = [
     "_OPTIONAL_COMMERCIAL_TRUST_CAPI_SIGNATURES",
     "_OPTIONAL_CLIP_CAPI_SIGNATURES",
     "_OPTIONAL_INTROSPECTION_CAPI_SIGNATURES",
+    "_OPTIONAL_VRAM_TELEMETRY_CAPI_SIGNATURES",
 ]

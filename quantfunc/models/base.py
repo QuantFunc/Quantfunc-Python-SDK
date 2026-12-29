@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import dataclasses
 import logging
 import math
 import os
@@ -49,6 +50,8 @@ from quantfunc.core.config import (
     refine_steps_to_pct,
     resolve_auth,
     sync_native_auth_config,
+    validate_api_key,
+    validate_https_url,
     validate_refine_options,
 )
 from quantfunc.core.lora import (
@@ -302,6 +305,7 @@ _LORA_FAMILY_ALIASES: dict[str, tuple[str, ...]] = {
     "flux2": ("flux2", "flux-2", "flux_2"),
     "flux3": ("flux3", "flux-3", "flux_3"),
     "wan": ("wan2.2", "wan-2.2", "wan_2.2", "wan22"),
+    "scail2": ("scail2", "scail-2", "scail_2", "scail2wan", "wan_scail2"),
     "ideogram46": ("ideogram46", "ideogram-4.6", "ideogram_4.6", "ideogram-46"),
     "zimage": ("zimage", "z-image", "z_image"),
     "fibo2": ("fibo2", "fibo-2", "fibo_2"),
@@ -312,6 +316,17 @@ _LORA_FAMILY_EXCLUDE_ALIASES: dict[str, tuple[str, ...]] = {
     "qwen_image": _QWEN_IMAGE_21_LORA_ALIASES,
     "qwenimage21": _QWEN_IMAGE_CLASSIC_EXCLUDES,
     "wan": _WAN21_LORA_EXCLUDES,
+    "scail2": (
+        "wan2.2",
+        "wan_2.2",
+        "wan-2.2",
+        "wan22",
+        "wan-22",
+        "wan_22",
+        "preview",
+        "scail_preview",
+        "scail-preview",
+    ),
     "flux2": ("flux1", "flux-1", "flux_1", "flux3", "flux-3", "flux_3"),
     "flux3": ("flux1", "flux-1", "flux_1", "flux2", "flux-2", "flux_2"),
 }
@@ -677,9 +692,13 @@ class QuantFuncBaseTransformer(
             engine_config if engine_config is not None else EngineConfig(device_id=self._device_id)
         )
         self._auth_config: AuthConfig | None = auth_config
+        self._explicit_api_key: str | None = None
+        self._explicit_server_url: str | None = None
+        self._explicit_cache_dir: str | None = None
         self._extra_create_config: dict[str, Any] = dict(extra_create_config or {})
 
-        eff_arch = self._engine_config.model_arch or self.model_arch
+        cfg_arch = (self._engine_config.model_arch or "").strip()
+        eff_arch = cfg_arch if (cfg_arch and cfg_arch != "auto") else self.model_arch
         self._lora_manager: LoRAManager = LoRAManager(
             self._handle,
             model_path=self._weights_path,
@@ -852,6 +871,7 @@ class QuantFuncBaseTransformer(
         prefix_2x: str | bool | None = None,
         cuda_graph_mode: str | None = None,
         gpu_devices: int | Sequence[int] | str | None = None,
+        step_cache_diff_beta: float = 0.0,
         **kwargs: Any,
     ) -> QuantFuncBaseTransformer:
         """Load a QuantFunc transformer from a local file/dir, HuggingFace Hub, or ModelScope."""
@@ -869,6 +889,11 @@ class QuantFuncBaseTransformer(
             raise ValueError(f"quality_enhance must be bool, got {quality_enhance!r}")
         eff_block_cache = _validate_finite_nonneg(block_cache, "block_cache")
         eff_step_cache = _validate_finite_nonneg(step_cache, "step_cache")
+        eff_step_cache_diff_beta = _validate_finite_nonneg(step_cache_diff_beta, "step_cache_diff_beta")
+        if eff_step_cache_diff_beta > 1.0:
+            raise ValueError(
+                f"step_cache_diff_beta must be in [0.0, 1.0], got {step_cache_diff_beta!r}"
+            )
         if isinstance(sol_config, str):
             eff_sol_config: SolConfig | None = SolConfig.from_profile(sol_config)
         elif sol_config is None or isinstance(sol_config, SolConfig):
@@ -1040,10 +1065,26 @@ class QuantFuncBaseTransformer(
             license_path=os.fspath(license_path) if license_path is not None else None,
             weight_bit_mode=eff_weight_bit_mode,
         )
+        explicit_api_key: str | None = (
+            validate_api_key(str(api_key))
+            if api_key is not None and str(api_key).strip()
+            else None
+        )
+        explicit_server_url: str | None = (
+            validate_https_url(str(server_url).strip())
+            if server_url is not None and str(server_url).strip()
+            else None
+        )
+        raw_cache_dir = os.fspath(cache_dir) if cache_dir is not None else None
+        explicit_cache_dir: str | None = (
+            os.fsdecode(os.path.abspath(os.path.expanduser(raw_cache_dir)))
+            if raw_cache_dir is not None and raw_cache_dir.strip()
+            else None
+        )
         auth_cfg = resolve_auth(
-            api_key=api_key,
-            server_url=server_url,
-            cache_dir=str(cache_dir) if cache_dir is not None else None,
+            api_key=explicit_api_key,
+            server_url=explicit_server_url,
+            cache_dir=explicit_cache_dir,
         )
 
         native_lib: Any = None
@@ -1127,7 +1168,7 @@ class QuantFuncBaseTransformer(
             preset=resolved_preset,
             weights_path=resolved_weights,
             engine_config=eng_cfg,
-            auth_config=auth_cfg,
+            auth_config=None,
             torch_dtype=torch_dtype,
             device_id=eff_device_id,
             extra_create_config=extra_create,
@@ -1135,6 +1176,9 @@ class QuantFuncBaseTransformer(
             weight_bit_mode=eff_weight_bit_mode,
             **kwargs,
         )
+        model._explicit_api_key = explicit_api_key
+        model._explicit_server_url = explicit_server_url
+        model._explicit_cache_dir = explicit_cache_dir
         model._prefix_2x = eff_prefix_2x
         model._cuda_graph_mode = eff_cuda_graph_mode
         model.set_attention_backend(norm_backend)
@@ -1145,8 +1189,12 @@ class QuantFuncBaseTransformer(
                 refine_step_pct=validated_refine.get("refine_step_pct"),
                 refine_step_anchor=validated_refine.get("refine_step_anchor"),
             )
-        if eff_block_cache > 0.0 or eff_step_cache > 0.0:
-            model.set_cache(block_cache=eff_block_cache, step_cache=eff_step_cache)
+        if eff_block_cache > 0.0 or eff_step_cache > 0.0 or eff_step_cache_diff_beta > 0.0:
+            model.set_cache(
+                block_cache=eff_block_cache,
+                step_cache=eff_step_cache,
+                step_cache_diff_beta=eff_step_cache_diff_beta,
+            )
         if eff_sol_config is not None:
             model.set_sol(eff_sol_config)
         if refs_speedup:
@@ -1191,11 +1239,22 @@ class QuantFuncBaseTransformer(
                 create_dict[key] = value
         return create_dict
 
-    def _build_create_dict(self) -> dict[str, Any]:
+    def _resolve_live_auth(self) -> AuthConfig:
+        if self._auth_config is not None:
+            return self._auth_config
+        return resolve_auth(
+            api_key=getattr(self, "_explicit_api_key", None),
+            server_url=getattr(self, "_explicit_server_url", None),
+            cache_dir=getattr(self, "_explicit_cache_dir", None),
+            required=False,
+        )
+
+    def _build_create_dict(self, *, auth_config: AuthConfig | None = None) -> dict[str, Any]:
+        eff_auth = auth_config if auth_config is not None else self._resolve_live_auth()
         return self._assemble_create_dict(
             arch=self._engine_config.model_arch or self.model_arch,
             engine_config=self._engine_config,
-            auth_config=self._auth_config,
+            auth_config=eff_auth,
             extra_create_config=self._extra_create_config,
         )
 
@@ -1302,20 +1361,18 @@ class QuantFuncBaseTransformer(
             old_handle.destroy()
 
         self._device_id = int(new_device_id)
-        self._engine_config = EngineConfig(
-            model_arch=self._engine_config.model_arch,
+        self._engine_config = dataclasses.replace(
+            self._engine_config,
             attention_backend=self._attention_backend,
-            offload_mode=self._engine_config.offload_mode,
-            pinned_memory=self._engine_config.pinned_memory,
-            vram_budget_mb=self._engine_config.vram_budget_mb,
-            device_id=self._device_id,
-            act_scale_g32=self._engine_config.act_scale_g32,
-            glu_fuse=self._engine_config.glu_fuse,
             producer_stream_mode=self._producer_stream_mode,
-            cache_dir=self._engine_config.cache_dir,
+            device_id=self._device_id,
         )
-        create_dict = self._build_create_dict()
-        sync_native_auth_config(self._lib, self._auth_config, device_id=self._device_id)
+        # EngineConfig.__post_init__ promotes device_id==0 to parallel.primary_device;
+        # keep explicit .to("cuda:0") target device_id synchronized with self._device_id.
+        self._engine_config.device_id = self._device_id
+        live_auth = self._resolve_live_auth()
+        create_dict = self._build_create_dict(auth_config=live_auth)
+        sync_native_auth_config(self._lib, live_auth, device_id=self._device_id)
         new_handle = QFEngineHandle.create(
             self._lib,
             weights_path=self._weights_path,
@@ -1357,7 +1414,11 @@ class QuantFuncBaseTransformer(
 
     def enable_cache(self, config: Any) -> None:
         if isinstance(config, CacheConfig):
-            self.set_cache(block_cache=config.block_cache, step_cache=config.step_cache)
+            self.set_cache(
+                block_cache=config.block_cache,
+                step_cache=config.step_cache,
+                step_cache_diff_beta=config.step_cache_diff_beta,
+            )
             return
         thresh = getattr(config, "threshold", None)
         if thresh is not None:
@@ -1368,7 +1429,7 @@ class QuantFuncBaseTransformer(
         )
 
     def disable_cache(self) -> None:
-        self.set_cache(block_cache=0.0, step_cache=0.0)
+        self.set_cache(block_cache=0.0, step_cache=0.0, step_cache_diff_beta=0.0)
 
     def _reset_stateful_cache(self, recurse: bool = True) -> None:
         _ = recurse
@@ -1499,6 +1560,14 @@ class QuantFuncBaseTransformer(
     @step_cache.setter
     def step_cache(self, threshold: float) -> None:
         self.set_cache(step_cache=threshold)
+
+    @property
+    def step_cache_diff_beta(self) -> float:
+        return self._cache_config.step_cache_diff_beta
+
+    @step_cache_diff_beta.setter
+    def step_cache_diff_beta(self, beta: float) -> None:
+        self.set_cache(step_cache_diff_beta=beta)
 
     @property
     def sol_config(self) -> SolConfig | None:
@@ -1994,19 +2063,21 @@ class QuantFuncBaseTransformer(
         self,
         block_cache: float | None = None,
         step_cache: float | None = None,
+        step_cache_diff_beta: float | None = None,
     ) -> None:
-        """Configure engine step-cache and block-cache thresholds."""
-        new_block = (
-            self._cache_config.block_cache
-            if block_cache is None
-            else _validate_finite_nonneg(block_cache, "block_cache")
-        )
-        new_step = (
-            self._cache_config.step_cache
-            if step_cache is None
-            else _validate_finite_nonneg(step_cache, "step_cache")
-        )
-        self._cache_config = CacheConfig(step_cache=new_step, block_cache=new_block)
+        """Configure engine step-cache, block-cache, and step-cache diff-beta thresholds."""
+        updates: dict[str, float] = {}
+        if block_cache is not None:
+            updates["block_cache"] = _validate_finite_nonneg(block_cache, "block_cache")
+        if step_cache is not None:
+            updates["step_cache"] = _validate_finite_nonneg(step_cache, "step_cache")
+        if step_cache_diff_beta is not None:
+            updates["step_cache_diff_beta"] = CacheConfig(
+                step_cache_diff_beta=step_cache_diff_beta
+            ).step_cache_diff_beta
+        if updates:
+            base_cfg = self._cache_config if isinstance(self._cache_config, CacheConfig) else CacheConfig()
+            self._cache_config = dataclasses.replace(base_cfg, **updates)
 
     def set_sol(self, sol_config: SolConfig | str | None) -> None:
         """Configure sparse attention policy (``SolConfig``, profile string, or ``None``) for subsequent sessions."""
@@ -2224,6 +2295,20 @@ class QuantFuncBaseTransformer(
         self._parallel_rank_pin = None if rank < 0 else int(rank)
         return prev
 
+    def _has_ref_only_lora(self) -> bool:
+        """Return True if any bound LoRA targets reference tokens only (ref_only/ref_visual_only/ref_audio_only)."""
+        ref_scopes = ("ref_only", "ref_visual_only", "ref_audio_only")
+        mgr = getattr(self, "_lora_manager", None)
+        if mgr is not None:
+            for sc in getattr(mgr, "resolved_lora_scopes", ()) or ():
+                if isinstance(sc, str) and sc.strip().lower() in ref_scopes:
+                    return True
+        for entry in getattr(self, "active_loras", ()) or ():
+            sc = entry.get("scope") if isinstance(entry, Mapping) else getattr(entry, "scope", None)
+            if isinstance(sc, str) and sc.strip().lower() in ref_scopes:
+                return True
+        return False
+
     def _build_base_session_options(
         self,
         *,
@@ -2264,6 +2349,8 @@ class QuantFuncBaseTransformer(
         else:
             if self._cache_config.step_cache > 0.0:
                 opts["step_cache_thresh"] = float(self._cache_config.step_cache)
+                if getattr(self._cache_config, "step_cache_diff_beta", 0.0) > 0.0:
+                    opts["step_cache_diff_beta"] = float(self._cache_config.step_cache_diff_beta)
             if self._cache_config.block_cache > 0.0:
                 opts["block_cache_thresh"] = float(self._cache_config.block_cache)
         if self._sol_config is not None and self._sol_config.enabled:
@@ -2294,6 +2381,8 @@ class QuantFuncBaseTransformer(
         is_pre_v030 = (eff_ver is None and lib_ref is not None) or (
             eff_ver is not None and eff_ver < (0, 0, 30)
         )
+        if (has_refs or self._has_ref_only_lora()) and not is_pre_v030:
+            opts["allow_empty_ref_step"] = True
         p2x_val = getattr(self, "_prefix_2x", None)
         if p2x_val is not None and not (is_pre_v030 and str(p2x_val) == "auto"):
             opts["prefix_2x"] = str(p2x_val)
@@ -2427,12 +2516,13 @@ class QuantFuncBaseTransformer(
         """Run header-only VRAM estimation via qf_xfm_estimate_vram."""
         if self._lib is None or not self._weights_path:
             raise RuntimeError("estimate_vram requires a loaded native library and weights_path")
+        live_auth = self._resolve_live_auth()
         params = make_create_params(
             weights_path=self._weights_path,
             device_id=self._device_id,
-            config_json=self._build_create_dict(),
+            config_json=self._build_create_dict(auth_config=live_auth),
         )
-        sync_native_auth_config(self._lib, self._auth_config, device_id=self._device_id)
+        sync_native_auth_config(self._lib, live_auth, device_id=self._device_id)
         return estimate_vram(self._lib, params)
 
     def _clear_pre_unload_transient_state(self) -> None:
@@ -2553,16 +2643,29 @@ class QuantFuncBaseTransformer(
             raise ValueError(f"timestep_scale_multiplier must be positive and finite, got {raw!r}")
         return val
 
-    def _normalize_scalar_sigma(self, value: float) -> float:
+    def _normalize_scalar_sigma(
+        self,
+        value: float,
+        *,
+        timestep_is_normalized: bool | None = None,
+    ) -> float:
         fval = float(value)
         if not math.isfinite(fval) or fval < 0.0:
             raise ValueError(f"Non-finite or negative sigma/timestep value: {value!r}")
+        if timestep_is_normalized is True:
+            return fval
         cur_sess = getattr(self._handle, "current_session", None)
         if self._scaled_timestep_session_ref is not None and cur_sess is not self._scaled_timestep_session_ref:
             self._reset_timestep_scale_tracking()
         scale = self._timestep_scale_multiplier()
         sched_scale = self._staged_schedule.timestep_scale if self._staged_schedule is not None else None
         eff_scale = sched_scale if (sched_scale is not None and sched_scale > 1.0) else scale
+        if timestep_is_normalized is False:
+            self._session_saw_scaled_timestep = True
+            self._pending_scaled_timestep_for_open = True
+            if cur_sess is not None:
+                self._scaled_timestep_session_ref = cur_sess
+            return fval / scale
         if fval > 1.0:
             self._session_saw_scaled_timestep = True
             self._pending_scaled_timestep_for_open = True
@@ -2573,19 +2676,30 @@ class QuantFuncBaseTransformer(
             return fval / eff_scale
         return fval
 
-    def _extract_batch_sigmas(self, timestep: Any, batch: int) -> list[float]:
+    def _extract_batch_sigmas(
+        self,
+        timestep: Any,
+        batch: int,
+        *,
+        timestep_is_normalized: bool | None = None,
+    ) -> list[float]:
+        def _norm(val: float) -> float:
+            if timestep_is_normalized is None:
+                return self._normalize_scalar_sigma(val)
+            return self._normalize_scalar_sigma(val, timestep_is_normalized=timestep_is_normalized)
+
         if torch.is_tensor(timestep):
             flat = timestep.detach().float().reshape(-1)
             if flat.numel() == 0:
                 raise ValueError("timestep tensor must be non-empty")
             vals = flat.cpu().tolist()
             if len(vals) == 1:
-                v = self._normalize_scalar_sigma(float(vals[0]))
+                v = _norm(float(vals[0]))
                 return [v] * batch
             if len(vals) >= batch:
-                return [self._normalize_scalar_sigma(float(vals[i])) for i in range(batch)]
+                return [_norm(float(vals[i])) for i in range(batch)]
             raise ValueError(f"timestep length {len(vals)} does not match batch size {batch}")
-        v = self._normalize_scalar_sigma(float(timestep))
+        v = _norm(float(timestep))
         return [v] * batch
 
     def _context_fingerprint(
@@ -3069,6 +3183,17 @@ class QuantFuncBaseTransformer(
                 is_oom = True
         try:
             if self._handle is not None:
+                if getattr(self, "_regen_session_options", None) is not None:
+                    set_roi_fn = getattr(self._handle, "set_step_roi", None)
+                    if (
+                        callable(set_roi_fn)
+                        and getattr(self._handle, "xfm", None) is not None
+                        and callable(getattr(getattr(self._handle, "lib", None), "qf_xfm_set_step_roi", None))
+                    ):
+                        try:
+                            set_roi_fn(None)
+                        except Exception:  # noqa: BLE001
+                            pass
                 self._handle.end_session_if_open()
         finally:
             try:

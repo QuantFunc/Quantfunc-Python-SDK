@@ -295,11 +295,11 @@ def test_portable_command_quoting_and_phase2_allowlist_bridge() -> None:
     assert shlex.split(posix_cmd)[0] == "/opt/My Env/O'Connor 张三/bin/python3"
     assert shlex.split(posix_cmd)[1:] == ["-m", "quantfunc.cli", "install-engine"]
 
-    # Phase 1 baseline (13/33) or Phase 2/v0.0.30 unlocked (22..23 / 43..48) allowlists must stay consistent
+    # Phase 1 baseline (13/33) or Phase 2/v0.0.30..v0.0.31 unlocked (22..23 / 43..50) allowlists must stay consistent
     create_n = len(qf_handle.CREATE_CONFIG_ALLOWLIST)
     session_n = len(qf_handle.SESSION_OPTIONS_ALLOWLIST)
     assert create_n in (13, 22, 23), f"unexpected CREATE_CONFIG_ALLOWLIST count {create_n}"
-    assert session_n in (33, 43, 44, 48), f"unexpected SESSION_OPTIONS_ALLOWLIST count {session_n}"
+    assert session_n in (33, 43, 44, 48, 50), f"unexpected SESSION_OPTIONS_ALLOWLIST count {session_n}"
     if create_n >= 22:
         assert "license_path" in qf_handle.CREATE_CONFIG_ALLOWLIST
     if create_n >= 23:
@@ -312,6 +312,8 @@ def test_portable_command_quoting_and_phase2_allowlist_bridge() -> None:
         assert {"refine_steps", "prefix_2x", "cuda_graph_mode", "allow_empty_ref_step"}.issubset(
             qf_handle.SESSION_OPTIONS_ALLOWLIST
         )
+    if session_n >= 50:
+        assert {"ref_mask_flag", "step_cache_diff_beta"}.issubset(qf_handle.SESSION_OPTIONS_ALLOWLIST)
 
 
 def test_cli_doctor_print_gpu_id_license_lifecycle_and_409_dynamic_slots(
@@ -535,6 +537,297 @@ def test_auth_error_7_codes_unknown_and_handle_integration() -> None:
     assert unk_exc.action == ""
     assert unk_exc.upgrade_url == "https://www.quantfunc.com/#pricing"
     assert unk_exc.account_url == "https://www.quantfunc.com/account"
+
+
+def test_invalid_api_key_and_auth_fallback_guidance_wording(monkeypatch: pytest.MonkeyPatch) -> None:
+    """INVALID_API_KEY single-source metadata, guidance/CLI parity, idempotency, isolation, and mutations."""
+    import inspect
+    import textwrap
+
+    from quantfunc._cli import diag_cmds
+    from quantfunc.native import capi, errors
+
+    account_url = "https://www.quantfunc.com/account"
+    pricing_url = "https://www.quantfunc.com/#pricing"
+    expected_msg = errors._INVALID_API_KEY_DEFAULT_MSG
+    purchase_phrase = errors._INVALID_API_KEY_PURCHASE_PHRASE
+
+    # 1) Blank INVALID_API_KEY message uses single-source default with no duplicate URLs
+    blank_detail = f"[QF_GUIDANCE:INVALID_API_KEY]   (pricing: {pricing_url} | account: {account_url})"
+    exc_meta = errors.status_to_exception(capi.QF_ERR_AUTH, context="create", detail=blank_detail)
+    assert isinstance(exc_meta, errors.AuthError)
+    assert exc_meta.error_code == "INVALID_API_KEY"
+    assert exc_meta.requires_api_key is True
+    assert exc_meta.action == "check_api_key"
+    assert exc_meta.guidance is not None
+    assert exc_meta.guidance.message == expected_msg
+    assert account_url not in exc_meta.guidance.message
+    assert pricing_url not in exc_meta.guidance.message
+    for needle in ("Your QuantFunc API key is invalid or expired.", purchase_phrase, "update your API key"):
+        assert needle in exc_meta.guidance.message
+        assert needle in str(exc_meta)
+    assert str(exc_meta).count(account_url) == 1
+    assert str(exc_meta).count(pricing_url) == 1
+
+    # 2) Real server INVALID_API_KEY text: parse_auth_guidance() stays untouched, while
+    #    status_to_exception() updates exc.guidance.message, exc.detail, str(exc), and CLI formatter in lockstep.
+    server_msg = (
+        "The configured API key is invalid or revoked. "
+        "Please check or regenerate your API key in your QuantFunc account."
+    )
+    server_detail = (
+        f"[QF_GUIDANCE:INVALID_API_KEY] {server_msg} "
+        f"(pricing: {pricing_url} | account: {account_url})"
+    )
+    raw_parsed = errors.parse_auth_guidance(server_detail)
+    assert raw_parsed is not None and raw_parsed.message == server_msg
+
+    exc_srv = errors.status_to_exception(capi.QF_ERR_AUTH, context="create", detail=server_detail)
+    assert isinstance(exc_srv, errors.AuthError)
+    assert exc_srv.error_code == "INVALID_API_KEY"
+    assert exc_srv.guidance is not None
+    assert exc_srv.guidance.message == f"{expected_msg} ({server_msg})"
+    assert exc_srv.detail.startswith("[QF_GUIDANCE:INVALID_API_KEY] ")
+    assert f"{expected_msg} ({server_msg})" in exc_srv.detail
+    assert f"{expected_msg} ({server_msg})" in str(exc_srv)
+    assert "Your QuantFunc API key is invalid or expired" in str(exc_srv)
+    assert purchase_phrase in str(exc_srv)
+    assert server_msg in str(exc_srv)
+    assert str(exc_srv).count(account_url) == 1
+    assert str(exc_srv).count(pricing_url) == 1
+
+    cli_msg = diag_cmds._format_cli_auth_error(exc_srv)
+    for needle in ("Your QuantFunc API key is invalid or expired", purchase_phrase, account_url, server_msg):
+        assert needle in cli_msg
+
+    # Re-feeding exc_srv.detail into status_to_exception is strictly idempotent
+    exc_srv_re = errors.status_to_exception(capi.QF_ERR_AUTH, context="create", detail=exc_srv.detail)
+    assert isinstance(exc_srv_re, errors.AuthError)
+    assert exc_srv_re.detail == exc_srv.detail
+    assert exc_srv_re.guidance is not None and exc_srv_re.guidance.message == exc_srv.guidance.message
+
+    # 2b) Already containing "purchase a valid license" (case-insensitive) is NOT double-wrapped
+    already_msg = "Key rejected. Please Purchase a Valid License to continue."
+    already_detail = (
+        f"[QF_GUIDANCE:INVALID_API_KEY] {already_msg} "
+        f"(pricing: {pricing_url} | account: {account_url})"
+    )
+    exc_dedup = errors.status_to_exception(capi.QF_ERR_AUTH, context="create", detail=already_detail)
+    assert isinstance(exc_dedup, errors.AuthError)
+    assert exc_dedup.guidance is not None and exc_dedup.guidance.message == already_msg
+    assert exc_dedup.detail == f"[QF_GUIDANCE:INVALID_API_KEY] {already_msg} (pricing: {pricing_url} | account: {account_url})"
+    assert expected_msg not in str(exc_dedup)
+
+    # 2c) Non-empty custom INVALID_API_KEY message keeps custom whitelisted URLs & original hint inside enriched text
+    custom_pricing = "https://www.quantfunc.com/custom-pricing"
+    custom_account = "https://quantfunc.com/custom-account"
+    custom_text = "Key revoked by workspace admin."
+    custom_detail = (
+        f"[QF_GUIDANCE:INVALID_API_KEY] {custom_text} "
+        f"(pricing: {custom_pricing} | account: {custom_account})"
+    )
+    exc_custom = errors.status_to_exception(capi.QF_ERR_AUTH, context="create", detail=custom_detail)
+    assert isinstance(exc_custom, errors.AuthError)
+    assert exc_custom.guidance is not None
+    assert exc_custom.guidance.message == f"{expected_msg} ({custom_text})"
+    assert f"{expected_msg} ({custom_text})" in exc_custom.detail
+    assert f"{expected_msg} ({custom_text})" in str(exc_custom)
+    assert exc_custom.upgrade_url == custom_pricing
+    assert exc_custom.account_url == custom_account
+    assert str(exc_custom).count(custom_pricing) == 1
+    assert str(exc_custom).count(custom_account) == 1
+    assert pricing_url not in str(exc_custom)
+    assert account_url not in str(exc_custom)
+
+    # 2d) Negative: non-INVALID_API_KEY codes are NEVER rewritten (exception, detail, guidance, or CLI formatter)
+    for other_code, other_msg in (
+        ("TRIAL_EXPIRED_SUBSCRIBE_REQUIRED", "Trial ended on this host."),
+        ("RATE_LIMITED", "Too many requests; retry later."),
+        ("MACHINE_LIMIT_REACHED", "Device slots full."),
+    ):
+        other_detail = (
+            f"[QF_GUIDANCE:{other_code}] {other_msg} "
+            f"(pricing: {pricing_url} | account: {account_url})"
+        )
+        exc_other = errors.status_to_exception(capi.QF_ERR_AUTH, context="create", detail=other_detail)
+        assert isinstance(exc_other, errors.AuthError)
+        assert exc_other.guidance is not None and exc_other.guidance.message == other_msg
+        assert exc_other.detail == f"[QF_GUIDANCE:{other_code}] {other_msg} (pricing: {pricing_url} | account: {account_url})"
+        assert expected_msg not in str(exc_other)
+        assert expected_msg not in exc_other.detail
+        assert purchase_phrase not in str(exc_other).lower()
+        cli_other = diag_cmds._format_cli_auth_error(exc_other)
+        assert other_msg in cli_other
+        assert expected_msg not in cli_other
+        assert purchase_phrase not in cli_other.lower()
+
+    # 3) Unprefixed QF_ERR_AUTH fallback (e.g. QF:KM_ENV_HTTP) reuses default guidance, prints URLs once, preserves detail
+    exc_fb = errors.status_to_exception(capi.QF_ERR_AUTH, context="load", detail="QF:KM_ENV_HTTP")
+    assert isinstance(exc_fb, errors.AuthError)
+    assert exc_fb.status_code == capi.QF_ERR_AUTH
+    assert exc_fb.detail == "QF:KM_ENV_HTTP"
+    assert exc_fb.guidance is None
+    assert expected_msg in str(exc_fb)
+    assert "(QF:KM_ENV_HTTP)" in str(exc_fb)
+    assert str(exc_fb).count(account_url) == 1
+    assert str(exc_fb).count(pricing_url) == 1
+
+    # 4) Empty / whitespace / ANSI-only and non-key unprefixed QF_ERR_AUTH details stay honest (never claim invalid key)
+    for empty_raw in ("", "   ", "\x1b[31m\x1b[0m"):
+        exc_empty = errors.status_to_exception(capi.QF_ERR_AUTH, context="load", detail=empty_raw)
+        assert isinstance(exc_empty, errors.AuthError)
+        assert exc_empty.detail == "(none)"
+        assert "QuantFunc authorization failed." in str(exc_empty)
+        assert expected_msg not in str(exc_empty)
+        assert purchase_phrase not in str(exc_empty).lower()
+        assert "((none))" not in str(exc_empty)
+        assert "(none)" not in str(exc_empty)
+        assert str(exc_empty).count(account_url) == 1
+        assert str(exc_empty).count(pricing_url) == 1
+
+    for non_key_detail in (
+        "License server timed out",
+        "QF:KM_NEED_KEY",
+        "QF:LIC_FILE_SECURITY",
+        "QF:LIC_FILE_SECURITY: invalid file permissions",
+        "after 401 ms",
+        "Connection timed out while checking API key",
+        "Trial expired",
+        "Invalid license file",
+    ):
+        exc_non_key = errors.status_to_exception(capi.QF_ERR_AUTH, context="load", detail=non_key_detail)
+        assert isinstance(exc_non_key, errors.AuthError)
+        assert "QuantFunc authorization failed." in str(exc_non_key)
+        assert non_key_detail in str(exc_non_key)
+        assert expected_msg not in str(exc_non_key)
+        assert purchase_phrase not in str(exc_non_key).lower()
+        assert str(exc_non_key).count(account_url) == 1
+        assert str(exc_non_key).count(pricing_url) == 1
+
+    for key_detail in (
+        "QF:KM_ENV_HTTP 401",
+        "HTTP 401",
+        "status=401",
+        "unauthorized",
+        "invalid api key",
+        "expired api key",
+        "revoked api key",
+        "API key is invalid",
+        "The API key has expired.",
+        "API key was revoked.",
+        "INVALID_API_KEY: Please replace the license file.",
+    ):
+        exc_key_fb = errors.status_to_exception(capi.QF_ERR_AUTH, context="load", detail=key_detail)
+        assert isinstance(exc_key_fb, errors.AuthError)
+        assert expected_msg in str(exc_key_fb)
+        assert purchase_phrase in str(exc_key_fb).lower()
+        assert key_detail in str(exc_key_fb)
+
+    # CLI HTTP formatter: 401, INVALID_API_KEY, and nested {"error": {"code": ..., "message": ...}}
+    # always attach invalid-key + purchase guidance while preserving custom whitelisted URLs.
+    custom_cli_acc = "https://www.quantfunc.com/custom-cli-account"
+    custom_cli_upg = "https://www.quantfunc.com/custom-cli-pricing"
+    cli_401 = diag_cmds._format_license_http_error(
+        401,
+        {
+            "error_code": "AUTH_REJECTED",
+            "message": "Token signature mismatch.",
+            "account_url": custom_cli_acc,
+            "upgrade_url": custom_cli_upg,
+        },
+    )
+    for needle in (expected_msg, purchase_phrase, "Token signature mismatch.", custom_cli_acc, custom_cli_upg):
+        assert needle.lower() in cli_401.lower()
+    cli_inv = diag_cmds._format_license_http_error(
+        403,
+        {
+            "error_code": "INVALID_API_KEY",
+            "user_message": "Key was revoked.",
+            "account_url": custom_cli_acc,
+            "upgrade_url": custom_cli_upg,
+        },
+    )
+    for needle in (expected_msg, purchase_phrase, "Key was revoked.", custom_cli_acc, custom_cli_upg):
+        assert needle.lower() in cli_inv.lower()
+    cli_nested = diag_cmds._format_license_http_error(
+        403,
+        {"error": {"code": "INVALID_API_KEY", "message": "Key revoked."}},
+    )
+    for needle in ("[INVALID_API_KEY]", expected_msg, purchase_phrase, "Key revoked."):
+        assert needle.lower() in cli_nested.lower()
+    cli_num_mask = diag_cmds._format_license_http_error(
+        403,
+        {"code": 403, "error": {"code": "INVALID_API_KEY", "message": "Key revoked."}},
+    )
+    for needle in ("[INVALID_API_KEY]", expected_msg, purchase_phrase, "Key revoked."):
+        assert needle.lower() in cli_num_mask.lower()
+
+    # 5) Secret redaction still holds on unprefixed QF_ERR_AUTH fallback
+    raw_secret = "qf_" + ("c" * 64)
+    exc_sec = errors.status_to_exception(capi.QF_ERR_AUTH, context="load", detail=f"QF:KM_ENV_HTTP {raw_secret}")
+    assert isinstance(exc_sec, errors.AuthError)
+    assert raw_secret not in str(exc_sec)
+    assert raw_secret not in exc_sec.detail
+    assert "qf_cccc...cccc" in str(exc_sec)
+    assert expected_msg in str(exc_sec)
+
+    # 6) Inline mutations: metadata msg, fallback/enrichment constant, guidance replace, error-code guard, and dedup guard
+    old_tuple = errors._CODE_METADATA["INVALID_API_KEY"]
+    with monkeypatch.context() as mp:
+        mp.setitem(errors._CODE_METADATA, "INVALID_API_KEY", (*old_tuple[:4], "legacy generic error"))
+        mut_meta = errors.status_to_exception(capi.QF_ERR_AUTH, context="create", detail=blank_detail)
+        assert mut_meta is not None and mut_meta.guidance is not None
+        with pytest.raises(AssertionError):
+            assert mut_meta.guidance.message == expected_msg
+
+    with monkeypatch.context() as mp:
+        mp.setattr(errors, "_INVALID_API_KEY_DEFAULT_MSG", "removed")
+        mut_fb = errors.status_to_exception(capi.QF_ERR_AUTH, context="load", detail="QF:KM_ENV_HTTP")
+        with pytest.raises(AssertionError):
+            assert purchase_phrase in str(mut_fb)
+        mut_srv = errors.status_to_exception(capi.QF_ERR_AUTH, context="create", detail=server_detail)
+        with pytest.raises(AssertionError):
+            assert purchase_phrase in str(mut_srv)
+
+    st_src = textwrap.dedent(inspect.getsource(errors.status_to_exception))
+    assert 'guidance.error_code == "INVALID_API_KEY"' in st_src
+    assert "_INVALID_API_KEY_PURCHASE_PHRASE not in display_msg.lower()" in st_src
+    assert "replace(guidance, message=display_msg)" in st_src
+
+    ns_no_replace = dict(errors.status_to_exception.__globals__)
+    exec(
+        compile(st_src.replace("replace(guidance, message=display_msg)", "guidance", 1), "<mut:no_replace>", "exec"),
+        ns_no_replace,
+    )
+    mut_no_replace = ns_no_replace["status_to_exception"](capi.QF_ERR_AUTH, context="create", detail=server_detail)
+    with pytest.raises(AssertionError):
+        assert purchase_phrase in diag_cmds._format_cli_auth_error(mut_no_replace)
+
+    ns_no_code_guard = dict(errors.status_to_exception.__globals__)
+    exec(
+        compile(st_src.replace('guidance.error_code == "INVALID_API_KEY"', "True", 1), "<mut:no_code_guard>", "exec"),
+        ns_no_code_guard,
+    )
+    mut_other = ns_no_code_guard["status_to_exception"](
+        capi.QF_ERR_AUTH,
+        context="create",
+        detail=f"[QF_GUIDANCE:TRIAL_EXPIRED_SUBSCRIBE_REQUIRED] Trial ended. (pricing: {pricing_url} | account: {account_url})",
+    )
+    with pytest.raises(AssertionError):
+        assert expected_msg not in str(mut_other)
+
+    ns_no_dedup = dict(errors.status_to_exception.__globals__)
+    exec(
+        compile(
+            st_src.replace("and _INVALID_API_KEY_PURCHASE_PHRASE not in display_msg.lower()", "", 1),
+            "<mut:no_dedup>",
+            "exec",
+        ),
+        ns_no_dedup,
+    )
+    mut_dedup = ns_no_dedup["status_to_exception"](capi.QF_ERR_AUTH, context="create", detail=already_detail)
+    with pytest.raises(AssertionError):
+        assert expected_msg not in str(mut_dedup)
 
 
 def test_auth_error_url_strict_charset_anchor_and_redaction(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1411,6 +1704,7 @@ def test_sdk_all_non_xfm_auth_sync_vsr_pssr_order_and_multigpu(
         assert spy_lib.call_order[:2] == ["qf_auth_configure", "qf_upscaler_create"]
         assert spy_lib.auth_configs[-1]["api_key"] == cfg_key
 
+        h3_up.clear_h3_upscaler_cache()
         spy_lib.fail_auth_symbol = "qf_upscaler_create"
         try:
             with pytest.raises(errors.AuthError) as up_exc:
@@ -1418,6 +1712,7 @@ def test_sdk_all_non_xfm_auth_sync_vsr_pssr_order_and_multigpu(
             assert up_exc.value.error_code == "SUBSCRIPTION_REQUIRED"
         finally:
             spy_lib.fail_auth_symbol = None
+            h3_up.clear_h3_upscaler_cache()
 
     # 6. FastClipEncoder (probe + create) & OpenH3RegeneratePipeline (retains explicit auth before qf_upscaler_create)
     spy_lib.call_order.clear()

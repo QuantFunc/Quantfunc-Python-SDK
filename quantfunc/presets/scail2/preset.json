@@ -1,0 +1,108 @@
+{
+  "arch": "scail2",
+  "display_name": "SCAIL-2 (14B Video)",
+  "modality": "video",
+  "vae_scale_factors": [4, 8, 8],
+  "spatial_compression": 8,
+  "temporal_compression": 4,
+  "default_quality_ratio": 0.8,
+  "audio_latent_channels": 0,
+  "audio_mel_bins": 0,
+  "audio_stereo_channels": 0,
+  "frame_grid": {
+    "base_frames": 1,
+    "frame_stride": 4,
+    "base_latent_t": 1,
+    "latent_t_stride": 1
+  },
+  "default_fps": 16.0,
+  "detect_priority": 20,
+  "min_engine_version": "0.0.31",
+  "require_header_check": true,
+  "max_av_conds": 16,
+  "max_text_seq": 16384,
+  "max_clip_seq": 4096,
+  "allowed_geometries": [
+    {
+      "variant": "14b",
+      "dim": 5120,
+      "in_dim": 20,
+      "mask_dim": 28,
+      "out_dim": 16,
+      "ffn_dim": 13824,
+      "num_layers": 40,
+      "num_heads": 40,
+      "text_dim": 4096,
+      "clip_dim": 1280,
+      "patch_size": [1, 2, 2],
+      "spatial_compression": 8,
+      "temporal_compression": 4
+    }
+  ],
+  "pipeline_classes": [
+    "QuantFuncScail2Pipeline"
+  ],
+  "transformer_classes": [
+    "SCAIL2WanModel",
+    "WanSCAILModel",
+    "QuantFuncScail2Transformer3DModel"
+  ],
+  "file_hints": [
+    "*scail*2*convrot*",
+    "*scail*2*fp8*",
+    "*scail*2*fp16*",
+    "*scail*2*nvfp4*",
+    "*scail*2*quantfunc*"
+  ],
+  "exclude_file_hints": [
+    "*vae*",
+    "*text_encoder*",
+    "*umt5*",
+    "*t5*",
+    "*clip*",
+    "*lora*",
+    "*mxfp8*",
+    "*mxpf8*",
+    "*preview*"
+  ],
+  "all_tensor_hints": [
+    ["patch_embedding_mask.weight"],
+    ["patch_embedding_pose.weight"],
+    ["patch_embedding.weight"],
+    ["head.modulation"],
+    ["img_emb.proj.1.weight"],
+    ["blocks.0.cross_attn.k_img.weight", "blocks.0.cross_attn.k_img.qweight"]
+  ],
+  "exclude_tensor_hints": [
+    "condition_embedder.image_embedder.",
+    ".attn2.add_k_proj.",
+    ".attn2.add_v_proj.",
+    ".attn2.norm_added_k.",
+    "vace_",
+    "control_adapter.",
+    "casual_audio_encoder.",
+    "audio_proj.",
+    "face_adapter.",
+    "patch_embedding_global.",
+    "lq_proj_in.",
+    "ref_conv.",
+    "double_blocks.",
+    "single_blocks.",
+    "input_blocks.",
+    "middle_block.",
+    "output_blocks.",
+    "audio_to_video_attn.",
+    "video_embeddings_connector.",
+    "audio_attn1.",
+    "adaln_single."
+  ],
+  "sampling_settings": {
+    "shift": 5.0,
+    "steps": 40,
+    "guidance_scale": 5.0,
+    "width": 512,
+    "height": 896,
+    "length": 81,
+    "overlap": 5
+  }
+}

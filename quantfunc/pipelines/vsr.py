@@ -10,6 +10,7 @@ Provides:
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import math
@@ -19,6 +20,7 @@ import stat
 import struct
 import zipfile
 from collections.abc import Callable, Mapping, Sequence
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -30,7 +32,6 @@ from quantfunc.core.checkpoint import (
 )
 from quantfunc.models import vsr as _mvsr
 from quantfunc.native import loader as _loader
-from quantfunc.pipelines import media as _media
 from .base_pipeline import BaseQuantFuncPipeline
 
 _ENV_VSR_CACHE_DIR = "QF_VSR_CACHE_DIR"
@@ -325,17 +326,26 @@ def _validate_images(images: Any, *, min_dim: int, torch_mod: Any) -> tuple[Any,
     return images[..., :3], (images[..., 3:4] if c == 4 else None)
 
 
-def _feather_weights_1d(length: int, f_start: int, f_end: int, *, device: Any, torch_mod: Any) -> Any:
-    w = torch_mod.ones(length, device=device, dtype=torch_mod.float32)
-    if f_start > 0:
-        n = min(f_start, length)
-        w[:n] = torch_mod.minimum(w[:n], torch_mod.arange(1, n + 1, device=device, dtype=torch_mod.float32) / float(n + 1))
-    if f_end > 0:
-        n = min(f_end, length)
-        w[length - n :] = torch_mod.minimum(
-            w[length - n :], torch_mod.arange(n, 0, -1, device=device, dtype=torch_mod.float32) / float(n + 1)
-        )
-    return w
+def _feather_weights_1d(
+    length: int,
+    f_start: int,
+    f_end: int,
+    *,
+    blend_curve: str = "linear",
+    device: Any,
+    torch_mod: Any,
+) -> Any:
+    from quantfunc.pipelines._tile_blend import make_axis_blend_weights_1d  # noqa: PLC0415
+
+    return make_axis_blend_weights_1d(
+        length,
+        f_start,
+        f_end,
+        blend_curve=blend_curve,
+        min_weight=1e-6,
+        device=device,
+        torch_mod=torch_mod,
+    )
 
 
 def _run_tiled_frames(
@@ -352,6 +362,8 @@ def _run_tiled_frames(
     tile_fn: Callable[[Any, int, int, dict[str, int]], Any],
     lib: Any,
     torch_mod: Any,
+    blend_curve: str = "linear",
+    actual_overlap_feather: bool = False,
 ) -> Any:
     n_frames, in_h, in_w, _ = [int(d) for d in rgb.shape]
     int_scale = scale_factor
@@ -372,6 +384,7 @@ def _run_tiled_frames(
             vram_budget_bytes=vram_budget_bytes,
             bytes_per_out_px=bytes_per_out_px,
             lib=lib,
+            actual_overlap_feather=actual_overlap_feather,
         )
         prop_map = False
     else:
@@ -388,41 +401,101 @@ def _run_tiled_frames(
             vram_budget_bytes=vram_budget_bytes,
             bytes_per_out_px=bytes_per_out_px,
             lib=lib,
+            actual_overlap_feather=actual_overlap_feather,
         )
         prop_map = True
 
-    if (
-        len(rects) == 1
-        and rects[0]["out_x0"] == 0
-        and rects[0]["out_y0"] == 0
-        and rects[0]["out_x1"] == out_w
-        and rects[0]["out_y1"] == out_h
-    ):
-        return tile_fn(rgb, out_h, out_w, rects[0])[:, :out_h, :out_w, :]
+    max_tw = max((int(r["out_x1"] - r["out_x0"]) for r in rects), default=out_w)
+    max_th = max((int(r["out_y1"] - r["out_y0"]) for r in rects), default=out_h)
+    with _mvsr.vsr_session_scope(max_tile_w=max_tw, max_tile_h=max_th):
+        if (
+            len(rects) == 1
+            and rects[0]["out_x0"] == 0
+            and rects[0]["out_y0"] == 0
+            and rects[0]["out_x1"] == out_w
+            and rects[0]["out_y1"] == out_h
+        ):
+            return _mvsr._invoke_with_tile_step(tile_fn, 0, 1, rgb, out_h, out_w, rects[0])[:, :out_h, :out_w, :]
 
-    accum = torch_mod.zeros((n_frames, out_h, out_w, 3), device=rgb.device, dtype=torch_mod.float32)
-    weights = torch_mod.zeros((1, out_h, out_w, 1), device=rgb.device, dtype=torch_mod.float32)
-    for rect in rects:
-        ox0, oy0, ox1, oy1 = rect["out_x0"], rect["out_y0"], rect["out_x1"], rect["out_y1"]
-        th, tw = oy1 - oy0, ox1 - ox0
-        if prop_map:
-            iy0 = (oy0 * in_h) // out_h
-            ix0 = (ox0 * in_w) // out_w
-            iy1 = min(in_h, max(iy0 + 1, math.ceil((oy1 * in_h) / out_h)))
-            ix1 = min(in_w, max(ix0 + 1, math.ceil((ox1 * in_w) / out_w)))
+        accum = torch_mod.zeros((n_frames, out_h, out_w, 3), device=rgb.device, dtype=torch_mod.float32)
+        weights = torch_mod.zeros((1, out_h, out_w, 1), device=rgb.device, dtype=torch_mod.float32)
+        n_tiles = len(rects)
+        for tile_pos, rect in enumerate(rects):
+            ox0, oy0, ox1, oy1 = rect["out_x0"], rect["out_y0"], rect["out_x1"], rect["out_y1"]
+            th, tw = oy1 - oy0, ox1 - ox0
+            if prop_map:
+                iy0 = (oy0 * in_h) // out_h
+                ix0 = (ox0 * in_w) // out_w
+                iy1 = min(in_h, max(iy0 + 1, math.ceil((oy1 * in_h) / out_h)))
+                ix1 = min(in_w, max(ix0 + 1, math.ceil((ox1 * in_w) / out_w)))
+            else:
+                iy0, ix0, iy1, ix1 = rect["in_y0"], rect["in_x0"], rect["in_y1"], rect["in_x1"]
+            tile_in = rgb[:, iy0:iy1, ix0:ix1, :].contiguous()
+            pred = _mvsr._invoke_with_tile_step(tile_fn, tile_pos, n_tiles, tile_in, th, tw, rect).float()
+            wy = _feather_weights_1d(
+                th,
+                rect["feather_top"],
+                rect["feather_bottom"],
+                blend_curve=blend_curve,
+                device=rgb.device,
+                torch_mod=torch_mod,
+            )
+            wx = _feather_weights_1d(
+                tw,
+                rect["feather_left"],
+                rect["feather_right"],
+                blend_curve=blend_curve,
+                device=rgb.device,
+                torch_mod=torch_mod,
+            )
+            w2d = wy.view(1, th, 1, 1) * wx.view(1, 1, tw, 1)
+            accum[:, oy0:oy1, ox0:ox1, :] += pred[:, :th, :tw, :] * w2d
+            weights[:, oy0:oy1, ox0:ox1, :] += w2d
+        return (accum / weights.clamp(min=1e-6)).clamp(0.0, 1.0).to(dtype=rgb.dtype)
+
+
+def _audio_frame_to_float_ch_first(aframe: Any, torch_mod: Any) -> Any:
+    """Convert one PyAV AudioFrame into float32 ``[C, N]`` normalized to ``[-1, 1]``."""
+    arr = aframe.to_ndarray()
+    t = torch_mod.from_numpy(arr)
+    if t.dtype == torch_mod.int16:
+        t = t.float() / 32768.0
+    elif t.dtype == torch_mod.int32:
+        t = t.float() / 2147483648.0
+    elif t.dtype == torch_mod.uint8:
+        t = (t.float() - 128.0) / 128.0
+    else:
+        t = t.float()
+    fmt = getattr(aframe, "format", None)
+    layout = getattr(aframe, "layout", None)
+    nb_ch = int(getattr(layout, "nb_channels", 0) or 0)
+    if getattr(fmt, "is_packed", False) and nb_ch > 1:
+        t = t.reshape(-1, nb_ch).transpose(0, 1).contiguous()
+    elif t.ndim == 1:
+        t = t.unsqueeze(0)
+    return t
+
+
+def _pts_to_seconds(pts: Any, time_base: Any) -> float | None:
+    if pts is None or isinstance(pts, bool) or not isinstance(pts, int | float) or time_base is None:
+        return None
+    try:
+        if isinstance(pts, int) and isinstance(time_base, Fraction):
+            val = float(Fraction(pts) * time_base)
         else:
-            iy0, ix0, iy1, ix1 = rect["in_y0"], rect["in_x0"], rect["in_y1"], rect["in_x1"]
-        tile_in = rgb[:, iy0:iy1, ix0:ix1, :].contiguous()
-        pred = tile_fn(tile_in, th, tw, rect).float()
-        wy = _feather_weights_1d(th, rect["feather_top"], rect["feather_bottom"], device=rgb.device, torch_mod=torch_mod)
-        wx = _feather_weights_1d(tw, rect["feather_left"], rect["feather_right"], device=rgb.device, torch_mod=torch_mod)
-        w2d = wy.view(1, th, 1, 1) * wx.view(1, 1, tw, 1)
-        accum[:, oy0:oy1, ox0:ox1, :] += pred[:, :th, :tw, :] * w2d
-        weights[:, oy0:oy1, ox0:ox1, :] += w2d
-    return (accum / weights.clamp(min=1e-6)).clamp(0.0, 1.0).to(dtype=rgb.dtype)
+            val = float(pts) * float(time_base)
+    except (TypeError, ValueError, ZeroDivisionError, OverflowError):
+        return None
+    return val if math.isfinite(val) else None
 
 
-def _read_video_with_audio(path: str | os.PathLike[str], torch_mod: Any) -> tuple[Any, float, Any | None, int]:
+def _read_video_with_audio(
+    path: str | os.PathLike[str],
+    torch_mod: Any,
+    *,
+    include_audio: bool = True,
+) -> tuple[Any, Fraction, Any | None, int]:
+    """Decode video frames and optional audio in a single demux pass with exact ``Fraction`` FPS."""
     try:
         import av  # noqa: PLC0415
     except ImportError as exc:
@@ -432,28 +505,111 @@ def _read_video_with_audio(path: str | os.PathLike[str], torch_mod: Any) -> tupl
 
     frames_list: list[Any] = []
     audio_chunks: list[Any] = []
-    fps = 24.0
-    sr = 32000
+    fps: Fraction = Fraction(24, 1)
+    sr: int = 32000
+    v_first_frame_seen = False
+    a_first_frame_seen = False
+    v_start_sec: float | None = None
+    a_start_sec: float | None = None
     with av.open(os.fspath(path)) as container:
         v_stream = next((s for s in container.streams if s.type == "video"), None)
         if v_stream is None:
             raise ValueError(f"Video file contains no video stream: {path!r}")
-        if v_stream.average_rate:
-            fps = float(v_stream.average_rate)
-        a_stream = next((s for s in container.streams if s.type == "audio"), None)
-        if a_stream is not None and a_stream.sample_rate:
-            sr = int(a_stream.sample_rate)
-        for frame in container.decode(video=0):
-            arr = frame.to_ndarray(format="rgb24")
-            frames_list.append(torch_mod.from_numpy(arr).float() / 255.0)
+        raw_rate = getattr(v_stream, "average_rate", None) or getattr(v_stream, "guessed_rate", None)
+        if raw_rate is not None:
+            if isinstance(raw_rate, Fraction):
+                if raw_rate > 0:
+                    fps = raw_rate
+            else:
+                try:
+                    rate_f = Fraction(str(raw_rate))
+                    if rate_f > 0:
+                        fps = rate_f
+                except (ValueError, ZeroDivisionError):
+                    pass
+        a_stream = (
+            next((s for s in container.streams if s.type == "audio"), None)
+            if include_audio
+            else None
+        )
         if a_stream is not None:
-            for aframe in container.decode(audio=0):
-                audio_chunks.append(torch_mod.from_numpy(aframe.to_ndarray()).float())
+            raw_sr = getattr(a_stream, "sample_rate", None)
+            if isinstance(raw_sr, bool) or not isinstance(raw_sr, int) or raw_sr <= 0:
+                raise ValueError(f"Audio stream has invalid sample_rate={raw_sr!r} in {path!r}")
+            sr = int(raw_sr)
+        demux_streams = [v_stream] + ([a_stream] if a_stream is not None else [])
+        eof_errors: tuple[type[BaseException], ...] = (EOFError,)
+        av_err = getattr(av, "error", None)
+        av_eof = getattr(av_err, "EOFError", None) if av_err is not None else None
+        if isinstance(av_eof, type) and issubclass(av_eof, BaseException):
+            eof_errors = (EOFError, av_eof)
+        for packet in container.demux(demux_streams):
+            try:
+                decoded_frames = packet.decode()
+            except eof_errors:
+                continue
+            stype = getattr(getattr(packet, "stream", None), "type", None)
+            if stype == "video":
+                for frame in decoded_frames:
+                    if not v_first_frame_seen:
+                        v_first_frame_seen = True
+                        v_tb = getattr(frame, "time_base", None) or getattr(v_stream, "time_base", None)
+                        v_start_sec = _pts_to_seconds(getattr(frame, "pts", None), v_tb)
+                        if v_start_sec is None:
+                            v_start_sec = _pts_to_seconds(
+                                getattr(v_stream, "start_time", None),
+                                getattr(v_stream, "time_base", None),
+                            )
+                    arr = frame.to_ndarray(format="rgb24")
+                    frames_list.append(torch_mod.from_numpy(arr).float() / 255.0)
+            elif stype == "audio":
+                for aframe in decoded_frames:
+                    chunk = _audio_frame_to_float_ch_first(aframe, torch_mod)
+                    if chunk.numel() > 0:
+                        if not a_first_frame_seen:
+                            a_first_frame_seen = True
+                            a_tb = getattr(aframe, "time_base", None) or getattr(a_stream, "time_base", None)
+                            a_start_sec = _pts_to_seconds(getattr(aframe, "pts", None), a_tb)
+                            if a_start_sec is None:
+                                a_start_sec = _pts_to_seconds(
+                                    getattr(a_stream, "start_time", None),
+                                    getattr(a_stream, "time_base", None),
+                                )
+                        audio_chunks.append(chunk)
 
     if not frames_list:
         raise ValueError(f"Decoded 0 video frames from {path!r}")
     vid_tensor = torch_mod.stack(frames_list, dim=0)
     audio_waveform = torch_mod.cat(audio_chunks, dim=-1) if audio_chunks else None
+    if audio_waveform is not None:
+        if audio_waveform.numel() == 0 or not bool(torch_mod.isfinite(audio_waveform).all().item()):
+            raise ValueError(f"Decoded audio waveform in {path!r} is empty or contains non-finite values")
+        if v_start_sec is not None and a_start_sec is not None:
+            delta_sec = a_start_sec - v_start_sec
+            is_delayed = (a_start_sec > v_start_sec) if not math.isfinite(delta_sec) else (delta_sec > 0.0)
+            if is_delayed:
+                max_samples = int(round(len(frames_list) / float(fps) * sr)) + sr
+                if not math.isfinite(delta_sec) or delta_sec >= (max_samples / float(sr)):
+                    pad = max_samples
+                else:
+                    pad = min(int(round(delta_sec * sr)), max_samples)
+                if pad > 0:
+                    zeros = torch_mod.zeros(
+                        (int(audio_waveform.shape[0]), pad),
+                        dtype=audio_waveform.dtype,
+                        device=audio_waveform.device,
+                    )
+                    audio_waveform = torch_mod.cat([zeros, audio_waveform], dim=-1)
+            elif delta_sec < 0.0:
+                cur_samples = int(audio_waveform.shape[-1])
+                if not math.isfinite(delta_sec) or (-delta_sec) >= (cur_samples / float(sr)):
+                    audio_waveform = None
+                else:
+                    trim = int(round(-delta_sec * sr))
+                    if trim >= cur_samples:
+                        audio_waveform = None
+                    elif trim > 0:
+                        audio_waveform = audio_waveform[..., trim:].contiguous()
     return vid_tensor, fps, audio_waveform, sr
 
 
@@ -470,6 +626,7 @@ class _BaseQuantFuncVsrPipeline(_mvsr._VsrNativeRuntimeCompatMixin, BaseQuantFun
         cache_dir: str | os.PathLike[str] | None = None,
         lib: Any = None,
         runner: Callable[..., Any] | None = None,
+        _auto_load_lib: bool | None = None,
     ) -> None:
         self.transformer = transformer
         self.vsr_config = transformer.vsr_config
@@ -477,21 +634,67 @@ class _BaseQuantFuncVsrPipeline(_mvsr._VsrNativeRuntimeCompatMixin, BaseQuantFun
         if api_key is None and cache_dir is None and xfm_auth is not None:
             self._auth = xfm_auth
         elif isinstance(xfm_auth, _cfg.AuthConfig):
-            self._auth = _cfg.resolve_auth(
-                api_key=api_key if api_key is not None else (xfm_auth.api_key or None),
-                server_url=xfm_auth.server_url or None,
-                cache_dir=cache_dir if cache_dir is not None else (xfm_auth.cache_dir or None),
-                plugin_promo_code=xfm_auth.plugin_promo_code or None,
-                fallback_endpoints=xfm_auth.fallback_endpoints,
-            )
+            has_new_key = api_key is not None and bool(str(api_key).strip())
+            has_new_cache = cache_dir is not None and bool(str(os.fspath(cache_dir)).strip())
+            if (
+                not has_new_key
+                and bool(getattr(xfm_auth, "_custom_keyfile", False))
+                and not (xfm_auth.api_key or "").strip()
+            ):
+                resolved_cache = (
+                    os.path.abspath(os.path.expanduser(os.fspath(cache_dir)))
+                    if has_new_cache
+                    else xfm_auth.cache_dir
+                )
+                self._auth = dataclasses.replace(
+                    xfm_auth,
+                    cache_dir=resolved_cache,
+                    _explicit_cache_dir=(
+                        resolved_cache
+                        if has_new_cache
+                        else getattr(xfm_auth, "_explicit_cache_dir", None)
+                    ),
+                )
+            else:
+                resolved_auth = _cfg.resolve_auth(
+                    api_key=api_key if has_new_key else (xfm_auth.api_key or None),
+                    server_url=xfm_auth.server_url or None,
+                    cache_dir=cache_dir if has_new_cache else (xfm_auth.cache_dir or None),
+                    plugin_promo_code=xfm_auth.plugin_promo_code or None,
+                    fallback_endpoints=xfm_auth.fallback_endpoints,
+                )
+                resolved_auth = dataclasses.replace(
+                    resolved_auth,
+                    source=(
+                        resolved_auth.source
+                        if has_new_key or not (xfm_auth.api_key or "").strip()
+                        else xfm_auth.source
+                    ),
+                    _custom_keyfile=(
+                        False
+                        if has_new_key
+                        else bool(getattr(xfm_auth, "_custom_keyfile", False))
+                    ),
+                    _explicit_server_url=getattr(xfm_auth, "_explicit_server_url", None),
+                    _explicit_cache_dir=(
+                        resolved_auth._explicit_cache_dir
+                        if has_new_cache
+                        else getattr(xfm_auth, "_explicit_cache_dir", None)
+                    ),
+                    _explicit_fallback_endpoints=getattr(xfm_auth, "_explicit_fallback_endpoints", None),
+                    _explicit_plugin_promo_code=getattr(xfm_auth, "_explicit_plugin_promo_code", None),
+                    _from_resolve_auth=True,
+                )
+                self._auth = resolved_auth
         else:
             self._auth = _cfg.resolve_auth(api_key=api_key, cache_dir=cache_dir)
         self._runner = runner
+        skip_autoload = runner is not None or (_auto_load_lib is False)
         self._runtime = _mvsr.QuantFuncVsrRuntime(
             transformer=transformer,
             explicit_lib=lib,
             auth=self._auth,
-            skip_autoload=(runner is not None),
+            skip_autoload=skip_autoload,
         )
 
     def _run_native_vsr_tile(self, **step_kw: Any) -> Any:
@@ -559,8 +762,10 @@ class _BaseQuantFuncVsrPipeline(_mvsr._VsrNativeRuntimeCompatMixin, BaseQuantFun
 
         if _video_reader is not None:
             frames, fps, audio, sr = _video_reader(video_path)
-        else:
+        elif preserve_audio:
             frames, fps, audio, sr = _read_video_with_audio(video_path, torch)
+        else:
+            frames, fps, audio, sr = _read_video_with_audio(video_path, torch, include_audio=False)
         expected_f = int(frames.shape[0])
         out_frames = self(frames, **upscale_kwargs)
         actual_f = int(out_frames.shape[0])
@@ -568,15 +773,25 @@ class _BaseQuantFuncVsrPipeline(_mvsr._VsrNativeRuntimeCompatMixin, BaseQuantFun
             raise ValueError(
                 f"Audio/video frame count mismatch after VSR upscale: expected {expected_f}, got {actual_f}"
             )
-        writer = _video_writer if _video_writer is not None else _media.export_av_mp4
+        if _video_writer is not None:
+            writer = _video_writer
+        else:
+            from quantfunc.pipelines import media as _media  # noqa: PLC0415
+
+            writer = _media.export_av_mp4
         audio_to_write = audio if preserve_audio else None
+        eff_sr = (
+            int(sr)
+            if (preserve_audio or (not isinstance(sr, bool) and isinstance(sr, int) and sr > 0))
+            else 32000
+        )
         return Path(
             writer(
                 out_frames[..., :3],
                 audio=audio_to_write,
                 output_path=output_path,
                 fps=float(fps),
-                audio_sample_rate=int(sr),
+                audio_sample_rate=eff_sr,
             )
         )
 
@@ -709,68 +924,74 @@ class QuantFuncSeedVR2Pipeline(_BaseQuantFuncVsrPipeline):
         )
         bpp = int(vcfg["bytes_per_out_px"])
         step_size = 1 if n_frames == 1 else max(1, int(batch_size))
+        chunk_starts = list(range(0, n_frames, step_size))
+        n_chunks = len(chunk_starts)
         chunks: list[Any] = []
-        for start in range(0, n_frames, step_size):
-            chunk = rgb[start : min(n_frames, start + step_size)]
-            clen = int(chunk.shape[0])
-            plen = _mvsr.seedvr2_padded_frame_count(clen)
-            if plen > clen:
-                chunk_pad = torch.cat([chunk, chunk[-1:].repeat(plen - clen, 1, 1, 1)], dim=0)
-            else:
-                chunk_pad = chunk
+        with _mvsr.vsr_session_scope(max_tile_w=min(out_w, t_sz), max_tile_h=min(out_h, t_sz)):
+            for chunk_idx, start in enumerate(chunk_starts):
+                chunk = rgb[start : min(n_frames, start + step_size)]
+                clen = int(chunk.shape[0])
+                plen = _mvsr.seedvr2_padded_frame_count(clen)
+                if plen > clen:
+                    chunk_pad = torch.cat([chunk, chunk[-1:].repeat(plen - clen, 1, 1, 1)], dim=0)
+                else:
+                    chunk_pad = chunk
 
-            def _tile_fn(
-                t_in: Any,
-                t_h: int,
-                t_w: int,
-                rect: dict[str, int],
-                _plen: int = plen,
-                _start: int = start,
-                _is_final: bool = (start + clen >= n_frames),
-            ) -> Any:
-                if self._runner is not None:
-                    runner_kw: dict[str, Any] = {
-                        "arch": self.arch,
-                        "frames": t_in,
-                        "out_h": t_h,
-                        "out_w": t_w,
-                        "rect": rect,
-                        "sigma": eff_sigma,
-                        "seed": seed,
-                        "padded_chunk_len": _plen,
-                    }
-                    if eff_ctx_emb is not None:
-                        runner_kw["context_emb"] = eff_ctx_emb
-                    return self._runner(**runner_kw)
-                return self._run_native_vsr_tile(
-                    tile_rgb=t_in,
-                    out_h=t_h,
-                    out_w=t_w,
-                    sigma=eff_sigma,
-                    noise_amp=noise_amp,
-                    seed=seed,
-                    context_emb=eff_ctx_emb,
-                    tile_index=int(rect["tile_index"]),
-                    stream_chunk_index=_start,
-                    is_final_stream_chunk=_is_final,
+                def _tile_fn(
+                    t_in: Any,
+                    t_h: int,
+                    t_w: int,
+                    rect: dict[str, int],
+                    _plen: int = plen,
+                    _chunk_idx: int = chunk_idx,
+                    _is_final: bool = (start + clen >= n_frames),
+                ) -> Any:
+                    if self._runner is not None:
+                        runner_kw: dict[str, Any] = {
+                            "arch": self.arch,
+                            "frames": t_in,
+                            "out_h": t_h,
+                            "out_w": t_w,
+                            "rect": rect,
+                            "sigma": eff_sigma,
+                            "seed": seed,
+                            "padded_chunk_len": _plen,
+                        }
+                        if eff_ctx_emb is not None:
+                            runner_kw["context_emb"] = eff_ctx_emb
+                        return self._runner(**runner_kw)
+                    return self._run_native_vsr_tile(
+                        tile_rgb=t_in,
+                        out_h=t_h,
+                        out_w=t_w,
+                        sigma=eff_sigma,
+                        noise_amp=noise_amp,
+                        seed=seed,
+                        context_emb=eff_ctx_emb,
+                        tile_index=int(rect["tile_index"]),
+                        stream_chunk_index=_chunk_idx,
+                        total_stream_chunks=n_chunks,
+                        is_final_stream_chunk=_is_final,
+                        torch_mod=torch,
+                    )
+
+                up_chunk = _run_tiled_frames(
+                    chunk_pad,
+                    out_h,
+                    out_w,
+                    scale_factor=None,
+                    align_multiple=align,
+                    tile_size=t_sz,
+                    tile_overlap=t_ov,
+                    vram_budget_bytes=budget_bytes,
+                    bytes_per_out_px=bpp,
+                    tile_fn=_tile_fn,
+                    lib=self._runtime.lib,
                     torch_mod=torch,
+                    blend_curve="raised_cosine",
+                    actual_overlap_feather=True,
                 )
-
-            up_chunk = _run_tiled_frames(
-                chunk_pad,
-                out_h,
-                out_w,
-                scale_factor=None,
-                align_multiple=align,
-                tile_size=t_sz,
-                tile_overlap=t_ov,
-                vram_budget_bytes=budget_bytes,
-                bytes_per_out_px=bpp,
-                tile_fn=_tile_fn,
-                lib=self._runtime.lib,
-                torch_mod=torch,
-            )
-            chunks.append(up_chunk[:clen])
+                chunks.append(up_chunk[:clen])
 
         assembled = torch.cat(chunks, dim=0)
         return self._finish_frames(
@@ -912,6 +1133,7 @@ class QuantFuncRelayVSRPipeline(_BaseQuantFuncVsrPipeline):
                 sigma=sigma,
                 seed=seed,
                 tile_index=int(rect["tile_index"]),
+                total_stream_chunks=1,
                 upscale_factor=scale,
                 detail=det_val,
                 torch_mod=torch,
@@ -955,7 +1177,7 @@ class QuantFuncFlashVSRPipeline(_BaseQuantFuncVsrPipeline):
         lq_proj_path: str | os.PathLike[str] | None = None,
         prompt_emb_path: str | os.PathLike[str] | None = None,
         mode: str = "tiny_long",
-        lq_proj_mode: str = "causal",
+        lq_proj_mode: str = "buffer",
         upscale_factor: int = 4,
         attention_backend: str = "auto",
         offload_mode: str = "auto",
@@ -1111,7 +1333,7 @@ class QuantFuncFlashVSRPipeline(_BaseQuantFuncVsrPipeline):
                     rect=rect,
                     scale_factor=scale,
                     mode=getattr(self.transformer, "mode", "tiny_long"),
-                    lq_proj_mode=getattr(self.transformer, "lq_proj_mode", "causal"),
+                    lq_proj_mode=getattr(self.transformer, "lq_proj_mode", "buffer"),
                     topk_ratio=topk_val,
                     kv_ratio=kv_val,
                     local_range=lr_val,
@@ -1127,6 +1349,7 @@ class QuantFuncFlashVSRPipeline(_BaseQuantFuncVsrPipeline):
                 sigma=sigma,
                 seed=seed,
                 tile_index=int(rect["tile_index"]),
+                total_stream_chunks=1,
                 topk_ratio=topk_val,
                 kv_ratio=kv_val,
                 local_range=lr_val,

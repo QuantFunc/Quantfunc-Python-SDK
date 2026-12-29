@@ -41,18 +41,28 @@ def assert_openh3_regen_engine_version(lib: Any) -> None:
         raise RuntimeError("QuantFunc Engine library is missing Open-H3-Regenerate ABI v17 symbols (#64..#73).")
 
 
-def make_step_roi(*, full_ph: int, full_pw: int) -> QFStepRoi:
-    """Construct an initialized ``QFStepRoi`` covering full-frame patch coordinates."""
+def make_step_roi(
+    *,
+    full_ph: int,
+    full_pw: int,
+    target_patch_y0: int = 0,
+    target_patch_x0: int = 0,
+    ref_patch_y0: int = -1,
+    ref_patch_x0: int = -1,
+    ref_patch_h: int = 0,
+    ref_patch_w: int = 0,
+) -> QFStepRoi:
+    """Construct an initialized ``QFStepRoi`` covering target/reference patch coordinates."""
     return QFStepRoi(
         struct_size=ctypes.sizeof(QFStepRoi),
-        target_patch_y0=0,
-        target_patch_x0=0,
+        target_patch_y0=int(target_patch_y0),
+        target_patch_x0=int(target_patch_x0),
         target_full_ph=int(full_ph),
         target_full_pw=int(full_pw),
-        ref_patch_y0=-1,
-        ref_patch_x0=-1,
-        ref_patch_h=0,
-        ref_patch_w=0,
+        ref_patch_y0=int(ref_patch_y0),
+        ref_patch_x0=int(ref_patch_x0),
+        ref_patch_h=int(ref_patch_h),
+        ref_patch_w=int(ref_patch_w),
     )
 
 
@@ -123,7 +133,7 @@ class QuantFuncOpenH3SharpRuntime:
         transformer: Any,
         xfm_ptr: Any,
         *,
-        sharp_model_path: str,
+        sharp_model_path: str | None,
         sharp_curve_path: str | None,
         sharp_strength: float,
     ) -> None:
@@ -139,7 +149,7 @@ class QuantFuncOpenH3SharpRuntime:
             rc_sharp = int(
                 self.lib.qf_xfm_set_sharp_branches(
                     xfm_ptr,
-                    os.fsencode(sharp_model_path),
+                    os.fsencode(sharp_model_path) if sharp_model_path else None,
                     os.fsencode(sharp_curve_path) if sharp_curve_path else None,
                     ctypes.c_float(float(sharp_strength)),
                 )
@@ -166,8 +176,81 @@ class QuantFuncOpenH3SharpRuntime:
         up_par: Mapping[str, Any] | None = None,
         license_path: str | None = None,
         auth: AuthConfig | None = None,
+        vae: Any = None,
+        latents_mean: Any = None,
+        latents_std: Any = None,
     ) -> torch.Tensor:
+        if tile_mode not in ("auto", "tiled", "full"):
+            raise ValueError(f"Unsupported tile_mode {tile_mode!r}; expected ('auto', 'tiled', 'full')")
+        if tile_mode != "full":
+            if (
+                isinstance(latent_tile_size, bool)
+                or not isinstance(latent_tile_size, int)
+                or latent_tile_size <= 0
+            ):
+                raise ValueError(
+                    f"latent_tile_size must be a positive integer for tile_mode={tile_mode!r}, got {latent_tile_size!r}"
+                )
+            if (
+                isinstance(latent_tile_overlap, bool)
+                or not isinstance(latent_tile_overlap, int)
+                or latent_tile_overlap < 0
+                or latent_tile_overlap >= latent_tile_size
+            ):
+                raise ValueError(
+                    f"latent_tile_overlap ({latent_tile_overlap!r}) must be in [0, {latent_tile_size}) "
+                    f"for tile_mode={tile_mode!r}"
+                )
+        from types import SimpleNamespace  # noqa: PLC0415
+
+        from quantfunc.core._vae_latent_norm import (  # noqa: PLC0415
+            scale_vae_latents,
+            unscale_vae_latents,
+        )
+        from quantfunc.models.upscalers.h3_latent_upscaler import (  # noqa: PLC0415
+            resolve_h3_upscaler_norm_stats_cpu,
+        )
+
+        if not torch.is_tensor(latents) or not latents.is_floating_point():
+            raise ValueError(
+                f"OpenH3Upscaler: input video latent must be a floating-point tensor, "
+                f"got {getattr(latents, 'dtype', type(latents).__name__)}."
+            )
         b, c, t, in_h, in_w = (int(v) for v in latents.shape)
+        if not bool(torch.isfinite(latents).all()):
+            raise ValueError("OpenH3Upscaler: input video latent contains NaN or Inf values.")
+        tgt_h, tgt_w = int(lat_h), int(lat_w)
+        if in_h <= 0 or in_w <= 0 or tgt_h <= 0 or tgt_w <= 0:
+            raise ValueError(
+                f"OpenH3Upscaler: spatial dims must be > 0, got ({in_h}, {in_w}) -> ({tgt_h}, {tgt_w})"
+            )
+        # LatentResizer3D scale_embed MLP is unbounded past ~3x; cascade <=3x hops (max 4 hops).
+        max_single_hop_scale = 3.0
+        max_cascade_hops = 4
+        hop_targets: list[tuple[int, int]] = []
+        cur_h, cur_w = in_h, in_w
+        while max(tgt_h / float(cur_h), tgt_w / float(cur_w)) > max_single_hop_scale:
+            if len(hop_targets) >= max_cascade_hops - 1:
+                raise ValueError(
+                    f"OpenH3Upscaler: upscale factor ({in_h}x{in_w} -> {tgt_h}x{tgt_w}) "
+                    f"exceeds safe {max_cascade_hops}-hop <= {max_single_hop_scale:.1f}x cascade limit."
+                )
+            next_h = min(tgt_h, max(cur_h + 1, cur_h * 2))
+            next_w = min(tgt_w, max(cur_w + 1, cur_w * 2))
+            hop_targets.append((next_h, next_w))
+            cur_h, cur_w = next_h, next_w
+        hop_targets.append((tgt_h, tgt_w))
+        mean_cpu, std_cpu = resolve_h3_upscaler_norm_stats_cpu(
+            c,
+            latents_mean=latents_mean,
+            latents_std=latents_std,
+            vae=vae,
+            label="OpenH3Upscaler",
+        )
+        resolved_stats_obj = SimpleNamespace(
+            latents_mean=mean_cpu.view(-1),
+            latents_std=std_cpu.view(-1),
+        )
         up_cfg: dict[str, Any] = {"offload_mode": "auto"}
         if up_par is not None:
             up_cfg["parallel"] = dict(up_par)
@@ -181,45 +264,58 @@ class QuantFuncOpenH3SharpRuntime:
             config_json=up_cfg,
         )
         try:
-            lat_in_c = (
-                latents if latents.device == stage_dev else latents.to(device=stage_dev)
-            ).contiguous()
+            lat_src = latents if latents.device == stage_dev else latents.to(device=stage_dev)
             dt_map = {torch.float32: QF_DTYPE_FP32, torch.float16: QF_DTYPE_FP16, torch.bfloat16: QF_DTYPE_BF16}
-            if lat_in_c.dtype not in dt_map:
-                lat_in_c = lat_in_c.float()
-            qf_dt = dt_map[lat_in_c.dtype]
-            up_lat = torch.empty((b, c, t, int(lat_h), int(lat_w)), dtype=lat_in_c.dtype, device=stage_dev)
-            rp = up_handle.new_run_params()
-            rp.latent_in = int(lat_in_c.data_ptr())
-            rp.latent_in_bytes = int(lat_in_c.numel() * lat_in_c.element_size())
-            rp.latent_out = int(up_lat.data_ptr())
-            rp.latent_out_capacity = int(up_lat.numel() * up_lat.element_size())
-            rp.in_dims = (ctypes.c_int32 * 5)(b, c, t, in_h, in_w)
-            rp.target_latent_t = t
-            rp.target_latent_h = int(lat_h)
-            rp.target_latent_w = int(lat_w)
-            rp.scale_override = 0.0
-            rp.in_dtype = int(qf_dt)
-            rp.out_dtype = int(qf_dt)
-            rp.sharpness = int(sharpness)
-            rp.tile_h = int(latent_tile_size) if tile_mode != "auto" else 0
-            rp.tile_w = int(latent_tile_size) if tile_mode != "auto" else 0
-            rp.tile_overlap = int(latent_tile_overlap) if tile_mode != "auto" else 0
-            rp.chunk_t = 0
-            flags = 0
-            if not lat_in_c.is_cuda:
-                flags |= QF_UPSCALER_FLAG_INPUT_IS_HOST
-            if not up_lat.is_cuda:
-                flags |= QF_UPSCALER_FLAG_OUTPUT_IS_HOST
-            rp.flags = int(flags)
-            if lat_in_c.is_cuda and torch.cuda.is_available():
-                raw_stream = int(torch.cuda.current_stream(lat_in_c.device).cuda_stream)
-                rp.producer_stream = raw_stream if raw_stream != 0 else _CUDA_STREAM_LEGACY
-            else:
-                rp.producer_stream = 0
-            rp.options_json = None
-            up_handle.run(rp)
-            return up_lat
+            out_dt = lat_src.dtype if lat_src.dtype in dt_map else torch.float32
+            lat_typed = lat_src if lat_src.dtype == out_dt else lat_src.to(dtype=out_dt)
+            lat_in_c = scale_vae_latents(resolved_stats_obj, lat_typed).contiguous()
+            if not bool(torch.isfinite(lat_in_c).all()):
+                raise RuntimeError("OpenH3 native upscaler scaled input latents contain NaN/Inf")
+            qf_dt = dt_map[out_dt]
+
+            hop_in = lat_in_c
+            cur_in_h, cur_in_w = in_h, in_w
+            up_lat = hop_in
+            for hop_h, hop_w in hop_targets:
+                up_lat = torch.empty((b, c, t, hop_h, hop_w), dtype=out_dt, device=stage_dev)
+                rp = up_handle.new_run_params()
+                rp.latent_in = int(hop_in.data_ptr())
+                rp.latent_in_bytes = int(hop_in.numel() * hop_in.element_size())
+                rp.latent_out = int(up_lat.data_ptr())
+                rp.latent_out_capacity = int(up_lat.numel() * up_lat.element_size())
+                rp.in_dims = (ctypes.c_int32 * 5)(b, c, t, cur_in_h, cur_in_w)
+                rp.target_latent_t = t
+                rp.target_latent_h = hop_h
+                rp.target_latent_w = hop_w
+                rp.scale_override = 0.0
+                rp.in_dtype = int(qf_dt)
+                rp.out_dtype = int(qf_dt)
+                rp.sharpness = int(sharpness)
+                rp.tile_h = int(latent_tile_size) if tile_mode != "full" else 0
+                rp.tile_w = int(latent_tile_size) if tile_mode != "full" else 0
+                rp.tile_overlap = int(latent_tile_overlap) if tile_mode != "full" else 0
+                rp.chunk_t = 0
+                flags = 0
+                if not hop_in.is_cuda:
+                    flags |= QF_UPSCALER_FLAG_INPUT_IS_HOST
+                if not up_lat.is_cuda:
+                    flags |= QF_UPSCALER_FLAG_OUTPUT_IS_HOST
+                rp.flags = int(flags)
+                if hop_in.is_cuda and torch.cuda.is_available():
+                    raw_stream = int(torch.cuda.current_stream(hop_in.device).cuda_stream)
+                    rp.producer_stream = raw_stream if raw_stream != 0 else _CUDA_STREAM_LEGACY
+                else:
+                    rp.producer_stream = 0
+                rp.options_json = None
+                up_handle.run(rp)
+                if not bool(torch.isfinite(up_lat).all()):
+                    raise RuntimeError("Native Open-H3 upscaler produced non-finite values.")
+                hop_in = up_lat.contiguous()
+                cur_in_h, cur_in_w = hop_h, hop_w
+            unscaled = unscale_vae_latents(resolved_stats_obj, up_lat).contiguous()
+            if not bool(torch.isfinite(unscaled).all()):
+                raise RuntimeError("Native Open-H3 upscaler produced non-finite values.")
+            return unscaled
         finally:
             up_handle.destroy()
 

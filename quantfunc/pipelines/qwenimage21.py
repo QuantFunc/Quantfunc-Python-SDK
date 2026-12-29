@@ -10,22 +10,29 @@ import torch
 
 from quantfunc.core.cond_select import ConditionSelectConfig
 from quantfunc.core.config import ParallelConfig
+from quantfunc.core.sol import SolConfig
 from quantfunc.enhance import SdkRefineBackend
 from quantfunc.models.qwenimage21 import QuantFuncQwenImage21Transformer2DModel
 from quantfunc.pipelines._common import (
     _callable_accepts_kwarg,
+    apply_loader_accel_options,
     apply_loader_cond_select_options,
     apply_loader_refine_options,
     resolve_pipeline_parallel_args,
     attach_diffusers_edit_ref_pixels_wrapper,
     attach_pipeline_face_refine,
+    build_loader_xfm_accel_kwargs,
     finalize_pipeline_load,
     import_diffusers_class,
     infer_module_device_dtype,
+    load_optional_vae,
     make_2d_serial_refine_backend,
     normalize_anchor_latent_4d,
     resolve_pipeline_execution_device,
     resolve_refine_prompt_context,
+    scale_vae_latents,
+    unscale_vae_latents,
+    validate_loader_accel_options,
     validate_loader_refine_options,
 )
 
@@ -110,11 +117,29 @@ def load_qwenimage21_pipeline(
     cuda_graph_mode: str | None = None,
     pipeline_cls: Any | None = None,
     gpu_devices: int | Sequence[int] | str | None = None,
+    vram_budget_mb: int = 0,
+    step_cache_diff_beta: float = 0.0,
+    step_cache: float = 0.0,
+    block_cache: float = 0.0,
+    sol_config: SolConfig | str | None = None,
+    quality_enhance: bool = False,
+    vae_path: str | os.PathLike[str] | None = None,
     **kwargs: Any,
 ) -> Any:
     """Load a Qwen-Image-2.1 T2I or Edit pipeline with a QuantFunc transformer."""
     if not isinstance(refs_speedup, bool):
         raise ValueError(f"refs_speedup must be bool, got {refs_speedup!r}")
+    validate_loader_accel_options(
+        step_cache=step_cache,
+        block_cache=block_cache,
+        sol_config=sol_config,
+        quality_enhance=quality_enhance,
+        attention_backend=attention_backend,
+        step_cache_diff_beta=step_cache_diff_beta,
+        vram_budget_mb=vram_budget_mb,
+        extra_kwargs=kwargs,
+        loader_name="load_qwenimage21_pipeline()",
+    )
     validate_loader_refine_options(
         refine_steps=refine_steps,
         refine_step_pct=refine_step_pct,
@@ -124,6 +149,8 @@ def load_qwenimage21_pipeline(
     )
     if variant not in ("t2i", "edit"):
         raise ValueError(f"Unsupported Qwen-Image-2.1 variant {variant!r}; expected 't2i' or 'edit'.")
+    if kwargs.get("vae") is not None and vae_path is not None:
+        raise ValueError("Cannot pass both 'vae' and 'vae_path' to load_qwenimage21_pipeline().")
 
     if pipeline_cls is not None:
         cls = pipeline_cls
@@ -145,6 +172,14 @@ def load_qwenimage21_pipeline(
     eff_parallel, eff_devices = resolve_pipeline_parallel_args(parallel, devices, gpu_devices)
     transformer = kwargs.pop("transformer", None)
     if transformer is None:
+        xfm_accel_kwargs = build_loader_xfm_accel_kwargs(
+            vram_budget_mb=vram_budget_mb,
+            step_cache_diff_beta=step_cache_diff_beta,
+            step_cache=step_cache,
+            block_cache=block_cache,
+            sol_config=sol_config,
+            quality_enhance=quality_enhance,
+        )
         transformer = QuantFuncQwenImage21Transformer2DModel.from_pretrained(
             transformer_path or model_id_or_path,
             torch_dtype=torch_dtype,
@@ -161,8 +196,19 @@ def load_qwenimage21_pipeline(
             weight_bit_mode=weight_bit_mode,
             prefix_2x=prefix_2x,
             cuda_graph_mode=cuda_graph_mode,
+            **xfm_accel_kwargs,
         )
     else:
+        apply_loader_accel_options(
+            transformer,
+            step_cache=step_cache,
+            block_cache=block_cache,
+            sol_config=sol_config,
+            quality_enhance=quality_enhance,
+            attention_backend=attention_backend,
+            step_cache_diff_beta=step_cache_diff_beta,
+            vram_budget_mb=vram_budget_mb,
+        )
         apply_loader_cond_select_options(
             transformer,
             refs_speedup=refs_speedup,
@@ -176,6 +222,17 @@ def load_qwenimage21_pipeline(
         )
 
     pipe_kwargs: dict[str, Any] = dict(kwargs)
+    if vae_path is not None:
+        pipe_kwargs["vae"] = load_optional_vae(
+            vae_path,
+            torch_dtype=torch_dtype,
+            prefer_flux2=False,
+            label="Qwen-Image-2.1 VAE",
+            parallel=eff_parallel,
+            devices=eff_devices,
+            license_path=license_path,
+            vram_budget_mb=vram_budget_mb,
+        )
     if torch_dtype is not None:
         pipe_kwargs["torch_dtype"] = torch_dtype
     pipe = cls.from_pretrained(model_id_or_path, transformer=transformer, **pipe_kwargs)
@@ -244,9 +301,6 @@ def build_qwenimage21_refine_backend(
     pos_mask = eff_pos_mask[:1].to(device=dev) if torch.is_tensor(eff_pos_mask) else None
     neg_mask = eff_neg_mask[:1].to(device=dev) if torch.is_tensor(eff_neg_mask) else None
 
-    vae_cfg = getattr(vae, "config", None)
-    sf = float(getattr(vae_cfg, "scaling_factor", getattr(vae, "scaling_factor", 1.0)) or 1.0)
-    sh = float(getattr(vae_cfg, "shift_factor", getattr(vae, "shift_factor", 0.0)) or 0.0)
     accepts_ref_latents = _callable_accepts_kwarg(xfm, "ref_latents")
 
     def _encode(frame_01_bchw: torch.Tensor) -> torch.Tensor:
@@ -266,7 +320,15 @@ def build_qwenimage21_refine_backend(
                 lat = enc[0]
             else:
                 lat = enc
-        return ((lat - sh) * sf).to(device=dev, dtype=act_dtype)
+        scaled = scale_vae_latents(vae, lat)
+        if scaled.ndim == 5:
+            if int(scaled.shape[2]) != 1:
+                raise ValueError(
+                    "Qwen-Image-2.1 refine backend expects single-frame (T=1) 5D latent from vae.encode(), "
+                    f"got shape={tuple(scaled.shape)}."
+                )
+            scaled = scaled.squeeze(2)
+        return scaled.to(device=dev, dtype=act_dtype)
 
     def _predict(
         x_cur: torch.Tensor,
@@ -309,7 +371,7 @@ def build_qwenimage21_refine_backend(
 
     def _decode(lat: torch.Tensor) -> torch.Tensor:
         vae_dev, vae_dtype = infer_module_device_dtype(vae)
-        z = lat / sf + sh
+        z = unscale_vae_latents(vae, lat)
         if vae_dev is not None:
             z = z.to(device=vae_dev)
         if vae_dtype is not None:
@@ -317,6 +379,8 @@ def build_qwenimage21_refine_backend(
         with torch.no_grad():
             dec = vae.decode(z)
             img = dec.sample if hasattr(dec, "sample") else (dec[0] if isinstance(dec, tuple) else dec)
+        if img.ndim in (4, 5) and int(img.shape[1]) > 3:
+            img = img[:, :3]
         return (img.float() * 0.5 + 0.5).clamp(0.0, 1.0)
 
     return make_2d_serial_refine_backend(

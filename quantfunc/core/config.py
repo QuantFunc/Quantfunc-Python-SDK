@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
+import inspect
 import json
 import math
 import operator
@@ -11,9 +13,10 @@ import re
 import secrets
 import stat
 import threading
+import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from ._gpu_combos import (
@@ -22,6 +25,7 @@ from ._gpu_combos import (
     _validate_raw_int_sequence,
     resolve_gpu_devices_spec,
 )
+from quantfunc.core.memory import register_vram_cache_cleaner as _register_vram_cache_cleaner
 from quantfunc.native.handle import (
     _BUNDLED_DEFAULT_CONFIG_PATH,
     _ENV_FALLBACK_ENDPOINTS,
@@ -34,8 +38,12 @@ from quantfunc.native.handle import (
     _normalize_fallback_endpoints,
     _normalize_plugin_promo_code,
     _resolve_fallback_endpoints,
+    clear_auth_sync_cache,
     configure_native_auth,
+    get_lib_auth_state as _native_get_lib_auth_state,
     probe_multigpu_entitlement,
+    record_lib_auth_state as _native_record_lib_auth_state,
+    snapshot_auth_synced_libs,
 )
 from quantfunc.native.installer import (
     _canon_cache_path,
@@ -229,17 +237,22 @@ class CacheConfig:
 
     step_cache: float = 0.0
     block_cache: float = 0.0
+    step_cache_diff_beta: float = 0.0
 
     def __post_init__(self) -> None:
         sc = _validate_finite_range(self.step_cache, "step_cache", 0.0, MAX_CACHE_THRESH)
         bc = _validate_finite_range(self.block_cache, "block_cache", 0.0, MAX_CACHE_THRESH)
+        beta = _validate_finite_range(self.step_cache_diff_beta, "step_cache_diff_beta", 0.0, 1.0)
         object.__setattr__(self, "step_cache", sc)
         object.__setattr__(self, "block_cache", bc)
+        object.__setattr__(self, "step_cache_diff_beta", beta)
 
     def to_session_options(self) -> dict[str, float]:
         opts: dict[str, float] = {}
         if self.step_cache > 0.0:
             opts["step_cache_thresh"] = float(self.step_cache)
+            if self.step_cache_diff_beta > 0.0:
+                opts["step_cache_diff_beta"] = float(self.step_cache_diff_beta)
         if self.block_cache > 0.0:
             opts["block_cache_thresh"] = float(self.block_cache)
         return opts
@@ -578,7 +591,7 @@ def normalize_parallel_config(
 
 @dataclass
 class EngineConfig:
-    """Create-time engine configuration covering the strict 22-key C-API create allowlist."""
+    """Create-time engine configuration covering the strict 23-key C-API create allowlist."""
 
     model_arch: str = "auto"
     config_path: str | None = None
@@ -735,6 +748,52 @@ class AuthConfig:
     source: str = "none"
     plugin_promo_code: str = ""
     fallback_endpoints: tuple[str, ...] = ()
+    _custom_keyfile: bool = field(default=False, repr=False, compare=False, kw_only=True)
+    _explicit_server_url: str | None = field(default=None, repr=False, compare=False, kw_only=True)
+    _explicit_cache_dir: str | None = field(default=None, repr=False, compare=False, kw_only=True)
+    _explicit_fallback_endpoints: tuple[str, ...] | None = field(default=None, repr=False, compare=False, kw_only=True)
+    _explicit_plugin_promo_code: str | None = field(default=None, repr=False, compare=False, kw_only=True)
+    _from_resolve_auth: bool = field(default=False, repr=False, compare=False, kw_only=True)
+    _resolved_fallback_endpoints: tuple[str, ...] | None = field(default=None, repr=False, compare=False, kw_only=True)
+
+    def __new__(cls, *args: Any, **kwargs: Any) -> AuthConfig:
+        obj = super().__new__(cls)
+        fb_passed = (len(args) >= 6) or ("fallback_endpoints" in kwargs)
+        if fb_passed and "_explicit_fallback_endpoints" not in kwargs:
+            object.__setattr__(obj, "_fb_arg_passed", True)
+        return obj
+
+    def __post_init__(self) -> None:
+        fb_passed = bool(getattr(self, "_fb_arg_passed", False))
+        if hasattr(self, "_fb_arg_passed"):
+            object.__delattr__(self, "_fb_arg_passed")
+        norm_fb = tuple(self.fallback_endpoints)
+        if self._from_resolve_auth:
+            if (
+                (self._resolved_fallback_endpoints is not None and norm_fb != self._resolved_fallback_endpoints)
+                or (self._explicit_fallback_endpoints is not None and norm_fb != self._explicit_fallback_endpoints)
+            ):
+                object.__setattr__(self, "_explicit_fallback_endpoints", norm_fb)
+                object.__setattr__(self, "_resolved_fallback_endpoints", norm_fb)
+            return
+        if self._explicit_server_url is None:
+            cleaned_url = self.server_url.strip() if isinstance(self.server_url, str) else ""
+            if cleaned_url and cleaned_url != DEFAULT_SERVER_URL:
+                object.__setattr__(self, "_explicit_server_url", cleaned_url)
+        if self._explicit_cache_dir is None and isinstance(self.cache_dir, str) and self.cache_dir.strip():
+            object.__setattr__(self, "_explicit_cache_dir", self.cache_dir)
+        if self._explicit_fallback_endpoints is not None:
+            if norm_fb != self._explicit_fallback_endpoints:
+                object.__setattr__(self, "_explicit_fallback_endpoints", norm_fb)
+        elif self._resolved_fallback_endpoints is not None and norm_fb != self._resolved_fallback_endpoints:
+            object.__setattr__(self, "_explicit_fallback_endpoints", norm_fb)
+        elif norm_fb or fb_passed:
+            object.__setattr__(self, "_explicit_fallback_endpoints", norm_fb)
+        object.__setattr__(self, "_resolved_fallback_endpoints", norm_fb)
+        if self._explicit_plugin_promo_code is None:
+            norm_promo = _normalize_plugin_promo_code(self.plugin_promo_code)
+            if norm_promo:
+                object.__setattr__(self, "_explicit_plugin_promo_code", norm_promo)
 
     def __repr__(self) -> str:
         safe_promo = _normalize_plugin_promo_code(self.plugin_promo_code)
@@ -756,6 +815,18 @@ def clear_config_json_cache() -> None:
     """Clear the process-local stat-keyed config.json cache."""
     with _CONFIG_JSON_CACHE_LOCK:
         _CONFIG_JSON_CACHE.clear()
+
+
+_auth_init_sig = inspect.signature(AuthConfig.__init__)
+AuthConfig.__signature__ = _auth_init_sig.replace(  # type: ignore[attr-defined]
+    parameters=list(_auth_init_sig.parameters.values())[1:]
+)
+del _auth_init_sig
+
+_register_vram_cache_cleaner(
+    "config_json",
+    lambda mode, dev_id: clear_config_json_cache() if (mode == "release_all" and dev_id is None) else None,
+)
 
 
 def _read_config_json(path: str) -> dict[str, Any]:
@@ -813,6 +884,10 @@ def resolve_auth(
 ) -> AuthConfig:
     """Resolve auth settings with priority: explicit arg > env var > config file > default."""
     cfg_path = os.path.abspath(os.path.expanduser(os.fspath(keyfile))) if keyfile else default_config_path()
+    is_custom_keyfile = bool(keyfile) and (
+        os.path.normcase(os.path.realpath(cfg_path))
+        != os.path.normcase(os.path.realpath(default_config_path()))
+    )
     file_cfg: dict[str, Any] = {}
     if os.path.isfile(cfg_path):
         file_cfg = _read_config_json(cfg_path)
@@ -838,24 +913,24 @@ def resolve_auth(
             "QuantFunc API key is not configured. Set QUANTFUNC_API_KEY or run `quantfunc auth set-key`."
         )
 
-    raw_url = (
-        str(server_url).strip()
-        if server_url is not None and str(server_url).strip()
-        else (
-            os.environ.get(_ENV_SERVER_URL, "").strip()
-            or str(file_cfg.get("server_url") or "").strip()
-            or DEFAULT_SERVER_URL
-        )
-    )
+    explicit_url_arg = server_url is not None and bool(str(server_url).strip())
+    env_url = os.environ.get(_ENV_SERVER_URL, "").strip()
+    file_url = str(file_cfg.get("server_url") or "").strip()
+    raw_url = str(server_url).strip() if explicit_url_arg else (env_url or file_url or DEFAULT_SERVER_URL)
     resolved_url = validate_https_url(raw_url)
+    url_from_custom_keyfile = is_custom_keyfile and not explicit_url_arg and not env_url and bool(file_url)
 
+    explicit_cache_arg = cache_dir is not None and bool(str(cache_dir).strip())
+    file_cache = str(file_cfg.get("cache_dir") or "").strip()
     resolved_cache = (
         os.path.abspath(os.path.expanduser(os.fspath(cache_dir)))
-        if cache_dir is not None and str(cache_dir).strip()
-        else str(file_cfg.get("cache_dir") or "").strip() or default_cache_dir()
+        if explicit_cache_arg
+        else file_cache or default_cache_dir()
     )
+    cache_from_custom_keyfile = is_custom_keyfile and not explicit_cache_arg and bool(file_cache)
 
-    resolved_promo = _normalize_plugin_promo_code(plugin_promo_code) or (get_plugin_code() or "")
+    explicit_plugin_promo_code = _normalize_plugin_promo_code(plugin_promo_code) or None
+    resolved_promo = explicit_plugin_promo_code or (get_plugin_code() or "")
 
     bundled_cfg: dict[str, Any] = {}
     if (
@@ -870,6 +945,18 @@ def resolve_auth(
         user_cfg=file_cfg,
         bundled_cfg=bundled_cfg,
     )
+    fb_from_custom_keyfile = (
+        is_custom_keyfile
+        and fallback_endpoints is None
+        and _ENV_FALLBACK_ENDPOINTS not in os.environ
+        and "fallback_endpoints" in file_cfg
+    )
+
+    explicit_server_url = resolved_url if (explicit_url_arg or url_from_custom_keyfile) else None
+    explicit_cache_dir = resolved_cache if (explicit_cache_arg or cache_from_custom_keyfile) else None
+    explicit_fallback_endpoints = (
+        resolved_fallbacks if (fallback_endpoints is not None or fb_from_custom_keyfile) else None
+    )
 
     return AuthConfig(
         api_key=resolved_key,
@@ -878,6 +965,13 @@ def resolve_auth(
         source=source,
         plugin_promo_code=resolved_promo,
         fallback_endpoints=resolved_fallbacks,
+        _custom_keyfile=(is_custom_keyfile and source in ("config_file", "none")),
+        _explicit_server_url=explicit_server_url,
+        _explicit_cache_dir=explicit_cache_dir,
+        _explicit_fallback_endpoints=explicit_fallback_endpoints,
+        _explicit_plugin_promo_code=explicit_plugin_promo_code,
+        _from_resolve_auth=True,
+        _resolved_fallback_endpoints=resolved_fallbacks,
     )
 
 
@@ -933,6 +1027,168 @@ def _atomic_write_config_json(target: str, data: Mapping[str, Any]) -> None:
         raise
 
 
+@dataclass
+class _LibAuthSyncState:
+    lib_ref: weakref.ReferenceType[Any]
+    explicit_api_key: bool
+    device_id: int
+    explicit_server_url: str | None = None
+    explicit_cache_dir: str | None = None
+    explicit_fallback_endpoints: tuple[str, ...] | None = None
+    explicit_plugin_promo_code: str | None = None
+
+
+_LIB_AUTH_STATES_LOCK = threading.Lock()
+_LIB_AUTH_STATES: dict[int, _LibAuthSyncState] = {}
+
+
+def _sweep_dead_lib_auth_states_locked() -> None:
+    dead = [k for k, st in _LIB_AUTH_STATES.items() if st.lib_ref() is None]
+    for k in dead:
+        _LIB_AUTH_STATES.pop(k, None)
+
+
+def _is_explicit_api_key_auth(auth_cfg: AuthConfig | None) -> bool:
+    if auth_cfg is None:
+        return False
+    if auth_cfg.source == "explicit":
+        return True
+    if getattr(auth_cfg, "_custom_keyfile", False) and auth_cfg.source in ("config_file", "none"):
+        return True
+    return auth_cfg.source == "none" and bool((auth_cfg.api_key or "").strip())
+
+
+def _record_lib_auth_state(
+    lib: Any,
+    *,
+    explicit_api_key: bool,
+    device_id: int,
+    explicit_server_url: str | None,
+    explicit_cache_dir: str | None,
+    explicit_fallback_endpoints: tuple[str, ...] | None,
+    explicit_plugin_promo_code: str | None = None,
+) -> None:
+    if lib is None:
+        return
+    _native_record_lib_auth_state(
+        lib,
+        explicit_api_key=explicit_api_key,
+        device_id=device_id,
+        explicit_server_url=explicit_server_url,
+        explicit_cache_dir=explicit_cache_dir,
+        explicit_fallback_endpoints=explicit_fallback_endpoints,
+        explicit_plugin_promo_code=explicit_plugin_promo_code,
+    )
+    lid = id(lib)
+    with _LIB_AUTH_STATES_LOCK:
+        _sweep_dead_lib_auth_states_locked()
+        try:
+            ref = weakref.ref(lib)
+        except TypeError:
+            return
+        _LIB_AUTH_STATES[lid] = _LibAuthSyncState(
+            lib_ref=ref,
+            explicit_api_key=explicit_api_key,
+            device_id=int(device_id),
+            explicit_server_url=explicit_server_url,
+            explicit_cache_dir=explicit_cache_dir,
+            explicit_fallback_endpoints=explicit_fallback_endpoints,
+            explicit_plugin_promo_code=explicit_plugin_promo_code,
+        )
+
+
+def _get_lib_auth_state(lib: Any) -> _LibAuthSyncState | None:
+    if lib is None:
+        return None
+    native_st = _native_get_lib_auth_state(lib)
+    if native_st is not None:
+        try:
+            ref = weakref.ref(lib)
+        except TypeError:
+            return None
+        return _LibAuthSyncState(
+            lib_ref=ref,
+            explicit_api_key=bool(native_st["explicit_api_key"]),
+            device_id=int(native_st["device_id"]),
+            explicit_server_url=native_st["explicit_server_url"],
+            explicit_cache_dir=native_st["explicit_cache_dir"],
+            explicit_fallback_endpoints=native_st["explicit_fallback_endpoints"],
+            explicit_plugin_promo_code=native_st.get("explicit_plugin_promo_code"),
+        )
+    lid = id(lib)
+    with _LIB_AUTH_STATES_LOCK:
+        _sweep_dead_lib_auth_states_locked()
+        st = _LIB_AUTH_STATES.get(lid)
+        if st is not None and st.lib_ref() is lib:
+            return st
+        return None
+
+
+def _refresh_live_auth_after_key_change(target: str) -> None:
+    """Invalidate config/auth sync caches and refresh live native libraries for default config updates."""
+    if os.path.normcase(os.path.realpath(target)) != os.path.normcase(os.path.realpath(default_config_path())):
+        return
+    clear_config_json_cache()
+    live_libs = snapshot_auth_synced_libs()
+    try:
+        from quantfunc.native import loader as _loader  # noqa: PLC0415
+
+        default_lib = getattr(_loader, "_LIB", None)
+        if default_lib is not None and all(id(existing) != id(default_lib) for existing in live_libs):
+            live_libs.append(default_lib)
+    except Exception:  # noqa: BLE001
+        pass
+    states: dict[int, _LibAuthSyncState] = {}
+    explicit_ids: set[int] = set()
+    for lib_obj in live_libs:
+        st = _get_lib_auth_state(lib_obj)
+        if st is not None:
+            states[id(lib_obj)] = st
+            if st.explicit_api_key:
+                explicit_ids.add(id(lib_obj))
+    refresh_libs = [lib_obj for lib_obj in live_libs if id(lib_obj) not in explicit_ids]
+    if not explicit_ids:
+        clear_auth_sync_cache()
+    else:
+        for lib_obj in refresh_libs:
+            clear_auth_sync_cache(lib_obj)
+    if not refresh_libs:
+        return
+    try:
+        eff_auth = resolve_auth(required=False)
+    except Exception:  # noqa: BLE001
+        return
+    for lib_obj in refresh_libs:
+        st = states.get(id(lib_obj))
+        if st is None:
+            lib_auth = eff_auth
+            eff_dev = 0
+            eff_fb = None
+        else:
+            eff_dev = st.device_id
+            eff_fb = st.explicit_fallback_endpoints
+            lib_auth = dataclasses.replace(
+                eff_auth,
+                server_url=st.explicit_server_url if st.explicit_server_url is not None else eff_auth.server_url,
+                cache_dir=st.explicit_cache_dir if st.explicit_cache_dir is not None else eff_auth.cache_dir,
+                fallback_endpoints=eff_fb if eff_fb is not None else eff_auth.fallback_endpoints,
+                plugin_promo_code=(
+                    st.explicit_plugin_promo_code
+                    if st.explicit_plugin_promo_code is not None
+                    else eff_auth.plugin_promo_code
+                ),
+                _explicit_server_url=st.explicit_server_url,
+                _explicit_cache_dir=st.explicit_cache_dir,
+                _explicit_fallback_endpoints=eff_fb,
+                _explicit_plugin_promo_code=st.explicit_plugin_promo_code,
+                _from_resolve_auth=True,
+            )
+        try:
+            sync_native_auth_config(lib_obj, lib_auth, device_id=eff_dev, fallback_endpoints=eff_fb)
+        except Exception:  # noqa: BLE001
+            continue
+
+
 def save_api_key(
     key: str,
     keyfile: str | os.PathLike[str] | None = None,
@@ -954,6 +1210,7 @@ def save_api_key(
         existing["server_url"] = DEFAULT_SERVER_URL
 
     _atomic_write_config_json(target, existing)
+    _refresh_live_auth_after_key_change(target)
     return target
 
 
@@ -977,6 +1234,7 @@ def clear_api_key(
     updated = dict(existing)
     updated.pop("api_key", None)
     _atomic_write_config_json(target, updated)
+    _refresh_live_auth_after_key_change(target)
     return True
 
 
@@ -1013,6 +1271,28 @@ def sync_native_auth_config(
         device_id=device_id,
         plugin_promo_code=eff_promo,
         fallback_endpoints=eff_fallbacks,
+        _record_explicit=False,
+    )
+    explicit_fb = (
+        _normalize_fallback_endpoints(fallback_endpoints, source="explicit")
+        if fallback_endpoints is not None
+        else (eff_fallbacks if eff_auth._explicit_fallback_endpoints is not None else None)
+    )
+    explicit_url = eff_auth._explicit_server_url if auth_cfg is not None else None
+    explicit_cache = eff_auth._explicit_cache_dir if auth_cfg is not None else None
+    explicit_promo = (
+        _normalize_plugin_promo_code(eff_auth._explicit_plugin_promo_code) or None
+        if auth_cfg is not None and eff_auth._explicit_plugin_promo_code is not None
+        else None
+    )
+    _record_lib_auth_state(
+        lib,
+        explicit_api_key=_is_explicit_api_key_auth(auth_cfg),
+        device_id=device_id,
+        explicit_server_url=explicit_url,
+        explicit_cache_dir=explicit_cache,
+        explicit_fallback_endpoints=explicit_fb,
+        explicit_plugin_promo_code=explicit_promo,
     )
     return eff_auth
 

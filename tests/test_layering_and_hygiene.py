@@ -40,7 +40,7 @@ _MODEL_NAME_PATTERN = re.compile(
     r"(?:krea2|krea_2|qwenimage|qwen_image|qwen3_vl|ltx25|ltx2|minimax_h3|minimax|h3_stage2|"
     r"moss_?image|moss-image|moss_?img|flux2|flux_2|flux-2|flux3|flux_3|flux-3|"
     r"wan22|wan_22|wan2\.2|ideogram46|ideogram_46|ideogram-4\.6|zimage|z_image|z-image|"
-    r"fibo2|fibo_2|fibo-2)",
+    r"fibo2|fibo_2|fibo-2|scail2|kandinsky|pssr|seedvr2|relayvsr|flashvsr)",
     re.IGNORECASE,
 )
 
@@ -66,6 +66,9 @@ _EXPECTED_EXAMPLES: tuple[str, ...] = (
     "fibo2_edit_turbo.py",
     "pssr_video_upscale.py",
     "openh3_regenerate_4k.py",
+    "kandinsky_imagesr_4k.py",
+    "kandinsky_vsr_video_upscale.py",
+    "scail2_animate.py",
     "custom_multi_stage.py",
     "12_http_fastapi_server.py",
 )
@@ -249,16 +252,24 @@ def check_layering_dag(repo_root: Path) -> list[str]:
 
 
 def check_no_hardcoded_model_geometry(repo_root: Path) -> list[str]:
-    """Scan quantfunc/models/**/*.py for hardcoded spatial/channel geometry constants in math."""
+    """Scan quantfunc/models/**/*.py and quantfunc/pipelines/kandinsky_sr.py for hardcoded geometry ints."""
     errors: list[str] = []
     models_dir = repo_root / "quantfunc" / "models"
     if not models_dir.is_dir():
         return [f"Missing models directory: {models_dir}"]
 
+    scan_files: list[Path] = []
     for py_file in sorted(models_dir.rglob("*.py")):
         rel_m = py_file.relative_to(models_dir)
         if rel_m.name in ("__init__.py", "base.py", "auto.py") or rel_m.parts[0] == "_base":
             continue
+        scan_files.append(py_file)
+
+    ksr_pipe = repo_root / "quantfunc" / "pipelines" / "kandinsky_sr.py"
+    if ksr_pipe.is_file():
+        scan_files.append(ksr_pipe)
+
+    for py_file in scan_files:
         rel = py_file.relative_to(repo_root)
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(rel))
 
@@ -340,7 +351,7 @@ def _extract_top_level_exports(repo_root: Path) -> set[str]:
 
 
 def check_examples_ast_and_exports(repo_root: Path) -> list[str]:
-    """Verify all 18 examples exist, parse cleanly with AST, and reference real SDK exports."""
+    """Verify all expected examples exist, parse cleanly with AST, and reference real SDK exports."""
     errors: list[str] = []
     examples_dir = repo_root / "examples"
     if not examples_dir.is_dir():
@@ -1500,7 +1511,7 @@ def _check_public_opsec_ip_hygiene_with_policy(
         else:
             skill_text = skill_path.read_text(encoding="utf-8")
             for req in (
-                "0.1.12",
+                "0.1.13",
                 "QuantFunc INT4",
                 "convert-checkpoint",
                 "QF_AUTO_UPDATE=0",
@@ -1589,6 +1600,190 @@ def _check_public_opsec_ip_hygiene_with_policy(
                 errors.append(f"Tier3 violation ({reason}) in {rel}:{ln} [{kind}]")
 
     return errors
+
+
+# Hash-backed public CLI/log OpSec extension sets (zero plaintext tokens in test source).
+_PUBLIC_OUTPUT_EXTRA_IDENTS: frozenset[str] = frozenset(
+    {
+        "07ae38b93d8054d84aac37039c71ad114a8685a3857084d568f260ce69f0737f",
+        "0859f3136fb854231df5f7955e1bbafa2f436b8d379a1613eecfafe1ac98b156",
+        "0d6bdaca8b2992d1b221e982677bc9e74ac3bbf110e1823e44cb280d238b704b",
+        "0da2c04981a99a961379925e6e3fd95fa6583bece3f84c61c5ee8019e7db4b1b",
+        "101dfd46b498c067a3da88e2ba49ea04818838ed7ae2a8fdb3d12ce4f765ed33",
+        "18ee24150dcb1d96752a4d6dd0f20dfd8ba8c38527e40aa8509b7adecf78f9c6",
+        "1ad321bd42eb719930fc02412b70fd0104f019746ce586e7a506bcd494d97fd8",
+        "202168e9d855b3f28e80d9a04e96d209e08b05cae8b2518298b31529731e1d83",
+        "24f2fe050d9ca65b0b182c735b4dbf78a5c6a7f5e8b9a3782253fbf769a69592",
+        "26682caf0e3e1dea8b0cf063bfa199b1d27af8b6c2ce4d3e5619db0c7cfa452f",
+        "3128f8ac2988e171a53782b144b98a5c2ee723489c8b220cece002916fbc71e2",
+        "31de72fa580dee1861d6e719d636bb9781c516bbec853455b9b8ce6b4ade4416",
+        "3d5f4f95cdb1cdfc71014efa1a669fd42599a0ce2000d914a409e48bccaed584",
+        "3e7572d78adbc32b21c34d8d78bb2e86e1880c9b4dc4d498aeee95b022ae8e09",
+        "4c503ca67761e5c4aaecfe996244c25d8c0b40902d1085c85b4468bd567548c6",
+        "4ec76821fc2ef154f494d9337e628129dc8def2191f16b6480899c5fbe3cd36e",
+        "53009c20073f1d96f75d46db1f6f25bc9b461cda906accc86792e189986ecb1f",
+        "54889c25096612d2716d08a2e64020304408e7c225e5595cfdad6b2457c186db",
+        "54a61c8f1ebd3c4fc53afefa5dc108109ac0762f99875d73c34d01ad7eb10017",
+        "54c063452ebbae833f5cb0e3c09e26c4da10bb571575d990447e61e9260cbe93",
+        "5d5b09f6dcb2d53a5fffc60c4ac0d55fabdf556069d6631545f42aa6e3500f2e",
+        "5d6d97f8333b4bcd1eba2fd3c9b9c10a2f148f3211d76d968ca4f700a401b71b",
+        "5f447d4e4ff7c0d3bcc772676ca9a8e96d4068797624de93438bf121e4f88817",
+        "6b50f5ea100ced9fcb28135bb8ab62f8763648fe5b54140cbf254fba85788eed",
+        "6c8b4535ccc87f19061c4646189e33d78f01c8b63dc4e3cb2f630b1796ee93b6",
+        "7213a4f5ef6a91ee01fbc57296190bf116f5594d10253eb509a0eaed0291bfa3",
+        "7c9b185f35cce03019b3c7cebdef327545fd0cfdeb1acdf7db7fd7d528c74538",
+        "8d2e30b46004ba6e1f775084faaba10d1fe8b62baf09f7bcd6f974d56c0fe837",
+        "9d49eca11a43c4bb204a96c103c145611062268b49aedf758afb5c902bb92445",
+        "9fa8e6b1f4ecca1f3c97be1d70550fe69d8a80d892d9a731ed6de18ed41e7680",
+        "a31e9c797072a0cb3366b23e4fae2cffc10fe9f505345a0263af17e2a5aed7ee",
+        "a38d3c0eed2458f86c2829505812c69a63cb9b2479ee6ab4d9c60624c2053502",
+        "a81ffb258bff4eddc4512f0935683e007c06fb4cc176864cb7b425d8b8ca1aae",
+        "a88346febc36164c78f494112db40f489b12c25023a277cf9b75ed1d878d0012",
+        "aeac4acfa6f911e00063549b4de4530385e5a5381576debd0fdea9c4be70f7e2",
+        "b463f857860c3e370f97b65b6a37b6f0eab6b00d4ca1e8b6b374039642916e2b",
+        "bad6989b01d252941afe6ea1ccecf4d9cc6a3140a74c2f60575432180a32f6ec",
+        "c048264deeca0c17ac1dc2787bb1bfd76e2fea8067d2d2e648cadbbf282dc023",
+        "c20d77a59fc6abfae8f206aa47dbac086b71a25a3a0f9ab7546aead8df479106",
+        "c2b8fb0ee220e5aeb7f53553622d74236f4561128e5a47d39f387686f9ea925f",
+        "d4c78e9f17ac4f6f5868e89bbd696873c823e3e8ee0e530efe4b2909823ab0ae",
+        "d51bb67453164fe77b52ee1f0f446abc945d83d574259a38ab0559a087db6328",
+        "ff30e3badec347675645f9c54039ecaa0804e3c63a36b07346870891aa6234c0",
+    }
+)
+
+_PUBLIC_OUTPUT_EXTRA_NGRAMS: frozenset[str] = frozenset(
+    {
+        "04edc84e7563008cab74ab438accfe00b27af7ee6b361fb6732251b7f4ae7057",
+        "058315e91affab7cf13917554d631152f2db9adb78cd4d8081fd965e9013c247",
+        "07ae38b93d8054d84aac37039c71ad114a8685a3857084d568f260ce69f0737f",
+        "0859f3136fb854231df5f7955e1bbafa2f436b8d379a1613eecfafe1ac98b156",
+        "0d6bdaca8b2992d1b221e982677bc9e74ac3bbf110e1823e44cb280d238b704b",
+        "101dfd46b498c067a3da88e2ba49ea04818838ed7ae2a8fdb3d12ce4f765ed33",
+        "18ee24150dcb1d96752a4d6dd0f20dfd8ba8c38527e40aa8509b7adecf78f9c6",
+        "1ad321bd42eb719930fc02412b70fd0104f019746ce586e7a506bcd494d97fd8",
+        "31de72fa580dee1861d6e719d636bb9781c516bbec853455b9b8ce6b4ade4416",
+        "38bc9054c041ca7f12681d67acff7981081b45ae0525efb408da8584b4e1eaa2",
+        "3d5f4f95cdb1cdfc71014efa1a669fd42599a0ce2000d914a409e48bccaed584",
+        "3e7572d78adbc32b21c34d8d78bb2e86e1880c9b4dc4d498aeee95b022ae8e09",
+        "4416f4f7d1767a74a545039980f22da43679d85a9f9f8f50dddc79d4ac57f0fb",
+        "4660645c73f48eb8f67e661ea54842f9fabb1ae261238e0538d1b952b00863f9",
+        "4c503ca67761e5c4aaecfe996244c25d8c0b40902d1085c85b4468bd567548c6",
+        "4ec76821fc2ef154f494d9337e628129dc8def2191f16b6480899c5fbe3cd36e",
+        "53009c20073f1d96f75d46db1f6f25bc9b461cda906accc86792e189986ecb1f",
+        "54a61c8f1ebd3c4fc53afefa5dc108109ac0762f99875d73c34d01ad7eb10017",
+        "54c063452ebbae833f5cb0e3c09e26c4da10bb571575d990447e61e9260cbe93",
+        "5d5b09f6dcb2d53a5fffc60c4ac0d55fabdf556069d6631545f42aa6e3500f2e",
+        "5f447d4e4ff7c0d3bcc772676ca9a8e96d4068797624de93438bf121e4f88817",
+        "6b50f5ea100ced9fcb28135bb8ab62f8763648fe5b54140cbf254fba85788eed",
+        "6c8b4535ccc87f19061c4646189e33d78f01c8b63dc4e3cb2f630b1796ee93b6",
+        "702882ade386372a46ea53874e36d06ecc8b84a19e408573e2c5010b573aae4a",
+        "7c9b185f35cce03019b3c7cebdef327545fd0cfdeb1acdf7db7fd7d528c74538",
+        "82399c7d14f46a679b718e47561d9f300b287fc418f2c800b86414cbc32b6012",
+        "8755bb60f7ac191620002bc1c45e47f5389d29ee716c6e1a7ad9f7f1c7e18665",
+        "8a74c5338f1ca6b4b751802e195c85cd48c6d54e5f38d19a4e5ea902baa60af7",
+        "8cd83a5c21fd8f8692aae0d010a2dff36b408a7d78fa90543b5c67ab98d63f86",
+        "8d2e30b46004ba6e1f775084faaba10d1fe8b62baf09f7bcd6f974d56c0fe837",
+        "92b2cb6adeef0571b892cd3c1379ae02bb57a64b7eaae83fb9ca06cad9374586",
+        "9fa8e6b1f4ecca1f3c97be1d70550fe69d8a80d892d9a731ed6de18ed41e7680",
+        "a52d9ad61d1242597401fba823a8a705a0f3e08bedaa2bbc2e8441b694f476e1",
+        "a81ffb258bff4eddc4512f0935683e007c06fb4cc176864cb7b425d8b8ca1aae",
+        "b463f857860c3e370f97b65b6a37b6f0eab6b00d4ca1e8b6b374039642916e2b",
+        "b86618f628ebc9c87ebf243fc7ed4c31806fd309d8ee00a628559a75d3abc6a8",
+        "bad6989b01d252941afe6ea1ccecf4d9cc6a3140a74c2f60575432180a32f6ec",
+        "c048264deeca0c17ac1dc2787bb1bfd76e2fea8067d2d2e648cadbbf282dc023",
+        "c20d77a59fc6abfae8f206aa47dbac086b71a25a3a0f9ab7546aead8df479106",
+        "c2b8fb0ee220e5aeb7f53553622d74236f4561128e5a47d39f387686f9ea925f",
+        "d51bb67453164fe77b52ee1f0f446abc945d83d574259a38ab0559a087db6328",
+        "e0a5b2ff3d88ff184803901abded9b65184fc156351f3624d350d9026a577770",
+        "fd9f9a9bd9d348ab976c67f986935d461c4cf2166de5c1d1cb4e3f36a56f1897",
+        "ff2df54096ee4d43390aaa8fcae987372f28175c731ee6d24ec85ef512f033a6",
+        "ff30e3badec347675645f9c54039ecaa0804e3c63a36b07346870891aa6234c0",
+    }
+)
+
+
+_PUBLIC_OUTPUT_EXTRA_SUBSTR_BY_LEN: dict[int, frozenset[str]] = {
+    4: frozenset(
+        {
+            "4ec76821fc2ef154f494d9337e628129dc8def2191f16b6480899c5fbe3cd36e",
+        }
+    ),
+    5: frozenset(
+        {
+            "9fa8e6b1f4ecca1f3c97be1d70550fe69d8a80d892d9a731ed6de18ed41e7680",
+        }
+    ),
+    6: frozenset(
+        {
+            "5d5b09f6dcb2d53a5fffc60c4ac0d55fabdf556069d6631545f42aa6e3500f2e",
+        }
+    ),
+    7: frozenset(
+        {
+            "0859f3136fb854231df5f7955e1bbafa2f436b8d379a1613eecfafe1ac98b156",
+            "3128f8ac2988e171a53782b144b98a5c2ee723489c8b220cece002916fbc71e2",
+            "3d5f4f95cdb1cdfc71014efa1a669fd42599a0ce2000d914a409e48bccaed584",
+            "5d6d97f8333b4bcd1eba2fd3c9b9c10a2f148f3211d76d968ca4f700a401b71b",
+        }
+    ),
+    8: frozenset(
+        {
+            "54889c25096612d2716d08a2e64020304408e7c225e5595cfdad6b2457c186db",
+            "c048264deeca0c17ac1dc2787bb1bfd76e2fea8067d2d2e648cadbbf282dc023",
+        }
+    ),
+    14: frozenset(
+        {
+            "26682caf0e3e1dea8b0cf063bfa199b1d27af8b6c2ce4d3e5619db0c7cfa452f",
+        }
+    ),
+}
+
+_PUBLIC_OUTPUT_SUBSTR_BY_LEN: dict[int, frozenset[str]] = {
+    sub_len: (
+        _T2_SUBSTR_BY_LEN.get(sub_len, frozenset())
+        | _PUBLIC_OUTPUT_EXTRA_SUBSTR_BY_LEN.get(sub_len, frozenset())
+    )
+    for sub_len in sorted(set(_T2_SUBSTR_BY_LEN) | set(_PUBLIC_OUTPUT_EXTRA_SUBSTR_BY_LEN))
+}
+
+
+def scan_public_output_opsec(
+    text: str,
+    *,
+    allow_underscore: tuple[str, ...] = (),
+) -> list[str]:
+    """Run five-channel hash-backed OpSec scan on public CLI/log/test output (zero plaintext lists)."""
+    hits = _scan_five_channels(
+        text,
+        ident_hashes=_T1_IDENTS | _T2_IDENTS | _PUBLIC_OUTPUT_EXTRA_IDENTS,
+        substr_by_len=_PUBLIC_OUTPUT_SUBSTR_BY_LEN,
+        ngram_hashes=_T1_NGRAMS | _T2_NGRAMS | _PUBLIC_OUTPUT_EXTRA_NGRAMS,
+        cjk_hashes=_T1_CJK | _T2_CJK,
+        allow_underscore=_T2_ALLOW_UNDERSCORE_TOKENS | frozenset(allow_underscore),
+        mask_public_safetensors=True,
+        policy=_HygieneScanPolicy(check_non_cpp=True, check_cas_default_doc=False),
+    )
+    if _has_legacy_quant_term(text):
+        hits.append("legacy_quant_term")
+    return hits
+
+
+def scan_test_source_opsec_self_leak(source_text: str) -> list[str]:
+    """Verify a public test source file itself leaks zero plaintext internal tokens."""
+    hits = _scan_five_channels(
+        source_text,
+        ident_hashes=_PUBLIC_OUTPUT_EXTRA_IDENTS,
+        substr_by_len=_PUBLIC_OUTPUT_SUBSTR_BY_LEN,
+        ngram_hashes=_PUBLIC_OUTPUT_EXTRA_NGRAMS,
+        cjk_hashes=_T1_CJK,
+        allow_underscore=_T2_ALLOW_UNDERSCORE_TOKENS,
+        mask_public_safetensors=False,
+        policy=_HygieneScanPolicy(check_non_cpp=False, check_cas_default_doc=False),
+    )
+    if _has_legacy_quant_term(source_text):
+        hits.append("legacy_quant_term")
+    return hits
 
 
 def check_public_opsec_ip_hygiene(repo_root: Path) -> list[str]:
@@ -1756,7 +1951,7 @@ import quantfunc
 import quantfunc.native.installer
 import quantfunc.native.loader
 
-assert quantfunc.__version__ == "0.1.12"
+assert quantfunc.__version__ == "0.1.13"
 assert quantfunc.SPARSE_PROFILES == ("off", "balanced", "quality", "fast")
 assert callable(quantfunc.set_plugin_code)
 assert callable(quantfunc.get_plugin_code)
@@ -2151,7 +2346,7 @@ def test_mutation_m6_static_gates(tmp_path: Path) -> None:
 def test_version_and_packaging_metadata_parity() -> None:
     import quantfunc
 
-    assert quantfunc.__version__ == "0.1.12"
+    assert quantfunc.__version__ == "0.1.13"
 
     pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
     if sys.version_info >= (3, 11):
@@ -2159,7 +2354,7 @@ def test_version_and_packaging_metadata_parity() -> None:
 
         meta = tomllib.loads(pyproject_text)
         project = meta["project"]
-        assert project["version"] == "0.1.12"
+        assert project["version"] == "0.1.13"
         assert "Programming Language :: Python :: 3.13" in project["classifiers"]
         opt = project["optional-dependencies"]
         for extra in ("serve", "video", "all"):
@@ -2167,26 +2362,26 @@ def test_version_and_packaging_metadata_parity() -> None:
         assert set(opt["serve"]).issubset(set(opt["all"]))
         assert set(opt["video"]).issubset(set(opt["all"]))
     else:
-        assert 'version = "0.1.12"' in pyproject_text
+        assert 'version = "0.1.13"' in pyproject_text
         assert "Programming Language :: Python :: 3.13" in pyproject_text
         for extra in ("serve =", "video =", "all ="):
             assert extra in pyproject_text
 
     req_text = (REPO_ROOT / "requirements.txt").read_text(encoding="utf-8")
-    assert "0.1.12" in req_text
+    assert "0.1.13" in req_text
     assert "0.1.2" not in req_text
     assert "0.1.03" not in req_text
 
     for doc_name in ("README.md", "README_zh.md"):
         doc_text = (REPO_ROOT / doc_name).read_text(encoding="utf-8")
-        assert "0.1.12" in doc_text
+        assert "0.1.13" in doc_text
         assert "0.1.03" not in doc_text
 
     skill_text = (REPO_ROOT / "skills" / "quantfunc" / "SKILL.md").read_text(encoding="utf-8")
-    assert "0.1.12" in skill_text
-    assert "Engine 0.0.30" in skill_text
+    assert "0.1.13" in skill_text
+    assert "Engine 0.0.31" in skill_text
     assert "CREATE_CONFIG_ALLOWLIST=23" in skill_text
-    assert "SESSION_OPTIONS_ALLOWLIST=48" in skill_text
+    assert "SESSION_OPTIONS_ALLOWLIST=50" in skill_text
 
     for extra_doc in (
         "skills/quantfunc_install/SKILL.md",
@@ -2194,8 +2389,8 @@ def test_version_and_packaging_metadata_parity() -> None:
         "docs/RUNTIME_DEPS_INSTALL.md",
     ):
         extra_text = (REPO_ROOT / extra_doc).read_text(encoding="utf-8")
-        assert "0.1.12" in extra_text, f"{extra_doc} missing 0.1.12"
-        assert "0.0.30" in extra_text, f"{extra_doc} missing 0.0.30"
+        assert "0.1.13" in extra_text, f"{extra_doc} missing 0.1.13"
+        assert "0.0.31" in extra_text, f"{extra_doc} missing 0.0.31"
 
     http_src = (REPO_ROOT / "quantfunc" / "pipelines" / "http_server.py").read_text(encoding="utf-8")
     assert '"0.1.2"' not in http_src
@@ -2321,10 +2516,10 @@ def test_public_opsec_ip_hygiene() -> None:
     errors = check_public_opsec_ip_hygiene(REPO_ROOT)
     assert errors == [], "\n".join(errors)
 
-    # B02: SKILL.md (0.1.12) positive contract preserved
+    # B02: SKILL.md (0.1.13) positive contract preserved
     skill_text = (REPO_ROOT / "skills" / "quantfunc" / "SKILL.md").read_text(encoding="utf-8")
     for tok in (
-        "0.1.12",
+        "0.1.13",
         "QuantFunc INT4",
         "convert-checkpoint",
         "QF_AUTO_UPDATE=0",
@@ -2382,6 +2577,7 @@ def test_public_opsec_ip_hygiene() -> None:
     for name, by_len in (
         ("_T2_SUBSTR_BY_LEN", _T2_SUBSTR_BY_LEN),
         ("_T3_SUBSTR_BY_LEN", _T3_SUBSTR_BY_LEN),
+        ("_PUBLIC_OUTPUT_EXTRA_SUBSTR_BY_LEN", _PUBLIC_OUTPUT_EXTRA_SUBSTR_BY_LEN),
     ):
         assert len(by_len) > 0, f"{name} must be non-empty"
         for sub_len, hset in by_len.items():
@@ -3114,5 +3310,47 @@ def test_source_map_logical_sources_compile_cleanly() -> None:
         merged = _source_map.read_logical_source(REPO_ROOT, logical_rel)
         assert merged.strip(), f"Empty logical source for {logical_rel}"
         compile(merged, logical_rel, "exec")
+
+
+def test_cold_import_dual_block_torch_and_diffusers_m15() -> None:
+    """M15: Single clean subprocess simultaneously blocking torch & diffusers via sys.meta_path."""
+    script = """
+import sys
+
+BLOCKED = ("torch", "diffusers")
+attempted = []
+
+class _DualBlocker:
+    def find_spec(self, fullname, path, target=None):
+        if fullname in BLOCKED or fullname.startswith(("torch.", "diffusers.")):
+            attempted.append(fullname)
+            raise ModuleNotFoundError(f"Blocked optional dep: {fullname}")
+        return None
+
+sys.meta_path.insert(0, _DualBlocker())
+
+import quantfunc
+import quantfunc.core
+import quantfunc.pipelines
+import quantfunc.pipelines._tile_blend as _tb
+assert _tb.axis_tile_intervals(68, 32, 4) == [(0, 32), (18, 50), (36, 68)]
+assert _tb.axis_tile_intervals(120, 32, 4) == [(0, 32), (22, 54), (44, 76), (66, 98), (88, 120)]
+
+assert attempted == [], f"Unexpected import attempt during cold import: {attempted}"
+for mod in BLOCKED:
+    assert mod not in sys.modules, f"Heavy dependency loaded into sys.modules: {mod}"
+
+# Self-check (mutation proof): attempting lazy import inside try/except MUST be captured.
+for probe in BLOCKED:
+    try:
+        __import__(probe)
+    except ModuleNotFoundError:
+        pass
+assert "torch" in attempted and "diffusers" in attempted, f"Blocker self-check failed: {attempted}"
+"""
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(REPO_ROOT) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"STDOUT={proc.stdout}\nSTDERR={proc.stderr}"
 
 

@@ -358,7 +358,7 @@ def test_s_p0_1_openh3_regen_session_lifecycle(tmp_path: Path, monkeypatch: pyte
             p.sigmas = sigmas
         return p
 
-    # 1. Normal path: all xfm_step < xfm_end_session < vae_decode < roi_reset(None)
+    # 1. Normal path: all xfm_step < roi_reset(None) < xfm_end_session < vae_decode
     events.clear()
     xfm_ok = _MockXfm()
     pipe_ok = _make_pipe(xfm_ok)
@@ -368,9 +368,9 @@ def test_s_p0_1_openh3_regen_session_lifecycle(tmp_path: Path, monkeypatch: pyte
     assert xfm_ok.end_calls == 1
     end_idx = events.index("xfm_end_session")
     dec_idx = events.index("vae_decode")
-    roi_idx = events.index("roi_reset(None)")
+    last_roi_idx = len(events) - 1 - events[::-1].index("roi_reset(None)")
     step_idxs = [i for i, e in enumerate(events) if e == "xfm_step"]
-    assert step_idxs and max(step_idxs) < end_idx < dec_idx < roi_idx
+    assert step_idxs and max(step_idxs) < last_roi_idx < end_idx < dec_idx
 
     # 2. Only end_session() / handle_only / 0-step boundary
     for mode in ("end_session", "handle_only"):
@@ -397,7 +397,10 @@ def test_s_p0_1_openh3_regen_session_lifecycle(tmp_path: Path, monkeypatch: pyte
             _make_pipe(xfm_err)(lat)
         assert xfm_err.end_calls == 1
         assert "vae_decode" not in events
-        assert events[-1] == "roi_reset(None)"
+        err_steps = [i for i, e in enumerate(events) if e == "xfm_step"]
+        err_last_roi = len(events) - 1 - events[::-1].index("roi_reset(None)")
+        assert err_steps and max(err_steps) < err_last_roi < events.index("xfm_end_session")
+        assert events[-1] == "xfm_end_session"
 
     # 4. Cleanup BaseException never masks loop_err; when no loop_err, cleanup error propagates
     for cleanup_exc in (RuntimeError("cleanup boom"), KeyboardInterrupt("cleanup ctrl-c")):
@@ -406,7 +409,10 @@ def test_s_p0_1_openh3_regen_session_lifecycle(tmp_path: Path, monkeypatch: pyte
         with pytest.raises(RuntimeError, match="primary loop err"):
             _make_pipe(xfm_both)(lat)
         assert xfm_both.end_calls == 1
-        assert events[-1] == "roi_reset(None)"
+        both_steps = [i for i, e in enumerate(events) if e == "xfm_step"]
+        both_last_roi = len(events) - 1 - events[::-1].index("roi_reset(None)")
+        assert both_steps and max(both_steps) < both_last_roi < events.index("xfm_end_session")
+        assert events[-1] == "xfm_end_session"
 
     xfm_cleanup_only = _MockXfm(end_exc=RuntimeError("solo cleanup boom"))
     with pytest.raises(RuntimeError, match="solo cleanup boom"):
@@ -414,7 +420,11 @@ def test_s_p0_1_openh3_regen_session_lifecycle(tmp_path: Path, monkeypatch: pyte
 
     # 5. Mutation M-P0-1: removing _end_transformer_session(self.transformer) turns ordering assertion RED
     src = textwrap.dedent(inspect.getsource(ohr_mod.QuantFuncOpenH3RegeneratePipeline.__call__))
-    mut_src = src.replace("_end_transformer_session(self.transformer)", "pass", 1)
+    mut_src = src.replace(
+        "was_open_end, ended_end = _end_transformer_session(self.transformer)",
+        "was_open_end, ended_end = (False, True)",
+        1,
+    )
     assert mut_src != src
     ns_mut: dict[str, Any] = {}
     exec(mut_src, ohr_mod.__dict__, ns_mut)

@@ -32,10 +32,13 @@ from quantfunc.models.moss_image import (
 )
 from quantfunc.pipelines.base_pipeline import BaseQuantFuncPipeline
 from quantfunc.pipelines._common import (
+    _TRANSFORMER_LOAD_KWARGS,
     _callable_accepts_kwarg,
     apply_loader_accel_options,
     apply_loader_cond_select_options,
     apply_loader_refine_options,
+    build_loader_xfm_accel_kwargs,
+    load_optional_vae,
     resolve_pipeline_parallel_args,
     apply_optional_face_refine,
     attach_pipeline_face_refine,
@@ -77,28 +80,6 @@ _VALID_MOSS_SCHEDULERS: tuple[str, ...] = ("res_multistep", "euler", "keep")
 _VALID_OUTPUT_TYPES: tuple[str, ...] = ("pil", "pt", "latent", "np")
 _FLUX2_PATCH_FACTOR: int = 2
 _FLUX2_BN_DEFAULT_EPS: float = 1e-4
-
-_TRANSFORMER_LOAD_KWARGS: frozenset[str] = frozenset(
-    {
-        "lib",
-        "handle",
-        "device_id",
-        "config",
-        "preset",
-        "so_path",
-        "auto_install",
-        "vram_budget_mb",
-        "pinned_memory",
-        "cache_dir",
-        "local_files_only",
-        "subfolder",
-        "filename",
-        "weight_bit_mode",
-        "prefix_2x",
-        "cuda_graph_mode",
-    }
-)
-
 
 def build_moss_image_sigmas(
     num_steps: int = MOSS_IMAGE_DEFAULT_STEPS,
@@ -1112,22 +1093,25 @@ def build_moss_image_refine_backend(
 _build_refine_backend = build_moss_image_refine_backend
 
 
-def _load_optional_vae(vae_path: str | os.PathLike[str] | None, *, torch_dtype: torch.dtype | None) -> Any | None:
-    if vae_path is None:
-        return None
-    vp = Path(os.path.expanduser(os.fspath(vae_path)))
-    if not vp.exists():
-        raise FileNotFoundError(f"MOSS-Image VAE path does not exist: {vp}")
-    import importlib
-
-    diffusers = importlib.import_module("diffusers")
-    vae_cls = getattr(diffusers, "AutoencoderKLFlux2", None) or diffusers.AutoencoderKL
-    kw: dict[str, Any] = {}
-    if torch_dtype is not None:
-        kw["torch_dtype"] = torch_dtype
-    if vp.is_file():
-        return vae_cls.from_single_file(str(vp), **kw)
-    return vae_cls.from_pretrained(str(vp), **kw)
+def _load_optional_vae(
+    vae_path: str | os.PathLike[str] | None,
+    *,
+    torch_dtype: torch.dtype | None,
+    parallel: Any = None,
+    devices: int | Sequence[int] | str | None = None,
+    license_path: str | os.PathLike[str] | None = None,
+    vram_budget_mb: int = 0,
+) -> Any | None:
+    return load_optional_vae(
+        vae_path,
+        torch_dtype=torch_dtype,
+        prefer_flux2=True,
+        label="MOSS-Image VAE",
+        parallel=parallel,
+        devices=devices,
+        license_path=license_path,
+        vram_budget_mb=vram_budget_mb,
+    )
 
 
 def _load_optional_text_components(
@@ -1197,6 +1181,8 @@ def load_moss_image_pipeline(
     tokenizer: Any | None = None,
     pipeline_cls: Any | None = None,
     gpu_devices: int | Sequence[int] | str | None = None,
+    vram_budget_mb: int = 0,
+    step_cache_diff_beta: float = 0.0,
     **kwargs: Any,
 ) -> Any:
     """Load a MOSS-Image pipeline backed by ``QuantFuncMOSSImageTransformer2DModel``."""
@@ -1206,6 +1192,8 @@ def load_moss_image_pipeline(
         sol_config=sol_config,
         quality_enhance=quality_enhance,
         attention_backend=attention_backend,
+        step_cache_diff_beta=step_cache_diff_beta,
+        vram_budget_mb=vram_budget_mb,
         extra_kwargs=kwargs,
         loader_name="load_moss_image_pipeline()",
     )
@@ -1226,6 +1214,17 @@ def load_moss_image_pipeline(
 
     eff_parallel, eff_devices = resolve_pipeline_parallel_args(parallel, devices, gpu_devices)
     xfm_kwargs = {k: kwargs.pop(k) for k in list(kwargs) if k in _TRANSFORMER_LOAD_KWARGS}
+    xfm_kwargs.update(
+        build_loader_xfm_accel_kwargs(
+            vram_budget_mb=vram_budget_mb,
+            step_cache_diff_beta=step_cache_diff_beta,
+            step_cache=step_cache,
+            block_cache=block_cache,
+            sol_config=sol_config,
+            quality_enhance=quality_enhance,
+            include_defaults=True,
+        )
+    )
     if transformer is None:
         src_path = transformer_path or model_id_or_path
         if src_path is None:
@@ -1234,10 +1233,6 @@ def load_moss_image_pipeline(
             src_path,
             torch_dtype=torch_dtype,
             attention_backend=attention_backend,
-            quality_enhance=quality_enhance,
-            block_cache=block_cache,
-            step_cache=step_cache,
-            sol_config=sol_config,
             default_ref_latents_method=default_ref_latents_method,
             default_rope_options=default_rope_options,
             refs_speedup=refs_speedup,
@@ -1263,6 +1258,8 @@ def load_moss_image_pipeline(
             sol_config=sol_config,
             quality_enhance=quality_enhance,
             attention_backend=attention_backend,
+            step_cache_diff_beta=step_cache_diff_beta,
+            vram_budget_mb=vram_budget_mb,
         )
         apply_loader_cond_select_options(
             transformer,
@@ -1293,11 +1290,25 @@ def load_moss_image_pipeline(
     else:
         if vae is None:
             if vae_path is not None:
-                vae = _load_optional_vae(vae_path, torch_dtype=torch_dtype)
+                vae = _load_optional_vae(
+                    vae_path,
+                    torch_dtype=torch_dtype,
+                    parallel=eff_parallel,
+                    devices=eff_devices,
+                    license_path=license_path,
+                    vram_budget_mb=vram_budget_mb,
+                )
             elif model_id_or_path is not None:
                 cand_vae = Path(os.path.expanduser(os.fspath(model_id_or_path))) / "vae"
                 if cand_vae.is_dir():
-                    vae = _load_optional_vae(cand_vae, torch_dtype=torch_dtype)
+                    vae = _load_optional_vae(
+                        cand_vae,
+                        torch_dtype=torch_dtype,
+                        parallel=eff_parallel,
+                        devices=eff_devices,
+                        license_path=license_path,
+                        vram_budget_mb=vram_budget_mb,
+                    )
         if text_encoder is None or tokenizer is None:
             auto_te, auto_tok = _load_optional_text_components(
                 model_id_or_path,
